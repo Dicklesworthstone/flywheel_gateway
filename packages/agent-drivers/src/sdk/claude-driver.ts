@@ -130,10 +130,9 @@ export class ClaudeSDKDriver extends BaseDriver {
       );
     }
 
-    const history =
-      (config.providerOptions?.[
-        "conversationHistory"
-      ] as ConversationMessage[]) ?? [];
+    const history = this.readConversationHistory(
+      config.providerOptions?.["conversationHistory"],
+    );
 
     // Create session
     const session: ClaudeAgentSession = {
@@ -198,16 +197,17 @@ export class ClaudeSDKDriver extends BaseDriver {
 
     // Start async response processing
     this.processRequest(agentId, session, controller.signal).catch((err) => {
-      if (err.name !== "AbortError") {
+      if (!controller.signal.aborted) {
+        const error = err instanceof Error ? err : new Error(String(err));
         logDriver("error", this.driverType, "request_processing_error", {
           agentId,
-          error: String(err),
+          error: String(error),
         });
         this.emitEvent(agentId, {
           type: "error",
           agentId,
           timestamp: new Date(),
-          error: err,
+          error,
           recoverable: true,
         });
         this.updateState(agentId, { activityState: "error" });
@@ -416,7 +416,9 @@ export class ClaudeSDKDriver extends BaseDriver {
           body: JSON.stringify({
             model: session.config.model,
             max_tokens: this.defaultMaxTokens,
-            messages: messages,
+            system: session.config.systemPrompt,
+            temperature: session.config.temperature,
+            messages,
           }),
           signal,
         });
@@ -427,10 +429,17 @@ export class ClaudeSDKDriver extends BaseDriver {
           );
         }
 
-        this.updateState(agentId, { activityState: "working" });
-
         const data = await response.json();
-        const content = data.content?.[0]?.text ?? "";
+        signal.throwIfAborted();
+        const content = (data.content ?? [])
+          .filter(
+            (block: { type?: string; text?: unknown }) =>
+              block.type === "text" && typeof block.text === "string",
+          )
+          .map((block: { text: string }) => block.text)
+          .join("");
+
+        this.updateState(agentId, { activityState: "working" });
 
         this.addOutput(agentId, {
           timestamp: new Date(),
@@ -502,8 +511,43 @@ export class ClaudeSDKDriver extends BaseDriver {
       // Return to idle
       this.updateState(agentId, { activityState: "idle" });
     } finally {
-      session.currentRequestController = undefined;
+      // An interrupted request can finish after the next request starts.
+      // It must not clear the new request's cancellation controller.
+      if (session.currentRequestController?.signal === signal) {
+        session.currentRequestController = undefined;
+      }
     }
+  }
+
+  private readConversationHistory(history: unknown): ConversationMessage[] {
+    if (history === undefined) return [];
+    if (!Array.isArray(history)) {
+      throw new Error("conversationHistory must be an array of messages");
+    }
+
+    return history.map((message, index) => {
+      if (
+        message === null ||
+        typeof message !== "object" ||
+        (message.role !== "user" && message.role !== "assistant") ||
+        typeof message.content !== "string"
+      ) {
+        throw new Error(
+          `Invalid conversationHistory message at index ${index}`,
+        );
+      }
+
+      // Checkpoints may have been serialized to JSON. Own the restored data so
+      // continuing one session cannot mutate its checkpoint or another agent.
+      return {
+        role: message.role,
+        content: message.content,
+        timestamp: new Date(message.timestamp ?? Date.now()),
+        ...(message.tokenUsage
+          ? { tokenUsage: { ...message.tokenUsage } }
+          : {}),
+      };
+    });
   }
 
   /**

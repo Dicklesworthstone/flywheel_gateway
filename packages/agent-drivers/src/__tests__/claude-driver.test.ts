@@ -108,6 +108,222 @@ describe("ClaudeSDKDriver", () => {
     });
   });
 
+  describe("API execution", () => {
+    const originalFetch = globalThis.fetch;
+    const agentConfig: AgentConfig = {
+      id: "api-agent",
+      provider: "claude",
+      model: "claude-test-model",
+      workingDirectory: "/tmp",
+      systemPrompt:
+        "Follow the project instructions and supplied context pack.",
+      temperature: 0.2,
+    };
+    let driver: ClaudeSDKDriver;
+    let requests: Array<Record<string, unknown>>;
+
+    function response(text = "A useful response"): Response {
+      return Response.json({
+        content: [{ type: "text", text }],
+        usage: { input_tokens: 12, output_tokens: 8 },
+      });
+    }
+
+    async function waitForState(state: "idle" | "error"): Promise<void> {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if ((await driver.getState(agentConfig.id)).activityState === state) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      throw new Error(`Agent did not reach ${state}`);
+    }
+
+    beforeEach(() => {
+      requests = [];
+      globalThis.fetch = (async (_input, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        return response();
+      }) as typeof fetch;
+      driver = new ClaudeSDKDriver(
+        {
+          ...createDriverOptions("sdk", { driverId: "claude-api-test" }),
+          stallThresholdMs: 0,
+        },
+        { apiKey: "test-value", defaultMaxTokens: 512, streaming: false },
+      );
+    });
+
+    afterEach(async () => {
+      globalThis.fetch = originalFetch;
+      if (await driver.getState(agentConfig.id).catch(() => null)) {
+        await driver.terminate(agentConfig.id);
+      }
+    });
+
+    it("sends system instructions, restored context and model options on every request", async () => {
+      const history = [
+        {
+          role: "user",
+          content: "Retain the completed implementation decisions.",
+          timestamp: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          role: "assistant",
+          content: "The decisions are recorded.",
+          timestamp: "2026-01-01T00:00:01.000Z",
+        },
+      ];
+      await driver.spawn({
+        ...agentConfig,
+        providerOptions: { conversationHistory: history },
+      });
+      history[0]!.content = "External mutation must not replace the context";
+
+      await driver.send(agentConfig.id, "Continue the task");
+      await waitForState("idle");
+      await driver.send(agentConfig.id, "Verify the result");
+      await waitForState("idle");
+
+      expect(requests).toHaveLength(2);
+      for (const request of requests) {
+        expect(request["system"]).toBe(agentConfig.systemPrompt);
+        expect(request["model"]).toBe(agentConfig.model);
+        expect(request["temperature"]).toBe(0.2);
+        expect(request["max_tokens"]).toBe(512);
+      }
+      expect(requests[0]?.["messages"]).toEqual([
+        {
+          role: "user",
+          content: "Retain the completed implementation decisions.",
+        },
+        { role: "assistant", content: "The decisions are recorded." },
+        { role: "user", content: "Continue the task" },
+      ]);
+      expect(requests[1]?.["messages"]).toEqual([
+        ...(requests[0]?.["messages"] as unknown[]),
+        { role: "assistant", content: "A useful response" },
+        { role: "user", content: "Verify the result" },
+      ]);
+      expect(history).toHaveLength(2);
+    });
+
+    it("rejects malformed restored history before creating a session", async () => {
+      for (const history of [
+        "invalid history",
+        [null],
+        [{ role: "system", content: "Use the system prompt field" }],
+        [{ role: "user", content: { text: "not a string" } }],
+      ]) {
+        await expect(
+          driver.spawn({
+            ...agentConfig,
+            providerOptions: { conversationHistory: history },
+          }),
+        ).rejects.toThrow("conversationHistory");
+        await expect(driver.getState(agentConfig.id)).rejects.toThrow(
+          "Agent not found",
+        );
+      }
+      expect(requests).toHaveLength(0);
+    });
+
+    it("keeps every text block in output and subsequent conversation context", async () => {
+      globalThis.fetch = (async (_input, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          content: [
+            { type: "thinking", thinking: "Internal reasoning" },
+            { type: "text", text: "First paragraph.\n\n" },
+            { type: "text", text: "Second paragraph." },
+          ],
+          usage: { input_tokens: 12, output_tokens: 8 },
+        });
+      }) as typeof fetch;
+      await driver.spawn(agentConfig);
+      await driver.send(agentConfig.id, "Explain the result");
+      await waitForState("idle");
+
+      const output = await driver.getOutput(agentConfig.id);
+      expect(output.map((line) => line.content).join("")).toBe(
+        "First paragraph.\n\nSecond paragraph.",
+      );
+      await driver.send(agentConfig.id, "Continue");
+      await waitForState("idle");
+      expect(requests[1]?.["messages"]).toContainEqual({
+        role: "assistant",
+        content: "First paragraph.\n\nSecond paragraph.",
+      });
+      expect((await driver.getState(agentConfig.id)).tokenUsage).toEqual({
+        promptTokens: 24,
+        completionTokens: 16,
+        totalTokens: 40,
+      });
+    });
+
+    it("exposes API failure without inventing output and supports a subsequent request", async () => {
+      globalThis.fetch = (async (_input, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        return requests.length === 1
+          ? new Response("Rate limited", { status: 429 })
+          : response("Recovered");
+      }) as typeof fetch;
+      await driver.spawn(agentConfig);
+      await driver.send(agentConfig.id, "First request");
+      await waitForState("error");
+      expect(await driver.getOutput(agentConfig.id)).toHaveLength(0);
+      expect(
+        (await driver.getState(agentConfig.id)).tokenUsage.totalTokens,
+      ).toBe(0);
+
+      await driver.send(agentConfig.id, "Try again");
+      await waitForState("idle");
+      expect((await driver.getOutput(agentConfig.id))[0]?.content).toBe(
+        "Recovered",
+      );
+      expect(requests[1]?.["system"]).toBe(agentConfig.systemPrompt);
+      expect(requests[1]?.["messages"]).toEqual([
+        { role: "user", content: "First request" },
+        { role: "user", content: "Try again" },
+      ]);
+    });
+
+    it("ignores late interrupted responses and preserves cancellation of the new request", async () => {
+      const pending: Array<{
+        signal: AbortSignal;
+        resolve: (response: Response) => void;
+      }> = [];
+      globalThis.fetch = ((_input, init) =>
+        new Promise<Response>((resolve) => {
+          pending.push({ signal: init!.signal!, resolve });
+        })) as typeof fetch;
+      await driver.spawn(agentConfig);
+      await driver.send(agentConfig.id, "Old request");
+      await driver.interrupt(agentConfig.id);
+      await driver.send(agentConfig.id, "Current request");
+      expect(pending).toHaveLength(2);
+
+      pending[0]!.resolve(response("Stale output"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(await driver.getOutput(agentConfig.id)).toHaveLength(0);
+      expect((await driver.getState(agentConfig.id)).activityState).toBe(
+        "thinking",
+      );
+
+      await driver.interrupt(agentConfig.id);
+      expect(pending[1]!.signal.aborted).toBe(true);
+      pending[1]!.resolve(response("Also cancelled"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(await driver.getOutput(agentConfig.id)).toHaveLength(0);
+      expect((await driver.getState(agentConfig.id)).activityState).toBe(
+        "idle",
+      );
+      expect(
+        (await driver.getState(agentConfig.id)).tokenUsage.totalTokens,
+      ).toBe(0);
+    });
+  });
+
   it("should accumulate token usage correctly", async () => {
     const config = createDriverOptions("sdk", { driverId: "test-claude" });
     const driver = new ClaudeSDKDriver(config, { apiKey: "" });
