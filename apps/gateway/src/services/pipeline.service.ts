@@ -78,7 +78,7 @@ const runs = new Map<string, PipelineRun>();
 /** Pending approvals: runId -> stepId -> Promise resolver */
 const pendingApprovals = new Map<
   string,
-  Map<string, (decision: ApprovalRecord) => void>
+  Map<string, (decision: ApprovalRecord) => boolean>
 >();
 
 /** Active run controllers for cancellation */
@@ -665,9 +665,41 @@ function evaluateCondition(
 /**
  * Sleep for a given duration.
  */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Execution cancelled"));
+      return;
+    }
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(new Error("Execution cancelled"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
+
+class PipelineExecutionError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PipelineExecutionError";
+  }
+}
+
+const APPROVAL_FAILURE_CODES = new Set([
+  "APPROVAL_REJECTED",
+  "APPROVAL_TIMEOUT",
+  "INVALID_APPROVAL_CONFIG",
+]);
 
 /**
  * Calculate delay for retry with exponential backoff.
@@ -722,10 +754,18 @@ async function withRetry<T>(
       lastError = error;
 
       // Check if we should retry
-      if (attempt < policy.maxRetries && isRetryable(error)) {
+      if (
+        !signal?.aborted &&
+        attempt < policy.maxRetries &&
+        isRetryable(error)
+      ) {
         retryCount++;
         const delay = calculateRetryDelay(attempt, policy);
-        await sleep(delay);
+        try {
+          await sleep(delay, signal);
+        } catch (error) {
+          throw new RetryError(error, retryCount);
+        }
       } else {
         // Wrap error with retry count for proper reporting
         throw new RetryError(error, retryCount);
@@ -917,7 +957,7 @@ async function collectAgentTaskOutput(
 async function executeConditional(
   config: ConditionalConfig,
   context: Record<string, unknown>,
-  executeSteps: (stepIds: string[]) => Promise<void>,
+  executeSteps: (stepIds: string[], signal?: AbortSignal) => Promise<void>,
 ): Promise<{ branch: "then" | "else"; executedSteps: string[] }> {
   const log = getLogger();
   const result = evaluateCondition(config.condition, context);
@@ -943,7 +983,7 @@ async function executeConditional(
  */
 async function executeParallel(
   config: ParallelConfig,
-  executeSteps: (stepIds: string[]) => Promise<void>,
+  executeSteps: (stepIds: string[], signal?: AbortSignal) => Promise<void>,
   signal?: AbortSignal,
 ): Promise<{ completedSteps: string[]; failedSteps: string[] }> {
   const log = getLogger();
@@ -955,71 +995,85 @@ async function executeParallel(
     "[PIPELINE] Executing parallel steps",
   );
 
-  // If maxConcurrency is set, use a semaphore pattern
   const maxConcurrency = config.maxConcurrency ?? config.steps.length;
-  let running = 0;
+  if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
+    throw new PipelineExecutionError(
+      "INVALID_PIPELINE",
+      "Parallel concurrency must be a positive integer",
+    );
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
   let index = 0;
-  const stepPromises: Promise<void>[] = [];
+  let firstError: unknown;
 
   const executeNext = async (): Promise<void> => {
     while (index < config.steps.length) {
-      if (signal?.aborted) return;
-
-      if (running >= maxConcurrency) {
-        await sleep(100);
-        continue;
-      }
+      if (controller.signal.aborted) return;
 
       const currentIndex = index;
       index++;
       const stepId = config.steps[currentIndex];
       if (!stepId) continue;
-      running++;
-
-      const promise = (async () => {
-        try {
-          await executeSteps([stepId]);
-          completedSteps.push(stepId);
-        } catch (error) {
-          failedSteps.push(stepId);
-          if (config.failFast) {
-            throw error;
-          }
-        } finally {
-          running--;
+      try {
+        await executeSteps([stepId], controller.signal);
+        completedSteps.push(stepId);
+      } catch (error) {
+        failedSteps.push(stepId);
+        firstError ??= error;
+        if (
+          error instanceof PipelineExecutionError &&
+          APPROVAL_FAILURE_CODES.has(error.code)
+        ) {
+          firstError = error;
         }
-      })();
-
-      stepPromises.push(promise);
+        if (config.failFast) controller.abort();
+      }
     }
   };
 
   try {
-    await Promise.all([
-      executeNext(),
-      ...Array.from({ length: maxConcurrency - 1 }, () => executeNext()),
-    ]);
-    await Promise.all(stepPromises);
-  } catch (error) {
-    if (config.failFast) {
-      throw error;
-    }
+    await Promise.all(
+      Array.from(
+        { length: Math.min(maxConcurrency, config.steps.length) },
+        () => executeNext(),
+      ),
+    );
+    if (signal?.aborted) throw new Error("Execution cancelled");
+    if (firstError !== undefined) throw firstError;
+    return { completedSteps, failedSteps };
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
-
-  return { completedSteps, failedSteps };
 }
 
 /**
  * Execute an approval step.
  */
 async function executeApproval(
-  stepId: string,
+  step: PipelineStep,
   runId: string,
   config: ApprovalConfig,
   signal?: AbortSignal,
 ): Promise<{ approved: boolean; approvals: ApprovalRecord[] }> {
   const log = getLogger();
+  const stepId = step.id;
   const approvals: ApprovalRecord[] = [];
+  const approvers = new Set(config.approvers);
+  const minApprovals = config.minApprovals ?? 1;
+  if (
+    !Number.isInteger(minApprovals) ||
+    minApprovals < 1 ||
+    minApprovals > approvers.size
+  ) {
+    throw new PipelineExecutionError(
+      "INVALID_APPROVAL_CONFIG",
+      "Approval quorum must be a positive integer within the distinct approver count",
+    );
+  }
+  step.approvals = approvals;
 
   log.info(
     { stepId, runId, approvers: config.approvers },
@@ -1028,13 +1082,28 @@ async function executeApproval(
 
   // Create approval promise
   return new Promise((resolve, reject) => {
-    // Set up timeout if configured
+    if (signal?.aborted) {
+      reject(new Error("Execution cancelled"));
+      return;
+    }
+
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      const runApprovals = pendingApprovals.get(runId);
+      runApprovals?.delete(stepId);
+      if (runApprovals?.size === 0) pendingApprovals.delete(runId);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new Error("Execution cancelled"));
+    };
+
+    // Set up timeout if configured
     if (config.timeout) {
       timeoutId = setTimeout(() => {
-        // Clean up pending approval
-        const runApprovals = pendingApprovals.get(runId);
-        runApprovals?.delete(stepId);
+        cleanup();
 
         switch (config.onTimeout) {
           case "approve":
@@ -1044,7 +1113,12 @@ async function executeApproval(
             resolve({ approved: false, approvals });
             break;
           default:
-            reject(new Error("Approval timeout"));
+            reject(
+              new PipelineExecutionError(
+                "APPROVAL_TIMEOUT",
+                "Approval timeout",
+              ),
+            );
         }
       }, config.timeout);
     }
@@ -1055,7 +1129,13 @@ async function executeApproval(
     }
     const runApprovals = pendingApprovals.get(runId)!;
 
-    const handler = (record: ApprovalRecord) => {
+    const handler = (record: ApprovalRecord): boolean => {
+      if (
+        !approvers.has(record.userId) ||
+        approvals.some((approval) => approval.userId === record.userId)
+      ) {
+        return false;
+      }
       approvals.push(record);
 
       // Check if we have enough approvals
@@ -1065,31 +1145,19 @@ async function executeApproval(
       const rejectedCount = approvals.filter(
         (a) => a.decision === "rejected",
       ).length;
-      const minApprovals = config.minApprovals ?? 1;
-
-      if (approvedCount >= minApprovals) {
-        if (timeoutId) clearTimeout(timeoutId);
-        runApprovals.delete(stepId);
-        resolve({ approved: true, approvals });
-      } else if (rejectedCount > 0) {
-        if (timeoutId) clearTimeout(timeoutId);
-        runApprovals.delete(stepId);
+      if (rejectedCount > 0) {
+        cleanup();
         resolve({ approved: false, approvals });
+      } else if (approvedCount >= minApprovals) {
+        cleanup();
+        resolve({ approved: true, approvals });
       }
+      return true;
     };
 
     runApprovals.set(stepId, handler);
 
-    // Handle cancellation (use once: true to avoid memory leak)
-    signal?.addEventListener(
-      "abort",
-      () => {
-        if (timeoutId) clearTimeout(timeoutId);
-        runApprovals.delete(stepId);
-        reject(new Error("Execution cancelled"));
-      },
-      { once: true },
-    );
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -1201,7 +1269,7 @@ async function executeScript(
 async function executeLoop(
   config: LoopConfig,
   context: Record<string, unknown>,
-  executeSteps: (stepIds: string[]) => Promise<void>,
+  executeSteps: (stepIds: string[], signal?: AbortSignal) => Promise<void>,
   signal?: AbortSignal,
 ): Promise<{ iterations: number; results: unknown[] }> {
   const log = getLogger();
@@ -1378,18 +1446,7 @@ async function executeWait(
       const duration = config.duration ?? 0;
       const actualWait = Math.min(Math.max(0, duration), config.timeout);
 
-      await Promise.race([
-        sleep(actualWait),
-        new Promise<never>((_, reject) => {
-          signal?.addEventListener(
-            "abort",
-            () => reject(new Error("Cancelled")),
-            { once: true },
-          );
-        }),
-      ]).catch((err) => {
-        if (err.message !== "Cancelled") throw err;
-      });
+      await sleep(actualWait, signal);
 
       return { waitedMs: Date.now() - startTime, reason: "duration_elapsed" };
     }
@@ -1405,18 +1462,7 @@ async function executeWait(
       const waitTime = Math.min(Math.max(0, msUntilTarget), config.timeout);
       const timedOut = msUntilTarget > config.timeout;
 
-      await Promise.race([
-        sleep(waitTime),
-        new Promise<never>((_, reject) => {
-          signal?.addEventListener(
-            "abort",
-            () => reject(new Error("Cancelled")),
-            { once: true },
-          );
-        }),
-      ]).catch((err) => {
-        if (err.message !== "Cancelled") throw err;
-      });
+      await sleep(waitTime, signal);
 
       return {
         waitedMs: Date.now() - startTime,
@@ -1431,18 +1477,7 @@ async function executeWait(
         "[PIPELINE] Webhook wait mode not fully implemented - timing out",
       );
 
-      await Promise.race([
-        sleep(config.timeout),
-        new Promise<never>((_, reject) => {
-          signal?.addEventListener(
-            "abort",
-            () => reject(new Error("Cancelled")),
-            { once: true },
-          );
-        }),
-      ]).catch((err) => {
-        if (err.message !== "Cancelled") throw err;
-      });
+      await sleep(config.timeout, signal);
 
       return { waitedMs: Date.now() - startTime, reason: "webhook_timeout" };
     }
@@ -2691,7 +2726,7 @@ async function executeStep(
   step: PipelineStep,
   run: PipelineRun,
   pipeline: Pipeline,
-  executeStepsById: (stepIds: string[]) => Promise<void>,
+  executeStepsById: (stepIds: string[], signal?: AbortSignal) => Promise<void>,
   signal?: AbortSignal,
 ): Promise<StepResult> {
   const log = getLogger();
@@ -2715,6 +2750,7 @@ async function executeStep(
         { stepId: step.id, condition: step.condition },
         "[PIPELINE] Step skipped due to condition",
       );
+      step.status = "skipped";
       return {
         success: true,
         output: { skipped: true, reason: "condition not met" },
@@ -2730,6 +2766,12 @@ async function executeStep(
 
   // Determine if error is retryable
   const isRetryable = (error: unknown): boolean => {
+    if (
+      error instanceof PipelineExecutionError &&
+      APPROVAL_FAILURE_CODES.has(error.code)
+    ) {
+      return false;
+    }
     if (retryPolicy.retryableErrors?.length) {
       const errorCode =
         error instanceof Error
@@ -2775,7 +2817,19 @@ async function executeStep(
               type: "approval";
               config: ApprovalConfig;
             };
-            return executeApproval(step.id, run.id, config.config, signal);
+            const approval = await executeApproval(
+              step,
+              run.id,
+              config.config,
+              signal,
+            );
+            if (!approval.approved) {
+              throw new PipelineExecutionError(
+                "APPROVAL_REJECTED",
+                "Approval rejected",
+              );
+            }
+            return approval;
           }
           case "script": {
             const config = step.config as {
@@ -2885,6 +2939,134 @@ async function executeStep(
 }
 
 /**
+ * Control-flow children are stored beside their parent in the flat definition.
+ * Only roots belong to the outer execution sequence; parents choose their children.
+ */
+function getRootStepIds(steps: PipelineStep[]): string[] {
+  const stepMap = new Map<string, PipelineStep>();
+  const childrenById = new Map<string, string[]>();
+  const childIds = new Set<string>();
+  for (const step of steps) {
+    if (stepMap.has(step.id)) {
+      throw new PipelineExecutionError(
+        "INVALID_PIPELINE",
+        `Duplicate step ID: ${step.id}`,
+      );
+    }
+    if (step.type !== step.config.type) {
+      throw new PipelineExecutionError(
+        "INVALID_PIPELINE",
+        `Step ${step.id} has a mismatched configuration type`,
+      );
+    }
+    stepMap.set(step.id, step);
+    let children: string[] = [];
+    switch (step.config.type) {
+      case "conditional":
+        children = [
+          ...step.config.config.thenSteps,
+          ...(step.config.config.elseSteps ?? []),
+        ];
+        break;
+      case "parallel":
+      case "loop":
+        children = step.config.config.steps;
+        break;
+    }
+    childrenById.set(step.id, children);
+    for (const childId of children) childIds.add(childId);
+  }
+
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (stepId: string): void => {
+    if (!stepMap.has(stepId)) {
+      throw new PipelineExecutionError(
+        "INVALID_PIPELINE",
+        `Step ${stepId} not found`,
+      );
+    }
+    if (visiting.has(stepId)) {
+      throw new PipelineExecutionError(
+        "INVALID_PIPELINE",
+        `Control-flow cycle at step ${stepId}`,
+      );
+    }
+    if (visited.has(stepId)) return;
+    visiting.add(stepId);
+    for (const childId of childrenById.get(stepId) ?? []) visit(childId);
+    visiting.delete(stepId);
+    visited.add(stepId);
+  };
+  for (const step of steps) {
+    visit(step.id);
+    for (const dependency of step.dependsOn ?? []) {
+      if (!stepMap.has(dependency)) {
+        throw new PipelineExecutionError(
+          "INVALID_PIPELINE",
+          `Dependency ${dependency} of step ${step.id} not found`,
+        );
+      }
+    }
+  }
+
+  const rootIds = steps
+    .filter((step) => !childIds.has(step.id))
+    .map((step) => step.id);
+
+  // Validate dependency ordering before any work starts. Branches may only depend
+  // on work guaranteed to have completed on their path; parallel siblings cannot
+  // depend on one another and a loop may execute zero times.
+  const validateSequence = (
+    ids: string[],
+    completed: Set<string>,
+  ): Set<string> => {
+    for (const id of ids) {
+      const step = stepMap.get(id)!;
+      for (const dependency of step.dependsOn ?? []) {
+        if (!completed.has(dependency)) {
+          throw new PipelineExecutionError(
+            "INVALID_PIPELINE",
+            `Step ${id} depends on ${dependency}, which is not guaranteed to complete before it`,
+          );
+        }
+      }
+      switch (step.config.type) {
+        case "conditional": {
+          const thenCompleted = validateSequence(
+            step.config.config.thenSteps,
+            new Set(completed),
+          );
+          const elseCompleted = validateSequence(
+            step.config.config.elseSteps ?? [],
+            new Set(completed),
+          );
+          for (const childId of thenCompleted) {
+            if (elseCompleted.has(childId)) completed.add(childId);
+          }
+          break;
+        }
+        case "parallel": {
+          const branches = step.config.config.steps.map((childId) =>
+            validateSequence([childId], new Set(completed)),
+          );
+          for (const branch of branches)
+            for (const childId of branch) completed.add(childId);
+          break;
+        }
+        case "loop":
+          validateSequence(step.config.config.steps, new Set(completed));
+          break;
+      }
+      completed.add(id);
+    }
+    return completed;
+  };
+  validateSequence(rootIds, new Set());
+  return rootIds;
+}
+
+/**
  * Execute a pipeline run.
  */
 async function executePipeline(
@@ -2903,9 +3085,12 @@ async function executePipeline(
   const stepMap = new Map(run.steps.map((s) => [s.id, s]));
 
   // Helper to execute steps by ID
-  const executeStepsById = async (stepIds: string[]): Promise<void> => {
+  const executeStepsById = async (
+    stepIds: string[],
+    executionSignal = signal,
+  ): Promise<void> => {
     for (const stepId of stepIds) {
-      if (signal.aborted) {
+      if (executionSignal.aborted) {
         throw new Error("Execution cancelled");
       }
 
@@ -2936,18 +3121,37 @@ async function executePipeline(
       // Update step status
       step.status = "running";
       step.startedAt = new Date();
+      run.currentStepIndex = run.steps.indexOf(step);
+      persistRunToDb(run, pipeline.version);
 
       // Execute the step
       const result = await executeStep(
         step,
         run,
         pipeline,
-        executeStepsById,
-        signal,
+        (childIds, childSignal) =>
+          executeStepsById(childIds, childSignal ?? executionSignal),
+        executionSignal,
       );
 
+      if (executionSignal.aborted) {
+        step.status = run.status === "paused" ? "pending" : "cancelled";
+        step.result =
+          run.status === "paused"
+            ? undefined
+            : {
+                success: false,
+                error: { code: "CANCELLED", message: "Execution cancelled" },
+                durationMs: result.durationMs,
+                retryCount: result.retryCount,
+              };
+        throw new Error("Execution cancelled");
+      }
+
       // Update step with result
-      step.status = result.success ? "completed" : "failed";
+      if ((step.status as StepStatus) !== "skipped") {
+        step.status = result.success ? "completed" : "failed";
+      }
       step.completedAt = new Date();
       step.result = result;
 
@@ -2957,21 +3161,36 @@ async function executePipeline(
       }
 
       // Mark step as executed (avoid duplicates from loop iterations)
-      if (!run.executedStepIds.includes(stepId)) {
+      const approvalFailed = APPROVAL_FAILURE_CODES.has(
+        result.error?.code ?? "",
+      );
+      if (
+        (result.success || (step.continueOnFailure && !approvalFailed)) &&
+        !run.executedStepIds.includes(stepId)
+      ) {
         run.executedStepIds.push(stepId);
       }
+      persistRunToDb(run, pipeline.version);
 
       // Handle failure
-      if (!result.success && !step.continueOnFailure) {
-        throw new Error(`Step ${stepId} failed: ${result.error?.message}`);
+      if (!result.success && (!step.continueOnFailure || approvalFailed)) {
+        throw new PipelineExecutionError(
+          result.error?.code ?? "STEP_FAILED",
+          `Step ${stepId} failed: ${result.error?.message}`,
+        );
       }
     }
   };
 
   try {
     // Execute all steps in order (respecting dependencies)
-    const stepIds = run.steps.map((s) => s.id);
+    const stepIds = getRootStepIds(run.steps);
     await executeStepsById(stepIds);
+
+    if (signal.aborted) throw new Error("Execution cancelled");
+    for (const step of run.steps) {
+      if (step.status === "pending") step.status = "skipped";
+    }
 
     // Mark run as completed
     run.status = "completed";
@@ -2998,7 +3217,11 @@ async function executePipeline(
       run.completedAt = new Date();
       run.durationMs = run.completedAt.getTime() - run.startedAt.getTime();
       run.error = {
-        code: signal.aborted ? "CANCELLED" : "EXECUTION_FAILED",
+        code: signal.aborted
+          ? "CANCELLED"
+          : error instanceof PipelineExecutionError
+            ? error.code
+            : "EXECUTION_FAILED",
         message: error instanceof Error ? error.message : String(error),
       };
 
@@ -3025,8 +3248,10 @@ async function executePipeline(
     persistRunToDb(run, pipeline.version);
 
     // Clean up
-    activeRunControllers.delete(run.id);
-    pendingApprovals.delete(run.id);
+    if (activeRunControllers.get(run.id)?.signal === signal) {
+      activeRunControllers.delete(run.id);
+      pendingApprovals.delete(run.id);
+    }
   }
 }
 
@@ -3485,8 +3710,7 @@ export function submitApproval(
     return false;
   }
 
-  handler(decision);
-  return true;
+  return handler(decision);
 }
 
 // ============================================================================

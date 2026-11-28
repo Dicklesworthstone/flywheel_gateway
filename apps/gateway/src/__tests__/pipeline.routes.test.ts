@@ -19,6 +19,7 @@ import {
   getRun,
   pauseRun,
   runPipeline,
+  submitApproval,
 } from "../services/pipeline.service";
 
 // ============================================================================
@@ -71,6 +72,32 @@ function createTestPipelineInput(): CreatePipelineInput {
       },
     ],
     tags: ["test", "example"],
+  };
+}
+
+function markerStep(id: string): CreatePipelineInput["steps"][number] {
+  return {
+    id,
+    name: id,
+    type: "transform",
+    config: {
+      type: "transform",
+      config: {
+        operations: [{ op: "set", path: id, value: true }],
+        outputVariable: `${id}_snapshot`,
+      },
+    },
+  };
+}
+
+function executionPipeline(
+  steps: CreatePipelineInput["steps"],
+): CreatePipelineInput {
+  return {
+    name: "Execution regression",
+    trigger: { type: "manual", config: { type: "manual", config: {} } },
+    retryPolicy: { maxRetries: 0, initialDelay: 1, maxDelay: 1 },
+    steps,
   };
 }
 
@@ -241,6 +268,303 @@ describe("Pipeline Service", () => {
       }
       throw new Error(`Timed out waiting for run to finish: ${runId}`);
     }
+
+    for (const condition of [true, false]) {
+      test(`executes only the selected conditional branch (${condition}) regardless of definition order`, async () => {
+        const pipeline = createPipeline(
+          executionPipeline([
+            markerStep("yes"),
+            markerStep("no"),
+            {
+              id: "choose",
+              name: "Choose branch",
+              type: "conditional",
+              config: {
+                type: "conditional",
+                config: {
+                  condition: "${context.chooseYes} == true",
+                  thenSteps: ["yes"],
+                  elseSteps: ["no"],
+                },
+              },
+            },
+            markerStep("after"),
+          ]),
+        );
+        const run = await runPipeline(pipeline.id, {
+          params: { chooseYes: condition },
+        });
+        const finished = await waitForRunToFinish(run.id);
+
+        expect(finished?.status).toBe("completed");
+        expect(finished?.context[condition ? "yes" : "no"]).toBe(true);
+        expect(finished?.context[condition ? "no" : "yes"]).toBeUndefined();
+        expect(finished?.context["after"]).toBe(true);
+        expect(
+          finished?.steps.find((step) => step.id === (condition ? "no" : "yes"))
+            ?.status,
+        ).toBe("skipped");
+      });
+    }
+
+    test("does not execute the body of a zero-iteration loop", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          markerStep("body"),
+          {
+            id: "loop",
+            name: "Empty loop",
+            type: "loop",
+            config: {
+              type: "loop",
+              config: {
+                mode: "times",
+                count: 0,
+                maxIterations: 10,
+                itemVariable: "item",
+                indexVariable: "index",
+                steps: ["body"],
+                outputVariable: "results",
+              },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      const finished = await waitForRunToFinish(run.id);
+
+      expect(finished?.status).toBe("completed");
+      expect(finished?.context["body"]).toBeUndefined();
+      expect(finished?.context["results"]).toEqual([]);
+      expect(finished?.steps.find((step) => step.id === "body")?.status).toBe(
+        "skipped",
+      );
+    });
+
+    test("rejects a control-flow cycle before any step has side effects", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          markerStep("sideEffect"),
+          {
+            id: "a",
+            name: "A",
+            type: "parallel",
+            config: { type: "parallel", config: { steps: ["b"] } },
+          },
+          {
+            id: "b",
+            name: "B",
+            type: "parallel",
+            config: { type: "parallel", config: { steps: ["a"] } },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      const finished = await waitForRunToFinish(run.id);
+      expect(finished?.status).toBe("failed");
+      expect(finished?.error?.code).toBe("INVALID_PIPELINE");
+      expect(finished?.context["sideEffect"]).toBeUndefined();
+    });
+
+    test("rejects unsatisfied dependency ordering before any step has side effects", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          markerStep("sideEffect"),
+          { ...markerStep("dependent"), dependsOn: ["later"] },
+          markerStep("later"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      const finished = await waitForRunToFinish(run.id);
+      expect(finished?.status).toBe("failed");
+      expect(finished?.error?.code).toBe("INVALID_PIPELINE");
+      expect(finished?.error?.message).toContain("not guaranteed to complete");
+      expect(finished?.context["sideEffect"]).toBeUndefined();
+    });
+
+    for (const failFast of [true, false]) {
+      test(`propagates parallel failure and settles child work (failFast=${failFast})`, async () => {
+        const pipeline = createPipeline(
+          executionPipeline([
+            {
+              id: "parallel",
+              name: "Parallel",
+              type: "parallel",
+              config: {
+                type: "parallel",
+                config: {
+                  steps: ["bad", "waiting", "later"],
+                  failFast,
+                  maxConcurrency: 2,
+                },
+              },
+            },
+            {
+              id: "bad",
+              name: "Invalid wait",
+              type: "wait",
+              config: {
+                type: "wait",
+                config: { mode: "until", until: "not-a-date", timeout: 100 },
+              },
+            },
+            {
+              id: "waiting",
+              name: "Waiting",
+              type: "wait",
+              config: {
+                type: "wait",
+                config: { mode: "duration", duration: 50, timeout: 100 },
+              },
+            },
+            markerStep("later"),
+            markerStep("after"),
+          ]),
+        );
+        const run = await runPipeline(pipeline.id);
+        const finished = await waitForRunToFinish(run.id);
+        expect(finished?.status).toBe("failed");
+        expect(finished?.context["after"]).toBeUndefined();
+        expect(finished?.context["later"]).toBe(failFast ? undefined : true);
+        expect(
+          finished?.steps.find((step) => step.id === "waiting")?.status,
+        ).toBe(failFast ? "cancelled" : "completed");
+      });
+    }
+
+    test("requires distinct authorized approvers and records their decisions", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "gate",
+            name: "Approval gate",
+            type: "approval",
+            config: {
+              type: "approval",
+              config: {
+                approvers: ["alice", "bob"],
+                minApprovals: 2,
+                message: "Deploy?",
+              },
+            },
+          },
+          markerStep("deployed"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      const decide = (userId: string) =>
+        submitApproval(run.id, "gate", {
+          userId,
+          decision: "approved",
+          timestamp: new Date(),
+        });
+
+      expect(decide("mallory")).toBe(false);
+      expect(decide("alice")).toBe(true);
+      expect(decide("alice")).toBe(false);
+      expect(getRun(run.id)?.status).toBe("running");
+      expect(getRun(run.id)?.context["deployed"]).toBeUndefined();
+      expect(decide("bob")).toBe(true);
+      const finished = await waitForRunToFinish(run.id);
+      expect(finished?.status).toBe("completed");
+      expect(finished?.context["deployed"]).toBe(true);
+      expect(
+        finished?.steps[0]?.approvals?.map((approval) => approval.userId),
+      ).toEqual(["alice", "bob"]);
+    });
+
+    test("a rejected approval stops downstream work without retrying the gate", async () => {
+      const input = executionPipeline([
+        {
+          id: "gate",
+          name: "Approval gate",
+          type: "approval",
+          config: {
+            type: "approval",
+            config: { approvers: ["alice"], message: "Deploy?" },
+          },
+          continueOnFailure: true,
+        },
+        markerStep("deployed"),
+      ]);
+      input.retryPolicy = { maxRetries: 3, initialDelay: 1, maxDelay: 1 };
+      const pipeline = createPipeline(input);
+      const run = await runPipeline(pipeline.id);
+      expect(
+        submitApproval(run.id, "gate", {
+          userId: "alice",
+          decision: "rejected",
+          timestamp: new Date(),
+        }),
+      ).toBe(true);
+      const finished = await waitForRunToFinish(run.id, 500);
+      expect(finished?.status).toBe("failed");
+      expect(finished?.error?.code).toBe("APPROVAL_REJECTED");
+      expect(finished?.context["deployed"]).toBeUndefined();
+      expect(finished?.steps[0]?.result?.retryCount).toBe(0);
+    });
+
+    for (const invalidQuorum of [true, false]) {
+      test(`approval configuration/timeout failures cannot be bypassed by parent continueOnFailure (${invalidQuorum})`, async () => {
+        const pipeline = createPipeline(
+          executionPipeline([
+            {
+              id: "parent",
+              name: "Parent",
+              type: "parallel",
+              config: { type: "parallel", config: { steps: ["gate"] } },
+              continueOnFailure: true,
+            },
+            {
+              id: "gate",
+              name: "Gate",
+              type: "approval",
+              config: {
+                type: "approval",
+                config: {
+                  approvers: ["alice"],
+                  minApprovals: invalidQuorum ? 2 : 1,
+                  timeout: 10,
+                  onTimeout: "fail",
+                  message: "Deploy?",
+                },
+              },
+              continueOnFailure: true,
+            },
+            markerStep("deployed"),
+          ]),
+        );
+        const run = await runPipeline(pipeline.id);
+        const finished = await waitForRunToFinish(run.id, 500);
+        expect(finished?.status).toBe("failed");
+        expect(finished?.error?.code).toBe(
+          invalidQuorum ? "INVALID_APPROVAL_CONFIG" : "APPROVAL_TIMEOUT",
+        );
+        expect(finished?.context["deployed"]).toBeUndefined();
+      });
+    }
+
+    test("cancelling the final wait cannot overwrite cancelled with completed", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "wait",
+            name: "Wait",
+            type: "wait",
+            config: {
+              type: "wait",
+              config: { mode: "duration", duration: 1000, timeout: 2000 },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      cancelRun(run.id);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(getRun(run.id)?.status).toBe("cancelled");
+      expect(getRun(run.id)?.steps[0]?.status).toBe("cancelled");
+      expect(getRun(run.id)?.executedStepIds).toEqual([]);
+    });
 
     test("creates a new run", async () => {
       const input = createTestPipelineInput();
@@ -1286,6 +1610,67 @@ describe("Pipeline Routes", () => {
   });
 
   describe("POST /pipelines/:id/runs/:runId/approve", () => {
+    test("rejects unauthorized and duplicate votes without completing the gate", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "gate",
+            name: "Approval gate",
+            type: "approval",
+            config: {
+              type: "approval",
+              config: {
+                approvers: ["alice", "bob"],
+                minApprovals: 2,
+                message: "Deploy?",
+              },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      const request = (userId: string) =>
+        app.request(
+          `/pipelines/${pipeline.id}/runs/${run.id}/approve?step_id=gate&user_id=${userId}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ decision: "approved" }),
+          },
+        );
+      expect((await request("mallory")).status).toBe(403);
+      expect((await request("alice")).status).toBe(200);
+      expect((await request("alice")).status).toBe(409);
+      expect(getRun(run.id)?.status).toBe("running");
+      expect(getRun(run.id)?.steps[0]?.approvals).toHaveLength(1);
+      cancelRun(run.id);
+    });
+
+    test("rejects an impossible approval quorum when creating a pipeline", async () => {
+      const input = executionPipeline([
+        {
+          id: "gate",
+          name: "Approval gate",
+          type: "approval",
+          config: {
+            type: "approval",
+            config: {
+              approvers: ["alice", "alice"],
+              minApprovals: 2,
+              message: "Deploy?",
+            },
+          },
+        },
+      ]);
+      const response = await app.request("/pipelines", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      expect(response.status).toBe(400);
+      expect((await response.json()).error.code).toBe("VALIDATION_FAILED");
+    });
+
     test("requires step_id parameter", async () => {
       const pipeline = createPipeline(createTestPipelineInput());
       const run = await runPipeline(pipeline.id);

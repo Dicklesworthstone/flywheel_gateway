@@ -82,18 +82,27 @@ const StepConfigSchema = z.discriminatedUnion("type", [
     config: z.object({
       steps: z.array(z.string().min(1)).min(1),
       failFast: z.boolean().optional(),
-      maxConcurrency: z.number().positive().optional(),
+      maxConcurrency: z.number().int().positive().optional(),
     }),
   }),
   z.object({
     type: z.literal("approval"),
-    config: z.object({
-      approvers: z.array(z.string().min(1)).min(1),
-      message: z.string().min(1),
-      timeout: z.number().positive().optional(),
-      onTimeout: z.enum(["approve", "reject", "fail"]).optional(),
-      minApprovals: z.number().positive().optional(),
-    }),
+    config: z
+      .object({
+        approvers: z.array(z.string().min(1)).min(1),
+        message: z.string().min(1),
+        timeout: z.number().positive().optional(),
+        onTimeout: z.enum(["approve", "reject", "fail"]).optional(),
+        minApprovals: z.number().int().positive().optional(),
+      })
+      .refine(
+        (config) =>
+          (config.minApprovals ?? 1) <= new Set(config.approvers).size,
+        {
+          path: ["minApprovals"],
+          message: "Approval quorum exceeds the number of distinct approvers",
+        },
+      ),
   }),
   z.object({
     type: z.literal("script"),
@@ -112,10 +121,10 @@ const StepConfigSchema = z.discriminatedUnion("type", [
       mode: z.enum(["for_each", "while", "until", "times"]),
       collection: z.string().optional(),
       condition: z.string().optional(),
-      count: z.number().positive().optional(),
-      maxIterations: z.number().positive(),
+      count: z.number().int().nonnegative().optional(),
+      maxIterations: z.number().int().positive(),
       parallel: z.boolean().optional(),
-      parallelLimit: z.number().positive().optional(),
+      parallelLimit: z.number().int().positive().optional(),
       itemVariable: z.string().min(1).refine(isSafePipelineContextKey, {
         message: "Unsafe itemVariable",
       }),
@@ -933,6 +942,26 @@ pipelines.post("/:id/runs/:runId/approve", async (c) => {
     const run = getRun(runId);
     if (!run || run.pipelineId !== pipelineId) {
       return sendNotFound(c, "pipeline_run", runId);
+    }
+
+    const step = run.steps.find((candidate) => candidate.id === stepId);
+    if (step?.config.type === "approval") {
+      if (!step.config.config.approvers.includes(userId)) {
+        return sendError(
+          c,
+          "FORBIDDEN",
+          "You are not an approver for this step",
+          403,
+        );
+      }
+      if (step.approvals?.some((approval) => approval.userId === userId)) {
+        return sendError(
+          c,
+          "APPROVAL_ALREADY_SUBMITTED",
+          "You have already submitted a decision for this step",
+          409,
+        );
+      }
     }
 
     // Submit the approval
