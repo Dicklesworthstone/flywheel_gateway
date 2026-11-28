@@ -63,6 +63,14 @@ export class JobCancelledException extends Error {
   }
 }
 
+export class JobTimeoutError extends Error {
+  public override name = "JobTimeoutError";
+
+  constructor(jobId: string, timeoutMs: number) {
+    super(`Job ${jobId} exceeded its ${timeoutMs}ms timeout`);
+  }
+}
+
 export class NoHandlerError extends Error {
   public override name = "NoHandlerError";
   public jobType: string;
@@ -89,6 +97,7 @@ export class JobValidationError extends Error {
 
 class JobExecutionContext implements JobContext {
   private cancelled = false;
+  private closed = false;
 
   constructor(
     public readonly job: Job,
@@ -101,6 +110,7 @@ class JobExecutionContext implements JobContext {
     total: number,
     message?: string,
   ): Promise<void> {
+    this.throwIfCancelled();
     // Guard against division by zero - if total is 0, percentage is 0
     const percentage = total > 0 ? Math.round((current / total) * 100) : 0;
     const previousProgress = this.job.progress;
@@ -120,12 +130,14 @@ class JobExecutionContext implements JobContext {
   }
 
   async setStage(stage: string): Promise<void> {
+    this.throwIfCancelled();
     const progress = this.job.progress;
     progress.stage = stage;
     await this.service.updateJobProgress(this.job.id, progress);
   }
 
   async checkpoint(state: unknown): Promise<void> {
+    this.throwIfCancelled();
     await this.service.saveCheckpoint(this.job.id, state);
   }
 
@@ -134,7 +146,7 @@ class JobExecutionContext implements JobContext {
   }
 
   isCancelled(): boolean {
-    return this.cancelled || !!this.job.cancellation;
+    return this.cancelled || this.closed || !!this.job.cancellation;
   }
 
   throwIfCancelled(): void {
@@ -145,6 +157,10 @@ class JobExecutionContext implements JobContext {
 
   setCancelled(): void {
     this.cancelled = true;
+  }
+
+  close(): void {
+    this.closed = true;
   }
 
   log(
@@ -163,6 +179,9 @@ class JobExecutionContext implements JobContext {
 class JobExecution {
   private timeout: ReturnType<typeof setTimeout> | null = null;
   private context: JobExecutionContext;
+  private stopError: Error | undefined;
+  private rejectStop: ((error: Error) => void) | undefined;
+  private finished = false;
 
   constructor(
     public readonly job: Job,
@@ -174,17 +193,34 @@ class JobExecution {
   }
 
   async run(): Promise<void> {
-    // Set timeout
+    const stopped = new Promise<never>((_resolve, reject) => {
+      this.rejectStop = reject;
+    });
     this.timeout = setTimeout(() => {
-      this.handleTimeout();
+      this.stop(new JobTimeoutError(this.job.id, this.timeoutMs));
     }, this.timeoutMs);
 
     try {
       const output = await withJobSpan(this.job.type, this.job.id, () =>
-        this.handler.execute(this.context),
+        Promise.race([
+          Promise.resolve().then(async () => {
+            this.context.throwIfCancelled();
+            const validation = await this.handler.validate(this.job.input);
+            this.context.throwIfCancelled();
+            if (!validation.valid) {
+              throw new JobValidationError(validation.errors);
+            }
+            return this.handler.execute(this.context);
+          }),
+          stopped,
+        ]),
       );
+      this.context.throwIfCancelled();
       this.job.output = output as Record<string, unknown>;
     } finally {
+      this.finished = true;
+      this.context.close();
+      this.rejectStop = undefined;
       if (this.timeout) {
         clearTimeout(this.timeout);
         this.timeout = null;
@@ -193,26 +229,34 @@ class JobExecution {
   }
 
   cancel(reason?: string): void {
-    this.context.setCancelled();
+    if (this.finished || this.stopError) return;
     this.job.cancellation = {
       requestedAt: new Date(),
       requestedBy: "user",
       ...(reason !== null && reason !== undefined && { reason }),
     };
-
-    if (this.handler.onCancel) {
-      this.handler.onCancel(this.context).catch((err) => {
-        baseLogger.error(
-          { jobId: this.job.id, error: err },
-          "Job cancel handler error",
-        );
-      });
-    }
+    this.job.status = "cancelled";
+    this.stop(new JobCancelledException(this.job.id));
   }
 
-  private handleTimeout(): void {
+  private stop(error: Error): void {
+    if (this.finished || this.stopError) return;
+    this.stopError = error;
     this.context.setCancelled();
-    this.job.status = "timeout";
+    this.rejectStop?.(error);
+
+    if (this.handler.onCancel) {
+      // Cleanup must not keep the worker slot occupied. Promise.resolve also
+      // observes synchronous throws from handlers that violate their contract.
+      Promise.resolve()
+        .then(() => this.handler.onCancel?.(this.context))
+        .catch((err) => {
+          baseLogger.error(
+            { jobId: this.job.id, error: err },
+            "Job cancel handler error",
+          );
+        });
+    }
   }
 
   getContext(): JobExecutionContext {
@@ -283,6 +327,8 @@ export class JobService {
     if (!this.started) return;
 
     baseLogger.info("Stopping job service");
+    // Completion callbacks must not start more work while shutdown drains jobs.
+    this.started = false;
 
     // Stop polling
     if (this.pollInterval) {
@@ -299,12 +345,10 @@ export class JobService {
     }
 
     // Cancel remaining jobs
-    for (const [jobId, execution] of this.running) {
+    for (const jobId of this.running.keys()) {
       baseLogger.warn({ jobId }, "Forcefully cancelling job on shutdown");
-      execution.cancel("Service shutdown");
+      await this.cancelJob(jobId, "Service shutdown");
     }
-
-    this.started = false;
   }
 
   // ==========================================================================
@@ -553,7 +597,8 @@ export class JobService {
     if (
       job.status === "completed" ||
       job.status === "cancelled" ||
-      job.status === "failed"
+      job.status === "failed" ||
+      job.status === "timeout"
     ) {
       log.warn(
         { jobId, status: job.status },
@@ -562,15 +607,10 @@ export class JobService {
       return job;
     }
 
-    // If running, signal cancellation
-    const execution = this.running.get(jobId);
-    if (execution) {
-      execution.cancel(reason);
-    }
-
-    // Update database
+    // Persist the terminal state before signalling the attempt. The conditional
+    // update prevents a late cancellation from replacing a completed result.
     const now = new Date();
-    await db
+    const cancelled = db
       .update(jobs)
       .set({
         status: "cancelled",
@@ -579,7 +619,21 @@ export class JobService {
         cancelReason: reason,
         completedAt: now,
       })
-      .where(eq(jobs.id, jobId));
+      .where(
+        and(
+          eq(jobs.id, jobId),
+          or(
+            eq(jobs.status, "pending"),
+            eq(jobs.status, "running"),
+            eq(jobs.status, "paused"),
+          ),
+        ),
+      )
+      .returning({ id: jobs.id })
+      .all();
+
+    if (cancelled.length === 0) return (await this.getJob(jobId)) ?? job;
+    this.running.get(jobId)?.cancel(reason);
 
     job.status = "cancelled";
     job.cancellation = {
@@ -632,6 +686,7 @@ export class JobService {
         cancelRequestedAt: null,
         cancelRequestedBy: null,
         cancelReason: null,
+        retryNextAt: null,
         progressCurrent: 0,
         progressMessage: "Queued (retry)",
       })
@@ -642,6 +697,7 @@ export class JobService {
     delete job.startedAt;
     delete job.completedAt;
     delete job.cancellation;
+    delete job.retry.nextRetryAt;
     job.progress = {
       current: 0,
       total: job.progress.total,
@@ -679,9 +735,20 @@ export class JobService {
       await handler.onPause(execution.getContext());
     }
 
-    await db.update(jobs).set({ status: "paused" }).where(eq(jobs.id, jobId));
+    if (execution && this.running.get(jobId) !== execution) {
+      return (await this.getJob(jobId)) ?? job;
+    }
+
+    const paused = db
+      .update(jobs)
+      .set({ status: "paused" })
+      .where(and(eq(jobs.id, jobId), eq(jobs.status, "running")))
+      .returning({ id: jobs.id })
+      .all();
+    if (paused.length === 0) return (await this.getJob(jobId)) ?? job;
 
     job.status = "paused";
+    if (execution) execution.job.status = "paused";
 
     this.emitEvent("job.paused", job, {});
 
@@ -701,9 +768,28 @@ export class JobService {
       throw new Error(`Cannot resume job in status: ${job.status}`);
     }
 
-    await db.update(jobs).set({ status: "pending" }).where(eq(jobs.id, jobId));
+    const execution = this.running.get(jobId);
+    const handler = this.handlers.get(job.type);
+    if (execution && handler?.onResume) {
+      await handler.onResume(execution.getContext());
+    }
+    if (execution && this.running.get(jobId) !== execution) {
+      return (await this.getJob(jobId)) ?? job;
+    }
 
-    job.status = "pending";
+    // A paused handler still owns its worker slot. Requeue only recovered jobs
+    // that have no live execution, otherwise completion could start them twice.
+    const status = execution ? "running" : "pending";
+    const resumed = db
+      .update(jobs)
+      .set({ status })
+      .where(and(eq(jobs.id, jobId), eq(jobs.status, "paused")))
+      .returning({ id: jobs.id })
+      .all();
+    if (resumed.length === 0) return (await this.getJob(jobId)) ?? job;
+
+    job.status = status;
+    if (execution) execution.job.status = status;
 
     this.emitEvent("job.resumed", job, {});
 
@@ -760,7 +846,7 @@ export class JobService {
    * Update job progress in database and emit event.
    */
   async updateJobProgress(jobId: string, progress: JobProgress): Promise<void> {
-    await db
+    const updated = db
       .update(jobs)
       .set({
         progressCurrent: progress.current,
@@ -768,10 +854,19 @@ export class JobService {
         progressMessage: progress.message,
         progressStage: progress.stage,
       })
-      .where(eq(jobs.id, jobId));
+      .where(
+        and(
+          eq(jobs.id, jobId),
+          or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
+        ),
+      )
+      .returning({ id: jobs.id })
+      .all();
+
+    if (updated.length === 0) return;
 
     const job = await this.getJob(jobId);
-    if (job) {
+    if (job && (job.status === "running" || job.status === "paused")) {
       this.emitEvent("job.progress", job, { progress });
     }
   }
@@ -780,13 +875,18 @@ export class JobService {
    * Save checkpoint state.
    */
   async saveCheckpoint(jobId: string, state: unknown): Promise<void> {
-    await db
-      .update(jobs)
+    db.update(jobs)
       .set({
         checkpointState: state,
         checkpointAt: new Date(),
       })
-      .where(eq(jobs.id, jobId));
+      .where(
+        and(
+          eq(jobs.id, jobId),
+          or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
+        ),
+      )
+      .run();
   }
 
   /**
@@ -857,10 +957,11 @@ export class JobService {
       .limit(globalConcurrency - (this.running.size + this.starting.size));
 
     for (const row of pendingJobs) {
+      if (!this.started) return;
       const job = this.rowToJob(row);
 
       // Skip if already starting (concurrency check might have missed it if DB query was slow)
-      if (this.starting.has(job.id)) continue;
+      if (this.starting.has(job.id) || this.running.has(job.id)) continue;
 
       if (this.canRunJob(job)) {
         this.starting.set(job.id, { type: job.type, sessionId: job.sessionId });
@@ -873,6 +974,9 @@ export class JobService {
           })
           .finally(() => {
             this.starting.delete(job.id);
+            this.processQueue().catch((err) => {
+              baseLogger.error({ error: err }, "Error processing job queue");
+            });
           });
       }
     }
@@ -965,6 +1069,7 @@ export class JobService {
    * Start executing a job.
    */
   private async startJob(job: Job): Promise<void> {
+    if (!this.started) return;
     const log = createChildLogger({
       jobId: job.id,
       jobType: job.type,
@@ -982,27 +1087,26 @@ export class JobService {
       return;
     }
 
-    // Validate input
-    const validation = await handler.validate(job.input);
-    if (!validation.valid) {
-      await this.failJob(job, {
-        code: "VALIDATION_ERROR",
-        message: `Validation failed: ${validation.errors.join(", ")}`,
-        retryable: false,
-      });
-      return;
-    }
-
-    // Update job status to running
+    // Claim synchronously so cancellation cannot fall between the database
+    // transition and registration of the execution's cancellation handler.
     const now = new Date();
-    await db
+    const claimed = db
       .update(jobs)
       .set({
         status: "running",
         startedAt: now,
         progressMessage: "Starting",
       })
-      .where(eq(jobs.id, job.id));
+      .where(
+        and(
+          eq(jobs.id, job.id),
+          eq(jobs.status, "pending"),
+          or(isNull(jobs.retryNextAt), lte(jobs.retryNextAt, now)),
+        ),
+      )
+      .returning({ id: jobs.id })
+      .all();
+    if (claimed.length === 0) return;
 
     job.status = "running";
     job.startedAt = now;
@@ -1019,11 +1123,12 @@ export class JobService {
     const timeoutMs = timeouts.perType[job.type] ?? timeouts.default;
     const execution = new JobExecution(job, handler, this, timeoutMs);
     this.running.set(job.id, execution);
+    this.starting.delete(job.id);
 
     // Run the job
     try {
       await execution.run();
-      await this.completeJob(job);
+      if (!job.cancellation) await this.completeJob(job);
     } catch (error) {
       if (error instanceof JobCancelledException) {
         // Already handled
@@ -1044,7 +1149,7 @@ export class JobService {
       ? now.getTime() - job.startedAt.getTime()
       : 0;
 
-    await db
+    const completed = db
       .update(jobs)
       .set({
         status: "completed",
@@ -1053,8 +1158,21 @@ export class JobService {
         output: job.output,
         progressCurrent: job.progress.total,
         progressMessage: "Completed",
+        errorCode: null,
+        errorMessage: null,
+        errorStack: null,
+        errorRetryable: null,
+        retryNextAt: null,
       })
-      .where(eq(jobs.id, job.id));
+      .where(
+        and(
+          eq(jobs.id, job.id),
+          or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
+        ),
+      )
+      .returning({ id: jobs.id })
+      .all();
+    if (completed.length === 0) return;
 
     job.status = "completed";
     job.completedAt = now;
@@ -1062,6 +1180,8 @@ export class JobService {
     job.progress.current = job.progress.total;
     job.progress.percentage = 100;
     job.progress.message = "Completed";
+    delete job.error;
+    delete job.retry.nextRetryAt;
 
     baseLogger.info({ jobId: job.id, durationMs }, "Job completed");
 
@@ -1074,29 +1194,47 @@ export class JobService {
   /**
    * Fail a job with an error.
    */
-  private async failJob(job: Job, error: JobError): Promise<void> {
+  private async failJob(
+    job: Job,
+    error: JobError,
+    status: "failed" | "timeout" = "failed",
+  ): Promise<void> {
     const now = new Date();
     const durationMs = job.startedAt
       ? now.getTime() - job.startedAt.getTime()
       : 0;
 
-    await db
+    const failed = db
       .update(jobs)
       .set({
-        status: "failed",
+        status,
         completedAt: now,
         actualDurationMs: durationMs,
         errorCode: error.code,
         errorMessage: error.message,
         errorStack: error.stack,
         errorRetryable: error.retryable,
+        retryNextAt: null,
       })
-      .where(eq(jobs.id, job.id));
+      .where(
+        and(
+          eq(jobs.id, job.id),
+          or(
+            eq(jobs.status, "pending"),
+            eq(jobs.status, "running"),
+            eq(jobs.status, "paused"),
+          ),
+        ),
+      )
+      .returning({ id: jobs.id })
+      .all();
+    if (failed.length === 0) return;
 
-    job.status = "failed";
+    job.status = status;
     job.completedAt = now;
     job.actualDurationMs = durationMs;
     job.error = error;
+    delete job.retry.nextRetryAt;
 
     baseLogger.error({ jobId: job.id, error }, "Job failed");
 
@@ -1111,14 +1249,23 @@ export class JobService {
    * Handle a job execution error with potential retry.
    */
   private async handleJobError(job: Job, error: unknown): Promise<void> {
+    if (job.cancellation) return;
     const isRetryable =
       error instanceof Error &&
+      !(error instanceof JobValidationError) &&
       !error.message.includes("validation") &&
       job.retry.attempts < job.retry.maxAttempts;
 
     const stack = error instanceof Error ? error.stack : undefined;
     const jobError: JobError = {
-      code: error instanceof Error ? error.name : "UNKNOWN_ERROR",
+      code:
+        error instanceof JobValidationError
+          ? "VALIDATION_ERROR"
+          : error instanceof JobTimeoutError
+            ? "JOB_TIMEOUT"
+            : error instanceof Error
+              ? error.name
+              : "UNKNOWN_ERROR",
       message: error instanceof Error ? error.message : String(error),
       retryable: isRetryable,
       ...(stack && { stack }),
@@ -1142,7 +1289,7 @@ export class JobService {
           : Math.floor(desiredRetryAtMs / 1000);
       const nextRetryAt = new Date(nextRetryAtSeconds * 1000);
 
-      await db
+      const retried = db
         .update(jobs)
         .set({
           status: "pending",
@@ -1151,10 +1298,21 @@ export class JobService {
           retryNextAt: nextRetryAt,
           errorCode: jobError.code,
           errorMessage: jobError.message,
+          errorStack: jobError.stack,
+          errorRetryable: jobError.retryable,
           progressMessage: `Retry scheduled (${job.retry.attempts + 1}/${job.retry.maxAttempts})`,
         })
-        .where(eq(jobs.id, job.id));
+        .where(
+          and(
+            eq(jobs.id, job.id),
+            or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
+          ),
+        )
+        .returning({ id: jobs.id })
+        .all();
+      if (retried.length === 0) return;
 
+      job.status = "pending";
       job.retry.attempts += 1;
       job.retry.backoffMs = backoffMs;
       job.retry.nextRetryAt = nextRetryAt;
@@ -1171,7 +1329,11 @@ export class JobService {
         nextRetryAt,
       });
     } else {
-      await this.failJob(job, jobError);
+      await this.failJob(
+        job,
+        jobError,
+        error instanceof JobTimeoutError ? "timeout" : "failed",
+      );
     }
   }
 

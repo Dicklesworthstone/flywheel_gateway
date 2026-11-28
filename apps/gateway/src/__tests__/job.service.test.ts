@@ -449,6 +449,307 @@ describe("JobService", () => {
     });
   });
 
+  describe("bounded execution", () => {
+    beforeEach(() => {
+      service = initializeJobService({
+        concurrency: { global: 1, perType: {}, perSession: 1 },
+        timeouts: { default: 50, perType: { codebase_scan: 2000 } },
+        retry: {
+          maxAttempts: 0,
+          backoffMultiplier: 2,
+          initialBackoffMs: 0,
+          maxBackoffMs: 1000,
+        },
+        cleanup: { completedRetentionHours: 1, failedRetentionHours: 2 },
+        // Follow-up work must start when a slot is released, without waiting
+        // for the next periodic poll.
+        worker: { pollIntervalMs: 60000, shutdownTimeoutMs: 100 },
+      });
+      service.registerHandler("codebase_scan", new TestHandler());
+    });
+
+    test("times out a noncooperative handler and releases its worker slot", async () => {
+      let context: JobContext | undefined;
+      let cleanupCalls = 0;
+      service.registerHandler("context_build", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async (value) => {
+          context = value;
+          await value.updateProgress(25, 100, "Waiting on upstream");
+          await value.checkpoint({ saved: true });
+          return new Promise(() => {});
+        },
+        onCancel: async () => {
+          cleanupCalls++;
+          // Cleanup itself is also allowed to be noncooperative.
+          return new Promise(() => {});
+        },
+      });
+      const blocked = await service.createJob({
+        type: "context_build",
+        input: {},
+        priority: 3,
+      });
+      const queued = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 6 },
+      });
+      service.start();
+
+      await waitForJobStatus(service, blocked.id, "timeout", 2000);
+      await waitForJobStatus(service, queued.id, "completed", 2000);
+      const timedOut = await service.getJob(blocked.id);
+      expect(timedOut?.error?.code).toBe("JOB_TIMEOUT");
+      expect(timedOut?.completedAt).toBeDefined();
+      expect(timedOut?.progress.current).toBe(25);
+      expect(timedOut?.output).toBeUndefined();
+      expect((await service.getJob(queued.id))?.output).toEqual({ result: 12 });
+      expect(cleanupCalls).toBe(1);
+      expect(context?.isCancelled()).toBe(true);
+
+      await expect(
+        context!.updateProgress(99, 100, "Late progress"),
+      ).rejects.toThrow("Job cancelled");
+      await expect(context!.setStage("late stage")).rejects.toThrow(
+        "Job cancelled",
+      );
+      await expect(context!.checkpoint({ saved: false })).rejects.toThrow(
+        "Job cancelled",
+      );
+      expect(await service.getCheckpoint(blocked.id)).toEqual({ saved: true });
+      expect((await service.getJob(blocked.id))?.progress.current).toBe(25);
+    });
+
+    test("includes input validation in the timeout boundary", async () => {
+      let executeCalls = 0;
+      service.registerHandler("context_build", {
+        validate: async () => new Promise<ValidationResult>(() => {}),
+        execute: async () => {
+          executeCalls++;
+          return {};
+        },
+      });
+      const blocked = await service.createJob({
+        type: "context_build",
+        input: {},
+        priority: 3,
+      });
+      const queued = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 2 },
+      });
+      service.start();
+      await waitForJobStatus(service, blocked.id, "timeout", 2000);
+      await waitForJobStatus(service, queued.id, "completed", 2000);
+      expect(executeCalls).toBe(0);
+    });
+
+    test("cancellation frees the slot and late success cannot replace the cancelled state", async () => {
+      let resolve!: (value: Record<string, unknown>) => void;
+      const pending = new Promise<Record<string, unknown>>((done) => {
+        resolve = done;
+      });
+      let context: JobContext | undefined;
+      service.registerHandler("codebase_scan", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async (value) => {
+          if ((value.input as { blocked?: boolean }).blocked) {
+            context = value;
+            await value.updateProgress(10, 100, "In progress");
+            return pending;
+          }
+          return { nextJobCompleted: true };
+        },
+      });
+      const blocked = await service.createJob({
+        type: "codebase_scan",
+        input: { blocked: true },
+        priority: 3,
+      });
+      const queued = await service.createJob({
+        type: "codebase_scan",
+        input: {},
+      });
+      service.start();
+      await waitForJobStatus(service, blocked.id, "running", 2000);
+      const cancelled = await service.cancelJob(blocked.id, "No longer needed");
+      await waitForJobStatus(service, queued.id, "completed", 2000);
+
+      resolve({ lateSuccess: true });
+      await Bun.sleep(10);
+      const result = await service.getJob(blocked.id);
+      expect(result?.status).toBe("cancelled");
+      expect(result?.output).toBeUndefined();
+      expect(result?.completedAt?.getTime()).toBe(
+        Math.floor(cancelled.completedAt!.getTime() / 1000) * 1000,
+      );
+      expect(result?.progress.current).toBe(10);
+      await expect(
+        context!.updateProgress(100, 100, "Late done"),
+      ).rejects.toThrow("Job cancelled");
+      expect((await service.getJob(queued.id))?.output).toEqual({
+        nextJobCompleted: true,
+      });
+    });
+
+    test("retries timeouts and isolates a successful retry from the old attempt", async () => {
+      let resolveOld!: (value: Record<string, unknown>) => void;
+      const oldResult = new Promise<Record<string, unknown>>((resolve) => {
+        resolveOld = resolve;
+      });
+      const contexts: JobContext[] = [];
+      service.registerHandler("context_build", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async (context) => {
+          contexts.push(context);
+          if (contexts.length === 1) return oldResult;
+          await context.checkpoint({ attempt: 2 });
+          return { attempt: 2 };
+        },
+      });
+      const job = await service.createJob({ type: "context_build", input: {} });
+      sqlite.run("UPDATE jobs SET retry_max_attempts = 1 WHERE id = ?", [
+        job.id,
+      ]);
+      service.start();
+      await waitForJobStatus(service, job.id, "completed", 2000);
+      expect(contexts).toHaveLength(2);
+      expect((await service.getJob(job.id))?.retry.attempts).toBe(1);
+
+      resolveOld({ attempt: 1 });
+      await Bun.sleep(10);
+      await expect(
+        contexts[0]!.updateProgress(0, 100, "Stale attempt"),
+      ).rejects.toThrow("Job cancelled");
+      await expect(contexts[0]!.checkpoint({ attempt: 1 })).rejects.toThrow(
+        "Job cancelled",
+      );
+      const completed = await service.getJob(job.id);
+      expect(completed?.status).toBe("completed");
+      expect(completed?.output).toEqual({ attempt: 2 });
+      expect(completed?.error).toBeUndefined();
+      expect(completed?.progress.percentage).toBe(100);
+      expect(await service.getCheckpoint(job.id)).toEqual({ attempt: 2 });
+    });
+
+    test("resumes a live paused execution without requeuing its work", async () => {
+      let finish!: (value: Record<string, unknown>) => void;
+      const result = new Promise<Record<string, unknown>>((resolve) => {
+        finish = resolve;
+      });
+      let executions = 0;
+      let resumes = 0;
+      service.registerHandler("codebase_scan", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => {
+          executions++;
+          return result;
+        },
+        onResume: async () => {
+          resumes++;
+        },
+      });
+      const job = await service.createJob({ type: "codebase_scan", input: {} });
+      service.start();
+      await waitForJobStatus(service, job.id, "running", 2000);
+      expect((await service.pauseJob(job.id)).status).toBe("paused");
+      expect((await service.resumeJob(job.id)).status).toBe("running");
+      expect(resumes).toBe(1);
+
+      finish({ originalExecution: true });
+      await waitForJobStatus(service, job.id, "completed", 2000);
+      expect(executions).toBe(1);
+      expect((await service.getJob(job.id))?.output).toEqual({
+        originalExecution: true,
+      });
+    });
+
+    test("a late pause callback cannot overwrite cancellation", async () => {
+      let finishPause!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        finishPause = resolve;
+      });
+      let enteredPause!: () => void;
+      const pausing = new Promise<void>((resolve) => {
+        enteredPause = resolve;
+      });
+      service.registerHandler("codebase_scan", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => new Promise(() => {}),
+        onPause: async () => {
+          enteredPause();
+          return paused;
+        },
+      });
+      const job = await service.createJob({ type: "codebase_scan", input: {} });
+      service.start();
+      await waitForJobStatus(service, job.id, "running", 2000);
+      const pause = service.pauseJob(job.id);
+      await pausing;
+      await service.cancelJob(job.id);
+      finishPause();
+      expect((await pause).status).toBe("cancelled");
+      expect((await service.getJob(job.id))?.status).toBe("cancelled");
+    });
+
+    test("requeues a paused job with no live execution", async () => {
+      const job = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 3 },
+      });
+      sqlite.run("UPDATE jobs SET status = 'paused' WHERE id = ?", [job.id]);
+      expect((await service.resumeJob(job.id)).status).toBe("pending");
+      service.start();
+      await waitForJobStatus(service, job.id, "completed", 2000);
+      expect((await service.getJob(job.id))?.output).toEqual({ result: 6 });
+    });
+
+    test("stops retrying timeouts when the retry budget is exhausted", async () => {
+      let attempts = 0;
+      service.registerHandler("context_build", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => {
+          attempts++;
+          return new Promise(() => {});
+        },
+      });
+      const job = await service.createJob({ type: "context_build", input: {} });
+      sqlite.run("UPDATE jobs SET retry_max_attempts = 1 WHERE id = ?", [
+        job.id,
+      ]);
+      service.start();
+      await waitForJobStatus(service, job.id, "timeout", 2000);
+      const result = await service.getJob(job.id);
+      expect(attempts).toBe(2);
+      expect(result?.retry.attempts).toBe(1);
+      expect(result?.error).toMatchObject({
+        code: "JOB_TIMEOUT",
+        retryable: false,
+      });
+    });
+
+    test("shutdown persists cancellation and does not start queued work", async () => {
+      service.registerHandler("codebase_scan", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => new Promise(() => {}),
+      });
+      const running = await service.createJob({
+        type: "codebase_scan",
+        input: {},
+        priority: 3,
+      });
+      const queued = await service.createJob({
+        type: "codebase_scan",
+        input: {},
+      });
+      service.start();
+      await waitForJobStatus(service, running.id, "running", 2000);
+      await service.stop();
+      expect((await service.getJob(running.id))?.status).toBe("cancelled");
+      expect((await service.getJob(queued.id))?.status).toBe("pending");
+    });
+  });
+
   // ==========================================================================
   // Job Retry Tests
   // ==========================================================================

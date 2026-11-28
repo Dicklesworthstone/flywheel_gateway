@@ -17,6 +17,7 @@ import {
   setDriverRegistry,
 } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
+import { LifecycleState } from "../models/agent-state";
 import { agents as agentRoutes } from "../routes/agents";
 import {
   _clearAgentsForTest,
@@ -463,9 +464,15 @@ describe("Agent Routes", () => {
         "backend still running",
       );
       expect((await getManagedAgent(agentId)).id).toBe(agentId);
+      expect(getAgentState(agentId)?.currentState).toBe(
+        LifecycleState.TERMINATING,
+      );
       sdk.failTermination = false;
       await terminateAgent(agentId);
       await expect(getManagedAgent(agentId)).rejects.toThrow("not found");
+      expect(getAgentState(agentId)?.currentState).toBe(
+        LifecycleState.TERMINATED,
+      );
     });
 
     test("managed snapshots preserve full config without exposing mutable session state", async () => {

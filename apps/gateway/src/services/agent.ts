@@ -908,14 +908,16 @@ export async function terminateAgent(
       }
     }
 
-    // Both graceful and force termination failed (or was already non-graceful)
-    const state = getAgentState(agentId);
-    if (state && !isTerminalState(state.currentState)) {
-      markAgentFailed(agentId, "driver_error", {
-        code: "TERMINATE_FAILED",
-        message: String(error),
-      });
-    }
+    // A failed stop is not evidence that the process exited. Keep the
+    // lifecycle in TERMINATING so a later successful retry can finish it.
+    recordAgentErrorEvent(agentId, "termination_failed");
+    audit({
+      action: "agent.terminate",
+      resource: agentId,
+      resourceType: "agent",
+      outcome: "failure",
+      metadata: { graceful, error: String(error) },
+    });
 
     log.error({ error, agentId }, "Failed to terminate agent");
     throw new AgentError(
@@ -952,7 +954,7 @@ export async function terminateAgent(
       await db
         .update(agentsTable)
         .set({
-          status: terminated ? "terminated" : "failed",
+          status: terminated ? "terminated" : "terminating",
           updatedAt: new Date(),
         })
         .where(eq(agentsTable.id, agentId));
@@ -1223,7 +1225,6 @@ export function getFleetHealth() {
  */
 export async function initializeAgentService(): Promise<void> {
   const log = getLogger();
-  const drv = await getDriver();
 
   const activeAgents = await db
     .select()
@@ -1234,6 +1235,8 @@ export async function initializeAgentService(): Promise<void> {
     log.info("No active agents found in database to restore");
     return;
   }
+
+  const drv = await getDriver();
 
   log.info(
     { count: activeAgents.length },
