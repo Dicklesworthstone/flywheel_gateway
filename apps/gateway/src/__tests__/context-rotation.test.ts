@@ -5,6 +5,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { Agent, TokenUsage } from "@flywheel/agent-drivers";
 import { agents, db } from "../db";
+import { restoreCheckpoint } from "../services/checkpoint";
 import {
   calculateHealthLevel,
   executeRotation,
@@ -305,7 +306,7 @@ describe("Context Rotation Service", () => {
       await ensureAgent(testAgent.id);
     });
 
-    test("executes summarize_and_continue strategy", async () => {
+    test("rejects unsupported summarization before changing the agent", async () => {
       let messageSent = false;
       const handlers: RotationHandlers = {
         sendMessage: async (_agentId, _type, message) => {
@@ -322,10 +323,11 @@ describe("Context Rotation Service", () => {
         handlers,
       );
 
-      expect(result.success).toBe(true);
+      expect(result.success).toBe(false);
       expect(result.strategy).toBe("summarize_and_continue");
-      // Note: checkpointId may be undefined if database isn't set up
-      expect(messageSent).toBe(true);
+      expect(result.error).toContain("not supported");
+      expect(result.checkpointId).toBeUndefined();
+      expect(messageSent).toBe(false);
     });
 
     test("executes fresh_start strategy", async () => {
@@ -333,8 +335,15 @@ describe("Context Rotation Service", () => {
       let agentTerminated = false;
 
       const handlers: RotationHandlers = {
-        spawnAgent: async (_config) => {
+        spawnAgent: async (config) => {
           agentSpawned = true;
+          expect(config.driver).toBe(testAgent.driverType);
+          expect(config.provider).toBe(testAgent.config.provider);
+          expect(config.model).toBe(testAgent.config.model);
+          expect(config.workingDirectory).toBe(
+            testAgent.config.workingDirectory,
+          );
+          expect(config.conversationHistory).toBeUndefined();
           return { agentId: "new-agent-123" };
         },
         terminateAgent: async (agentId) => {
@@ -350,24 +359,43 @@ describe("Context Rotation Service", () => {
       expect(result.success).toBe(true);
       expect(result.strategy).toBe("fresh_start");
       expect(result.newAgentId).toBe("new-agent-123");
+      expect(result.checkpointId).toBeDefined();
       expect(agentSpawned).toBe(true);
       expect(agentTerminated).toBe(true);
     });
 
     test("executes checkpoint_and_restart strategy", async () => {
-      const _checkpointRestored = false;
-
+      const history = [{ role: "user", content: "important context" }];
+      const tools = { session: "active" };
+      const operations: string[] = [];
+      const agent = {
+        ...testAgent,
+        config: {
+          ...testAgent.config,
+          systemPrompt: "Preserve these instructions",
+        },
+      };
       const handlers: RotationHandlers = {
-        spawnAgent: async () => ({ agentId: "restarted-agent" }),
-        terminateAgent: async () => {},
-        getConversationHistory: async () => [
-          { role: "user", content: "important context" },
-        ],
-        getToolState: async () => ({ session: "active" }),
+        spawnAgent: async (config) => {
+          operations.push("spawn");
+          expect(config.conversationHistory).toEqual(history);
+          expect(config.toolState).toEqual(tools);
+          expect(config.systemPrompt).toBe(agent.config.systemPrompt);
+          expect(config.driver).toBe(agent.driverType);
+          return { agentId: "restarted-agent" };
+        },
+        validateReplacement: async () => {
+          operations.push("ready");
+        },
+        terminateAgent: async () => {
+          operations.push("terminate");
+        },
+        getConversationHistory: async () => history,
+        getToolState: async () => tools,
       };
 
       const result = await executeRotation(
-        testAgent,
+        agent,
         "checkpoint_and_restart",
         handlers,
       );
@@ -375,10 +403,15 @@ describe("Context Rotation Service", () => {
       expect(result.success).toBe(true);
       expect(result.strategy).toBe("checkpoint_and_restart");
       expect(result.newAgentId).toBe("restarted-agent");
-      // Note: checkpointId may be undefined if database isn't set up
+      expect(operations).toEqual(["spawn", "ready", "terminate"]);
+      expect(result.checkpointId).toBeDefined();
+      const checkpoint = await restoreCheckpoint(result.checkpointId!);
+      expect(checkpoint.agentId).toBe(agent.id);
+      expect(checkpoint.conversationHistory).toEqual(history);
+      expect(checkpoint.toolState).toEqual(tools);
     });
 
-    test("executes graceful_handoff strategy", async () => {
+    test("rejects unsupported handoff rather than terminating without context", async () => {
       let handoffMessageSent = false;
 
       const handlers: RotationHandlers = {
@@ -403,10 +436,11 @@ describe("Context Rotation Service", () => {
         handlers,
       );
 
-      expect(result.success).toBe(true);
+      expect(result.success).toBe(false);
       expect(result.strategy).toBe("graceful_handoff");
-      expect(result.newAgentId).toBe("handoff-agent");
-      expect(handoffMessageSent).toBe(true);
+      expect(result.error).toContain("not supported");
+      expect(result.newAgentId).toBeUndefined();
+      expect(handoffMessageSent).toBe(false);
     });
 
     test("uses agent's configured strategy when not specified", async () => {
@@ -428,9 +462,13 @@ describe("Context Rotation Service", () => {
     });
 
     test("handles rotation failure gracefully", async () => {
+      let terminated = false;
       const handlers: RotationHandlers = {
         spawnAgent: async () => {
           throw new Error("Failed to spawn agent");
+        },
+        terminateAgent: async () => {
+          terminated = true;
         },
         getConversationHistory: async () => [],
         getToolState: async () => ({}),
@@ -440,13 +478,155 @@ describe("Context Rotation Service", () => {
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("Failed to spawn agent");
+      expect(result.checkpointId).toBeDefined();
+      expect(terminated).toBe(false);
     });
 
-    test("works without handlers (minimal rotation)", async () => {
-      const result = await executeRotation(testAgent, "summarize_and_continue");
+    test("requires real lifecycle and state capture handlers", async () => {
+      const result = await executeRotation(testAgent, "checkpoint_and_restart");
 
-      expect(result.success).toBe(true);
-      expect(result.strategy).toBe("summarize_and_continue");
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("requires live");
+      expect(result.checkpointId).toBeUndefined();
+    });
+
+    test("leaves the original agent untouched when state capture fails", async () => {
+      let spawned = false;
+      let terminated = false;
+      const result = await executeRotation(testAgent, "fresh_start", {
+        spawnAgent: async () => {
+          spawned = true;
+          return { agentId: "new" };
+        },
+        terminateAgent: async () => {
+          terminated = true;
+        },
+        getConversationHistory: async () => {
+          throw new Error("capture failed");
+        },
+        getToolState: async () => ({}),
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("capture failed");
+      expect(result.checkpointId).toBeUndefined();
+      expect(spawned).toBe(false);
+      expect(terminated).toBe(false);
+    });
+
+    test("does not terminate the source when replacement readiness fails", async () => {
+      let terminated = false;
+      const result = await executeRotation(testAgent, "fresh_start", {
+        spawnAgent: async () => ({ agentId: "unhealthy-replacement" }),
+        validateReplacement: async () => {
+          throw new Error("replacement unavailable");
+        },
+        terminateAgent: async () => {
+          terminated = true;
+        },
+        getConversationHistory: async () => [],
+        getToolState: async () => ({}),
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.newAgentId).toBe("unhealthy-replacement");
+      expect(result.checkpointId).toBeDefined();
+      expect(result.error).toContain("replacement unavailable");
+      expect(terminated).toBe(false);
+    });
+
+    test("returns real recovery IDs when retiring the source fails", async () => {
+      const result = await executeRotation(testAgent, "fresh_start", {
+        spawnAgent: async () => ({ agentId: "healthy-replacement" }),
+        terminateAgent: async () => {
+          throw new Error("source could not terminate");
+        },
+        getConversationHistory: async () => [],
+        getToolState: async () => ({}),
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.newAgentId).toBe("healthy-replacement");
+      expect(result.checkpointId).toBeDefined();
+      expect(result.error).toContain("source could not terminate");
+    });
+
+    test("rejects rotation while the source has in-flight work", async () => {
+      const result = await executeRotation(
+        { ...testAgent, activityState: "thinking" },
+        "fresh_start",
+        {
+          spawnAgent: async () => {
+            throw new Error("must not spawn");
+          },
+          terminateAgent: async () => {
+            throw new Error("must not terminate");
+          },
+          getConversationHistory: async () => {
+            throw new Error("must not capture");
+          },
+          getToolState: async () => ({}),
+        },
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("must be idle");
+      expect(result.checkpointId).toBeUndefined();
+    });
+
+    test("serializes concurrent rotations of the same source", async () => {
+      let releaseCapture: () => void = () => {};
+      const captureGate = new Promise<void>((resolve) => {
+        releaseCapture = resolve;
+      });
+      let spawns = 0;
+      const handlers: RotationHandlers = {
+        spawnAgent: async () => {
+          spawns++;
+          return { agentId: "single-replacement" };
+        },
+        terminateAgent: async () => {},
+        getConversationHistory: async () => {
+          await captureGate;
+          return [];
+        },
+        getToolState: async () => ({}),
+      };
+
+      const first = executeRotation(
+        testAgent,
+        "checkpoint_and_restart",
+        handlers,
+      );
+      try {
+        const second = await executeRotation(
+          testAgent,
+          "checkpoint_and_restart",
+          handlers,
+        );
+        expect(second.success).toBe(false);
+        expect(second.error).toContain("already in progress");
+      } finally {
+        releaseCapture();
+      }
+      expect((await first).success).toBe(true);
+      expect(spawns).toBe(1);
+    });
+
+    test("never terminates the source if the spawn handler reuses its ID", async () => {
+      let terminated = false;
+      const result = await executeRotation(testAgent, "fresh_start", {
+        spawnAgent: async () => ({ agentId: testAgent.id }),
+        terminateAgent: async () => {
+          terminated = true;
+        },
+        getConversationHistory: async () => [],
+        getToolState: async () => ({}),
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("distinct replacement");
+      expect(terminated).toBe(false);
     });
   });
 
@@ -487,7 +667,7 @@ describe("Context Rotation Service", () => {
 
       expect(result.success).toBe(true);
       expect(result.newAgentId).toBe("new-agent");
-      // Note: checkpointId may be undefined if database isn't set up
+      expect(result.checkpointId).toBeDefined();
     });
   });
 });

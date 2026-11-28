@@ -6,7 +6,12 @@
  * and losing state.
  */
 
-import type { Agent, TokenUsage } from "@flywheel/agent-drivers";
+import type {
+  Agent,
+  AgentConfig,
+  AgentDriverType,
+  TokenUsage,
+} from "@flywheel/agent-drivers";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import { createCheckpoint, restoreCheckpoint } from "./checkpoint";
 
@@ -98,7 +103,18 @@ export interface ContextHealthStatus {
  * Handler callbacks for rotation operations.
  */
 export type RotationHandlers = {
-  spawnAgent?: (config: unknown) => Promise<{ agentId: string }>;
+  spawnAgent?: (
+    config: Pick<
+      AgentConfig,
+      "workingDirectory" | "provider" | "model" | "systemPrompt" | "maxTokens"
+    > & {
+      driver: AgentDriverType;
+      conversationHistory?: unknown[];
+      toolState?: Record<string, unknown>;
+    },
+  ) => Promise<{ agentId: string }>;
+  /** Verify the replacement is live before retiring the source. */
+  validateReplacement?: (agentId: string) => Promise<void>;
   terminateAgent?: (agentId: string) => Promise<void>;
   sendMessage?: (
     agentId: string,
@@ -127,6 +143,9 @@ const DEFAULT_MAX_TOKENS = 100000;
 
 /** Agent rotation configs */
 const agentConfigs = new Map<string, RotationConfig>();
+
+/** A source agent may have only one replacement in flight. */
+const activeRotations = new Set<string>();
 
 // ============================================================================
 // Configuration
@@ -264,6 +283,23 @@ export async function executeRotation(
   const correlationId = getCorrelationId();
   const config = getRotationConfig(agent.id);
   const rotationStrategy = strategy || config.strategy;
+  const result: RotationResult = {
+    success: false,
+    strategy: rotationStrategy,
+    newAgentId: undefined,
+    checkpointId: undefined,
+    summary: undefined,
+    error: undefined,
+  };
+
+  if (activeRotations.has(agent.id)) {
+    return {
+      ...result,
+      error: "A rotation is already in progress for this agent",
+    };
+  }
+
+  activeRotations.add(agent.id);
 
   log.info(
     {
@@ -277,295 +313,92 @@ export async function executeRotation(
   );
 
   try {
-    switch (rotationStrategy) {
-      case "summarize_and_continue":
-        return await rotateSummarizeAndContinue(agent, handlers);
-
-      case "fresh_start":
-        return await rotateFreshStart(agent, handlers);
-
-      case "checkpoint_and_restart":
-        return await rotateCheckpointAndRestart(agent, handlers);
-
-      case "graceful_handoff":
-        return await rotateGracefulHandoff(agent, handlers);
-
-      default:
-        throw new Error(`Unknown rotation strategy: ${rotationStrategy}`);
-    }
-  } catch (error) {
-    log.error(
-      { error, agentId: agent.id, strategy: rotationStrategy },
-      `[ROTATION] Failed to rotate agent`,
-    );
-
-    return {
-      success: false,
-      strategy: rotationStrategy,
-      newAgentId: undefined,
-      checkpointId: undefined,
-      summary: undefined,
-      error: String(error),
-    };
-  }
-}
-
-/**
- * Strategy: Summarize conversation and continue with same agent.
- * Keeps the agent running but compacts the conversation history.
- */
-async function rotateSummarizeAndContinue(
-  agent: Agent,
-  handlers?: RotationHandlers,
-): Promise<RotationResult> {
-  const log = getLogger();
-
-  // Create checkpoint before summarization
-  const checkpointId = await createPreRotationCheckpoint(agent, handlers);
-
-  // Request summarization from the agent
-  const summarizationPrompt =
-    getRotationConfig(agent.id).summarizationPrompt ||
-    `Please provide a concise summary of our conversation so far, including:
-1. The main task or goal we were working on
-2. Key decisions made
-3. Current state and next steps
-4. Any important context that should be preserved
-
-This summary will be used to refresh your context.`;
-
-  if (handlers?.sendMessage) {
-    await handlers.sendMessage(agent.id, "system", summarizationPrompt);
-    // Note: In a real implementation, we'd wait for the response
-    // and inject it as the new context start
-  }
-
-  log.info(
-    { agentId: agent.id, checkpointId },
-    `[ROTATION] Summarize and continue completed`,
-  );
-
-  return {
-    success: true,
-    strategy: "summarize_and_continue",
-    checkpointId,
-    summary: "Summarization requested from agent",
-    newAgentId: undefined,
-    error: undefined,
-  };
-}
-
-/**
- * Strategy: Start a new agent with fresh context and context pack.
- * Creates a new agent with essential context from the old one.
- */
-async function rotateFreshStart(
-  agent: Agent,
-  handlers?: RotationHandlers,
-): Promise<RotationResult> {
-  const log = getLogger();
-
-  // Create checkpoint
-  const checkpointId = await createPreRotationCheckpoint(agent, handlers);
-
-  // Spawn new agent with same config
-  let newAgentId: string | undefined;
-  if (handlers?.spawnAgent) {
-    const result = await handlers.spawnAgent({
-      ...agent.config,
-      id: undefined, // Generate new ID
-      // Include context pack from checkpoint
-    });
-    newAgentId = result.agentId;
-  }
-
-  // Terminate old agent
-  if (handlers?.terminateAgent) {
-    await handlers.terminateAgent(agent.id);
-  }
-
-  log.info(
-    { oldAgentId: agent.id, newAgentId, checkpointId },
-    `[ROTATION] Fresh start completed`,
-  );
-
-  return {
-    success: true,
-    strategy: "fresh_start",
-    newAgentId,
-    checkpointId,
-    summary: undefined,
-    error: undefined,
-  };
-}
-
-/**
- * Strategy: Checkpoint, terminate, and restart with restored state.
- * Full state preservation with clean restart.
- */
-async function rotateCheckpointAndRestart(
-  agent: Agent,
-  handlers?: RotationHandlers,
-): Promise<RotationResult> {
-  const log = getLogger();
-
-  // Create full checkpoint
-  const checkpointId = await createPreRotationCheckpoint(agent, handlers);
-
-  // Spawn new agent
-  let newAgentId: string | undefined;
-  if (handlers?.spawnAgent) {
-    // Fail if checkpoint creation failed to prevent data loss
-    if (!checkpointId) {
+    if (
+      rotationStrategy !== "fresh_start" &&
+      rotationStrategy !== "checkpoint_and_restart"
+    ) {
       throw new Error(
-        "Checkpoint creation failed, aborting restart to preserve state",
+        `Rotation strategy ${rotationStrategy} requires context summarization and replacement, which are not supported`,
+      );
+    }
+    if (
+      !handlers?.spawnAgent ||
+      !handlers.terminateAgent ||
+      !handlers.getConversationHistory ||
+      !handlers.getToolState
+    ) {
+      throw new Error(
+        "Rotation requires live spawn, terminate, conversation history, and tool state handlers",
       );
     }
 
-    // Restore from checkpoint to prepare state for new agent
-    const checkpoint = await restoreCheckpoint(checkpointId);
+    if (!["idle", "waiting_input"].includes(agent.activityState)) {
+      throw new Error(
+        "Agent must be idle before rotating to preserve in-flight work",
+      );
+    }
 
-    const result = await handlers.spawnAgent({
-      ...agent.config,
-      id: undefined, // Generate new ID
-      conversationHistory: checkpoint.conversationHistory,
-      toolState: checkpoint.toolState,
-    });
-    newAgentId = result.agentId;
-
-    log.debug(
-      {
-        newAgentId,
-        checkpointId,
-        historyLength: checkpoint.conversationHistory.length,
-      },
-      "Restored checkpoint state passed to new agent",
-    );
-  }
-
-  // Terminate old agent
-  if (handlers?.terminateAgent) {
-    await handlers.terminateAgent(agent.id);
-  }
-
-  log.info(
-    { oldAgentId: agent.id, newAgentId, checkpointId },
-    `[ROTATION] Checkpoint and restart completed`,
-  );
-
-  return {
-    success: true,
-    strategy: "checkpoint_and_restart",
-    newAgentId,
-    checkpointId,
-    summary: undefined,
-    error: undefined,
-  };
-}
-
-/**
- * Strategy: Graceful handoff to new agent with summary.
- * New agent picks up from a handoff summary.
- */
-async function rotateGracefulHandoff(
-  agent: Agent,
-  handlers?: RotationHandlers,
-): Promise<RotationResult> {
-  const log = getLogger();
-
-  // Create checkpoint
-  const checkpointId = await createPreRotationCheckpoint(agent, handlers);
-
-  // Request handoff summary from current agent
-  const handoffPrompt = `You are about to hand off this conversation to a fresh instance of yourself.
-Please prepare a handoff summary that includes:
-1. Current task state and progress
-2. Important context and decisions
-3. Files being worked on
-4. Immediate next steps
-
-Format this as a clear handoff document.`;
-
-  if (handlers?.sendMessage) {
-    await handlers.sendMessage(agent.id, "system", handoffPrompt);
-    // Note: Would wait for response in real implementation
-  }
-
-  // Spawn new agent with handoff context
-  let newAgentId: string | undefined;
-  if (handlers?.spawnAgent) {
-    const result = await handlers.spawnAgent({
-      ...agent.config,
-      id: undefined,
-      systemPrompt: `${agent.config.systemPrompt || ""}
-
-[HANDOFF CONTEXT]
-You are continuing work from a previous session. Review the handoff summary provided.`,
-    });
-    newAgentId = result.agentId;
-  }
-
-  // Terminate old agent after new one is ready
-  if (handlers?.terminateAgent) {
-    await handlers.terminateAgent(agent.id);
-  }
-
-  log.info(
-    { oldAgentId: agent.id, newAgentId, checkpointId },
-    `[ROTATION] Graceful handoff completed`,
-  );
-
-  return {
-    success: true,
-    strategy: "graceful_handoff",
-    newAgentId,
-    checkpointId,
-    summary: "Handoff summary requested from agent",
-    error: undefined,
-  };
-}
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-/**
- * Create a checkpoint before rotation.
- */
-async function createPreRotationCheckpoint(
-  agent: Agent,
-  handlers?: RotationHandlers,
-): Promise<string | undefined> {
-  try {
-    // Get current state from handlers
-    const conversationHistory = handlers?.getConversationHistory
-      ? await handlers.getConversationHistory(agent.id)
-      : [];
-    const toolState = handlers?.getToolState
-      ? await handlers.getToolState(agent.id)
-      : {};
-
-    const metadata = await createCheckpoint(
+    // Capture and persist a complete, recoverable source state before any
+    // lifecycle changes. A failed checkpoint must leave the source untouched.
+    const conversationHistory = await handlers.getConversationHistory(agent.id);
+    const toolState = await handlers.getToolState(agent.id);
+    const checkpoint = await createCheckpoint(
       agent.id,
-      {
-        conversationHistory,
-        toolState,
-        tokenUsage: agent.tokenUsage,
-      },
+      { conversationHistory, toolState, tokenUsage: agent.tokenUsage },
       {
         description: "Pre-rotation checkpoint",
-        tags: ["rotation", "auto"],
+        tags: ["rotation", rotationStrategy],
       },
     );
+    result.checkpointId = checkpoint.id;
 
-    return metadata.id;
-  } catch (error) {
-    // Log but don't fail rotation if checkpoint fails
-    const log = getLogger();
-    log.warn(
-      { error, agentId: agent.id },
-      "Failed to create pre-rotation checkpoint",
+    // Verify the persisted checkpoint before entrusting state to a new agent.
+    const restored = await restoreCheckpoint(checkpoint.id, { verify: true });
+    const replacement = await handlers.spawnAgent({
+      workingDirectory: agent.config.workingDirectory,
+      provider: agent.config.provider,
+      model: agent.config.model,
+      driver: agent.driverType,
+      ...(agent.config.systemPrompt !== undefined && {
+        systemPrompt: agent.config.systemPrompt,
+      }),
+      ...(agent.config.maxTokens !== undefined && {
+        maxTokens: agent.config.maxTokens,
+      }),
+      ...(rotationStrategy === "checkpoint_and_restart" && {
+        conversationHistory: restored.conversationHistory,
+        toolState: restored.toolState,
+      }),
+    });
+
+    if (!replacement.agentId || replacement.agentId === agent.id) {
+      throw new Error("Rotation did not create a distinct replacement agent");
+    }
+    result.newAgentId = replacement.agentId;
+    await handlers.validateReplacement?.(replacement.agentId);
+
+    // The handler resolves only after the replacement is ready. Never retire
+    // the source when checkpoint restoration or replacement startup failed.
+    await handlers.terminateAgent(agent.id);
+    result.success = true;
+    log.info(
+      {
+        oldAgentId: agent.id,
+        newAgentId: result.newAgentId,
+        checkpointId: result.checkpointId,
+      },
+      "[ROTATION] Agent rotation completed",
     );
-    return undefined;
+    return result;
+  } catch (error) {
+    log.error(
+      { error, agentId: agent.id, strategy: rotationStrategy },
+      "[ROTATION] Failed to rotate agent",
+    );
+    // Keep real resource IDs available for recovery if retiring the source
+    // failed after the replacement was created.
+    return { ...result, error: String(error) };
+  } finally {
+    activeRotations.delete(agent.id);
   }
 }

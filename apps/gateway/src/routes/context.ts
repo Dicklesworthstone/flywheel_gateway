@@ -7,6 +7,13 @@ import { z } from "zod";
 import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
+  AgentError,
+  captureAgentCheckpointState,
+  getManagedAgent,
+  spawnAgent,
+  terminateAgent,
+} from "../services/agent";
+import {
   buildContextPack,
   previewContextPack,
   renderContextPack,
@@ -14,7 +21,6 @@ import {
 import {
   ContextHealthError,
   getContextHealthService,
-  RotationError,
   SummarizationError,
 } from "../services/context-health.service";
 import {
@@ -26,7 +32,6 @@ import {
   setRotationConfig,
 } from "../services/context-rotation";
 import type { ContextPackRequest } from "../types/context.types";
-import type { RotationConfig } from "../types/context-health.types";
 import {
   sendCreated,
   sendError,
@@ -123,6 +128,17 @@ function handleContextError(error: unknown, c: HonoContext) {
 
   if (error instanceof z.ZodError) {
     return sendValidationError(c, transformZodError(error));
+  }
+
+  if (error instanceof SyntaxError) {
+    return sendError(c, "INVALID_REQUEST", "Invalid JSON in request body", 400);
+  }
+
+  if (error instanceof AgentError) {
+    if (error.code === "AGENT_NOT_FOUND") {
+      return sendNotFound(c, "agent", c.req.param("sessionId"));
+    }
+    return sendError(c, error.code, error.message, 409);
   }
 
   log.error({ error }, "Unexpected error in context route");
@@ -253,26 +269,83 @@ const CompactRequestSchema = z.object({
   targetReduction: z.number().min(0).max(1).optional(),
 });
 
-const RotateRequestSchema = z.object({
-  reason: z.enum(["context_overflow", "manual", "scheduled"]).optional(),
-  config: z
-    .object({
-      triggers: z
-        .object({
-          contextPercentage: z.number().min(50).max(100).optional(),
-        })
-        .optional(),
-      transfer: z
-        .object({
-          includeFullSummary: z.boolean().optional(),
-          includeRecentMessages: z.number().min(0).max(100).optional(),
-          includeActiveBeads: z.boolean().optional(),
-          includeMemoryRules: z.boolean().optional(),
-        })
-        .optional(),
-    })
-    .optional(),
-});
+const RotateRequestSchema = z
+  .object({
+    reason: z.string().min(1).max(1000).optional(),
+    strategy: z
+      .enum([
+        "summarize_and_continue",
+        "fresh_start",
+        "checkpoint_and_restart",
+        "graceful_handoff",
+      ])
+      .optional(),
+  })
+  .strict();
+
+/** Rotate an actual managed agent, preserving its effective driver and config. */
+async function rotateManagedAgent(
+  sessionId: string,
+  strategy?: RotationStrategy,
+) {
+  const agent = await getManagedAgent(sessionId);
+  const selectedStrategy = strategy ?? getRotationConfig(sessionId).strategy;
+
+  // Only the SDK driver currently imports conversation history at spawn.
+  // Other drivers must not claim a restored session while discarding its state.
+  if (
+    selectedStrategy === "checkpoint_and_restart" &&
+    agent.driverType !== "sdk"
+  ) {
+    throw new AgentError(
+      "ROTATION_UNSUPPORTED",
+      `Driver ${agent.driverType} does not support restoring conversation history into a replacement agent`,
+    );
+  }
+
+  let snapshot: ReturnType<typeof captureAgentCheckpointState> | undefined;
+  const capture = () => {
+    snapshot ??= captureAgentCheckpointState(sessionId, {
+      requireDriverCheckpoint: selectedStrategy === "checkpoint_and_restart",
+    });
+    return snapshot;
+  };
+
+  return executeRotation(agent, selectedStrategy, {
+    spawnAgent,
+    validateReplacement: async (newAgentId) => {
+      const replacement = await getManagedAgent(newAgentId);
+      if (
+        replacement.driverType !== agent.driverType ||
+        replacement.config.provider !== agent.config.provider ||
+        ["error", "stalled"].includes(replacement.activityState)
+      ) {
+        throw new Error(
+          "Replacement agent is not ready on the source agent's driver and provider",
+        );
+      }
+    },
+    terminateAgent: async (agentId) => {
+      const current = await getManagedAgent(agentId);
+      if (
+        !["idle", "waiting_input"].includes(current.activityState) ||
+        current.lastActivityAt.getTime() !== agent.lastActivityAt.getTime()
+      ) {
+        throw new Error(
+          "Source agent changed during rotation; both agents were preserved",
+        );
+      }
+      await terminateAgent(agentId);
+    },
+    getConversationHistory: async () => (await capture()).conversationHistory,
+    getToolState: async () => (await capture()).toolState,
+  });
+}
+
+async function readRotationRequest(c: HonoContext) {
+  const text = await c.req.text();
+  return RotateRequestSchema.parse(text.trim() ? JSON.parse(text) : {});
+}
 
 /**
  * GET /sessions/:sessionId/context/health - Get context health status
@@ -280,26 +353,22 @@ const RotateRequestSchema = z.object({
 context.get("/:sessionId/context/health", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const healthService = getContextHealthService();
-
-    // Try to get cached health first, or do a fresh check
-    let health = healthService.getCachedHealth(sessionId);
-    if (!health) {
-      health = await healthService.checkHealth(sessionId);
-    }
+    const agent = await getManagedAgent(sessionId);
+    const health = getContextHealth(agent);
 
     return sendResource(c, "context_health", {
-      sessionId: health.sessionId,
-      status: health.status,
-      currentTokens: health.currentTokens,
+      sessionId,
+      status: health.level,
+      currentTokens: health.tokenUsage.totalTokens,
       maxTokens: health.maxTokens,
-      percentUsed: health.percentUsed,
-      projectedOverflowInMessages: health.projectedOverflowInMessages,
-      estimatedTimeToWarning: health.estimatedTimeToWarning,
-      lastCompaction: health.lastCompaction?.toISOString() ?? null,
-      lastRotation: health.lastRotation?.toISOString() ?? null,
-      recommendations: health.recommendations,
-      checkedAt: health.checkedAt.toISOString(),
+      percentUsed: health.usagePercent,
+      projectedOverflowInMessages: null,
+      estimatedTimeToWarning: null,
+      lastCompaction: null,
+      lastRotation: null,
+      recommendations: [],
+      suggestion: health.suggestion,
+      checkedAt: new Date().toISOString(),
     });
   } catch (error) {
     if (error instanceof ContextHealthError) {
@@ -350,49 +419,37 @@ context.post("/:sessionId/context/compact", async (c) => {
 context.post("/:sessionId/context/rotate", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const body = await c.req.json().catch(() => ({}));
-    const validated = RotateRequestSchema.parse(body);
+    const validated = await readRotationRequest(c);
+    const result = await rotateManagedAgent(sessionId, validated.strategy);
 
-    const healthService = getContextHealthService();
-    const result = await healthService.rotate(sessionId, {
-      ...(validated.reason && { reason: validated.reason }),
-      ...(validated.config && {
-        config: validated.config as Partial<RotationConfig>,
-      }),
-    });
+    if (!result.success) {
+      return sendError(
+        c,
+        "ROTATION_FAILED",
+        result.error ?? "Rotation failed",
+        409,
+        {
+          details: { ...result },
+        },
+      );
+    }
 
     return sendCreated(
       c,
       "rotation_result",
       {
+        sessionId,
+        rotated: true,
         sourceSessionId: sessionId,
-        newSessionId: result.newSessionId,
+        newSessionId: result.newAgentId,
         checkpointId: result.checkpointId,
-        reason: result.reason,
-        transfer: {
-          sourceTokens: result.transfer.sourceTokens,
-          transferTokens: result.transfer.transferTokens,
-          compressionRatio: result.transfer.compressionRatio,
-        },
-        rotatedAt: result.rotatedAt.toISOString(),
+        strategy: result.strategy,
+        reason: validated.reason ?? "manual",
+        rotatedAt: new Date().toISOString(),
       },
-      `/sessions/${result.newSessionId}`,
+      `/agents/${result.newAgentId}`,
     );
   } catch (error) {
-    if (error instanceof RotationError) {
-      if (error.message.includes("not found")) {
-        return sendNotFound(c, "session", c.req.param("sessionId"));
-      }
-      if (error.message.includes("already rotated")) {
-        return sendError(
-          c,
-          "SESSION_ALREADY_ROTATED",
-          "Session has already been rotated to a new session",
-          409,
-          { severity: "terminal" },
-        );
-      }
-    }
     return handleContextError(error, c);
   }
 });
@@ -457,24 +514,6 @@ const RotationConfigUpdateSchema = z.object({
   summarizationPrompt: z.string().optional(),
 });
 
-const RotationCheckRequestSchema = z.object({
-  totalTokens: z.number().min(0).default(0),
-  promptTokens: z.number().min(0).optional(),
-  completionTokens: z.number().min(0).optional(),
-  maxTokens: z.number().min(1).default(200000),
-  model: z.string().default("claude-sonnet-4-20250514"),
-  workingDirectory: z.string().default("/data/projects/flywheel_gateway"),
-  systemPrompt: z.string().optional(),
-  strategy: z
-    .enum([
-      "summarize_and_continue",
-      "fresh_start",
-      "checkpoint_and_restart",
-      "graceful_handoff",
-    ])
-    .optional(),
-});
-
 context.get("/:sessionId/context/rotation/config", (c) => {
   const sessionId = c.req.param("sessionId");
   const config = getRotationConfig(sessionId);
@@ -506,40 +545,13 @@ context.put("/:sessionId/context/rotation/config", async (c) => {
 context.post("/:sessionId/context/rotation/check", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const body = await c.req.json().catch(() => ({}));
-    const validated = RotationCheckRequestSchema.parse(body);
-    const promptTokens =
-      validated.promptTokens ?? Math.floor(validated.totalTokens * 0.7);
-    const completionTokens =
-      validated.completionTokens ?? validated.totalTokens - promptTokens;
-
-    const syntheticAgent = {
-      id: sessionId,
-      config: {
-        id: sessionId,
-        provider: "claude" as const,
-        model: validated.model,
-        workingDirectory: validated.workingDirectory,
-        maxTokens: validated.maxTokens,
-        ...(validated.systemPrompt !== undefined && {
-          systemPrompt: validated.systemPrompt,
-        }),
-      },
-      driverId: "sdk",
-      driverType: "sdk" as const,
-      activityState: "idle" as const,
-      tokenUsage: {
-        promptTokens,
-        completionTokens,
-        totalTokens: validated.totalTokens,
-      },
-      contextHealth: "healthy" as const,
-      startedAt: new Date(),
-      lastActivityAt: new Date(),
-    };
-
-    const health = getContextHealth(syntheticAgent);
-    const rotationNeeded = needsRotation(syntheticAgent);
+    const text = await c.req.text();
+    z.object({})
+      .strict()
+      .parse(text.trim() ? JSON.parse(text) : {});
+    const agent = await getManagedAgent(sessionId);
+    const health = getContextHealth(agent);
+    const rotationNeeded = needsRotation(agent);
 
     return sendResource(c, "context_rotation_check", {
       ...health,
@@ -550,52 +562,39 @@ context.post("/:sessionId/context/rotation/check", async (c) => {
   }
 });
 
+context.get("/:sessionId/context/rotation", async (c) => {
+  try {
+    const sessionId = c.req.param("sessionId");
+    const agent = await getManagedAgent(sessionId);
+    const health = getContextHealth(agent);
+    return sendResource(c, "context_rotation_status", {
+      sessionId,
+      shouldRotate: needsRotation(agent),
+      utilizationPercent: health.usagePercent,
+      ...health,
+    });
+  } catch (error) {
+    return handleContextError(error, c);
+  }
+});
+
 context.post("/:sessionId/context/rotation/execute", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const body = await c.req.json().catch(() => ({}));
-    const validated = RotationCheckRequestSchema.parse(body);
-    const promptTokens =
-      validated.promptTokens ?? Math.floor(validated.totalTokens * 0.7);
-    const completionTokens =
-      validated.completionTokens ?? validated.totalTokens - promptTokens;
+    const validated = await readRotationRequest(c);
+    const result = await rotateManagedAgent(sessionId, validated.strategy);
 
-    const syntheticAgent = {
-      id: sessionId,
-      config: {
-        id: sessionId,
-        provider: "claude" as const,
-        model: validated.model,
-        workingDirectory: validated.workingDirectory,
-        maxTokens: validated.maxTokens,
-        ...(validated.systemPrompt !== undefined && {
-          systemPrompt: validated.systemPrompt,
-        }),
-      },
-      driverId: "sdk",
-      driverType: "sdk" as const,
-      activityState: "idle" as const,
-      tokenUsage: {
-        promptTokens,
-        completionTokens,
-        totalTokens: validated.totalTokens,
-      },
-      contextHealth: "healthy" as const,
-      startedAt: new Date(),
-      lastActivityAt: new Date(),
-    };
-
-    const result = await executeRotation(
-      syntheticAgent,
-      validated.strategy as RotationStrategy | undefined,
-      {
-        spawnAgent: async () => ({ agentId: `${sessionId}_rotated` }),
-        terminateAgent: async () => {},
-        sendMessage: async () => {},
-        getConversationHistory: async () => [],
-        getToolState: async () => ({ rotatedFrom: sessionId }),
-      },
-    );
+    if (!result.success) {
+      return sendError(
+        c,
+        "ROTATION_FAILED",
+        result.error ?? "Rotation failed",
+        409,
+        {
+          details: { ...result },
+        },
+      );
+    }
 
     return sendResource(c, "context_rotation_result", result);
   } catch (error) {

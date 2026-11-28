@@ -111,12 +111,13 @@ describe("Wave 7 Wired Services Integration (bd-7ojci.2, bd-7ojci.3, bd-7ojci.4)
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ totalTokens: 196000, maxTokens: 200000 }),
+        body: JSON.stringify({}),
       },
     );
-    expect(rotCheckRes.status).toBe(200);
+    // A session must be managed by a live driver, not invented from request data.
+    expect(rotCheckRes.status).toBe(404);
     const rotCheckBody = await rotCheckRes.json();
-    expect(rotCheckBody.data.needsRotation).toBe(true);
+    expect(rotCheckBody.error.code).toBe("AGENT_NOT_FOUND");
   });
 
   test("bd-7ojci.3: git.service.ts, git-sync.service.ts, and git-conflict.service.ts routes work under /conflicts/git/*", async () => {

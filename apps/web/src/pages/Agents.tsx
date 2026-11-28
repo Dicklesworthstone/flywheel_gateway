@@ -477,22 +477,31 @@ export function AgentsPage() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            reason: "Manual context rotation from Agents UI",
+            reason: "manual",
           }),
         },
       );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
+      const body = await res.json();
+      if (!res.ok) {
+        throw new Error(body?.error?.message ?? `HTTP ${res.status}`);
+      }
+      return body;
     },
-    onSuccess: (_body, agentId) => {
+    onSuccess: (body, agentId) => {
+      const data = body?.data ?? body;
+      setSelectedAgentId(data.newSessionId);
       setInspectorStatus(
-        `Rotated context window for session ${agentId} with handoff summary`,
+        `Replaced ${agentId} with ${data.newSessionId}; checkpoint ${data.checkpointId} preserves the source session`,
       );
+      queryClient.invalidateQueries({ queryKey: ["agents"] });
       addToast({
         type: "info",
         title: "Context Rotated",
-        message: `Generated handoff summary for ${agentId}`,
+        message: `Continued ${agentId} as ${data.newSessionId}`,
       });
+    },
+    onError: (error) => {
+      setInspectorStatus(`Context rotation failed: ${error.message}`);
     },
   });
 
