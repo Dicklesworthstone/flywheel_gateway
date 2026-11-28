@@ -64,6 +64,7 @@ const defaultLogger: DriverLogger = {
 export class DriverRegistry {
   private entries = new Map<AgentDriverType, DriverRegistryEntry>();
   private instances = new Map<string, AgentDriver>();
+  private pendingInstances = new Map<string, Promise<AgentDriver>>();
   private logger: DriverLogger;
 
   constructor(logger: DriverLogger = defaultLogger) {
@@ -127,7 +128,22 @@ export class DriverRegistry {
     const driverId = options?.driverId ?? `${type}-default`;
     const existing = this.instances.get(driverId);
     if (existing) {
+      if (existing.driverType !== type) {
+        throw new Error(
+          `Driver ID ${driverId} already belongs to ${existing.driverType}`,
+        );
+      }
       return existing;
+    }
+    const pending = this.pendingInstances.get(driverId);
+    if (pending) {
+      const driver = await pending;
+      if (driver.driverType !== type) {
+        throw new Error(
+          `Driver ID ${driverId} already belongs to ${driver.driverType}`,
+        );
+      }
+      return driver;
     }
 
     // Create new instance
@@ -135,9 +151,21 @@ export class DriverRegistry {
       type,
       options,
     });
-    const driver = await entry.factory({ ...options, driverId });
-    this.instances.set(driverId, driver);
-    return driver;
+    const creation = Promise.resolve().then(() =>
+      entry.factory({ ...options, driverId }),
+    );
+    this.pendingInstances.set(driverId, creation);
+    try {
+      const driver = await creation;
+      if (this.pendingInstances.get(driverId) === creation) {
+        this.instances.set(driverId, driver);
+      }
+      return driver;
+    } finally {
+      if (this.pendingInstances.get(driverId) === creation) {
+        this.pendingInstances.delete(driverId);
+      }
+    }
   }
 
   /**
@@ -166,45 +194,33 @@ export class DriverRegistry {
       return requiredCapabilities.every((cap) => caps[cap]);
     };
 
-    // Try preferred type first
-    if (preferredType && this.entries.has(preferredType)) {
-      const entry = this.entries.get(preferredType)!;
-      if (meetsCapabilities(entry.defaultCapabilities)) {
-        const driver = await this.getDriver(preferredType, options);
-        if (await driver.isHealthy()) {
-          this.logger.info(`Selected preferred driver: ${preferredType}`, {
-            provider,
-            requiredCapabilities,
-          });
-          return {
-            driver,
-            type: preferredType,
-            reason: "Preferred driver type selected",
-            warnings: undefined,
-          };
-        }
-        warnings.push(`Preferred driver ${preferredType} is unhealthy`);
-      } else {
-        warnings.push(
-          `Preferred driver ${preferredType} lacks required capabilities`,
-        );
-      }
-    }
-
-    // Selection order: sdk > claude_code_ws > acp > ntm > tmux
-    const selectionOrder: AgentDriverType[] = [
+    // Try each backend once. A preferred backend still has to support the
+    // provider; availability alone cannot make a Claude driver run Codex.
+    const selectionOrder = new Set<AgentDriverType>([
+      ...(preferredType ? [preferredType] : []),
       "sdk",
       "claude_code_ws",
       "acp",
       "ntm",
       "tmux",
-    ];
+    ]);
 
     for (const type of selectionOrder) {
       if (!this.entries.has(type)) continue;
 
       const entry = this.entries.get(type)!;
-      if (!meetsCapabilities(entry.defaultCapabilities)) continue;
+      if (
+        provider &&
+        entry.supportedProviders &&
+        !entry.supportedProviders.some((supported) => supported === provider)
+      ) {
+        warnings.push(`Driver ${type} does not support provider ${provider}`);
+        continue;
+      }
+      if (!meetsCapabilities(entry.defaultCapabilities)) {
+        warnings.push(`Driver ${type} lacks required capabilities`);
+        continue;
+      }
 
       try {
         const driver = await this.getDriver(type, options);
@@ -218,12 +234,19 @@ export class DriverRegistry {
           return {
             driver,
             type,
-            reason: `${type.toUpperCase()} driver selected (healthy, meets capabilities)`,
+            reason:
+              type === preferredType
+                ? "Preferred driver type selected"
+                : `${type.toUpperCase()} driver selected (healthy, meets capabilities)`,
             warnings: warnings.length > 0 ? warnings : undefined,
           };
         }
-        // Evict unhealthy driver from cache to force recreation next time
-        this.instances.delete(driver.driverId);
+        // Allow a later spawn to pick up changed credentials/configuration.
+        // Existing sessions retain their exact owner in the agent service.
+        const instanceId = options?.driverId ?? `${type}-default`;
+        if (this.instances.get(instanceId) === driver) {
+          this.instances.delete(instanceId);
+        }
         warnings.push(`Driver ${type} is unhealthy`);
       } catch (err) {
         warnings.push(`Failed to initialize ${type} driver: ${err}`);
@@ -270,6 +293,7 @@ export class DriverRegistry {
   async cleanup(): Promise<void> {
     this.logger.info("Cleaning up all driver instances");
     this.instances.clear();
+    this.pendingInstances.clear();
   }
 }
 

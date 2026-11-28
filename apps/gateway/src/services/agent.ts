@@ -11,6 +11,8 @@ import {
   type AgentConfig,
   type AgentDriver,
   type AgentDriverType,
+  type AgentEvent,
+  getDriverRegistry,
   type ModelProvider,
   selectDriver,
 } from "@flywheel/agent-drivers";
@@ -63,8 +65,9 @@ const agents = new Map<string, AgentRecord>();
 // Active monitoring subscriptions (agentId -> AbortController)
 const activeMonitors = new Map<string, AbortController>();
 
-// Single driver instance
-let driver: AgentDriver | undefined;
+// Keep the exact owner of each session. Driver selection is only for spawning;
+// selecting again for an existing session can route it to a different backend.
+const agentDrivers = new Map<string, AgentDriver>();
 
 interface AgentRecord {
   agent: Agent;
@@ -164,28 +167,33 @@ async function handleAgentEvents(
       else if (event.type === "terminated") {
         // Driver reported termination
         try {
-          // We might have already initiated termination, so check state first?
-          // Actually markAgentTerminated is idempotent-ish safe
-          markAgentTerminated(agentId);
-          removeAutoCheckpointService(agentId);
-          cleanupOutputBuffer(agentId);
-          clearAgentHealth(agentId);
-          clearAgentErrorEvents(agentId);
-          agents.delete(agentId);
-
-          // Update DB to reflect terminated status (prevents stale "ready"/"executing" rows)
-          db.update(agentsTable)
-            .set({ status: "terminated", updatedAt: new Date() })
-            .where(eq(agentsTable.id, agentId))
-            .catch((dbErr: unknown) => {
-              log.error(
-                { dbErr, agentId },
-                "Failed to update DB on agent termination event",
-              );
-            });
+          const state = getAgentState(agentId);
+          if (state && !isTerminalState(state.currentState)) {
+            if (state.currentState !== LifecycleState.TERMINATING) {
+              markAgentTerminating(agentId);
+            }
+            markAgentTerminated(agentId);
+          }
         } catch (err) {
           log.error({ err, agentId }, "Error handling agent termination event");
         }
+        removeAutoCheckpointService(agentId);
+        cleanupOutputBuffer(agentId);
+        clearAgentHealth(agentId);
+        clearAgentErrorEvents(agentId);
+        agents.delete(agentId);
+        agentDrivers.delete(agentId);
+
+        await db
+          .update(agentsTable)
+          .set({ status: "terminated", updatedAt: new Date() })
+          .where(eq(agentsTable.id, agentId))
+          .catch((dbErr: unknown) => {
+            log.error(
+              { dbErr, agentId },
+              "Failed to persist agent termination",
+            );
+          });
       }
 
       // 4. Handle tool call events for stats
@@ -257,29 +265,72 @@ async function refreshAgentRecord(
 }
 
 /**
- * Get or create the agent driver.
+ * Select a driver for a new agent, honoring the requested provider.
  */
 async function getDriver(
   preferredOverride?: AgentDriverType,
+  provider?: ModelProvider,
 ): Promise<AgentDriver> {
   registerDrivers();
-  if (preferredOverride && driver && driver.driverType !== preferredOverride) {
-    const result = await selectDriver({ preferredType: preferredOverride });
-    return result.driver;
+  const preferredType = preferredOverride ?? getConfig().agent.defaultDriver;
+  const result = await selectDriver({
+    preferredType,
+    ...(provider && { provider }),
+  });
+  return result.driver;
+}
+
+function getAgentDriver(agentId: string): AgentDriver {
+  const ownedDriver = agentDrivers.get(agentId);
+  if (ownedDriver) return ownedDriver;
+
+  const record = agents.get(agentId);
+  const instance = record
+    ? getDriverRegistry().getInstance(record.agent.driverId)
+    : undefined;
+  if (instance) {
+    agentDrivers.set(agentId, instance);
+    return instance;
   }
-  if (!driver) {
-    const preferredType = preferredOverride ?? getConfig().agent.defaultDriver;
-    const result = await selectDriver({ preferredType });
-    driver = result.driver;
+  throw new AgentError(
+    "DRIVER_COMMUNICATION_ERROR",
+    `The driver owning agent ${agentId} is unavailable`,
+  );
+}
+
+/** Return a snapshot of a managed agent, including its effective configuration. */
+export async function getManagedAgent(agentId: string): Promise<Agent> {
+  const record = agents.get(agentId);
+  if (!record) {
+    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
   }
-  return driver;
+  const state = await getAgentDriver(agentId).getState(agentId);
+  record.agent.activityState = state.activityState;
+  record.agent.lastActivityAt = state.lastActivityAt;
+  record.agent.tokenUsage = state.tokenUsage;
+  record.agent.contextHealth = state.contextHealth;
+  return structuredClone(record.agent);
+}
+
+/** Subscribe to the session's actual driver before starting an operation. */
+export function subscribeAgentEvents(
+  agentId: string,
+  signal?: AbortSignal,
+): AsyncIterable<AgentEvent> {
+  if (!agents.has(agentId)) {
+    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  }
+  return getAgentDriver(agentId).subscribe(agentId, signal);
 }
 
 /**
  * Capture live checkpoint state (conversation history, tool state, token usage)
  * from the underlying agent driver, falling back to output buffer and cached state.
  */
-export async function captureAgentCheckpointState(agentId: string): Promise<{
+export async function captureAgentCheckpointState(
+  agentId: string,
+  options: { requireDriverCheckpoint?: boolean } = {},
+): Promise<{
   conversationHistory: unknown[];
   toolState: Record<string, unknown>;
   tokenUsage: {
@@ -305,13 +356,21 @@ export async function captureAgentCheckpointState(agentId: string): Promise<{
     : {};
 
   try {
-    const d = await getDriver(record?.agent.driverType);
+    const d = getAgentDriver(agentId);
     try {
       if (!d.createCheckpoint || !d.getCheckpoint) {
         throw new Error("Driver does not support checkpoints");
       }
       const meta = await d.createCheckpoint(agentId, "gateway-state-capture");
       const driverCheckpoint = await d.getCheckpoint(agentId, meta.id);
+      if (
+        options.requireDriverCheckpoint &&
+        !Array.isArray(driverCheckpoint.conversationHistory)
+      ) {
+        throw new Error(
+          "Driver checkpoint has no restorable conversation history",
+        );
+      }
       return {
         conversationHistory: Array.isArray(driverCheckpoint.conversationHistory)
           ? driverCheckpoint.conversationHistory
@@ -326,7 +385,8 @@ export async function captureAgentCheckpointState(agentId: string): Promise<{
             : baseToolState,
         tokenUsage: driverCheckpoint.tokenUsage ?? fallbackTokenUsage,
       };
-    } catch {
+    } catch (error) {
+      if (options.requireDriverCheckpoint) throw error;
       // Driver does not implement createCheckpoint/getCheckpoint or agent session is not checkpointable;
       // fall back to getState + output ring buffer.
       const state = await d.getState(agentId);
@@ -343,7 +403,8 @@ export async function captureAgentCheckpointState(agentId: string): Promise<{
         tokenUsage: state.tokenUsage ?? fallbackTokenUsage,
       };
     }
-  } catch {
+  } catch (error) {
+    if (options.requireDriverCheckpoint) throw error;
     const buffered = getOutputFromBuffer(agentId, { limit: 100 });
     return {
       conversationHistory: buffered.chunks.map((chunk) => ({
@@ -413,7 +474,7 @@ export async function spawnAgent(config: {
   // Initialize lifecycle state tracking
   initializeAgentState(agentId);
 
-  const drv = await getDriver(config.driver);
+  let drv: AgentDriver | undefined;
   let spawned = false;
 
   const defaultModelsByProvider: Record<ModelProvider, string> = {
@@ -439,6 +500,9 @@ export async function spawnAgent(config: {
   };
 
   try {
+    drv = await getDriver(config.driver, provider);
+    agentDrivers.set(agentId, drv);
+
     // Persist to DB immediately with spawning status
     await db.insert(agentsTable).values({
       id: agentId,
@@ -528,12 +592,13 @@ export async function spawnAgent(config: {
       clearAgentHealth(agentId);
       clearAgentErrorEvents(agentId);
       try {
-        await drv.terminate(agentId, true);
+        await drv?.terminate(agentId, true);
       } catch {
         // Best-effort cleanup; proceed with error handling
       }
       agents.delete(agentId);
     }
+    agentDrivers.delete(agentId);
     // Mark agent as failed in lifecycle state, then clean up state.
     // Use try-finally to ensure removeAgentState is always called even if markAgentFailed throws.
     try {
@@ -593,10 +658,11 @@ export async function listAgents(options: {
 }> {
   const limit = Math.min(Math.max(1, options.limit ?? 50), 1000);
   let agentList = Array.from(agents.values());
-  const drv = driver;
-  if (agentList.length > 0 && drv) {
-    for (const record of agentList) {
-      await refreshAgentRecord(record, drv);
+  for (const record of agentList) {
+    try {
+      await refreshAgentRecord(record, getAgentDriver(record.agent.id));
+    } catch {
+      // Records remain queryable if their owning driver is unavailable.
     }
   }
 
@@ -725,7 +791,7 @@ export async function getAgent(agentId: string): Promise<{
   }
 
   try {
-    const drv = await getDriver(record.agent.driverType);
+    const drv = getAgentDriver(agentId);
     await refreshAgentRecord(record, drv);
   } catch {
     // Proceed with cached record when driver is unavailable (e.g., mock test record)
@@ -780,13 +846,22 @@ export async function terminateAgent(
     );
   }
 
-  // Transition to TERMINATING state
-  markAgentTerminating(agentId);
+  const drv = getAgentDriver(agentId);
 
-  const drv = await getDriver();
+  // Transition only after resolving the session's owning driver.
+  const lifecycle = getAgentState(agentId)?.currentState;
+  if (
+    lifecycle &&
+    !isTerminalState(lifecycle) &&
+    lifecycle !== LifecycleState.TERMINATING
+  ) {
+    markAgentTerminating(agentId);
+  }
+  let terminated = false;
 
   try {
     await drv.terminate(agentId, graceful);
+    terminated = true;
 
     log.info({ agentId, graceful }, "Agent terminated");
 
@@ -807,6 +882,7 @@ export async function terminateAgent(
     if (graceful) {
       try {
         await drv.terminate(agentId, false);
+        terminated = true;
         log.warn(
           { agentId },
           "Graceful termination failed; force-terminated agent",
@@ -833,10 +909,13 @@ export async function terminateAgent(
     }
 
     // Both graceful and force termination failed (or was already non-graceful)
-    markAgentFailed(agentId, "driver_error", {
-      code: "TERMINATE_FAILED",
-      message: String(error),
-    });
+    const state = getAgentState(agentId);
+    if (state && !isTerminalState(state.currentState)) {
+      markAgentFailed(agentId, "driver_error", {
+        code: "TERMINATE_FAILED",
+        message: String(error),
+      });
+    }
 
     log.error({ error, agentId }, "Failed to terminate agent");
     throw new AgentError(
@@ -844,43 +923,52 @@ export async function terminateAgent(
       `Failed to terminate: ${error}`,
     );
   } finally {
-    // Always clean up local state, even if driver termination fails.
-    // This prevents orphaned entries in the agents map and ensures
-    // resources are released regardless of the termination outcome.
-    agents.delete(agentId);
+    // Preserve ownership when termination fails so the process remains visible
+    // and an operator can retry. Forgetting it would orphan a still-live agent.
+    if (terminated) {
+      agents.delete(agentId);
+      agentDrivers.delete(agentId);
 
-    // Stop event monitoring
-    const monitor = activeMonitors.get(agentId);
-    if (monitor) {
-      monitor.abort();
-      activeMonitors.delete(agentId);
+      // Stop event monitoring
+      const monitor = activeMonitors.get(agentId);
+      if (monitor) {
+        monitor.abort();
+        activeMonitors.delete(agentId);
+      }
+
+      // Stop auto-checkpointing
+      removeAutoCheckpointService(agentId);
+
+      // Clean up output buffer
+      cleanupOutputBuffer(agentId);
+
+      // Clean up health monitoring data
+      clearAgentHealth(agentId);
+      clearAgentErrorEvents(agentId);
     }
 
-    // Stop auto-checkpointing
-    removeAutoCheckpointService(agentId);
-
-    // Clean up output buffer
-    cleanupOutputBuffer(agentId);
-
-    // Clean up health monitoring data
-    clearAgentHealth(agentId);
-    clearAgentErrorEvents(agentId);
-
-    // Update DB status - use terminated even on error since we've cleaned up
+    // Persist the actual outcome, including a failed but still-owned process.
     try {
       await db
         .update(agentsTable)
-        .set({ status: "terminated", updatedAt: new Date() })
+        .set({
+          status: terminated ? "terminated" : "failed",
+          updatedAt: new Date(),
+        })
         .where(eq(agentsTable.id, agentId));
     } catch (dbError) {
       log.error({ dbError, agentId }, "Failed to update agent status in DB");
     }
 
-    // Mark as fully terminated in state machine
-    try {
-      markAgentTerminated(agentId);
-    } catch {
-      // Ignore - may already be in terminal state from markAgentFailed
+    if (terminated) {
+      const state = getAgentState(agentId);
+      if (state && !isTerminalState(state.currentState)) {
+        try {
+          markAgentTerminated(agentId);
+        } catch {
+          // May have become terminal after the driver's termination event.
+        }
+      }
     }
   }
 }
@@ -918,7 +1006,7 @@ export async function sendMessage(
     // May already be in EXECUTING state, which is fine
   }
 
-  const drv = await getDriver();
+  const drv = getAgentDriver(agentId);
 
   try {
     const result = await drv.send(agentId, content);
@@ -1046,7 +1134,7 @@ export async function interruptAgent(
   }
 
   const previousState = record.agent.activityState;
-  const drv = await getDriver();
+  const drv = getAgentDriver(agentId);
 
   try {
     await drv.interrupt(agentId);
@@ -1190,6 +1278,7 @@ export async function initializeAgentService(): Promise<void> {
       };
 
       agents.set(row.id, record);
+      agentDrivers.set(row.id, drv);
 
       // Subscribe BEFORE hydrating state to prevent TOCTOU race.
       // Once hydrated to READY, a concurrent terminateAgent could remove
@@ -1245,7 +1334,11 @@ export function _clearAgentsForTest(): void {
     controller.abort();
   }
   activeMonitors.clear();
+  for (const agentId of agents.keys()) {
+    removeAutoCheckpointService(agentId);
+  }
   agents.clear();
+  agentDrivers.clear();
 }
 
 export function _registerAgentForTest(input: {
@@ -1255,6 +1348,7 @@ export function _registerAgentForTest(input: {
   activityState?: ActivityState;
   driverType?: AgentDriverType;
   driverId?: string;
+  driver?: AgentDriver;
   provider?: ModelProvider;
   model?: string;
   workingDirectory?: string;
@@ -1265,8 +1359,8 @@ export function _registerAgentForTest(input: {
   const record: AgentRecord = {
     agent: {
       id: input.id,
-      driverId: input.driverId ?? "test-driver",
-      driverType: input.driverType ?? "mock",
+      driverId: input.driver?.driverId ?? input.driverId ?? "test-driver",
+      driverType: input.driver?.driverType ?? input.driverType ?? "mock",
       activityState: input.activityState ?? "idle",
       tokenUsage: {
         promptTokens: 0,
@@ -1292,4 +1386,5 @@ export function _registerAgentForTest(input: {
   };
 
   agents.set(input.id, record);
+  if (input.driver) agentDrivers.set(input.id, input.driver);
 }

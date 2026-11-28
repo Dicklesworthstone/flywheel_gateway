@@ -3,19 +3,131 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  type Agent,
+  type AgentConfig,
+  type AgentDriverType,
+  BaseDriver,
+  type Checkpoint,
+  type CheckpointMetadata,
+  createDriverOptions,
+  DriverRegistry,
+  getDriverRegistry,
+  type ModelProvider,
+  setDriverRegistry,
+} from "@flywheel/agent-drivers";
 import { Hono } from "hono";
 import { agents as agentRoutes } from "../routes/agents";
-import { _clearAgentsForTest, _registerAgentForTest } from "../services/agent";
+import {
+  _clearAgentsForTest,
+  _registerAgentForTest,
+  captureAgentCheckpointState,
+  getManagedAgent,
+  interruptAgent,
+  listAgents,
+  sendMessage,
+  spawnAgent,
+  terminateAgent,
+} from "../services/agent";
+import { getAgentState } from "../services/agent-state-machine";
+
+class SessionDriver extends BaseDriver {
+  healthy = true;
+  failTermination = false;
+  calls: string[] = [];
+  history = new Map<string, unknown[]>();
+
+  constructor(type: AgentDriverType) {
+    super({
+      ...createDriverOptions(type, { driverId: `${type}-default` }),
+      stallThresholdMs: 0,
+    });
+  }
+
+  protected async doHealthCheck() {
+    return this.healthy;
+  }
+
+  protected async doSpawn(config: AgentConfig): Promise<Agent> {
+    this.history.set(config.id, []);
+    return {
+      id: config.id,
+      config,
+      driverId: this.driverId,
+      driverType: this.driverType,
+      activityState: "idle",
+      tokenUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      contextHealth: "healthy",
+      startedAt: new Date(),
+      lastActivityAt: new Date(),
+    };
+  }
+
+  protected async doSend(agentId: string, content: string) {
+    this.calls.push(`send:${agentId}`);
+    this.history.get(agentId)!.push({ role: "user", content });
+    this.addOutput(agentId, { timestamp: new Date(), type: "text", content });
+    return { messageId: crypto.randomUUID(), queued: false };
+  }
+
+  protected async doInterrupt(agentId: string) {
+    this.calls.push(`interrupt:${agentId}`);
+  }
+
+  protected async doTerminate(agentId: string) {
+    this.calls.push(`terminate:${agentId}`);
+    if (this.failTermination) throw new Error("backend still running");
+  }
+
+  async createCheckpoint(agentId: string): Promise<CheckpointMetadata> {
+    const state = await this.getState(agentId);
+    return {
+      id: "test-checkpoint",
+      agentId,
+      createdAt: new Date(),
+      tokenUsage: state.tokenUsage,
+      description: undefined,
+      tags: undefined,
+    };
+  }
+
+  async getCheckpoint(agentId: string): Promise<Checkpoint> {
+    return {
+      ...(await this.createCheckpoint(agentId)),
+      conversationHistory: structuredClone(this.history.get(agentId)!),
+      toolState: {},
+    };
+  }
+}
+
+function registerSessionDriver(
+  type: AgentDriverType,
+  providers: ModelProvider[] = ["claude", "codex", "gemini"],
+) {
+  const driver = new SessionDriver(type);
+  getDriverRegistry().register({
+    type,
+    factory: async () => driver,
+    description: `Test ${type}`,
+    defaultCapabilities: driver.getCapabilities(),
+    supportedProviders: providers,
+  });
+  return driver;
+}
 
 describe("Agent Routes", () => {
   const app = new Hono().route("/agents", agentRoutes);
+  let previousRegistry: DriverRegistry;
 
   beforeEach(() => {
     _clearAgentsForTest();
+    previousRegistry = getDriverRegistry();
+    setDriverRegistry(new DriverRegistry());
   });
 
   afterEach(() => {
     _clearAgentsForTest();
+    setDriverRegistry(previousRegistry);
   });
 
   describe("GET /agents", () => {
@@ -228,6 +340,7 @@ describe("Agent Routes", () => {
       const { captureAgentCheckpointState, sendMessage, terminateAgent } =
         await import("../services/agent");
 
+      registerSessionDriver("ntm", ["codex"]);
       registerDrivers();
 
       const agentId = `agent_custom_model_${Date.now()}`;
@@ -239,7 +352,7 @@ describe("Agent Routes", () => {
           workingDirectory: "/data/projects/flywheel_gateway",
           provider: "codex",
           model: "o4-mini",
-          driver: "sdk",
+          driver: "ntm",
           systemPrompt: "Test multi-provider spawn",
         }),
       });
@@ -262,6 +375,126 @@ describe("Agent Routes", () => {
       } finally {
         await terminateAgent(agentId, false).catch(() => {});
       }
+    });
+  });
+
+  describe("Mixed-driver sessions", () => {
+    test("routes all operations to the owner even when another backend was selected first", async () => {
+      const sdk = registerSessionDriver("sdk", ["claude"]);
+      const ntm = registerSessionDriver("ntm", ["codex"]);
+      const first = await spawnAgent({
+        workingDirectory: "/tmp",
+        driver: "sdk",
+      });
+      const second = await spawnAgent({
+        workingDirectory: "/tmp",
+        driver: "ntm",
+        provider: "codex",
+      });
+      const third = await spawnAgent({
+        workingDirectory: "/tmp",
+        driver: "sdk",
+      });
+
+      // New-spawn health failures must not reroute an already-owned session.
+      ntm.healthy = false;
+      await getDriverRegistry().selectDriver({ preferredType: "ntm" });
+      await sendMessage(second.agentId, "user", "Work in the Codex session");
+      const listed = await listAgents({});
+      expect(
+        listed.agents.find((agent) => agent.agentId === second.agentId)?.state,
+      ).toBe("working");
+      expect(
+        (await captureAgentCheckpointState(second.agentId)).conversationHistory,
+      ).toEqual([{ role: "user", content: "Work in the Codex session" }]);
+      await interruptAgent(second.agentId);
+      expect((await getManagedAgent(second.agentId)).activityState).toBe(
+        "idle",
+      );
+      await terminateAgent(second.agentId);
+      expect(ntm.calls).toEqual([
+        `send:${second.agentId}`,
+        `interrupt:${second.agentId}`,
+        `terminate:${second.agentId}`,
+      ]);
+      expect(sdk.calls).toEqual([]);
+      expect((await getManagedAgent(first.agentId)).driverType).toBe("sdk");
+      expect(third.driver).toBe("sdk");
+      await terminateAgent(first.agentId);
+      await terminateAgent(third.agentId);
+    });
+
+    test("selects a compatible provider backend instead of sending Codex through Claude", async () => {
+      registerSessionDriver("sdk", ["claude"]);
+      registerSessionDriver("acp", ["claude"]);
+      registerSessionDriver("ntm", ["codex", "gemini"]);
+      const spawned = await spawnAgent({
+        workingDirectory: "/tmp",
+        provider: "codex",
+        driver: "sdk",
+      });
+      expect(spawned.driver).toBe("ntm");
+      expect(spawned.provider).toBe("codex");
+      await terminateAgent(spawned.agentId);
+    });
+
+    test("cleans up failed selection so the same requested ID can be retried", async () => {
+      const candidates = ["sdk", "acp", "ntm", "tmux"].map((type) =>
+        registerSessionDriver(type as AgentDriverType),
+      );
+      for (const candidate of candidates) candidate.healthy = false;
+      const agentId = `selection-retry-${crypto.randomUUID()}`;
+      await expect(
+        spawnAgent({ workingDirectory: "/tmp", agentId }),
+      ).rejects.toThrow("No suitable driver");
+      expect(getAgentState(agentId)).toBeUndefined();
+      candidates[0]!.healthy = true;
+      expect(
+        (await spawnAgent({ workingDirectory: "/tmp", agentId })).agentId,
+      ).toBe(agentId);
+      await terminateAgent(agentId);
+    });
+
+    test("retains a session after failed termination so an operator can retry", async () => {
+      const sdk = registerSessionDriver("sdk");
+      const { agentId } = await spawnAgent({ workingDirectory: "/tmp" });
+      sdk.failTermination = true;
+      await expect(terminateAgent(agentId)).rejects.toThrow(
+        "backend still running",
+      );
+      expect((await getManagedAgent(agentId)).id).toBe(agentId);
+      sdk.failTermination = false;
+      await terminateAgent(agentId);
+      await expect(getManagedAgent(agentId)).rejects.toThrow("not found");
+    });
+
+    test("managed snapshots preserve full config without exposing mutable session state", async () => {
+      registerSessionDriver("sdk");
+      const { agentId } = await spawnAgent({
+        workingDirectory: "/tmp",
+        systemPrompt: "Keep these instructions",
+      });
+      const snapshot = await getManagedAgent(agentId);
+      snapshot.config.systemPrompt = "Changed outside the service";
+      expect((await getManagedAgent(agentId)).config.systemPrompt).toBe(
+        "Keep these instructions",
+      );
+      await terminateAgent(agentId);
+    });
+
+    test("rotation capture propagates driver failures instead of using incomplete output", async () => {
+      const sdk = registerSessionDriver("sdk");
+      const { agentId } = await spawnAgent({ workingDirectory: "/tmp" });
+      sdk.getCheckpoint = async () => {
+        throw new Error("checkpoint unavailable");
+      };
+      await expect(
+        captureAgentCheckpointState(agentId, { requireDriverCheckpoint: true }),
+      ).rejects.toThrow("checkpoint unavailable");
+      expect(
+        (await captureAgentCheckpointState(agentId)).conversationHistory,
+      ).toEqual([]);
+      await terminateAgent(agentId);
     });
   });
 });

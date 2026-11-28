@@ -19,6 +19,7 @@ import type {
   Checkpoint,
   CheckpointMetadata,
   DriverCapabilities,
+  ModelProvider,
   OutputLine,
   SendResult,
   SpawnResult,
@@ -212,6 +213,8 @@ export interface DriverRegistryEntry {
   factory: DriverFactory;
   description: string;
   defaultCapabilities: DriverCapabilities;
+  /** Providers this configured backend can actually execute. */
+  supportedProviders?: readonly ModelProvider[];
 }
 
 // Re-export types for convenience

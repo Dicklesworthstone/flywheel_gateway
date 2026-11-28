@@ -147,6 +147,61 @@ describe("DriverRegistry", () => {
         "Driver type not registered",
       );
     });
+
+    it("shares one driver when concurrent spawns initialize the same backend", async () => {
+      let calls = 0;
+      registry.register({
+        type: "sdk",
+        factory: async () => {
+          calls++;
+          await Promise.resolve();
+          return createMockDriver("sdk");
+        },
+        description: "SDK",
+        defaultCapabilities: createMockDriver("sdk").getCapabilities(),
+      });
+      const drivers = await Promise.all([
+        registry.getDriver("sdk"),
+        registry.getDriver("sdk"),
+        registry.getDriver("sdk"),
+      ]);
+      expect(calls).toBe(1);
+      expect(drivers[0]).toBe(drivers[1]);
+      expect(drivers[1]).toBe(drivers[2]);
+    });
+
+    it("allows retry after failed initialization", async () => {
+      let calls = 0;
+      registry.register({
+        type: "sdk",
+        factory: async () => {
+          if (++calls === 1) throw new Error("temporary failure");
+          return createMockDriver("sdk");
+        },
+        description: "SDK",
+        defaultCapabilities: createMockDriver("sdk").getCapabilities(),
+      });
+      await expect(registry.getDriver("sdk")).rejects.toThrow(
+        "temporary failure",
+      );
+      expect((await registry.getDriver("sdk")).driverType).toBe("sdk");
+      expect(calls).toBe(2);
+    });
+
+    it("rejects sharing an instance ID between different backends", async () => {
+      for (const type of ["sdk", "acp"] as const) {
+        registry.register({
+          type,
+          factory: async () => createMockDriver(type),
+          description: type,
+          defaultCapabilities: createMockDriver(type).getCapabilities(),
+        });
+      }
+      await registry.getDriver("sdk", { driverId: "shared" });
+      await expect(
+        registry.getDriver("acp", { driverId: "shared" }),
+      ).rejects.toThrow("already belongs to sdk");
+    });
   });
 
   describe("selectDriver", () => {
@@ -208,6 +263,60 @@ describe("DriverRegistry", () => {
           requiredCapabilities: ["structuredEvents", "terminalAttach"],
         }),
       ).rejects.toThrow("No suitable driver found");
+    });
+
+    it("skips a healthy preferred driver that cannot execute the provider", async () => {
+      for (const type of ["sdk", "claude_code_ws", "acp"] as const) {
+        registry.register({
+          type,
+          factory: async () => createMockDriver(type),
+          description: type,
+          defaultCapabilities: createMockDriver(type).getCapabilities(),
+          supportedProviders: ["claude"],
+        });
+      }
+      const result = await registry.selectDriver({
+        preferredType: "sdk",
+        provider: "codex",
+      });
+      expect(result.type).toBe("tmux");
+      expect(result.warnings).toContain(
+        "Driver sdk does not support provider codex",
+      );
+    });
+
+    it("falls back when preferred initialization throws", async () => {
+      let calls = 0;
+      registry.register({
+        type: "sdk",
+        factory: async () => {
+          calls++;
+          throw new Error("missing credentials");
+        },
+        description: "SDK",
+        defaultCapabilities: createMockDriver("sdk").getCapabilities(),
+      });
+      const result = await registry.selectDriver({ preferredType: "sdk" });
+      expect(result.type).toBe("claude_code_ws");
+      expect(calls).toBe(1);
+      expect(
+        result.warnings?.some((warning) =>
+          warning.includes("missing credentials"),
+        ),
+      ).toBe(true);
+    });
+
+    it("recreates an unavailable backend so later spawns can pick up repaired configuration", async () => {
+      let available = false;
+      registry.register({
+        type: "sdk",
+        factory: async () => createMockDriver("sdk", available),
+        description: "SDK",
+        defaultCapabilities: createMockDriver("sdk").getCapabilities(),
+      });
+      expect((await registry.selectDriver()).type).toBe("claude_code_ws");
+      available = true;
+      expect((await registry.selectDriver()).type).toBe("sdk");
     });
   });
 

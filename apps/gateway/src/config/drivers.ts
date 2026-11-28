@@ -14,6 +14,7 @@ export function registerDrivers() {
     type: "sdk",
     factory: createClaudeDriver,
     description: "Claude SDK Driver",
+    supportedProviders: ["claude"],
     defaultCapabilities: {
       streaming: true,
       interrupt: true,
@@ -30,6 +31,9 @@ export function registerDrivers() {
     type: "acp",
     factory: createAcpDriver,
     description: "ACP (Agent Client Protocol) Driver",
+    // The registered ACP factory uses the Claude adapter. Other providers
+    // require their own configured adapter, not just a different model name.
+    supportedProviders: ["claude"],
     defaultCapabilities: {
       streaming: true,
       interrupt: true,
@@ -46,6 +50,7 @@ export function registerDrivers() {
     type: "tmux",
     factory: createTmuxDriver,
     description: "Tmux Visual Terminal Driver",
+    supportedProviders: ["claude", "codex", "gemini"],
     defaultCapabilities: {
       streaming: true,
       interrupt: true,
@@ -62,6 +67,7 @@ export function registerDrivers() {
     type: "ntm",
     factory: createNtmDriver,
     description: "NTM (Named Tmux Manager) Multi-Agent Driver",
+    supportedProviders: ["claude", "codex", "gemini"],
     defaultCapabilities: {
       streaming: true,
       interrupt: true,
