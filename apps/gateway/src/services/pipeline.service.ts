@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 25574)
-Total output lines: 3525
-
 /**
  * Pipeline Service - Manages pipeline lifecycle and execution.
  *
@@ -1399,7 +1396,540 @@ async function executeWait(
 
     case "until": {
       const untilValue = substituteVariables(config.until ?? "", context);
-      const targetTime = new Date(untilValue).ge…3574 tokens truncated…e = { type: "member", object: node, property: prop };
+      const targetTime = new Date(untilValue).getTime();
+      if (!Number.isFinite(targetTime)) {
+        throw new Error(`Invalid until timestamp: ${untilValue}`);
+      }
+      const now = Date.now();
+      const msUntilTarget = targetTime - now;
+      const waitTime = Math.min(Math.max(0, msUntilTarget), config.timeout);
+      const timedOut = msUntilTarget > config.timeout;
+
+      await Promise.race([
+        sleep(waitTime),
+        new Promise<never>((_, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => reject(new Error("Cancelled")),
+            { once: true },
+          );
+        }),
+      ]).catch((err) => {
+        if (err.message !== "Cancelled") throw err;
+      });
+
+      return {
+        waitedMs: Date.now() - startTime,
+        reason: timedOut ? "timeout_elapsed" : "target_time_reached",
+      };
+    }
+
+    case "webhook": {
+      // For webhook mode, we'd normally wait for an external callback
+      // This is a placeholder - in production, you'd register a callback handler
+      log.warn(
+        "[PIPELINE] Webhook wait mode not fully implemented - timing out",
+      );
+
+      await Promise.race([
+        sleep(config.timeout),
+        new Promise<never>((_, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => reject(new Error("Cancelled")),
+            { once: true },
+          );
+        }),
+      ]).catch((err) => {
+        if (err.message !== "Cancelled") throw err;
+      });
+
+      return { waitedMs: Date.now() - startTime, reason: "webhook_timeout" };
+    }
+
+    default:
+      throw new Error(`Unknown wait mode: ${config.mode}`);
+  }
+}
+
+// ============================================================================
+// Safe transform expression evaluation
+// ============================================================================
+
+const MAX_SAFE_TRANSFORM_EXPRESSION_LENGTH = 512;
+const MAX_SAFE_TRANSFORM_EXPRESSION_TOKENS = 256;
+const MAX_SAFE_TRANSFORM_EXPRESSION_DEPTH = 32;
+
+type SafeExprNode =
+  | { type: "literal"; value: unknown }
+  | { type: "identifier"; name: string }
+  | { type: "member"; object: SafeExprNode; property: string }
+  | { type: "unary"; operator: "!" | "+" | "-"; argument: SafeExprNode }
+  | {
+      type: "binary";
+      operator:
+        | "+"
+        | "-"
+        | "*"
+        | "/"
+        | "%"
+        | "==="
+        | "!=="
+        | "<"
+        | "<="
+        | ">"
+        | ">="
+        | "&&"
+        | "||"
+        | "??";
+      left: SafeExprNode;
+      right: SafeExprNode;
+    }
+  | {
+      type: "conditional";
+      test: SafeExprNode;
+      consequent: SafeExprNode;
+      alternate: SafeExprNode;
+    }
+  | { type: "object"; properties: Array<{ key: string; value: SafeExprNode }> };
+
+type SafeExprToken =
+  | { type: "number"; value: number; pos: number }
+  | { type: "string"; value: string; pos: number }
+  | { type: "identifier"; value: string; pos: number }
+  | { type: "operator"; value: string; pos: number }
+  | { type: "punctuation"; value: string; pos: number }
+  | { type: "eof"; pos: number };
+
+function formatSafeExpressionError(
+  message: string,
+  expression: string,
+  pos: number,
+): string {
+  const prefix = expression.slice(0, pos);
+  const line = expression;
+  const caret = `${" ".repeat(prefix.length)}^`;
+  return `${message} at ${pos}:\n${line}\n${caret}`;
+}
+
+function tokenizeSafeExpression(expression: string): SafeExprToken[] {
+  const trimmed = expression.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Expression is empty");
+  }
+  if (trimmed.length > MAX_SAFE_TRANSFORM_EXPRESSION_LENGTH) {
+    throw new Error(
+      `Expression too long (max ${MAX_SAFE_TRANSFORM_EXPRESSION_LENGTH} chars)`,
+    );
+  }
+
+  const tokens: SafeExprToken[] = [];
+  let index = 0;
+
+  const peek = () => trimmed[index];
+  const consume = () => trimmed[index++];
+
+  while (index < trimmed.length) {
+    const ch = peek();
+    if (ch === undefined) break;
+
+    if (/\s/.test(ch)) {
+      index++;
+      continue;
+    }
+
+    if (ch === "`") {
+      throw new Error(
+        formatSafeExpressionError(
+          "Backticks are not allowed in transform expressions",
+          trimmed,
+          index,
+        ),
+      );
+    }
+
+    // Strings
+    if (ch === "'" || ch === '"') {
+      const start = index;
+      const quote = consume();
+      let value = "";
+      while (index < trimmed.length) {
+        const c = consume();
+        if (c === "\\") {
+          const next = consume();
+          if (next === undefined) {
+            throw new Error(
+              formatSafeExpressionError("Unterminated string", trimmed, start),
+            );
+          }
+          switch (next) {
+            case "n":
+              value += "\n";
+              break;
+            case "r":
+              value += "\r";
+              break;
+            case "t":
+              value += "\t";
+              break;
+            case "\\":
+            case "'":
+            case '"':
+              value += next;
+              break;
+            default:
+              value += next;
+              break;
+          }
+          continue;
+        }
+        if (c === quote) {
+          tokens.push({ type: "string", value, pos: start });
+          break;
+        }
+        value += c;
+      }
+
+      if (tokens.length === 0 || tokens[tokens.length - 1]?.pos !== start) {
+        throw new Error(
+          formatSafeExpressionError("Unterminated string", trimmed, start),
+        );
+      }
+      continue;
+    }
+
+    // Numbers
+    if (/\d/.test(ch) || (ch === "." && /\d/.test(trimmed[index + 1] ?? ""))) {
+      const start = index;
+      let numStr = "";
+      let sawDot = false;
+
+      while (index < trimmed.length) {
+        const c = peek();
+        if (c === undefined) break;
+        if (c === ".") {
+          if (sawDot) break;
+          sawDot = true;
+          numStr += consume();
+          continue;
+        }
+        if (!/\d/.test(c)) break;
+        numStr += consume();
+      }
+
+      const parsed = Number(numStr);
+      if (!Number.isFinite(parsed)) {
+        throw new Error(
+          formatSafeExpressionError("Invalid number literal", trimmed, start),
+        );
+      }
+      tokens.push({ type: "number", value: parsed, pos: start });
+      continue;
+    }
+
+    // Identifiers
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = index;
+      let ident = "";
+      while (index < trimmed.length) {
+        const c = peek();
+        if (c === undefined) break;
+        if (!/[A-Za-z0-9_$]/.test(c)) break;
+        ident += consume();
+      }
+      tokens.push({ type: "identifier", value: ident, pos: start });
+      continue;
+    }
+
+    // Multi-char operators (longest first)
+    const start = index;
+    const rest = trimmed.slice(index);
+    if (rest.startsWith("==") && !rest.startsWith("===")) {
+      throw new Error(
+        formatSafeExpressionError(
+          'Use strict equality (===) instead of "=="',
+          trimmed,
+          start,
+        ),
+      );
+    }
+    if (rest.startsWith("!=") && !rest.startsWith("!==")) {
+      throw new Error(
+        formatSafeExpressionError(
+          'Use strict inequality (!==) instead of "!="',
+          trimmed,
+          start,
+        ),
+      );
+    }
+    const multi = rest.startsWith("!==")
+      ? "!=="
+      : rest.startsWith("===")
+        ? "==="
+        : rest.startsWith("&&")
+          ? "&&"
+          : rest.startsWith("||")
+            ? "||"
+            : rest.startsWith("<=")
+              ? "<="
+              : rest.startsWith(">=")
+                ? ">="
+                : rest.startsWith("??")
+                  ? "??"
+                  : undefined;
+
+    if (multi) {
+      index += multi.length;
+      tokens.push({ type: "operator", value: multi, pos: start });
+      continue;
+    }
+
+    // Single-char operators / punctuation
+    switch (ch) {
+      case "+":
+      case "-":
+      case "*":
+      case "/":
+      case "%":
+      case "<":
+      case ">":
+      case "!":
+        consume();
+        tokens.push({ type: "operator", value: ch, pos: start });
+        continue;
+      case "(":
+      case ")":
+      case "{":
+      case "}":
+      case ":":
+      case ",":
+      case ".":
+      case "?":
+        consume();
+        tokens.push({ type: "punctuation", value: ch, pos: start });
+        continue;
+      default:
+        throw new Error(
+          formatSafeExpressionError(
+            `Unexpected character "${ch}"`,
+            trimmed,
+            start,
+          ),
+        );
+    }
+  }
+
+  if (tokens.length > MAX_SAFE_TRANSFORM_EXPRESSION_TOKENS) {
+    throw new Error(
+      `Expression too complex (max ${MAX_SAFE_TRANSFORM_EXPRESSION_TOKENS} tokens)`,
+    );
+  }
+
+  tokens.push({ type: "eof", pos: trimmed.length });
+  return tokens;
+}
+
+class SafeExpressionParser {
+  private index = 0;
+
+  constructor(private readonly tokens: SafeExprToken[]) {}
+
+  currentToken(): SafeExprToken {
+    return this.peek();
+  }
+
+  private peek(): SafeExprToken {
+    return this.tokens[this.index] ?? { type: "eof", pos: 0 };
+  }
+
+  private consume(): SafeExprToken {
+    const tok = this.peek();
+    this.index++;
+    return tok;
+  }
+
+  private matchPunct(value: string): boolean {
+    const tok = this.peek();
+    if (tok.type === "punctuation" && tok.value === value) {
+      this.consume();
+      return true;
+    }
+    return false;
+  }
+
+  private expectPunct(value: string): void {
+    const tok = this.peek();
+    if (tok.type === "punctuation" && tok.value === value) {
+      this.consume();
+      return;
+    }
+    throw new Error(`Expected "${value}"`);
+  }
+
+  private matchOperator(value: string): boolean {
+    const tok = this.peek();
+    if (tok.type === "operator" && tok.value === value) {
+      this.consume();
+      return true;
+    }
+    return false;
+  }
+
+  parseExpression(): SafeExprNode {
+    return this.parseTernary();
+  }
+
+  private parseTernary(): SafeExprNode {
+    const test = this.parseLogicalOr();
+    if (this.matchPunct("?")) {
+      const consequent = this.parseExpression();
+      this.expectPunct(":");
+      const alternate = this.parseExpression();
+      return { type: "conditional", test, consequent, alternate };
+    }
+    return test;
+  }
+
+  private parseLogicalOr(): SafeExprNode {
+    let node = this.parseLogicalAnd();
+    while (this.matchOperator("||")) {
+      const right = this.parseLogicalAnd();
+      node = { type: "binary", operator: "||", left: node, right };
+    }
+    return node;
+  }
+
+  private parseLogicalAnd(): SafeExprNode {
+    let node = this.parseNullish();
+    while (this.matchOperator("&&")) {
+      const right = this.parseNullish();
+      node = { type: "binary", operator: "&&", left: node, right };
+    }
+    return node;
+  }
+
+  private parseNullish(): SafeExprNode {
+    let node = this.parseEquality();
+    while (this.matchOperator("??")) {
+      const right = this.parseEquality();
+      node = { type: "binary", operator: "??", left: node, right };
+    }
+    return node;
+  }
+
+  private parseEquality(): SafeExprNode {
+    let node = this.parseComparison();
+    while (true) {
+      if (this.matchOperator("===")) {
+        const right = this.parseComparison();
+        node = { type: "binary", operator: "===", left: node, right };
+        continue;
+      }
+      if (this.matchOperator("!==")) {
+        const right = this.parseComparison();
+        node = { type: "binary", operator: "!==", left: node, right };
+        continue;
+      }
+      break;
+    }
+    return node;
+  }
+
+  private parseComparison(): SafeExprNode {
+    let node = this.parseAdditive();
+    while (true) {
+      if (this.matchOperator("<=")) {
+        const right = this.parseAdditive();
+        node = { type: "binary", operator: "<=", left: node, right };
+        continue;
+      }
+      if (this.matchOperator(">=")) {
+        const right = this.parseAdditive();
+        node = { type: "binary", operator: ">=", left: node, right };
+        continue;
+      }
+      if (this.matchOperator("<")) {
+        const right = this.parseAdditive();
+        node = { type: "binary", operator: "<", left: node, right };
+        continue;
+      }
+      if (this.matchOperator(">")) {
+        const right = this.parseAdditive();
+        node = { type: "binary", operator: ">", left: node, right };
+        continue;
+      }
+      break;
+    }
+    return node;
+  }
+
+  private parseAdditive(): SafeExprNode {
+    let node = this.parseMultiplicative();
+    while (true) {
+      if (this.matchOperator("+")) {
+        const right = this.parseMultiplicative();
+        node = { type: "binary", operator: "+", left: node, right };
+        continue;
+      }
+      if (this.matchOperator("-")) {
+        const right = this.parseMultiplicative();
+        node = { type: "binary", operator: "-", left: node, right };
+        continue;
+      }
+      break;
+    }
+    return node;
+  }
+
+  private parseMultiplicative(): SafeExprNode {
+    let node = this.parseUnary();
+    while (true) {
+      if (this.matchOperator("*")) {
+        const right = this.parseUnary();
+        node = { type: "binary", operator: "*", left: node, right };
+        continue;
+      }
+      if (this.matchOperator("/")) {
+        const right = this.parseUnary();
+        node = { type: "binary", operator: "/", left: node, right };
+        continue;
+      }
+      if (this.matchOperator("%")) {
+        const right = this.parseUnary();
+        node = { type: "binary", operator: "%", left: node, right };
+        continue;
+      }
+      break;
+    }
+    return node;
+  }
+
+  private parseUnary(): SafeExprNode {
+    if (this.matchOperator("!")) {
+      return { type: "unary", operator: "!", argument: this.parseUnary() };
+    }
+    if (this.matchOperator("+")) {
+      return { type: "unary", operator: "+", argument: this.parseUnary() };
+    }
+    if (this.matchOperator("-")) {
+      return { type: "unary", operator: "-", argument: this.parseUnary() };
+    }
+    return this.parseMember();
+  }
+
+  private parseMember(): SafeExprNode {
+    let node = this.parsePrimary();
+    while (this.matchPunct(".")) {
+      const tok = this.peek();
+      if (tok.type !== "identifier") {
+        throw new Error("Expected property identifier after '.'");
+      }
+      const prop = tok.value;
+      if (UNSAFE_CONTEXT_KEYS.has(prop)) {
+        throw new Error(`Property access is not allowed: ${prop}`);
+      }
+      this.consume();
+      node = { type: "member", object: node, property: prop };
     }
     return node;
   }
