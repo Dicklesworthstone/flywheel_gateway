@@ -9,6 +9,8 @@
  * - Error handling with retry
  */
 
+import type { AgentDriverType, ModelProvider } from "@flywheel/agent-drivers";
+
 // ============================================================================
 // Pipeline Status Types
 // ============================================================================
@@ -68,6 +70,11 @@ export interface AgentTaskConfig {
   prompt: string;
   /** Working directory for the agent */
   workingDirectory?: string;
+  /** Provider and model to use for this task */
+  provider?: ModelProvider;
+  model?: string;
+  /** Execution backend (defaults to the gateway's configured driver) */
+  driver?: AgentDriverType;
   /** System prompt override */
   systemPrompt?: string;
   /** Timeout for the task in milliseconds */

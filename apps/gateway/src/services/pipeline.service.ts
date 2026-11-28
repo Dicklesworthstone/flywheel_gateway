@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 25574)
+Total output lines: 3525
+
 /**
  * Pipeline Service - Manages pipeline lifecycle and execution.
  *
@@ -9,6 +12,7 @@
  * - Retry with exponential backoff
  */
 
+import type { AgentEvent, OutputLine } from "@flywheel/agent-drivers";
 import { sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
 import {
@@ -36,7 +40,12 @@ import {
   type WebhookConfig,
 } from "../models/pipeline";
 import { isPrivateNetworkUrl } from "../utils/url-security";
-import { sendMessage, spawnAgent, terminateAgent } from "./agent";
+import {
+  sendMessage,
+  spawnAgent,
+  subscribeAgentEvents,
+  terminateAgent,
+} from "./agent";
 
 const UNSAFE_CONTEXT_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
@@ -740,9 +749,13 @@ async function withRetry<T>(
 async function executeAgentTask(
   config: AgentTaskConfig,
   context: Record<string, unknown>,
-  _signal?: AbortSignal,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const log = getLogger();
+  if (signal?.aborted) {
+    throw new Error("Execution cancelled");
+  }
+
   const prompt = substituteVariables(config.prompt, context);
   const workingDirectory =
     config.workingDirectory ??
@@ -754,43 +767,151 @@ async function executeAgentTask(
     "[PIPELINE] Executing agent_task step",
   );
 
-  // Spawn agent
   const spawnConfig: Parameters<typeof spawnAgent>[0] = { workingDirectory };
+  if (config.provider) spawnConfig.provider = config.provider;
+  if (config.model) spawnConfig.model = config.model;
+  if (config.driver) spawnConfig.driver = config.driver;
   if (config.systemPrompt) spawnConfig.systemPrompt = config.systemPrompt;
   if (config.timeout) spawnConfig.timeout = config.timeout;
   if (config.maxTokens) spawnConfig.maxTokens = config.maxTokens;
-  const spawnResult = await spawnAgent(spawnConfig);
 
-  const agentId = spawnResult.agentId;
+  const eventController = new AbortController();
+  const timeoutMs = config.timeout ?? 3_600_000;
+  let agentId: string | undefined;
+  let finished = false;
+  let detached = false;
+  let completed = false;
+  let termination: Promise<void> | undefined;
+  let rejectStopped: (error: Error) => void = () => {};
+  const stopped = new Promise<never>((_, reject) => {
+    rejectStopped = reject;
+  });
+  const onAbort = () => {
+    rejectStopped(new Error("Execution cancelled"));
+    eventController.abort();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timeoutId = setTimeout(() => {
+    rejectStopped(
+      Object.assign(new Error(`Agent task timeout after ${timeoutMs}ms`), {
+        code: "AGENT_TASK_TIMEOUT",
+      }),
+    );
+    eventController.abort();
+  }, timeoutMs);
 
-  // Send the prompt
-  const messageResult = await sendMessage(agentId, "user", prompt);
+  const cleanupAgent = (): Promise<void> => {
+    if (!agentId || detached) return Promise.resolve();
+    if (!termination) {
+      termination = terminateAgent(agentId, completed)
+        .then(() => {})
+        .catch((err: unknown) => {
+          log.warn({ err, agentId }, "[PIPELINE] Failed to terminate agent");
+        });
+    }
+    return termination;
+  };
 
-  // If not waiting for completion, return immediately (agent stays alive for caller)
-  if (config.waitForCompletion === false) {
-    return {
-      agentId,
-      messageId: messageResult.messageId,
-      status: "submitted",
-    };
-  }
-
-  // Wait for agent to complete (simplified - in production would poll or use events)
-  // For now, return the message result and terminate the agent
   try {
+    // Spawning is not cancellable in every driver. If it finishes after this
+    // task was cancelled, immediately release the otherwise orphaned agent.
+    const spawning = spawnAgent(spawnConfig).then(async (result) => {
+      agentId = result.agentId;
+      if (finished) await cleanupAgent();
+      return result;
+    });
+    const spawned = await Promise.race([spawning, stopped]);
+
+    if (config.waitForCompletion === false) {
+      const message = await Promise.race([
+        sendMessage(spawned.agentId, "user", prompt),
+        stopped,
+      ]);
+      if (signal?.aborted) throw new Error("Execution cancelled");
+      detached = true;
+      return {
+        agentId: spawned.agentId,
+        messageId: message.messageId,
+        status: "submitted",
+      };
+    }
+
+    // Subscribe before sending: a fast driver may finish before sendMessage
+    // returns its receipt. The receipt alone never means the task is complete.
+    const completion = collectAgentTaskOutput(
+      subscribeAgentEvents(spawned.agentId, eventController.signal),
+      eventController.signal,
+    );
+    const [message, output] = await Promise.race([
+      Promise.all([sendMessage(spawned.agentId, "user", prompt), completion]),
+      stopped,
+    ]);
+    if (signal?.aborted) throw new Error("Execution cancelled");
+    completed = true;
+
     return {
-      agentId,
-      messageId: messageResult.messageId,
+      agentId: spawned.agentId,
+      messageId: message.messageId,
       status: "completed",
+      text: output
+        .filter((line) => line.type === "text" || line.type === "markdown")
+        .map((line) => line.content)
+        .join(""),
+      output,
     };
   } finally {
-    // Terminate the agent only when we waited for completion
-    try {
-      await terminateAgent(agentId, true);
-    } catch (err) {
-      log.warn({ err, agentId }, "[PIPELINE] Failed to terminate agent");
+    finished = true;
+    clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onAbort);
+    eventController.abort();
+    await cleanupAgent();
+  }
+}
+
+/** Capture a complete task response, including output beyond the replay buffer. */
+async function collectAgentTaskOutput(
+  events: AsyncIterable<AgentEvent>,
+  signal: AbortSignal,
+): Promise<OutputLine[]> {
+  const output: OutputLine[] = [];
+  const activeStates = new Set(["thinking", "working", "tool_calling"]);
+  let observedWork = false;
+
+  for await (const event of events) {
+    if (signal.aborted) throw new Error("Execution cancelled");
+
+    if (event.type === "output") {
+      output.push(event.output);
+      if (event.output.type !== "system") observedWork = true;
+    } else if (event.type === "state_change") {
+      if (activeStates.has(event.newState)) observedWork = true;
+      if (
+        event.newState === "idle" &&
+        (observedWork || activeStates.has(event.previousState))
+      ) {
+        return output;
+      }
+      if (event.newState === "error") {
+        throw new Error(
+          "Agent entered an error state before completing the task",
+        );
+      }
+    } else if (event.type === "error") {
+      throw event.error;
+    } else if (event.type === "interrupt") {
+      throw new Error(`Agent task interrupted: ${event.reason}`);
+    } else if (event.type === "terminated") {
+      throw new Error(
+        `Agent terminated before completing the task: ${event.reason}`,
+      );
     }
   }
+
+  throw new Error(
+    signal.aborted
+      ? "Execution cancelled"
+      : "Agent event stream ended before completing the task",
+  );
 }
 
 /**
@@ -1278,540 +1399,7 @@ async function executeWait(
 
     case "until": {
       const untilValue = substituteVariables(config.until ?? "", context);
-      const targetTime = new Date(untilValue).getTime();
-      if (!Number.isFinite(targetTime)) {
-        throw new Error(`Invalid until timestamp: ${untilValue}`);
-      }
-      const now = Date.now();
-      const msUntilTarget = targetTime - now;
-      const waitTime = Math.min(Math.max(0, msUntilTarget), config.timeout);
-      const timedOut = msUntilTarget > config.timeout;
-
-      await Promise.race([
-        sleep(waitTime),
-        new Promise<never>((_, reject) => {
-          signal?.addEventListener(
-            "abort",
-            () => reject(new Error("Cancelled")),
-            { once: true },
-          );
-        }),
-      ]).catch((err) => {
-        if (err.message !== "Cancelled") throw err;
-      });
-
-      return {
-        waitedMs: Date.now() - startTime,
-        reason: timedOut ? "timeout_elapsed" : "target_time_reached",
-      };
-    }
-
-    case "webhook": {
-      // For webhook mode, we'd normally wait for an external callback
-      // This is a placeholder - in production, you'd register a callback handler
-      log.warn(
-        "[PIPELINE] Webhook wait mode not fully implemented - timing out",
-      );
-
-      await Promise.race([
-        sleep(config.timeout),
-        new Promise<never>((_, reject) => {
-          signal?.addEventListener(
-            "abort",
-            () => reject(new Error("Cancelled")),
-            { once: true },
-          );
-        }),
-      ]).catch((err) => {
-        if (err.message !== "Cancelled") throw err;
-      });
-
-      return { waitedMs: Date.now() - startTime, reason: "webhook_timeout" };
-    }
-
-    default:
-      throw new Error(`Unknown wait mode: ${config.mode}`);
-  }
-}
-
-// ============================================================================
-// Safe transform expression evaluation
-// ============================================================================
-
-const MAX_SAFE_TRANSFORM_EXPRESSION_LENGTH = 512;
-const MAX_SAFE_TRANSFORM_EXPRESSION_TOKENS = 256;
-const MAX_SAFE_TRANSFORM_EXPRESSION_DEPTH = 32;
-
-type SafeExprNode =
-  | { type: "literal"; value: unknown }
-  | { type: "identifier"; name: string }
-  | { type: "member"; object: SafeExprNode; property: string }
-  | { type: "unary"; operator: "!" | "+" | "-"; argument: SafeExprNode }
-  | {
-      type: "binary";
-      operator:
-        | "+"
-        | "-"
-        | "*"
-        | "/"
-        | "%"
-        | "==="
-        | "!=="
-        | "<"
-        | "<="
-        | ">"
-        | ">="
-        | "&&"
-        | "||"
-        | "??";
-      left: SafeExprNode;
-      right: SafeExprNode;
-    }
-  | {
-      type: "conditional";
-      test: SafeExprNode;
-      consequent: SafeExprNode;
-      alternate: SafeExprNode;
-    }
-  | { type: "object"; properties: Array<{ key: string; value: SafeExprNode }> };
-
-type SafeExprToken =
-  | { type: "number"; value: number; pos: number }
-  | { type: "string"; value: string; pos: number }
-  | { type: "identifier"; value: string; pos: number }
-  | { type: "operator"; value: string; pos: number }
-  | { type: "punctuation"; value: string; pos: number }
-  | { type: "eof"; pos: number };
-
-function formatSafeExpressionError(
-  message: string,
-  expression: string,
-  pos: number,
-): string {
-  const prefix = expression.slice(0, pos);
-  const line = expression;
-  const caret = `${" ".repeat(prefix.length)}^`;
-  return `${message} at ${pos}:\n${line}\n${caret}`;
-}
-
-function tokenizeSafeExpression(expression: string): SafeExprToken[] {
-  const trimmed = expression.trim();
-  if (trimmed.length === 0) {
-    throw new Error("Expression is empty");
-  }
-  if (trimmed.length > MAX_SAFE_TRANSFORM_EXPRESSION_LENGTH) {
-    throw new Error(
-      `Expression too long (max ${MAX_SAFE_TRANSFORM_EXPRESSION_LENGTH} chars)`,
-    );
-  }
-
-  const tokens: SafeExprToken[] = [];
-  let index = 0;
-
-  const peek = () => trimmed[index];
-  const consume = () => trimmed[index++];
-
-  while (index < trimmed.length) {
-    const ch = peek();
-    if (ch === undefined) break;
-
-    if (/\s/.test(ch)) {
-      index++;
-      continue;
-    }
-
-    if (ch === "`") {
-      throw new Error(
-        formatSafeExpressionError(
-          "Backticks are not allowed in transform expressions",
-          trimmed,
-          index,
-        ),
-      );
-    }
-
-    // Strings
-    if (ch === "'" || ch === '"') {
-      const start = index;
-      const quote = consume();
-      let value = "";
-      while (index < trimmed.length) {
-        const c = consume();
-        if (c === "\\") {
-          const next = consume();
-          if (next === undefined) {
-            throw new Error(
-              formatSafeExpressionError("Unterminated string", trimmed, start),
-            );
-          }
-          switch (next) {
-            case "n":
-              value += "\n";
-              break;
-            case "r":
-              value += "\r";
-              break;
-            case "t":
-              value += "\t";
-              break;
-            case "\\":
-            case "'":
-            case '"':
-              value += next;
-              break;
-            default:
-              value += next;
-              break;
-          }
-          continue;
-        }
-        if (c === quote) {
-          tokens.push({ type: "string", value, pos: start });
-          break;
-        }
-        value += c;
-      }
-
-      if (tokens.length === 0 || tokens[tokens.length - 1]?.pos !== start) {
-        throw new Error(
-          formatSafeExpressionError("Unterminated string", trimmed, start),
-        );
-      }
-      continue;
-    }
-
-    // Numbers
-    if (/\d/.test(ch) || (ch === "." && /\d/.test(trimmed[index + 1] ?? ""))) {
-      const start = index;
-      let numStr = "";
-      let sawDot = false;
-
-      while (index < trimmed.length) {
-        const c = peek();
-        if (c === undefined) break;
-        if (c === ".") {
-          if (sawDot) break;
-          sawDot = true;
-          numStr += consume();
-          continue;
-        }
-        if (!/\d/.test(c)) break;
-        numStr += consume();
-      }
-
-      const parsed = Number(numStr);
-      if (!Number.isFinite(parsed)) {
-        throw new Error(
-          formatSafeExpressionError("Invalid number literal", trimmed, start),
-        );
-      }
-      tokens.push({ type: "number", value: parsed, pos: start });
-      continue;
-    }
-
-    // Identifiers
-    if (/[A-Za-z_$]/.test(ch)) {
-      const start = index;
-      let ident = "";
-      while (index < trimmed.length) {
-        const c = peek();
-        if (c === undefined) break;
-        if (!/[A-Za-z0-9_$]/.test(c)) break;
-        ident += consume();
-      }
-      tokens.push({ type: "identifier", value: ident, pos: start });
-      continue;
-    }
-
-    // Multi-char operators (longest first)
-    const start = index;
-    const rest = trimmed.slice(index);
-    if (rest.startsWith("==") && !rest.startsWith("===")) {
-      throw new Error(
-        formatSafeExpressionError(
-          'Use strict equality (===) instead of "=="',
-          trimmed,
-          start,
-        ),
-      );
-    }
-    if (rest.startsWith("!=") && !rest.startsWith("!==")) {
-      throw new Error(
-        formatSafeExpressionError(
-          'Use strict inequality (!==) instead of "!="',
-          trimmed,
-          start,
-        ),
-      );
-    }
-    const multi = rest.startsWith("!==")
-      ? "!=="
-      : rest.startsWith("===")
-        ? "==="
-        : rest.startsWith("&&")
-          ? "&&"
-          : rest.startsWith("||")
-            ? "||"
-            : rest.startsWith("<=")
-              ? "<="
-              : rest.startsWith(">=")
-                ? ">="
-                : rest.startsWith("??")
-                  ? "??"
-                  : undefined;
-
-    if (multi) {
-      index += multi.length;
-      tokens.push({ type: "operator", value: multi, pos: start });
-      continue;
-    }
-
-    // Single-char operators / punctuation
-    switch (ch) {
-      case "+":
-      case "-":
-      case "*":
-      case "/":
-      case "%":
-      case "<":
-      case ">":
-      case "!":
-        consume();
-        tokens.push({ type: "operator", value: ch, pos: start });
-        continue;
-      case "(":
-      case ")":
-      case "{":
-      case "}":
-      case ":":
-      case ",":
-      case ".":
-      case "?":
-        consume();
-        tokens.push({ type: "punctuation", value: ch, pos: start });
-        continue;
-      default:
-        throw new Error(
-          formatSafeExpressionError(
-            `Unexpected character "${ch}"`,
-            trimmed,
-            start,
-          ),
-        );
-    }
-  }
-
-  if (tokens.length > MAX_SAFE_TRANSFORM_EXPRESSION_TOKENS) {
-    throw new Error(
-      `Expression too complex (max ${MAX_SAFE_TRANSFORM_EXPRESSION_TOKENS} tokens)`,
-    );
-  }
-
-  tokens.push({ type: "eof", pos: trimmed.length });
-  return tokens;
-}
-
-class SafeExpressionParser {
-  private index = 0;
-
-  constructor(private readonly tokens: SafeExprToken[]) {}
-
-  currentToken(): SafeExprToken {
-    return this.peek();
-  }
-
-  private peek(): SafeExprToken {
-    return this.tokens[this.index] ?? { type: "eof", pos: 0 };
-  }
-
-  private consume(): SafeExprToken {
-    const tok = this.peek();
-    this.index++;
-    return tok;
-  }
-
-  private matchPunct(value: string): boolean {
-    const tok = this.peek();
-    if (tok.type === "punctuation" && tok.value === value) {
-      this.consume();
-      return true;
-    }
-    return false;
-  }
-
-  private expectPunct(value: string): void {
-    const tok = this.peek();
-    if (tok.type === "punctuation" && tok.value === value) {
-      this.consume();
-      return;
-    }
-    throw new Error(`Expected "${value}"`);
-  }
-
-  private matchOperator(value: string): boolean {
-    const tok = this.peek();
-    if (tok.type === "operator" && tok.value === value) {
-      this.consume();
-      return true;
-    }
-    return false;
-  }
-
-  parseExpression(): SafeExprNode {
-    return this.parseTernary();
-  }
-
-  private parseTernary(): SafeExprNode {
-    const test = this.parseLogicalOr();
-    if (this.matchPunct("?")) {
-      const consequent = this.parseExpression();
-      this.expectPunct(":");
-      const alternate = this.parseExpression();
-      return { type: "conditional", test, consequent, alternate };
-    }
-    return test;
-  }
-
-  private parseLogicalOr(): SafeExprNode {
-    let node = this.parseLogicalAnd();
-    while (this.matchOperator("||")) {
-      const right = this.parseLogicalAnd();
-      node = { type: "binary", operator: "||", left: node, right };
-    }
-    return node;
-  }
-
-  private parseLogicalAnd(): SafeExprNode {
-    let node = this.parseNullish();
-    while (this.matchOperator("&&")) {
-      const right = this.parseNullish();
-      node = { type: "binary", operator: "&&", left: node, right };
-    }
-    return node;
-  }
-
-  private parseNullish(): SafeExprNode {
-    let node = this.parseEquality();
-    while (this.matchOperator("??")) {
-      const right = this.parseEquality();
-      node = { type: "binary", operator: "??", left: node, right };
-    }
-    return node;
-  }
-
-  private parseEquality(): SafeExprNode {
-    let node = this.parseComparison();
-    while (true) {
-      if (this.matchOperator("===")) {
-        const right = this.parseComparison();
-        node = { type: "binary", operator: "===", left: node, right };
-        continue;
-      }
-      if (this.matchOperator("!==")) {
-        const right = this.parseComparison();
-        node = { type: "binary", operator: "!==", left: node, right };
-        continue;
-      }
-      break;
-    }
-    return node;
-  }
-
-  private parseComparison(): SafeExprNode {
-    let node = this.parseAdditive();
-    while (true) {
-      if (this.matchOperator("<=")) {
-        const right = this.parseAdditive();
-        node = { type: "binary", operator: "<=", left: node, right };
-        continue;
-      }
-      if (this.matchOperator(">=")) {
-        const right = this.parseAdditive();
-        node = { type: "binary", operator: ">=", left: node, right };
-        continue;
-      }
-      if (this.matchOperator("<")) {
-        const right = this.parseAdditive();
-        node = { type: "binary", operator: "<", left: node, right };
-        continue;
-      }
-      if (this.matchOperator(">")) {
-        const right = this.parseAdditive();
-        node = { type: "binary", operator: ">", left: node, right };
-        continue;
-      }
-      break;
-    }
-    return node;
-  }
-
-  private parseAdditive(): SafeExprNode {
-    let node = this.parseMultiplicative();
-    while (true) {
-      if (this.matchOperator("+")) {
-        const right = this.parseMultiplicative();
-        node = { type: "binary", operator: "+", left: node, right };
-        continue;
-      }
-      if (this.matchOperator("-")) {
-        const right = this.parseMultiplicative();
-        node = { type: "binary", operator: "-", left: node, right };
-        continue;
-      }
-      break;
-    }
-    return node;
-  }
-
-  private parseMultiplicative(): SafeExprNode {
-    let node = this.parseUnary();
-    while (true) {
-      if (this.matchOperator("*")) {
-        const right = this.parseUnary();
-        node = { type: "binary", operator: "*", left: node, right };
-        continue;
-      }
-      if (this.matchOperator("/")) {
-        const right = this.parseUnary();
-        node = { type: "binary", operator: "/", left: node, right };
-        continue;
-      }
-      if (this.matchOperator("%")) {
-        const right = this.parseUnary();
-        node = { type: "binary", operator: "%", left: node, right };
-        continue;
-      }
-      break;
-    }
-    return node;
-  }
-
-  private parseUnary(): SafeExprNode {
-    if (this.matchOperator("!")) {
-      return { type: "unary", operator: "!", argument: this.parseUnary() };
-    }
-    if (this.matchOperator("+")) {
-      return { type: "unary", operator: "+", argument: this.parseUnary() };
-    }
-    if (this.matchOperator("-")) {
-      return { type: "unary", operator: "-", argument: this.parseUnary() };
-    }
-    return this.parseMember();
-  }
-
-  private parseMember(): SafeExprNode {
-    let node = this.parsePrimary();
-    while (this.matchPunct(".")) {
-      const tok = this.peek();
-      if (tok.type !== "identifier") {
-        throw new Error("Expected property identifier after '.'");
-      }
-      const prop = tok.value;
-      if (UNSAFE_CONTEXT_KEYS.has(prop)) {
-        throw new Error(`Property access is not allowed: ${prop}`);
-      }
-      this.consume();
-      node = { type: "member", object: node, property: prop };
+      const targetTime = new Date(untilValue).ge…3574 tokens truncated…e = { type: "member", object: node, property: prop };
     }
     return node;
   }

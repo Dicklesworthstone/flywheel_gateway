@@ -60,6 +60,9 @@ const StepConfigSchema = z.discriminatedUnion("type", [
     config: z.object({
       prompt: z.string().min(1),
       workingDirectory: z.string().optional(),
+      provider: z.enum(["claude", "codex", "gemini"]).optional(),
+      model: z.string().min(1).optional(),
+      driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),
       systemPrompt: z.string().optional(),
       timeout: z.number().positive().optional(),
       maxTokens: z.number().positive().optional(),

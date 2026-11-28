@@ -4,10 +4,12 @@
  * Tests for the pipeline workflow engine REST API endpoints and service.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import type { AgentEvent } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
-import type { CreatePipelineInput } from "../models/pipeline";
+import type { AgentTaskConfig, CreatePipelineInput } from "../models/pipeline";
 import { pipelines } from "../routes/pipelines";
+import * as agentService from "../services/agent";
 import {
   _evictPipelineCacheForTesting,
   cancelRun,
@@ -587,6 +589,326 @@ describe("Pipeline Service", () => {
 // ============================================================================
 // Route Tests
 // ============================================================================
+
+describe("Pipeline agent tasks", () => {
+  const agentId = "agent_pipeline_task";
+  const receipt = {
+    messageId: "msg_pipeline_task",
+    receivedAt: new Date().toISOString(),
+    state: "processing" as const,
+  };
+  const spawnResult = {
+    agentId,
+    state: "ready" as const,
+    createdAt: new Date().toISOString(),
+    driver: "acp",
+    provider: "codex" as const,
+    model: "pipeline-test-model",
+  };
+
+  let queue: AgentEvent[];
+  let deliver: ((event: AgentEvent | undefined) => void) | undefined;
+  let subscribed: boolean;
+  let subscriptionClosed: boolean;
+  let spawn: ReturnType<typeof spyOn<typeof agentService, "spawnAgent">>;
+  let send: ReturnType<typeof spyOn<typeof agentService, "sendMessage">>;
+  let terminate: ReturnType<
+    typeof spyOn<typeof agentService, "terminateAgent">
+  >;
+  let subscribe: ReturnType<
+    typeof spyOn<typeof agentService, "subscribeAgentEvents">
+  >;
+
+  function emit(event: AgentEvent): void {
+    if (deliver) {
+      const next = deliver;
+      deliver = undefined;
+      next(event);
+    } else {
+      queue.push(event);
+    }
+  }
+
+  function state(
+    previousState: "idle" | "thinking" | "working",
+    newState: "idle" | "thinking" | "working" | "error",
+  ): void {
+    emit({
+      type: "state_change",
+      agentId,
+      timestamp: new Date(),
+      previousState,
+      newState,
+    });
+  }
+
+  function output(content: string): void {
+    emit({
+      type: "output",
+      agentId,
+      timestamp: new Date(),
+      output: { type: "text", content, timestamp: new Date() },
+    });
+  }
+
+  async function waitUntil(check: () => boolean): Promise<void> {
+    const deadline = Date.now() + 2000;
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error("Timed out waiting for task");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  }
+
+  function createTaskPipeline(config: Partial<AgentTaskConfig> = {}) {
+    return createPipeline({
+      name: "Agent task integration",
+      trigger: { type: "manual", config: { type: "manual", config: {} } },
+      retryPolicy: { maxRetries: 0, initialDelay: 0, maxDelay: 0 },
+      steps: [
+        {
+          id: "task",
+          name: "Run agent",
+          type: "agent_task",
+          config: {
+            type: "agent_task",
+            config: {
+              prompt: "Summarize ${context.topic}",
+              workingDirectory: "/tmp",
+              timeout: 1000,
+              ...config,
+            },
+          },
+        },
+        {
+          id: "consume",
+          name: "Consume agent response",
+          type: "transform",
+          dependsOn: ["task"],
+          config: {
+            type: "transform",
+            config: {
+              operations: [
+                {
+                  op: "extract",
+                  source: "step_task_output",
+                  query: "$.text",
+                  target: "answer",
+                },
+              ],
+              outputVariable: "summary",
+            },
+          },
+        },
+      ],
+    });
+  }
+
+  beforeEach(() => {
+    queue = [];
+    deliver = undefined;
+    subscribed = false;
+    subscriptionClosed = false;
+    spawn = spyOn(agentService, "spawnAgent").mockResolvedValue(spawnResult);
+    send = spyOn(agentService, "sendMessage").mockResolvedValue(receipt);
+    terminate = spyOn(agentService, "terminateAgent").mockResolvedValue({
+      agentId,
+      state: "terminating",
+    });
+    subscribe = spyOn(agentService, "subscribeAgentEvents").mockImplementation(
+      async function* (_id, signal) {
+        subscribed = true;
+        const abort = () => deliver?.(undefined);
+        signal?.addEventListener("abort", abort, { once: true });
+        try {
+          while (!signal?.aborted) {
+            const event = queue.length
+              ? queue.shift()
+              : await new Promise<AgentEvent | undefined>((resolve) => {
+                  deliver = resolve;
+                });
+            if (!event) return;
+            yield event;
+          }
+        } finally {
+          signal?.removeEventListener("abort", abort);
+          deliver = undefined;
+          subscriptionClosed = true;
+        }
+      },
+    );
+  });
+
+  afterEach(() => {
+    spawn.mockRestore();
+    send.mockRestore();
+    terminate.mockRestore();
+    subscribe.mockRestore();
+  });
+
+  test("waits for real completion and passes all streamed output to later steps", async () => {
+    const pipeline = createTaskPipeline({
+      provider: "codex",
+      model: "pipeline-test-model",
+      driver: "acp",
+    });
+    const run = await runPipeline(pipeline.id, {
+      params: { topic: "testing" },
+    });
+    await waitUntil(() => send.mock.calls.length === 1);
+    expect(subscribed).toBe(true);
+    expect(send).toHaveBeenCalledWith(agentId, "user", "Summarize testing");
+    expect(spawn.mock.calls[0]?.[0]).toMatchObject({
+      provider: "codex",
+      model: "pipeline-test-model",
+      driver: "acp",
+    });
+
+    state("idle", "idle");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(run.status).toBe("running");
+    expect(terminate).not.toHaveBeenCalled();
+    expect(run.steps[1]?.status).toBe("pending");
+
+    state("idle", "thinking");
+    // More output than the gateway replay ring can retain must still reach the
+    // next step; the pipeline captures the live stream, not a trailing snapshot.
+    for (let i = 0; i < 1200; i++) output("part ");
+    state("working", "idle");
+    await waitUntil(() => run.status !== "running");
+
+    expect(run.status).toBe("completed");
+    expect(run.context["answer"]).toBe("part ".repeat(1200));
+    expect(run.context["step_task_output"]).toMatchObject({
+      agentId,
+      messageId: receipt.messageId,
+      status: "completed",
+    });
+    expect(terminate).toHaveBeenCalledWith(agentId, true);
+    expect(subscriptionClosed).toBe(true);
+    _evictPipelineCacheForTesting();
+    expect(getRun(run.id)?.context["answer"]).toBe("part ".repeat(1200));
+  });
+
+  test("captures completion before the send receipt without finishing early", async () => {
+    let accept: ((value: typeof receipt) => void) | undefined;
+    send.mockImplementation(() => {
+      expect(subscribed).toBe(true);
+      state("idle", "thinking");
+      output("Synchronous response");
+      state("working", "idle");
+      return new Promise((resolve) => {
+        accept = resolve;
+      });
+    });
+    const run = await runPipeline(createTaskPipeline().id);
+    await waitUntil(() => subscriptionClosed);
+    expect(run.status).toBe("running");
+    expect(terminate).not.toHaveBeenCalled();
+    accept?.(receipt);
+    await waitUntil(() => run.status !== "running");
+    expect(run.context["answer"]).toBe("Synchronous response");
+  });
+
+  test("fails on driver errors and never runs dependent steps", async () => {
+    const run = await runPipeline(createTaskPipeline().id);
+    await waitUntil(() => subscribed);
+    emit({
+      type: "error",
+      agentId,
+      timestamp: new Date(),
+      error: new Error("Provider rejected the task"),
+      recoverable: false,
+    });
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.message).toContain("Provider rejected the task");
+    expect(run.steps[1]?.status).toBe("pending");
+    expect(terminate).toHaveBeenCalledWith(agentId, false);
+    expect(subscriptionClosed).toBe(true);
+  });
+
+  test("times out silent agents and releases their subscription and process", async () => {
+    const run = await runPipeline(createTaskPipeline({ timeout: 25 }).id);
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.steps[0]?.result?.error?.code).toBe("AGENT_TASK_TIMEOUT");
+    expect(terminate).toHaveBeenCalledWith(agentId, false);
+    expect(subscriptionClosed).toBe(true);
+  });
+
+  test("cancels a task while its prompt submission is still pending", async () => {
+    let accept: ((value: typeof receipt) => void) | undefined;
+    send.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+    );
+    const run = await runPipeline(createTaskPipeline().id);
+    await waitUntil(() => send.mock.calls.length === 1);
+    cancelRun(run.id);
+    await waitUntil(() => run.steps[0]?.result !== undefined);
+    expect(run.status).toBe("cancelled");
+    expect(terminate).toHaveBeenCalledWith(agentId, false);
+    expect(subscriptionClosed).toBe(true);
+    accept?.(receipt);
+  });
+
+  test("releases an agent that finishes spawning after cancellation", async () => {
+    let finishSpawn: ((value: typeof spawnResult) => void) | undefined;
+    spawn.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishSpawn = resolve;
+        }),
+    );
+    const run = await runPipeline(createTaskPipeline().id);
+    cancelRun(run.id);
+    await waitUntil(() => run.steps[0]?.result !== undefined);
+    finishSpawn?.(spawnResult);
+    await waitUntil(() => terminate.mock.calls.length === 1);
+    expect(run.status).toBe("cancelled");
+    expect(send).not.toHaveBeenCalled();
+    expect(terminate).toHaveBeenCalledWith(agentId, false);
+  });
+
+  test("leaves explicitly detached tasks alive after successful submission", async () => {
+    const run = await runPipeline(
+      createTaskPipeline({ waitForCompletion: false }).id,
+    );
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    expect(run.context["step_task_output"]).toMatchObject({
+      status: "submitted",
+      agentId,
+      messageId: receipt.messageId,
+    });
+    expect(terminate).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+  });
+
+  test("cleans up a failed prompt submission even for detached tasks", async () => {
+    send.mockRejectedValue(new Error("Prompt delivery failed"));
+    const run = await runPipeline(
+      createTaskPipeline({ waitForCompletion: false }).id,
+    );
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(terminate).toHaveBeenCalledWith(agentId, false);
+  });
+
+  test("does not mistake an interrupt followed by idle for completion", async () => {
+    const run = await runPipeline(createTaskPipeline().id);
+    await waitUntil(() => subscribed);
+    state("idle", "thinking");
+    emit({ type: "interrupt", agentId, timestamp: new Date(), reason: "user" });
+    state("thinking", "idle");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.message).toContain("interrupted");
+    expect(terminate).toHaveBeenCalledWith(agentId, false);
+  });
+});
 
 describe("Pipeline Routes", () => {
   describe("GET /pipelines", () => {
