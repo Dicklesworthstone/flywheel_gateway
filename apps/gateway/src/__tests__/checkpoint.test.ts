@@ -21,6 +21,7 @@ import {
   importCheckpoint,
   pruneCheckpoints,
   restoreCheckpoint,
+  transferCheckpoint,
   verifyCheckpoint,
   withErrorCheckpoint,
 } from "../services/checkpoint";
@@ -122,6 +123,48 @@ describe("Checkpoint Service", () => {
       // Retrieve and verify
       const checkpoint = await getCheckpoint(second.id);
       expect(checkpoint).toBeDefined();
+    });
+  });
+
+  describe("transferCheckpoint", () => {
+    test("moves both indexed and serialized ownership and rejects stale owners", async () => {
+      const source = `transfer-source-${uniqueId()}`;
+      const target = `transfer-target-${uniqueId()}`;
+      await ensureAgent(source);
+      await ensureAgent(target);
+      const checkpoint = await createCheckpoint(
+        source,
+        {
+          conversationHistory: [
+            { role: "assistant", content: "Continue from this checkpoint" },
+          ],
+          toolState: { file: "src/main.ts" },
+          tokenUsage: testTokenUsage,
+        },
+        { compress: true },
+      );
+
+      await transferCheckpoint(checkpoint.id, target, source);
+      expect((await getCheckpoint(checkpoint.id))?.agentId).toBe(target);
+      expect(
+        (await getAgentCheckpoints(source)).some(
+          (item) => item.id === checkpoint.id,
+        ),
+      ).toBe(false);
+      expect(
+        (await getAgentCheckpoints(target)).find(
+          (item) => item.id === checkpoint.id,
+        )?.agentId,
+      ).toBe(target);
+      expect((await getLatestCheckpoint(target))?.agentId).toBe(target);
+      await expect(
+        transferCheckpoint(checkpoint.id, source, source),
+      ).rejects.toThrow("owner changed");
+      await transferCheckpoint(checkpoint.id, source, target);
+      expect((await getCheckpoint(checkpoint.id))?.agentId).toBe(source);
+      expect((await getCheckpoint(checkpoint.id))?.toolState).toEqual({
+        file: "src/main.ts",
+      });
     });
   });
 

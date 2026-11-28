@@ -2,7 +2,7 @@
  * Unit tests for the Handoff Service.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type {
   HandoffContext,
   HandoffReason,
@@ -10,6 +10,9 @@ import type {
   ResourceManifest,
   TaskPhase,
 } from "@flywheel/shared/types";
+import { agents, db, sqlite } from "../db";
+import { handoffs } from "../routes/handoffs";
+import { createCheckpoint, getCheckpoint } from "../services/checkpoint";
 import {
   _clearAllHandoffs,
   acceptHandoff,
@@ -24,6 +27,16 @@ import {
   listHandoffsForTarget,
   rejectHandoff,
 } from "../services/handoff.service";
+import {
+  buildResourceManifest,
+  transferResources,
+} from "../services/handoff-transfer.service";
+import {
+  _clearAllReservations,
+  _evictReservationCacheForTesting,
+  createReservation,
+  getReservation,
+} from "../services/reservation.service";
 
 // ============================================================================
 // Test Helpers
@@ -787,5 +800,329 @@ describe("Handoff Service", () => {
       expect(events).toContain("handoff_accepted");
       expect(events).toContain("handoff_completed");
     });
+  });
+});
+
+describe("Handoff resource transfer integration", () => {
+  beforeEach(() => {
+    _clearAllHandoffs();
+    _clearAllReservations();
+  });
+  afterEach(() => {
+    _clearAllHandoffs();
+    _clearAllReservations();
+  });
+
+  async function prepareHandoff(
+    manifest: ResourceManifest,
+    source = "source",
+    target = "receiver",
+    allowPartialTransfer = false,
+  ) {
+    const initiated = await initiateHandoff({
+      sourceAgentId: source,
+      targetAgentId: target,
+      projectId: "project-1",
+      reason: "session_limit",
+      context: createMockContext(),
+      resourceManifest: manifest,
+      preferences: { allowPartialTransfer },
+    });
+    expect(initiated.success).toBe(true);
+    expect(
+      (
+        await acceptHandoff({
+          handoffId: initiated.handoffId!,
+          receivingAgentId: target,
+        })
+      ).success,
+    ).toBe(true);
+    return getHandoff(initiated.handoffId!)!;
+  }
+
+  async function reserve(source = "source", pattern = "src/**") {
+    const result = await createReservation({
+      projectId: "project-1",
+      agentId: source,
+      patterns: [pattern],
+      mode: "exclusive",
+      ttl: 300,
+      reason: "Handoff work",
+    });
+    expect(result.granted).toBe(true);
+    return result.reservation!;
+  }
+
+  test("includes every reservation beyond the first page", async () => {
+    const expected: string[] = [];
+    for (let i = 0; i < 130; i++) {
+      expected.push((await reserve("source", `src/file-${i}.ts`)).id);
+    }
+    const manifest = await buildResourceManifest("project-1", "source");
+    expect(
+      manifest.fileReservations.map((item) => item.reservationId).sort(),
+    ).toEqual(expected.sort());
+    const handoff = await prepareHandoff(manifest);
+    expect(await transferResources(handoff)).toMatchObject({
+      success: true,
+      transferredResources: 130,
+      failedResources: [],
+    });
+    for (const id of expected)
+      expect((await getReservation(id))?.agentId).toBe("receiver");
+  });
+
+  test("keeps the entire reservation group when one requested lease is missing", async () => {
+    const reservation = structuredClone(await reserve());
+    const manifest = await buildResourceManifest("project-1", "source");
+    manifest.fileReservations.push({
+      reservationId: "missing",
+      patterns: ["other.ts"],
+      mode: "exclusive",
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const handoff = await prepareHandoff(manifest);
+    const result = await transferResources(handoff);
+    expect(result.success).toBe(false);
+    expect(result.transferredResources).toBe(0);
+    expect(result.failedResources).toEqual([reservation.id, "missing"]);
+    expect(handoff.transferProgress?.transferredResources).toBe(0);
+    _evictReservationCacheForTesting();
+    expect(await getReservation(reservation.id)).toEqual(reservation);
+  });
+
+  test("rolls back reservations and checkpoint ownership together", async () => {
+    const source = `handoff-source-${crypto.randomUUID()}`;
+    const target = `handoff-target-${crypto.randomUUID()}`;
+    for (const id of [source, target]) {
+      await db.insert(agents).values({
+        id,
+        repoUrl: "/test",
+        task: "handoff",
+        status: "idle",
+        model: "test-model",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+    }
+    const reservation = structuredClone(await reserve(source));
+    const overlapping = structuredClone(await reserve(source, "src/api.ts"));
+    const checkpoint = await createCheckpoint(source, {
+      conversationHistory: [{ role: "user", content: "Finish the API" }],
+      toolState: { files: ["src/api.ts"] },
+      tokenUsage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
+    });
+    const manifest = await buildResourceManifest("project-1", source);
+    expect(manifest.checkpoints.map((item) => item.checkpointId)).toContain(
+      checkpoint.id,
+    );
+    manifest.checkpoints.push({
+      checkpointId: "missing-checkpoint",
+      description: "Missing",
+      createdAt: new Date(),
+    });
+    const handoff = await prepareHandoff(manifest, source, target);
+    const result = await transferResources(handoff);
+    expect(result.success).toBe(false);
+    expect(result.transferredResources).toBe(0);
+    expect(result.failedResources).toEqual(["missing-checkpoint"]);
+    expect((await getCheckpoint(checkpoint.id))?.agentId).toBe(source);
+    expect(await getReservation(reservation.id)).toEqual(reservation);
+    expect(await getReservation(overlapping.id)).toEqual(overlapping);
+  });
+
+  test("rollback does not overwrite a newer owner and reports unrecovered transfers", async () => {
+    const first = await reserve("source", "src/first.ts");
+    const second = await reserve("source", "src/second.ts");
+    const manifest = await buildResourceManifest("project-1", "source");
+    manifest.checkpoints.push({
+      checkpointId: "missing-checkpoint",
+      description: "Missing",
+      createdAt: new Date(),
+    });
+    const handoff = await prepareHandoff(manifest);
+    const result = await transferResources(handoff, {
+      onProgress: ({ phase }) => {
+        if (phase === "reservations") {
+          sqlite
+            .query("UPDATE file_reservations SET agent_id = ? WHERE id = ?")
+            .run("new-owner", second.id);
+        }
+      },
+    });
+    expect(result.success).toBe(false);
+    expect(result.transferredResources).toBe(2);
+    expect(result.error).toContain("rollback failed");
+    expect(result.failedResources).toContain(first.id);
+    expect(result.failedResources).toContain(second.id);
+    _evictReservationCacheForTesting();
+    expect((await getReservation(first.id))?.agentId).toBe("receiver");
+    expect((await getReservation(second.id))?.agentId).toBe("new-owner");
+  });
+
+  test("rejects unsupported message and subscription transfers before moving reservations", async () => {
+    const reservation = await reserve();
+    const manifest = await buildResourceManifest("project-1", "source");
+    manifest.pendingMessages.push({
+      messageId: "mail-1",
+      threadId: "thread-1",
+      subject: "Continue work",
+    });
+    manifest.activeSubscriptions.push({
+      subscriptionId: "subscription-1",
+      channel: "agents:source",
+      type: "agent",
+    });
+    const handoff = await prepareHandoff(manifest);
+    expect(await transferResources(handoff)).toMatchObject({
+      success: false,
+      transferredResources: 0,
+      failedResources: ["mail-1", "subscription-1"],
+    });
+    expect((await getReservation(reservation.id))?.agentId).toBe("source");
+  });
+
+  test("retains explicitly permitted partial transfers and reports the remainder", async () => {
+    const reservation = await reserve();
+    const manifest = await buildResourceManifest("project-1", "source");
+    manifest.pendingMessages.push({
+      messageId: "mail-1",
+      threadId: "thread-1",
+      subject: "Continue work",
+    });
+    const handoff = await prepareHandoff(manifest, "source", "receiver", true);
+    expect(await transferResources(handoff)).toMatchObject({
+      success: false,
+      transferredResources: 1,
+      failedResources: ["mail-1"],
+    });
+    expect((await getReservation(reservation.id))?.agentId).toBe("receiver");
+  });
+
+  test.each([
+    false,
+    true,
+  ])("cancellation restores transferred reservations when allowPartial=%s", async (allowPartialTransfer) => {
+    const reservation = structuredClone(await reserve());
+    const handoff = await prepareHandoff(
+      await buildResourceManifest("project-1", "source"),
+      "source",
+      "receiver",
+      allowPartialTransfer,
+    );
+    const result = await transferResources(handoff, {
+      onProgress: () => {
+        handoff.phase = "cancelled";
+      },
+    });
+    expect(result.success).toBe(false);
+    expect(result.transferredResources).toBe(0);
+    expect(await getReservation(reservation.id)).toEqual(reservation);
+  });
+
+  test("timeout rolls back ownership even when partial transfers are allowed", async () => {
+    const reservation = structuredClone(await reserve());
+    const handoff = await prepareHandoff(
+      await buildResourceManifest("project-1", "source"),
+      "source",
+      "receiver",
+      true,
+    );
+    let now = Date.now();
+    const mockNow = spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const result = await transferResources(handoff, {
+        timeoutMs: 1000,
+        onProgress: () => {
+          now += 2000;
+        },
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("timed out");
+      expect(result.transferredResources).toBe(0);
+      expect(await getReservation(reservation.id)).toEqual(reservation);
+    } finally {
+      mockNow.mockRestore();
+    }
+  });
+
+  test("expired acceptance leaves a terminal state and removes pending indexes", async () => {
+    const initiated = await initiateHandoff({
+      sourceAgentId: "source",
+      targetAgentId: "receiver",
+      projectId: "project-1",
+      reason: "session_limit",
+      context: createMockContext(),
+      resourceManifest: createMockResourceManifest(),
+    });
+    const handoff = getHandoff(initiated.handoffId!)!;
+    handoff.request.expiresAt = new Date(Date.now() - 1);
+    const result = await acceptHandoff({
+      handoffId: handoff.id,
+      receivingAgentId: "receiver",
+    });
+    expect(result.success).toBe(false);
+    expect(result.phase).toBe("cancelled");
+    expect(handoff.phase).toBe("cancelled");
+    expect(listHandoffsForSource("source")).toHaveLength(0);
+  });
+
+  test("accept route returns completed state only after actual transfer", async () => {
+    const reservation = await reserve();
+    const response = await handoffs.request("/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sourceAgentId: "source",
+        targetAgentId: "receiver",
+        projectId: "project-1",
+        reason: "session_limit",
+        context: { taskDescription: "Complete the API" },
+      }),
+    });
+    expect(response.status).toBe(201);
+    const created = await response.json();
+    const accepted = await handoffs.request(
+      `/${created.data.handoffId}/accept`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ receivingAgentId: "receiver" }),
+      },
+    );
+    expect(accepted.status).toBe(200);
+    expect((await accepted.json()).data).toMatchObject({
+      accepted: true,
+      phase: "complete",
+    });
+    expect((await getReservation(reservation.id))?.agentId).toBe("receiver");
+  });
+
+  test("accept route reports transfer failure and leaves original leases intact", async () => {
+    const reservation = structuredClone(await reserve());
+    const manifest = await buildResourceManifest("project-1", "source");
+    manifest.fileReservations.push({
+      reservationId: "missing",
+      patterns: ["other.ts"],
+      mode: "exclusive",
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const initiated = await initiateHandoff({
+      sourceAgentId: "source",
+      targetAgentId: "receiver",
+      projectId: "project-1",
+      reason: "session_limit",
+      context: createMockContext(),
+      resourceManifest: manifest,
+    });
+    const response = await handoffs.request(`/${initiated.handoffId}/accept`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ receivingAgentId: "receiver" }),
+    });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error.code).toBe("HANDOFF_TRANSFER_FAILED");
+    expect(getHandoff(initiated.handoffId!)?.phase).toBe("failed");
+    expect(await getReservation(reservation.id)).toEqual(reservation);
   });
 });

@@ -14,6 +14,7 @@ import {
   mock,
   test,
 } from "bun:test";
+import { sqlite } from "../db";
 
 // Mock the logger with child method
 const mockLogger = {
@@ -46,6 +47,8 @@ import {
   resolveConflict,
   startCleanupJob,
   stopCleanupJob,
+  transferReservation,
+  transferReservations,
 } from "../services/reservation.service";
 
 // Clean up before each test
@@ -60,6 +63,185 @@ afterEach(() => {
 });
 
 describe("Reservation Service", () => {
+  describe("transferReservation", () => {
+    test("preserves identity and lease terms and persists the new owner", async () => {
+      const created = await createReservation({
+        projectId: "project-1",
+        agentId: "source",
+        patterns: ["src/**"],
+        mode: "exclusive",
+        ttl: 240,
+        reason: "Implement API",
+        taskId: "bead-123",
+      });
+      const original = structuredClone(created.reservation!);
+      const result = await transferReservation({
+        reservationId: original.id,
+        projectId: original.projectId,
+        sourceAgentId: "source",
+        targetAgentId: "receiver",
+      });
+      expect(result.transferred).toBe(true);
+      expect(await getReservation(original.id)).toEqual({
+        ...original,
+        agentId: "receiver",
+      });
+      expect(
+        await checkReservation({
+          projectId: "project-1",
+          agentId: "source",
+          filePath: "src/index.ts",
+        }),
+      ).toMatchObject({ allowed: false, heldBy: "receiver" });
+      expect(
+        await checkReservation({
+          projectId: "project-1",
+          agentId: "receiver",
+          filePath: "src/index.ts",
+        }),
+      ).toMatchObject({ allowed: true });
+
+      _evictReservationCacheForTesting();
+      expect(await getReservation(original.id)).toEqual({
+        ...original,
+        agentId: "receiver",
+      });
+      expect(
+        (
+          await releaseReservation({
+            reservationId: original.id,
+            agentId: "source",
+          })
+        ).released,
+      ).toBe(false);
+      expect(
+        (
+          await releaseReservation({
+            reservationId: original.id,
+            agentId: "receiver",
+          })
+        ).released,
+      ).toBe(true);
+    });
+
+    test("rejects wrong owners and projects without altering the reservation", async () => {
+      const { reservation } = await createReservation({
+        projectId: "project-1",
+        agentId: "source",
+        patterns: ["src/**"],
+        mode: "exclusive",
+      });
+      const params = {
+        reservationId: reservation!.id,
+        projectId: "project-1",
+        sourceAgentId: "source",
+        targetAgentId: "receiver",
+      };
+      expect(
+        (await transferReservation({ ...params, sourceAgentId: "intruder" }))
+          .transferred,
+      ).toBe(false);
+      expect(
+        (await transferReservation({ ...params, projectId: "another-project" }))
+          .transferred,
+      ).toBe(false);
+      expect(
+        (await transferReservation({ ...params, targetAgentId: "source" }))
+          .transferred,
+      ).toBe(false);
+      expect((await getReservation(reservation!.id))?.agentId).toBe("source");
+    });
+
+    test("moves overlapping leases as one group and rejects splitting them", async () => {
+      const broad = await createReservation({
+        projectId: "project-1",
+        agentId: "source",
+        patterns: ["src/**"],
+        mode: "exclusive",
+      });
+      const narrow = await createReservation({
+        projectId: "project-1",
+        agentId: "source",
+        patterns: ["src/api.ts"],
+        mode: "exclusive",
+      });
+      const params = {
+        projectId: "project-1",
+        sourceAgentId: "source",
+        targetAgentId: "receiver",
+      };
+      const split = await transferReservation({
+        ...params,
+        reservationId: broad.reservation!.id,
+      });
+      expect(split.transferred).toBe(false);
+      expect(split.error).toContain("conflict");
+      expect((await getReservation(broad.reservation!.id))?.agentId).toBe(
+        "source",
+      );
+      expect((await getReservation(narrow.reservation!.id))?.agentId).toBe(
+        "source",
+      );
+
+      const moved = await transferReservations({
+        ...params,
+        reservationIds: [broad.reservation!.id, narrow.reservation!.id],
+      });
+      expect(moved.transferred).toBe(true);
+      _evictReservationCacheForTesting();
+      expect((await getReservation(broad.reservation!.id))?.agentId).toBe(
+        "receiver",
+      );
+      expect((await getReservation(narrow.reservation!.id))?.agentId).toBe(
+        "receiver",
+      );
+      expect(
+        (
+          await checkReservation({
+            projectId: "project-1",
+            agentId: "source",
+            filePath: "src/api.ts",
+          })
+        ).allowed,
+      ).toBe(false);
+    });
+
+    test("rolls back the entire SQL batch if another instance changed a later owner", async () => {
+      const first = await createReservation({
+        projectId: "project-1",
+        agentId: "source",
+        patterns: ["src/first.ts"],
+        mode: "exclusive",
+      });
+      const second = await createReservation({
+        projectId: "project-1",
+        agentId: "source",
+        patterns: ["src/second.ts"],
+        mode: "exclusive",
+      });
+      // Simulate a different gateway instance updating the durable owner while
+      // this instance still has its original cache.
+      sqlite
+        .query("UPDATE file_reservations SET agent_id = ? WHERE id = ?")
+        .run("new-owner", second.reservation!.id);
+      const result = await transferReservations({
+        projectId: "project-1",
+        sourceAgentId: "source",
+        targetAgentId: "receiver",
+        reservationIds: [first.reservation!.id, second.reservation!.id],
+      });
+      expect(result.transferred).toBe(false);
+      expect(result.failedReservationIds).toEqual([second.reservation!.id]);
+      _evictReservationCacheForTesting();
+      expect((await getReservation(first.reservation!.id))?.agentId).toBe(
+        "source",
+      );
+      expect((await getReservation(second.reservation!.id))?.agentId).toBe(
+        "new-owner",
+      );
+    });
+  });
+
   describe("createReservation", () => {
     test("creates reservation with valid parameters", async () => {
       const result = await createReservation({

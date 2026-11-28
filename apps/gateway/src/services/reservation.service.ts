@@ -23,6 +23,7 @@ import { logger } from "./logger";
 import {
   createReservationConflictEngine,
   globToRegex,
+  patternsOverlap,
   type Reservation,
   type ReservationConflict,
 } from "./reservation-conflicts";
@@ -125,6 +126,29 @@ export interface ReleaseReservationParams {
 export interface ReleaseReservationResult {
   released: boolean;
   error?: string;
+}
+
+export interface TransferReservationParams {
+  reservationId: string;
+  projectId: string;
+  sourceAgentId: string;
+  targetAgentId: string;
+}
+
+export interface TransferReservationResult {
+  transferred: boolean;
+  error?: string;
+}
+
+export interface TransferReservationsParams {
+  reservationIds: string[];
+  projectId: string;
+  sourceAgentId: string;
+  targetAgentId: string;
+}
+
+export interface TransferReservationsResult extends TransferReservationResult {
+  failedReservationIds: string[];
 }
 
 export interface RenewReservationParams {
@@ -759,6 +783,175 @@ export async function releaseReservation(
   return {
     released: true,
   };
+}
+
+/**
+ * Transfer one lease, rejecting a move that would conflict with a lease left
+ * behind. Handoffs use transferReservations so overlapping leases move together.
+ */
+export async function transferReservation(
+  params: TransferReservationParams,
+): Promise<TransferReservationResult> {
+  return transferReservations({
+    reservationIds: [params.reservationId],
+    projectId: params.projectId,
+    sourceAgentId: params.sourceAgentId,
+    targetAgentId: params.targetAgentId,
+  });
+}
+
+/**
+ * Move a lease group atomically, preserving IDs and lease terms. Conflict checks
+ * use the resulting owners inside the SQLite transaction, so moving one of two
+ * overlapping source leases cannot grant exclusive access to both agents.
+ */
+export async function transferReservations(
+  params: TransferReservationsParams,
+): Promise<TransferReservationsResult> {
+  hydrateReservationsFromDb();
+  const ids = new Set(params.reservationIds);
+  if (!params.targetAgentId || params.targetAgentId === params.sourceAgentId) {
+    return {
+      transferred: false,
+      failedReservationIds: [...ids],
+      error: "A different receiving agent is required",
+    };
+  }
+  if (ids.size !== params.reservationIds.length) {
+    return {
+      transferred: false,
+      failedReservationIds: [...ids],
+      error: "Duplicate reservation IDs in transfer",
+    };
+  }
+
+  const reservations: FileReservation[] = [];
+  for (const id of ids) {
+    const reservation = reservationStore.get(id);
+    if (!reservation || reservation.expiresAt.getTime() <= Date.now()) {
+      return {
+        transferred: false,
+        failedReservationIds: [id],
+        error: "Reservation not found or expired",
+      };
+    }
+    if (
+      reservation.projectId !== params.projectId ||
+      reservation.agentId !== params.sourceAgentId
+    ) {
+      return {
+        transferred: false,
+        failedReservationIds: [id],
+        error: "Source agent does not hold this reservation in the project",
+      };
+    }
+    reservations.push(reservation);
+  }
+  if (reservations.length === 0)
+    return { transferred: true, failedReservationIds: [] };
+
+  const failedReservationIds: string[] = [];
+  try {
+    ensureReservationTable();
+    sqlite
+      .transaction(() => {
+        const now = Date.now();
+        const active = sqlite
+          .query(
+            "SELECT id, agent_id, patterns, mode FROM file_reservations WHERE project_id = ? AND expires_at > ?",
+          )
+          .all(params.projectId, now) as Array<{
+          id: string;
+          agent_id: string;
+          patterns: string;
+          mode: string;
+        }>;
+        for (const reservation of reservations) {
+          for (const other of active) {
+            if (ids.has(other.id) || other.agent_id === params.targetAgentId)
+              continue;
+            if (reservation.mode === "shared" && other.mode === "shared")
+              continue;
+            const otherPatterns = JSON.parse(other.patterns) as string[];
+            if (
+              reservation.patterns.some((pattern) =>
+                otherPatterns.some((otherPattern) =>
+                  patternsOverlap(pattern, otherPattern),
+                ),
+              )
+            ) {
+              failedReservationIds.push(reservation.id);
+              throw new Error(
+                `Transfer would conflict with reservation ${other.id}`,
+              );
+            }
+          }
+        }
+        const update = sqlite.query(
+          `UPDATE file_reservations SET agent_id = ?
+         WHERE id = ? AND project_id = ? AND agent_id = ? AND expires_at > ?`,
+        );
+        for (const reservation of reservations) {
+          const result = update.run(
+            params.targetAgentId,
+            reservation.id,
+            params.projectId,
+            params.sourceAgentId,
+            now,
+          );
+          if (result.changes !== 1) {
+            failedReservationIds.push(reservation.id);
+            throw new Error("Reservation ownership or expiry changed");
+          }
+        }
+      })
+      .immediate();
+  } catch (error) {
+    logger.warn(
+      { error, reservationIds: [...ids] },
+      "Reservation group transfer failed",
+    );
+    return {
+      transferred: false,
+      failedReservationIds:
+        failedReservationIds.length > 0 ? failedReservationIds : [...ids],
+      error:
+        error instanceof Error
+          ? error.message
+          : "Failed to persist reservation transfer",
+    };
+  }
+
+  // Update the complete in-memory group before publishing any events. No await
+  // separates the persisted transaction, cache changes, or conflict index changes.
+  for (const reservation of reservations) {
+    reservation.agentId = params.targetAgentId;
+    conflictEngine.removeReservation(reservation.projectId, reservation.id);
+    conflictEngine.registerReservation(toConflictReservation(reservation));
+  }
+
+  for (const reservation of reservations) {
+    try {
+      publishReservationEvent(reservation.projectId, "reservation.acquired", {
+        reservationId: reservation.id,
+        projectId: reservation.projectId,
+        requesterId: params.targetAgentId,
+        previousRequesterId: params.sourceAgentId,
+        patterns: reservation.patterns,
+        exclusive: reservation.mode === "exclusive",
+        expiresAt: reservation.expiresAt.toISOString(),
+        acquiredAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      // A notification failure must not hide a durable ownership change from
+      // the caller's transfer journal and compensating rollback.
+      logger.error(
+        { error, reservationId: reservation.id },
+        "Reservation transfer notification failed",
+      );
+    }
+  }
+  return { transferred: true, failedReservationIds: [] };
 }
 
 /**

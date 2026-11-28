@@ -30,6 +30,7 @@ import {
 } from "../services/handoff-context.service";
 import {
   buildResourceManifest,
+  rollbackTransfer,
   transferResources,
 } from "../services/handoff-transfer.service";
 import {
@@ -525,33 +526,75 @@ handoffs.post("/:handoffId/accept", async (c) => {
 
     // Get the handoff to transfer resources
     const handoff = getHandoff(handoffId);
-    if (handoff && handoff.phase === "transfer") {
-      // Initiate resource transfer
-      const transferResult = await transferResources(handoff);
+    if (!handoff || handoff.phase !== "transfer") {
+      return sendError(
+        c,
+        "HANDOFF_ACCEPT_FAILED",
+        "Handoff is no longer transferring",
+        409,
+      );
+    }
 
-      if (transferResult.success) {
-        // Complete the handoff
-        await completeHandoff({
-          handoffId,
-          transferSummary: {
-            filesModified: handoff.request.context.filesModified.length,
-            reservationsTransferred:
-              handoff.request.resourceManifest.fileReservations.length,
-            checkpointsTransferred:
-              handoff.request.resourceManifest.checkpoints.length,
-            messagesForwarded:
-              handoff.request.resourceManifest.pendingMessages.length,
+    const transferResult = await transferResources(handoff);
+    if (!transferResult.success) {
+      await failHandoff({
+        handoffId,
+        errorCode: "TRANSFER_FAILED",
+        errorMessage: transferResult.error ?? "Resource transfer failed",
+        recoverable: transferResult.transferredResources === 0,
+      });
+      return sendError(
+        c,
+        "HANDOFF_TRANSFER_FAILED",
+        transferResult.error ?? "Resource transfer failed",
+        409,
+        {
+          details: {
+            handoffId,
+            phase: handoff.phase,
+            transferredResources: transferResult.transferredResources,
+            failedResources: transferResult.failedResources,
           },
-        });
-      } else {
-        // Fail the handoff
-        await failHandoff({
-          handoffId,
-          errorCode: "TRANSFER_FAILED",
-          errorMessage: transferResult.error ?? "Resource transfer failed",
-          recoverable: true,
-        });
-      }
+        },
+      );
+    }
+
+    const completed = await completeHandoff({
+      handoffId,
+      transferSummary: {
+        filesModified: handoff.request.context.filesModified.length,
+        reservationsTransferred:
+          handoff.request.resourceManifest.fileReservations.length,
+        checkpointsTransferred:
+          handoff.request.resourceManifest.checkpoints.length,
+        messagesForwarded:
+          handoff.request.resourceManifest.pendingMessages.length,
+      },
+    });
+    if (!completed.success) {
+      // Cancellation/expiry can race the final awaited transfer. Restore
+      // ownership if the state machine refuses to commit the handoff.
+      const rollbackFailures = await rollbackTransfer(handoff, [
+        ...handoff.request.resourceManifest.fileReservations.map((item) => ({
+          resourceId: item.reservationId,
+          resourceType: "reservation",
+          success: true,
+        })),
+        ...handoff.request.resourceManifest.checkpoints.map((item) => ({
+          resourceId: item.checkpointId,
+          resourceType: "checkpoint",
+          success: true,
+        })),
+      ]);
+      if (handoff.transferProgress)
+        handoff.transferProgress.transferredResources = rollbackFailures.length;
+      return sendError(
+        c,
+        "HANDOFF_COMPLETION_FAILED",
+        completed.error ?? "Handoff could not complete",
+        409,
+        { details: { handoffId, rollbackFailures } },
+      );
     }
 
     log.info(
@@ -561,7 +604,7 @@ handoffs.post("/:handoffId/accept", async (c) => {
 
     return sendResource(c, "handoff_acceptance", {
       handoffId,
-      phase: result.phase,
+      phase: handoff.phase,
       accepted: true,
     });
   } catch (error) {
@@ -569,6 +612,14 @@ handoffs.post("/:handoffId/accept", async (c) => {
       return sendValidationError(c, transformZodError(error));
     }
     log.error({ error, handoffId }, "Failed to accept handoff");
+    if (getHandoff(handoffId)?.phase === "transfer") {
+      await failHandoff({
+        handoffId,
+        errorCode: "TRANSFER_FAILED",
+        errorMessage: "Unexpected error while transferring resources",
+        recoverable: false,
+      });
+    }
     return sendError(c, "INTERNAL_ERROR", "Failed to accept handoff", 500);
   }
 });

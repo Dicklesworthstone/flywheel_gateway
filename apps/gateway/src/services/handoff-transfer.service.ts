@@ -1,11 +1,10 @@
 /**
  * Handoff Transfer Service - Resource transfer orchestration.
  *
- * Handles atomic transfer of:
+ * Transfers gateway-owned resources with compensating rollback:
  * - File reservations
  * - Checkpoint ownership
- * - Pending Agent Mail messages
- * - Active subscriptions
+ * Unsupported Agent Mail and subscription transfers are reported as failures.
  */
 
 import type {
@@ -54,6 +53,7 @@ interface SingleTransferResult {
   resourceType: string;
   success: boolean;
   error?: string;
+  rolledBack?: boolean;
 }
 
 // ============================================================================
@@ -101,8 +101,19 @@ export async function transferResources(
     };
   }
 
+  if (targetAgentId === handoff.request.sourceAgentId) {
+    return {
+      success: false,
+      transferredResources: 0,
+      failedResources: [],
+      error: "Source and receiving agents must be different",
+    };
+  }
+
   const manifest = handoff.request.resourceManifest;
   const results: SingleTransferResult[] = [];
+  const allowPartial =
+    options?.allowPartial ?? handoff.request.preferences.allowPartialTransfer;
 
   const totalResources =
     manifest.fileReservations.length +
@@ -111,6 +122,89 @@ export async function transferResources(
     manifest.activeSubscriptions.length;
 
   let transferredCount = 0;
+
+  // Do not move owned resources when the manifest includes a resource we cannot
+  // transfer. Never turn these entries into successful no-ops.
+  const unsupported = [
+    ...manifest.pendingMessages.map((message) => message.messageId),
+    ...manifest.activeSubscriptions.map(
+      (subscription) => subscription.subscriptionId,
+    ),
+  ];
+  if (!allowPartial && unsupported.length > 0) {
+    return {
+      success: false,
+      transferredResources: 0,
+      failedResources: unsupported,
+      error: "Agent Mail message and subscription transfers are not supported",
+    };
+  }
+
+  const startedAt = new Date();
+  handoff.transferProgress = {
+    totalResources,
+    transferredResources: 0,
+    startedAt,
+  };
+  const deadline = Math.min(
+    handoff.request.expiresAt.getTime(),
+    options?.timeoutMs === undefined
+      ? Number.POSITIVE_INFINITY
+      : startedAt.getTime() + options.timeoutMs,
+  );
+  const ensureTransferActive = () => {
+    if (handoff.phase !== "transfer") {
+      throw new Error(`Handoff is no longer transferring (${handoff.phase})`);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("Resource transfer timed out");
+    }
+  };
+  const reportProgress = (
+    currentResource: string,
+    phase: "reservations" | "checkpoints" | "messages" | "subscriptions",
+  ) => {
+    if (handoff.transferProgress) {
+      handoff.transferProgress.transferredResources = transferredCount;
+      handoff.transferProgress.currentResource = currentResource;
+    }
+    options?.onProgress?.({
+      totalResources,
+      transferredResources: transferredCount,
+      currentResource,
+      phase,
+    });
+  };
+  const failTransfer = async (error: string): Promise<TransferResult> => {
+    const rollbackFailures = await rollbackTransfer(handoff, results);
+    const failure = buildFailureResult(results, error);
+    if (rollbackFailures.length > 0) {
+      failure.failedResources = [
+        ...new Set([...failure.failedResources, ...rollbackFailures]),
+      ];
+      failure.error = `${error}; rollback failed for: ${rollbackFailures.join(", ")}`;
+    }
+    if (handoff.transferProgress) {
+      handoff.transferProgress.transferredResources =
+        failure.transferredResources;
+    }
+    handoff.auditTrail.push({
+      timestamp: new Date(),
+      event: "handoff_transfer_rolled_back",
+      details: {
+        failedResources: failure.failedResources,
+        rollbackFailures,
+        remainingTransferredResources: failure.transferredResources,
+      },
+    });
+    return failure;
+  };
+
+  try {
+    ensureTransferActive();
+  } catch (error) {
+    return failTransfer(String(error));
+  }
 
   log.info(
     {
@@ -130,44 +224,56 @@ export async function transferResources(
     startedAt: new Date().toISOString(),
   });
 
-  // 1. Transfer file reservations
-  for (const reservation of manifest.fileReservations) {
+  // 1. Move the complete reservation group together. Individual moves can
+  // otherwise split overlapping exclusive leases across source and receiver.
+  if (manifest.fileReservations.length > 0) {
     try {
-      const result = await transferReservation(
-        reservation.reservationId,
-        handoff.request.sourceAgentId,
+      ensureTransferActive();
+      const result = await reservationService.transferReservations({
+        reservationIds: manifest.fileReservations.map(
+          (reservation) => reservation.reservationId,
+        ),
+        sourceAgentId: handoff.request.sourceAgentId,
         targetAgentId,
-        handoff.request.projectId,
-      );
-
-      const transferResult: SingleTransferResult = {
-        resourceId: reservation.reservationId,
-        resourceType: "reservation",
-        success: result.success,
-      };
-      if (result.error) transferResult.error = result.error;
-      results.push(transferResult);
-
-      if (result.success) {
-        transferredCount++;
+        projectId: handoff.request.projectId,
+      });
+      // Journal the complete batch before invoking callbacks or yielding again.
+      for (const reservation of manifest.fileReservations) {
+        results.push({
+          resourceId: reservation.reservationId,
+          resourceType: "reservation",
+          success: result.transferred,
+          ...(result.error && { error: result.error }),
+        });
+      }
+      if (!result.transferred && !allowPartial) {
+        return failTransfer(result.error ?? "Reservation transfer failed");
       }
 
-      options?.onProgress?.({
-        totalResources,
-        transferredResources: transferredCount,
-        currentResource: reservation.reservationId,
-        phase: "reservations",
-      });
-    } catch (error) {
-      results.push({
-        resourceId: reservation.reservationId,
-        resourceType: "reservation",
-        success: false,
-        error: String(error),
-      });
+      if (result.transferred) {
+        transferredCount += manifest.fileReservations.length;
+      }
 
-      if (!options?.allowPartial) {
-        return buildFailureResult(results, "Reservation transfer failed");
+      for (const reservation of manifest.fileReservations) {
+        reportProgress(reservation.reservationId, "reservations");
+      }
+      ensureTransferActive();
+    } catch (error) {
+      for (const reservation of manifest.fileReservations) {
+        results.push({
+          resourceId: reservation.reservationId,
+          resourceType: "reservation",
+          success: false,
+          error: String(error),
+        });
+      }
+
+      if (
+        !allowPartial ||
+        handoff.phase !== "transfer" ||
+        Date.now() >= deadline
+      ) {
+        return failTransfer(`Reservation transfer failed: ${String(error)}`);
       }
     }
   }
@@ -175,6 +281,7 @@ export async function transferResources(
   // 2. Transfer checkpoint ownership
   for (const checkpoint of manifest.checkpoints) {
     try {
+      ensureTransferActive();
       const result = await transferCheckpointOwnership(
         checkpoint.checkpointId,
         handoff.request.sourceAgentId,
@@ -188,17 +295,16 @@ export async function transferResources(
       };
       if (result.error) transferResult.error = result.error;
       results.push(transferResult);
+      if (!result.success && !allowPartial) {
+        return failTransfer(result.error ?? "Checkpoint transfer failed");
+      }
 
       if (result.success) {
         transferredCount++;
       }
 
-      options?.onProgress?.({
-        totalResources,
-        transferredResources: transferredCount,
-        currentResource: checkpoint.checkpointId,
-        phase: "checkpoints",
-      });
+      reportProgress(checkpoint.checkpointId, "checkpoints");
+      ensureTransferActive();
     } catch (error) {
       results.push({
         resourceId: checkpoint.checkpointId,
@@ -207,8 +313,12 @@ export async function transferResources(
         error: String(error),
       });
 
-      if (!options?.allowPartial) {
-        return buildFailureResult(results, "Checkpoint transfer failed");
+      if (
+        !allowPartial ||
+        handoff.phase !== "transfer" ||
+        Date.now() >= deadline
+      ) {
+        return failTransfer(`Checkpoint transfer failed: ${String(error)}`);
       }
     }
   }
@@ -216,6 +326,7 @@ export async function transferResources(
   // 3. Forward pending messages
   for (const message of manifest.pendingMessages) {
     try {
+      ensureTransferActive();
       const result = await forwardMessage(message.messageId, targetAgentId);
 
       const transferResult: SingleTransferResult = {
@@ -225,17 +336,16 @@ export async function transferResources(
       };
       if (result.error) transferResult.error = result.error;
       results.push(transferResult);
+      if (!result.success && !allowPartial) {
+        return failTransfer(result.error ?? "Message forwarding failed");
+      }
 
       if (result.success) {
         transferredCount++;
       }
 
-      options?.onProgress?.({
-        totalResources,
-        transferredResources: transferredCount,
-        currentResource: message.messageId,
-        phase: "messages",
-      });
+      reportProgress(message.messageId, "messages");
+      ensureTransferActive();
     } catch (error) {
       results.push({
         resourceId: message.messageId,
@@ -244,8 +354,12 @@ export async function transferResources(
         error: String(error),
       });
 
-      if (!options?.allowPartial) {
-        return buildFailureResult(results, "Message forwarding failed");
+      if (
+        !allowPartial ||
+        handoff.phase !== "transfer" ||
+        Date.now() >= deadline
+      ) {
+        return failTransfer(`Message forwarding failed: ${String(error)}`);
       }
     }
   }
@@ -253,6 +367,7 @@ export async function transferResources(
   // 4. Transfer subscriptions
   for (const subscription of manifest.activeSubscriptions) {
     try {
+      ensureTransferActive();
       const result = await transferSubscription(
         subscription.subscriptionId,
         handoff.request.sourceAgentId,
@@ -266,17 +381,16 @@ export async function transferResources(
       };
       if (result.error) transferResult.error = result.error;
       results.push(transferResult);
+      if (!result.success && !allowPartial) {
+        return failTransfer(result.error ?? "Subscription transfer failed");
+      }
 
       if (result.success) {
         transferredCount++;
       }
 
-      options?.onProgress?.({
-        totalResources,
-        transferredResources: transferredCount,
-        currentResource: subscription.subscriptionId,
-        phase: "subscriptions",
-      });
+      reportProgress(subscription.subscriptionId, "subscriptions");
+      ensureTransferActive();
     } catch (error) {
       results.push({
         resourceId: subscription.subscriptionId,
@@ -285,10 +399,22 @@ export async function transferResources(
         error: String(error),
       });
 
-      if (!options?.allowPartial) {
-        return buildFailureResult(results, "Subscription transfer failed");
+      if (
+        !allowPartial ||
+        handoff.phase !== "transfer" ||
+        Date.now() >= deadline
+      ) {
+        return failTransfer(`Subscription transfer failed: ${String(error)}`);
       }
     }
+  }
+
+  // Partial resource failures may be allowed; a cancelled or expired handoff
+  // must always stop and restore ownership, including after the last callback.
+  try {
+    ensureTransferActive();
+  } catch (error) {
+    return failTransfer(String(error));
   }
 
   const failedResources = results
@@ -312,6 +438,7 @@ export async function transferResources(
     "handoff.transfer_completed",
     {
       handoffId: handoff.id,
+      success,
       transferredResources: transferredCount,
       failedResources: failedResources.length,
       completedAt: new Date().toISOString(),
@@ -336,8 +463,10 @@ function buildFailureResult(
   results: SingleTransferResult[],
   error: string,
 ): TransferResult {
-  const transferred = results.filter((r) => r.success).length;
-  const failed = results.filter((r) => !r.success).map((r) => r.resourceId);
+  const transferred = results.filter((r) => r.success && !r.rolledBack).length;
+  const failed = [
+    ...new Set(results.filter((r) => !r.success).map((r) => r.resourceId)),
+  ];
 
   return {
     success: false,
@@ -350,103 +479,6 @@ function buildFailureResult(
 // ============================================================================
 // Individual Resource Transfers
 // ============================================================================
-
-/**
- * Transfer a file reservation from source to target agent.
- */
-async function transferReservation(
-  reservationId: string,
-  sourceAgentId: string,
-  targetAgentId: string,
-  projectId: string,
-): Promise<{ success: boolean; error?: string }> {
-  const log = getLogger().child({
-    reservationId,
-    sourceAgentId,
-    targetAgentId,
-    correlationId: getCorrelationId(),
-  });
-
-  // Get the current reservation
-  const reservation = await reservationService.getReservation(reservationId);
-  if (!reservation) {
-    return { success: false, error: "Reservation not found" };
-  }
-
-  // Verify source owns the reservation
-  if (reservation.agentId !== sourceAgentId) {
-    return {
-      success: false,
-      error: `Source agent does not own reservation (owned by ${reservation.agentId})`,
-    };
-  }
-
-  // Release from source
-  const releaseResult = await reservationService.releaseReservation({
-    reservationId,
-    agentId: sourceAgentId,
-  });
-
-  if (!releaseResult.released) {
-    return {
-      success: false,
-      error: releaseResult.error ?? "Failed to release reservation",
-    };
-  }
-
-  // Create new reservation for target with same patterns
-  const createResult = await reservationService.createReservation({
-    projectId,
-    agentId: targetAgentId,
-    patterns: reservation.patterns,
-    mode: reservation.mode,
-    ttl: Math.max(
-      60, // Minimum 60 seconds
-      Math.floor((reservation.expiresAt.getTime() - Date.now()) / 1000),
-    ),
-    reason: `Transferred from ${sourceAgentId} via handoff`,
-    ...(reservation.metadata.taskId && { taskId: reservation.metadata.taskId }),
-  });
-
-  if (!createResult.granted) {
-    log.warn(
-      { conflicts: createResult.conflicts },
-      "Failed to create transferred reservation",
-    );
-    // Try to restore original reservation
-    const restoreResult = await reservationService.createReservation({
-      projectId,
-      agentId: sourceAgentId,
-      patterns: reservation.patterns,
-      mode: reservation.mode,
-      ttl: reservation.ttl,
-      reason: "Restored after failed transfer",
-      ...(reservation.metadata.taskId && {
-        taskId: reservation.metadata.taskId,
-      }),
-    });
-
-    if (!restoreResult.granted) {
-      log.error(
-        {
-          reservationId,
-          sourceAgentId,
-          targetAgentId,
-          restoreConflicts: restoreResult.conflicts,
-        },
-        "CRITICAL: Failed to restore reservation after failed transfer - reservation lost",
-      );
-    }
-
-    return {
-      success: false,
-      error: "Failed to create reservation for target - conflicts detected",
-    };
-  }
-
-  log.info("Reservation transferred successfully");
-  return { success: true };
-}
 
 /**
  * Transfer checkpoint ownership to target agent.
@@ -476,7 +508,11 @@ async function transferCheckpointOwnership(
       };
     }
 
-    await checkpointService.transferCheckpoint(checkpointId, targetAgentId);
+    await checkpointService.transferCheckpoint(
+      checkpointId,
+      targetAgentId,
+      sourceAgentId,
+    );
 
     log.info("Checkpoint ownership transferred");
     return { success: true };
@@ -499,12 +535,11 @@ async function forwardMessage(
     correlationId: getCorrelationId(),
   });
 
-  // Note: In a full implementation, this would forward the message
-  // through Agent Mail to the target agent's inbox.
-
-  log.info("Message forwarded (stub implementation)");
-
-  return { success: true };
+  log.warn("Agent Mail message forwarding is not supported");
+  return {
+    success: false,
+    error: "Agent Mail message forwarding is not supported",
+  };
 }
 
 /**
@@ -522,12 +557,8 @@ async function transferSubscription(
     correlationId: getCorrelationId(),
   });
 
-  // Note: In a full implementation, this would transfer WebSocket
-  // channel subscriptions from source to target.
-
-  log.info("Subscription transferred (stub implementation)");
-
-  return { success: true };
+  log.warn("Subscription transfer is not supported");
+  return { success: false, error: "Subscription transfer is not supported" };
 }
 
 // ============================================================================
@@ -540,7 +571,7 @@ async function transferSubscription(
 export async function rollbackTransfer(
   handoff: HandoffRecord,
   completedTransfers: SingleTransferResult[],
-): Promise<void> {
+): Promise<string[]> {
   const log = getLogger().child({
     handoffId: handoff.id,
     correlationId: getCorrelationId(),
@@ -554,38 +585,53 @@ export async function rollbackTransfer(
   const targetAgentId = handoff.acknowledgment?.receivingAgentId;
   if (!targetAgentId) {
     log.warn("No target agent for rollback");
-    return;
+    return completedTransfers
+      .filter((transfer) => transfer.success && !transfer.rolledBack)
+      .map((transfer) => transfer.resourceId);
   }
+
+  const failedResources: string[] = [];
+  const reservationTransfers = completedTransfers.filter(
+    (transfer) =>
+      transfer.resourceType === "reservation" &&
+      transfer.success &&
+      !transfer.rolledBack,
+  );
 
   // Rollback in reverse order (use spread to avoid mutating caller's array)
   for (const transfer of [...completedTransfers].reverse()) {
-    if (!transfer.success) continue;
+    if (!transfer.success || transfer.rolledBack) continue;
+    if (transfer.resourceType === "reservation") continue;
 
     try {
+      let result: { success: boolean; error?: string };
       switch (transfer.resourceType) {
-        case "reservation":
-          // Re-transfer back to source
-          await transferReservation(
-            transfer.resourceId,
-            targetAgentId,
-            handoff.request.sourceAgentId,
-            handoff.request.projectId,
-          );
-          break;
-
         case "checkpoint":
           // Transfer ownership back
-          await transferCheckpointOwnership(
+          result = await transferCheckpointOwnership(
             transfer.resourceId,
             targetAgentId,
             handoff.request.sourceAgentId,
           );
           break;
 
-        // Messages and subscriptions may not need rollback
-        // as they can be re-sent or re-subscribed
+        default:
+          result = {
+            success: false,
+            error: "Resource does not support rollback",
+          };
+      }
+      if (!result.success) {
+        failedResources.push(transfer.resourceId);
+        log.error(
+          { resourceId: transfer.resourceId, error: result.error },
+          "Failed to rollback resource",
+        );
+      } else {
+        transfer.rolledBack = true;
       }
     } catch (error) {
+      failedResources.push(transfer.resourceId);
       log.error(
         {
           resourceId: transfer.resourceId,
@@ -597,7 +643,37 @@ export async function rollbackTransfer(
     }
   }
 
-  log.info("Rollback completed");
+  if (reservationTransfers.length > 0) {
+    try {
+      const result = await reservationService.transferReservations({
+        reservationIds: reservationTransfers.map(
+          (transfer) => transfer.resourceId,
+        ),
+        projectId: handoff.request.projectId,
+        sourceAgentId: targetAgentId,
+        targetAgentId: handoff.request.sourceAgentId,
+      });
+      if (result.transferred) {
+        for (const transfer of reservationTransfers) transfer.rolledBack = true;
+      } else {
+        failedResources.push(
+          ...reservationTransfers.map((transfer) => transfer.resourceId),
+        );
+        log.error(
+          { error: result.error, reservationIds: result.failedReservationIds },
+          "Failed to rollback reservation group",
+        );
+      }
+    } catch (error) {
+      failedResources.push(
+        ...reservationTransfers.map((transfer) => transfer.resourceId),
+      );
+      log.error({ error }, "Failed to rollback reservation group");
+    }
+  }
+
+  log.info({ failedResources }, "Rollback completed");
+  return failedResources;
 }
 
 // ============================================================================
@@ -618,25 +694,41 @@ export async function buildResourceManifest(
   });
 
   // Get file reservations for this agent
-  const reservationsResult = await reservationService.listReservations({
-    projectId,
-    agentId,
-    limit: 100,
-  });
+  const fileReservations: ResourceManifest["fileReservations"] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await reservationService.listReservations({
+      projectId,
+      agentId,
+      limit: 100,
+      ...(cursor && { startingAfter: cursor }),
+    });
+    fileReservations.push(
+      ...page.reservations.map((reservation) => ({
+        reservationId: reservation.id,
+        patterns: [...reservation.patterns],
+        mode: reservation.mode,
+        expiresAt: new Date(reservation.expiresAt),
+      })),
+    );
+    if (!page.hasMore) break;
+    if (!page.nextCursor || page.nextCursor === cursor) {
+      throw new Error(
+        "Reservation pagination did not advance while building handoff manifest",
+      );
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
 
-  const fileReservations = reservationsResult.reservations.map((r) => ({
-    reservationId: r.id,
-    patterns: r.patterns,
-    mode: r.mode,
-    expiresAt: r.expiresAt,
-  }));
-
-  // Note: Checkpoints, messages, and subscriptions would be fetched
-  // from their respective services in a full implementation
+  const checkpoints = await checkpointService.getAgentCheckpoints(agentId);
 
   const manifest: ResourceManifest = {
     fileReservations,
-    checkpoints: [],
+    checkpoints: checkpoints.map((checkpoint) => ({
+      checkpointId: checkpoint.id,
+      description: checkpoint.description ?? "",
+      createdAt: checkpoint.createdAt,
+    })),
     pendingMessages: [],
     activeSubscriptions: [],
   };

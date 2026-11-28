@@ -212,6 +212,13 @@ export async function initiateHandoff(params: {
     correlationId: getCorrelationId(),
   });
 
+  if (params.targetAgentId === params.sourceAgentId) {
+    return {
+      success: false,
+      error: "Source and receiving agents must be different",
+    };
+  }
+
   // Check pending limit for source agent
   const sourceHandoffs = sourceAgentIndex.get(params.sourceAgentId);
   if (sourceHandoffs && sourceHandoffs.size >= MAX_PENDING_PER_AGENT) {
@@ -237,7 +244,7 @@ export async function initiateHandoff(params: {
   // Build preferences with defaults
   const preferences: HandoffPreferences = {
     requireAcknowledgment: true,
-    allowPartialTransfer: false,
+    allowPartialTransfer: params.preferences?.allowPartialTransfer ?? false,
     timeoutMs: Math.min(
       params.preferences?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       MAX_TIMEOUT_MS,
@@ -445,12 +452,21 @@ export async function acceptHandoff(params: {
 
   // Check if expired
   if (new Date() > record.request.expiresAt) {
-    await transitionPhase(params.handoffId, "failed", { reason: "expired" });
+    await transitionPhase(params.handoffId, "cancelled", { reason: "expired" });
     return {
       success: false,
       handoffId: params.handoffId,
-      phase: "failed",
+      phase: "cancelled",
       error: "Handoff has expired",
+    };
+  }
+
+  if (record.request.sourceAgentId === params.receivingAgentId) {
+    return {
+      success: false,
+      handoffId: params.handoffId,
+      phase: record.phase,
+      error: "Source and receiving agents must be different",
     };
   }
 
@@ -1001,7 +1017,11 @@ async function cleanupExpiredHandoffs(): Promise<number> {
         expiresAt: record.request.expiresAt.toISOString(),
       });
 
-      await transitionPhase(id, "failed", { reason: "timeout" });
+      await transitionPhase(
+        id,
+        record.phase === "transfer" ? "failed" : "cancelled",
+        { reason: "timeout" },
+      );
       expiredCount++;
 
       logger.debug(

@@ -19,7 +19,7 @@ import type {
   CheckpointMetadata,
   TokenUsage,
 } from "@flywheel/agent-drivers";
-import { desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { agents, checkpoints as checkpointsTable, db } from "../db";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
@@ -1071,19 +1071,30 @@ export async function deleteCheckpoint(checkpointId: string): Promise<void> {
 export async function transferCheckpoint(
   checkpointId: string,
   targetAgentId: string,
+  expectedSourceAgentId?: string,
 ): Promise<void> {
   const log = getLogger();
 
   const result = await db
     .update(checkpointsTable)
-    .set({ agentId: targetAgentId })
-    .where(eq(checkpointsTable.id, checkpointId))
+    .set({
+      agentId: targetAgentId,
+      state: sql`json_set(${checkpointsTable.state}, '$.agentId', ${targetAgentId})`,
+    })
+    .where(
+      and(
+        eq(checkpointsTable.id, checkpointId),
+        expectedSourceAgentId === undefined
+          ? undefined
+          : eq(checkpointsTable.agentId, expectedSourceAgentId),
+      ),
+    )
     .returning({ id: checkpointsTable.id });
 
   if (result.length === 0) {
     throw new CheckpointError(
       "CHECKPOINT_NOT_FOUND",
-      `Checkpoint ${checkpointId} not found`,
+      `Checkpoint ${checkpointId} not found or its owner changed`,
     );
   }
 
