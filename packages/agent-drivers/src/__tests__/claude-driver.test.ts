@@ -191,6 +191,7 @@ describe("ClaudeSDKDriver", () => {
         expect(request["model"]).toBe(agentConfig.model);
         expect(request["temperature"]).toBe(0.2);
         expect(request["max_tokens"]).toBe(512);
+        expect(request["stream"]).toBe(false);
       }
       expect(requests[0]?.["messages"]).toEqual([
         {
@@ -321,6 +322,326 @@ describe("ClaudeSDKDriver", () => {
       expect(
         (await driver.getState(agentConfig.id)).tokenUsage.totalTokens,
       ).toBe(0);
+    });
+    describe("streaming", () => {
+      const encoder = new TextEncoder();
+
+      function frame(event: Record<string, unknown>, newline = "\n"): string {
+        return `event: ${event["type"]}${newline}data: ${JSON.stringify(event)}${newline}${newline}`;
+      }
+
+      function startFrame(): string {
+        return frame({
+          type: "message_start",
+          message: { usage: { input_tokens: 25, output_tokens: 1 } },
+        });
+      }
+
+      function textFrame(text: string): string {
+        return frame({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text },
+        });
+      }
+
+      function streamResponse(
+        body: string | Uint8Array,
+        splitBytes = false,
+      ): Response {
+        const bytes = typeof body === "string" ? encoder.encode(body) : body;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              if (splitBytes) {
+                for (let index = 0; index < bytes.length; index++) {
+                  controller.enqueue(bytes.slice(index, index + 1));
+                }
+              } else {
+                controller.enqueue(bytes);
+              }
+              controller.close();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream; charset=utf-8" } },
+        );
+      }
+
+      async function waitForOutput(): Promise<void> {
+        for (let attempt = 0; attempt < 100; attempt++) {
+          if ((await driver.getOutput(agentConfig.id)).length > 0) return;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        throw new Error("Agent did not emit streamed output");
+      }
+
+      beforeEach(() => {
+        driver = new ClaudeSDKDriver(
+          {
+            ...createDriverOptions("sdk", { driverId: "claude-stream-test" }),
+            stallThresholdMs: 0,
+          },
+          { apiKey: "test-value" },
+        );
+      });
+
+      it("emits output before completion and commits final history exactly once", async () => {
+        let controller!: ReadableStreamDefaultController<Uint8Array>;
+        let cancelled = false;
+        globalThis.fetch = (async (_input, init) => {
+          requests.push(JSON.parse(String(init?.body)));
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(value) {
+                controller = value;
+              },
+              cancel() {
+                cancelled = true;
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }) as typeof fetch;
+        await driver.spawn(agentConfig);
+        await driver.send(agentConfig.id, "Stream a response");
+        controller.enqueue(
+          encoder.encode(startFrame() + textFrame("First part")),
+        );
+        await waitForOutput();
+
+        expect(requests[0]?.["stream"]).toBe(true);
+        expect((await driver.getState(agentConfig.id)).activityState).toBe(
+          "working",
+        );
+        const pending = await driver.createCheckpoint(agentConfig.id);
+        expect(
+          (await driver.getCheckpoint(agentConfig.id, pending.id))
+            .conversationHistory,
+        ).toHaveLength(1);
+
+        controller.enqueue(
+          encoder.encode(
+            textFrame(" and last part") +
+              frame({ type: "message_delta", usage: { output_tokens: 7 } }) +
+              frame({ type: "message_delta", usage: { output_tokens: 9 } }) +
+              frame({ type: "message_stop" }),
+          ),
+        );
+        await waitForState("idle");
+
+        expect(cancelled).toBe(true);
+        expect(
+          (await driver.getOutput(agentConfig.id)).map((line) => line.content),
+        ).toEqual(["First part", " and last part"]);
+        expect((await driver.getState(agentConfig.id)).tokenUsage).toEqual({
+          promptTokens: 25,
+          completionTokens: 9,
+          totalTokens: 34,
+        });
+        const checkpoint = await driver.createCheckpoint(agentConfig.id);
+        const history = (
+          await driver.getCheckpoint(agentConfig.id, checkpoint.id)
+        ).conversationHistory;
+        expect(history).toHaveLength(2);
+        expect(history[1]).toMatchObject({
+          role: "assistant",
+          content: "First part and last part",
+          tokenUsage: {
+            promptTokens: 25,
+            completionTokens: 9,
+            totalTokens: 34,
+          },
+        });
+      });
+
+      it("decodes split UTF-8, CRLF and multiline events across multiple text blocks", async () => {
+        const body =
+          ": heartbeat\r\n\r\n" +
+          startFrame().replaceAll("\n", "\r\n") +
+          frame({ type: "ping" }, "\r") +
+          frame({ type: "future_event", data: { ignored: true } }) +
+          frame({
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "Hello " },
+          }) +
+          textFrame("🌍") +
+          frame({ type: "content_block_stop", index: 0 }) +
+          frame({
+            type: "content_block_start",
+            index: 1,
+            content_block: { type: "text", text: "\n" },
+          }) +
+          textFrame("Café") +
+          'data: {"type":"message_delta",\r\ndata: "usage":{"output_tokens":5}}\r\n\r\n' +
+          frame({ type: "message_stop" }, "\r\n");
+        globalThis.fetch = (async () =>
+          streamResponse(body, true)) as unknown as typeof fetch;
+        await driver.spawn(agentConfig);
+        await driver.send(agentConfig.id, "Unicode response");
+        await waitForState("idle");
+
+        expect(
+          (await driver.getOutput(agentConfig.id))
+            .map((line) => line.content)
+            .join(""),
+        ).toBe("Hello 🌍\nCafé");
+        expect((await driver.getState(agentConfig.id)).tokenUsage).toEqual({
+          promptTokens: 25,
+          completionTokens: 5,
+          totalTokens: 30,
+        });
+      });
+
+      for (const [name, ending] of [
+        [
+          "provider error",
+          frame({
+            type: "error",
+            error: { type: "overloaded_error", message: "Overloaded" },
+          }),
+        ],
+        ["premature EOF", ""],
+        ["malformed JSON", "data: {not-json}\n\n"],
+        ["unterminated terminal event", 'data: {"type":"message_stop"}'],
+      ]) {
+        it(`reports ${name} without recording a completed assistant turn`, async () => {
+          globalThis.fetch = (async () =>
+            streamResponse(
+              startFrame() + textFrame("Partial output") + ending,
+            )) as unknown as typeof fetch;
+          await driver.spawn(agentConfig);
+          await driver.send(agentConfig.id, "A request");
+          await waitForState("error");
+
+          expect((await driver.getOutput(agentConfig.id))[0]?.content).toBe(
+            "Partial output",
+          );
+          const checkpoint = await driver.createCheckpoint(agentConfig.id);
+          expect(
+            (await driver.getCheckpoint(agentConfig.id, checkpoint.id))
+              .conversationHistory,
+          ).toHaveLength(1);
+        });
+      }
+
+      it("interrupts a stalled stream reader and allows the next request", async () => {
+        let cancelled = false;
+        globalThis.fetch = (async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(startFrame() + textFrame("Partial output")),
+                );
+              },
+              cancel() {
+                cancelled = true;
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          )) as unknown as typeof fetch;
+        await driver.spawn(agentConfig);
+        await driver.send(agentConfig.id, "A request");
+        await waitForOutput();
+        await driver.interrupt(agentConfig.id);
+        expect(cancelled).toBe(true);
+
+        globalThis.fetch = (async () =>
+          streamResponse(
+            startFrame() +
+              textFrame("New response") +
+              frame({ type: "message_stop" }),
+          )) as unknown as typeof fetch;
+        await driver.send(agentConfig.id, "New request");
+        await waitForState("idle");
+        const checkpoint = await driver.createCheckpoint(agentConfig.id);
+        const history = (
+          await driver.getCheckpoint(agentConfig.id, checkpoint.id)
+        ).conversationHistory;
+        expect(history).toHaveLength(3);
+        expect(history[2]).toMatchObject({
+          role: "assistant",
+          content: "New response",
+        });
+      });
+
+      it("rejects oversized unfinished events and releases the response reader", async () => {
+        let cancelled = false;
+        globalThis.fetch = (async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(`data: ${"x".repeat(1024 * 1024)}`),
+                );
+              },
+              cancel() {
+                cancelled = true;
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          )) as unknown as typeof fetch;
+        await driver.spawn(agentConfig);
+        await driver.send(agentConfig.id, "A request");
+        await waitForState("error");
+        expect(cancelled).toBe(true);
+        expect(await driver.getOutput(agentConfig.id)).toHaveLength(0);
+      });
+
+      it("rejects invalid UTF-8 without adding replacement characters to output", async () => {
+        const prefix = encoder.encode(startFrame());
+        const bytes = new Uint8Array(prefix.length + 1);
+        bytes.set(prefix);
+        bytes[prefix.length] = 0xff;
+        globalThis.fetch = (async () =>
+          streamResponse(bytes)) as unknown as typeof fetch;
+        await driver.spawn(agentConfig);
+        await driver.send(agentConfig.id, "A request");
+        await waitForState("error");
+        expect(await driver.getOutput(agentConfig.id)).toHaveLength(0);
+      });
+
+      it("fails clearly when a streaming request receives a non-stream response", async () => {
+        globalThis.fetch = (async () => response()) as unknown as typeof fetch;
+        await driver.spawn(agentConfig);
+        await driver.send(agentConfig.id, "A request");
+        await waitForState("error");
+        expect(await driver.getOutput(agentConfig.id)).toHaveLength(0);
+      });
+
+      it("bounds total response text even when each event is small enough", async () => {
+        let cancelled = false;
+        let chunks = 0;
+        globalThis.fetch = (async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    chunks++ === 0
+                      ? startFrame()
+                      : textFrame("x".repeat(512 * 1024)),
+                  ),
+                );
+              },
+              cancel() {
+                cancelled = true;
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          )) as unknown as typeof fetch;
+        await driver.spawn(agentConfig);
+        await driver.send(agentConfig.id, "A request");
+        await waitForState("error");
+        expect(cancelled).toBe(true);
+        expect(
+          (await driver.getOutput(agentConfig.id)).reduce(
+            (length, line) => length + line.content.length,
+            0,
+          ),
+        ).toBe(16 * 1024 * 1024);
+      });
     });
   });
 

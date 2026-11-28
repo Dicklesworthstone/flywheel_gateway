@@ -59,6 +59,15 @@ interface ConversationMessage {
   tokenUsage?: TokenUsage;
 }
 
+interface ClaudeResponse {
+  content: string;
+  tokenUsage: TokenUsage;
+}
+
+// Bound malformed streams even when the upstream ignores max_tokens.
+const MAX_STREAM_EVENT_CHARS = 1024 * 1024;
+const MAX_RESPONSE_CHARS = 16 * 1024 * 1024;
+
 /**
  * Claude SDK Driver implementation.
  */
@@ -418,6 +427,7 @@ export class ClaudeSDKDriver extends BaseDriver {
             max_tokens: this.defaultMaxTokens,
             system: session.config.systemPrompt,
             temperature: session.config.temperature,
+            stream: this.streaming,
             messages,
           }),
           signal,
@@ -429,48 +439,24 @@ export class ClaudeSDKDriver extends BaseDriver {
           );
         }
 
-        const data = await response.json();
+        const { content, tokenUsage } = this.streaming
+          ? await this.readStreamingResponse(agentId, response, signal)
+          : await this.readMessageResponse(agentId, response, signal);
         signal.throwIfAborted();
-        const content = (data.content ?? [])
-          .filter(
-            (block: { type?: string; text?: unknown }) =>
-              block.type === "text" && typeof block.text === "string",
-          )
-          .map((block: { text: string }) => block.text)
-          .join("");
-
-        this.updateState(agentId, { activityState: "working" });
-
-        this.addOutput(agentId, {
-          timestamp: new Date(),
-          type: "text",
-          content: content,
-        });
 
         // Add assistant message to history
         session.conversationHistory.push({
           role: "assistant",
-          content: content,
+          content,
           timestamp: new Date(),
-          tokenUsage: {
-            promptTokens: data.usage?.input_tokens ?? 0,
-            completionTokens: data.usage?.output_tokens ?? 0,
-            totalTokens:
-              (data.usage?.input_tokens ?? 0) +
-              (data.usage?.output_tokens ?? 0),
-          },
+          tokenUsage,
         });
 
         // Prune history to prevent unbounded growth
         this.pruneConversationHistory(session);
 
         // Update token usage
-        this.updateTokenUsage(agentId, {
-          promptTokens: data.usage?.input_tokens ?? 0,
-          completionTokens: data.usage?.output_tokens ?? 0,
-          totalTokens:
-            (data.usage?.input_tokens ?? 0) + (data.usage?.output_tokens ?? 0),
-        });
+        this.updateTokenUsage(agentId, tokenUsage);
       } else {
         // Fallback: Simulation for testing/dev without API key
         await this.delay(100, signal);
@@ -517,6 +503,208 @@ export class ClaudeSDKDriver extends BaseDriver {
         session.currentRequestController = undefined;
       }
     }
+  }
+
+  private async readMessageResponse(
+    agentId: string,
+    response: Response,
+    signal: AbortSignal,
+  ): Promise<ClaudeResponse> {
+    const data = await response.json();
+    signal.throwIfAborted();
+    if (!Array.isArray(data.content)) {
+      throw new Error("Anthropic API returned an invalid message");
+    }
+    const content = data.content
+      .filter(
+        (block: { type?: string; text?: unknown }) =>
+          block?.type === "text" && typeof block.text === "string",
+      )
+      .map((block: { text: string }) => block.text)
+      .join("");
+    const tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    this.readUsage(tokenUsage, data.usage);
+    this.updateState(agentId, { activityState: "working" });
+    this.addOutput(agentId, { timestamp: new Date(), type: "text", content });
+    return { content, tokenUsage };
+  }
+
+  /**
+   * Decode Anthropic SSE without buffering the complete response. Only a
+   * message_stop commits assistant history; truncated/error streams stay errors.
+   */
+  private async readStreamingResponse(
+    agentId: string,
+    response: Response,
+    signal: AbortSignal,
+  ): Promise<ClaudeResponse> {
+    if (
+      !response.body ||
+      response.headers
+        .get("content-type")
+        ?.split(";")[0]
+        ?.trim()
+        .toLowerCase() !== "text/event-stream"
+    ) {
+      await response.body?.cancel();
+      throw new Error(
+        "Anthropic API did not return a server-sent event stream",
+      );
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    let content = "";
+    let buffer = "";
+    let scanOffset = 0;
+    let dataLines: string[] = [];
+    let eventLength = 0;
+    let started = false;
+    let complete = false;
+
+    const appendText = (text: unknown) => {
+      if (typeof text !== "string") {
+        throw new Error("Anthropic stream contained an invalid text delta");
+      }
+      if (content.length + text.length > MAX_RESPONSE_CHARS) {
+        throw new Error("Anthropic stream exceeded the response size limit");
+      }
+      if (!text) return;
+      content += text;
+      this.addOutput(agentId, {
+        timestamp: new Date(),
+        type: "text",
+        content: text,
+      });
+    };
+
+    const dispatchEvent = (data: string) => {
+      signal.throwIfAborted();
+      const event = JSON.parse(data);
+      if (
+        !event ||
+        typeof event !== "object" ||
+        typeof event.type !== "string"
+      ) {
+        throw new Error("Anthropic stream contained an invalid event");
+      }
+      switch (event.type) {
+        case "error":
+          throw new Error(
+            `Anthropic stream error: ${event.error?.message ?? event.error?.type ?? "Unknown error"}`,
+          );
+        case "message_start":
+          if (started)
+            throw new Error("Anthropic stream repeated message_start");
+          started = true;
+          this.readUsage(tokenUsage, event.message?.usage);
+          this.updateState(agentId, { activityState: "working" });
+          break;
+        case "content_block_start":
+          if (!started)
+            throw new Error("Anthropic stream omitted message_start");
+          if (event.content_block?.type === "text") {
+            appendText(event.content_block.text);
+          }
+          break;
+        case "content_block_delta":
+          if (!started)
+            throw new Error("Anthropic stream omitted message_start");
+          if (event.delta?.type === "text_delta") appendText(event.delta.text);
+          break;
+        case "message_delta":
+          if (!started)
+            throw new Error("Anthropic stream omitted message_start");
+          // Usage values in message_delta are cumulative, not increments.
+          this.readUsage(tokenUsage, event.usage);
+          break;
+        case "message_stop":
+          if (!started)
+            throw new Error("Anthropic stream omitted message_start");
+          complete = true;
+          break;
+        // Ping, non-text deltas and future event types carry no visible text.
+      }
+    };
+
+    const acceptLine = (line: string) => {
+      if (line.length + eventLength > MAX_STREAM_EVENT_CHARS) {
+        throw new Error("Anthropic stream exceeded the event size limit");
+      }
+      if (line === "") {
+        if (dataLines.length > 0) dispatchEvent(dataLines.join("\n"));
+        dataLines = [];
+        eventLength = 0;
+      } else if (line === "data" || line.startsWith("data:")) {
+        const value = line.slice(5).replace(/^ /, "");
+        dataLines.push(value);
+        eventLength += value.length + 1;
+      }
+    };
+
+    const consume = (chunk: string, atEnd = false) => {
+      buffer += chunk;
+      while (scanOffset < buffer.length && !complete) {
+        const char = buffer[scanOffset];
+        if (char !== "\r" && char !== "\n") {
+          scanOffset++;
+          continue;
+        }
+        // A CRLF delimiter can be split between network chunks.
+        if (char === "\r" && scanOffset === buffer.length - 1 && !atEnd) break;
+        const width = char === "\r" && buffer[scanOffset + 1] === "\n" ? 2 : 1;
+        const line = buffer.slice(0, scanOffset);
+        buffer = buffer.slice(scanOffset + width);
+        scanOffset = 0;
+        acceptLine(line);
+      }
+      if (!complete && buffer.length + eventLength > MAX_STREAM_EVENT_CHARS) {
+        throw new Error("Anthropic stream exceeded the event size limit");
+      }
+    };
+
+    const cancelOnAbort = () => {
+      void reader.cancel(signal.reason).catch(() => {});
+    };
+    signal.addEventListener("abort", cancelOnAbort, { once: true });
+    try {
+      while (!complete) {
+        signal.throwIfAborted();
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        consume(decoder.decode(value, { stream: !done }), done);
+        if (done) break;
+      }
+      if (!complete)
+        throw new Error("Anthropic stream ended before message_stop");
+      return { content, tokenUsage };
+    } finally {
+      signal.removeEventListener("abort", cancelOnAbort);
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+
+  private readUsage(target: TokenUsage, usage: unknown): void {
+    if (!usage || typeof usage !== "object") return;
+    const values = usage as Record<string, unknown>;
+    for (const [key, field] of [
+      ["input_tokens", "promptTokens"],
+      ["output_tokens", "completionTokens"],
+    ] as const) {
+      const value = values[key];
+      if (value === undefined) continue;
+      if (
+        typeof value !== "number" ||
+        !Number.isSafeInteger(value) ||
+        value < 0
+      ) {
+        throw new Error(`Anthropic API returned invalid ${key}`);
+      }
+      target[field] = value;
+    }
+    target.totalTokens = target.promptTokens + target.completionTokens;
   }
 
   private readConversationHistory(history: unknown): ConversationMessage[] {
