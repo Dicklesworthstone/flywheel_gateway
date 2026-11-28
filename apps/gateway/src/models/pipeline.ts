@@ -187,7 +187,7 @@ export interface WaitConfig {
   duration?: number;
   /** ISO date string or variable (for 'until' mode) */
   until?: string;
-  /** Unique token for webhook resume (for 'webhook' mode) */
+  /** Optional additional secret required in X-Pipeline-Webhook-Token */
   webhookToken?: string;
   /** Maximum wait time in milliseconds */
   timeout: number;
@@ -455,6 +455,10 @@ export interface PipelineStep {
   result?: StepResult | undefined;
   /** Approval records (for approval steps) */
   approvals?: ApprovalRecord[] | undefined;
+  /** Current webhook wait; its ID changes for every iteration and resume. */
+  webhookWait?:
+    | { id: string; expiresAt: string; callbackPath: string }
+    | undefined;
   /** When the step started */
   startedAt?: Date | undefined;
   /** When the step completed */
@@ -689,8 +693,20 @@ export interface PipelineRunFilter {
  * Serialize dates in a pipeline step for API responses.
  */
 export function serializeStep(step: PipelineStep): Record<string, unknown> {
+  const config =
+    step.config.type === "wait"
+      ? {
+          ...step.config,
+          config: {
+            ...step.config.config,
+            webhookToken: undefined,
+            webhookTokenConfigured: Boolean(step.config.config.webhookToken),
+          },
+        }
+      : step.config;
   return {
     ...step,
+    config,
     ...(step.startedAt && { startedAt: step.startedAt.toISOString() }),
     ...(step.completedAt && { completedAt: step.completedAt.toISOString() }),
     ...(step.approvals && {

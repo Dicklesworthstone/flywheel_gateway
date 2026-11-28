@@ -9,6 +9,7 @@
  * - Retry with exponential backoff
  */
 
+import { timingSafeEqual } from "node:crypto";
 import type { AgentEvent, OutputLine } from "@flywheel/agent-drivers";
 import { sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
@@ -83,6 +84,24 @@ const pendingApprovals = new Map<
 
 /** Active run controllers for cancellation */
 const activeRunControllers = new Map<string, AbortController>();
+
+/** Execution settlement prevents an aborted attempt from racing its resume. */
+const activeRunExecutions = new Map<string, Promise<void>>();
+
+export type WebhookDeliveryResult = "accepted" | "not_pending" | "unauthorized";
+
+/** Waiters are scoped to one run, step and execution of that step. */
+const pendingWebhooks = new Map<
+  string,
+  Map<
+    string,
+    (
+      waitId: string,
+      token: string | undefined,
+      payload: unknown,
+    ) => WebhookDeliveryResult
+  >
+>();
 
 let pipelineTablesReady = false;
 let pipelinesHydrated = false;
@@ -1431,8 +1450,10 @@ async function executeLoop(
 async function executeWait(
   config: WaitConfig,
   context: Record<string, unknown>,
+  run: PipelineRun,
+  step: PipelineStep,
   signal?: AbortSignal,
-): Promise<{ waitedMs: number; reason: string }> {
+): Promise<{ waitedMs: number; reason: string; payload?: unknown }> {
   const log = getLogger();
   const startTime = Date.now();
 
@@ -1471,15 +1492,108 @@ async function executeWait(
     }
 
     case "webhook": {
-      // For webhook mode, we'd normally wait for an external callback
-      // This is a placeholder - in production, you'd register a callback handler
-      log.warn(
-        "[PIPELINE] Webhook wait mode not fully implemented - timing out",
-      );
+      if (
+        !Number.isFinite(config.timeout) ||
+        config.timeout <= 0 ||
+        config.timeout > 2_147_483_647
+      ) {
+        throw new PipelineExecutionError(
+          "INVALID_WEBHOOK_WAIT",
+          "Webhook wait timeout must be between 1 and 2147483647 milliseconds",
+        );
+      }
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error("Execution cancelled"));
+          return;
+        }
 
-      await sleep(config.timeout, signal);
+        const waitId = crypto.randomUUID();
+        const deadline = Date.now() + config.timeout;
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const cleanup = () => {
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          const runWaiters = pendingWebhooks.get(run.id);
+          if (runWaiters?.get(step.id) === deliver) {
+            runWaiters.delete(step.id);
+            if (runWaiters.size === 0) pendingWebhooks.delete(run.id);
+          }
+          if (step.webhookWait?.id === waitId) step.webhookWait = undefined;
+        };
+        const expire = () => {
+          if (settled) return;
+          cleanup();
+          reject(
+            new PipelineExecutionError(
+              "WEBHOOK_WAIT_TIMEOUT",
+              "No webhook callback arrived before the wait deadline",
+            ),
+          );
+        };
+        const onAbort = () => {
+          if (settled) return;
+          cleanup();
+          reject(new Error("Execution cancelled"));
+        };
+        const deliver = (
+          requestedWaitId: string,
+          token: string | undefined,
+          payload: unknown,
+        ): WebhookDeliveryResult => {
+          if (settled || requestedWaitId !== waitId || signal?.aborted) {
+            return "not_pending";
+          }
+          // A delayed timer must not extend the callback's validity window.
+          if (Date.now() >= deadline) {
+            expire();
+            return "not_pending";
+          }
+          if (config.webhookToken) {
+            const expected = Buffer.from(config.webhookToken);
+            const provided = Buffer.from(token ?? "");
+            if (
+              provided.length !== expected.length ||
+              !timingSafeEqual(provided, expected)
+            ) {
+              return "unauthorized";
+            }
+          }
+          // Consume before resolving so concurrent/retried requests cannot win twice.
+          cleanup();
+          resolve({
+            waitedMs: Date.now() - startTime,
+            reason: "webhook_received",
+            payload,
+          });
+          return "accepted";
+        };
 
-      return { waitedMs: Date.now() - startTime, reason: "webhook_timeout" };
+        let runWaiters = pendingWebhooks.get(run.id);
+        if (!runWaiters) {
+          runWaiters = new Map();
+          pendingWebhooks.set(run.id, runWaiters);
+        }
+        if (runWaiters.has(step.id)) {
+          reject(
+            new PipelineExecutionError(
+              "INVALID_WEBHOOK_WAIT",
+              "Concurrent executions of the same webhook wait are not supported",
+            ),
+          );
+          return;
+        }
+        runWaiters.set(step.id, deliver);
+        step.webhookWait = {
+          id: waitId,
+          expiresAt: new Date(deadline).toISOString(),
+          callbackPath: `/pipelines/${encodeURIComponent(run.pipelineId)}/runs/${encodeURIComponent(run.id)}/steps/${encodeURIComponent(step.id)}/webhook`,
+        };
+        timer = setTimeout(expire, config.timeout);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
     }
 
     default:
@@ -2768,7 +2882,9 @@ async function executeStep(
   const isRetryable = (error: unknown): boolean => {
     if (
       error instanceof PipelineExecutionError &&
-      APPROVAL_FAILURE_CODES.has(error.code)
+      (APPROVAL_FAILURE_CODES.has(error.code) ||
+        error.code === "WEBHOOK_WAIT_TIMEOUT" ||
+        error.code === "INVALID_WEBHOOK_WAIT")
     ) {
       return false;
     }
@@ -2859,7 +2975,7 @@ async function executeStep(
           }
           case "wait": {
             const config = step.config as { type: "wait"; config: WaitConfig };
-            return executeWait(config.config, run.context, signal);
+            return executeWait(config.config, run.context, run, step, signal);
           }
           case "transform": {
             const config = step.config as {
@@ -2957,6 +3073,18 @@ function getRootStepIds(steps: PipelineStep[]): string[] {
       throw new PipelineExecutionError(
         "INVALID_PIPELINE",
         `Step ${step.id} has a mismatched configuration type`,
+      );
+    }
+    if (
+      step.config.type === "wait" &&
+      step.config.config.mode === "webhook" &&
+      (!Number.isFinite(step.config.config.timeout) ||
+        step.config.config.timeout <= 0 ||
+        step.config.config.timeout > 2_147_483_647)
+    ) {
+      throw new PipelineExecutionError(
+        "INVALID_WEBHOOK_WAIT",
+        "Webhook wait timeout must be between 1 and 2147483647 milliseconds",
       );
     }
     stepMap.set(step.id, step);
@@ -3355,19 +3483,43 @@ export function updatePipeline(
 
   // Update steps (replace all)
   if (input.steps) {
-    pipeline.steps = input.steps.map((s) => ({
-      id: s.id,
-      name: s.name,
-      description: s.description,
-      type: s.type,
-      config: s.config,
-      status: "pending" as StepStatus,
-      dependsOn: s.dependsOn,
-      retryPolicy: s.retryPolicy,
-      condition: s.condition,
-      continueOnFailure: s.continueOnFailure,
-      timeout: s.timeout,
-    }));
+    const previousSteps = new Map(
+      pipeline.steps.map((step) => [step.id, step]),
+    );
+    pipeline.steps = input.steps.map((s) => {
+      let config = s.config;
+      const previous = previousSteps.get(s.id)?.config;
+      // Responses omit the secret; an edit round-trip must not remove it.
+      // An explicit empty token clears this optional additional credential.
+      if (
+        config.type === "wait" &&
+        config.config.mode === "webhook" &&
+        config.config.webhookToken === undefined &&
+        previous?.type === "wait" &&
+        previous.config.webhookToken !== undefined
+      ) {
+        config = {
+          ...config,
+          config: {
+            ...config.config,
+            webhookToken: previous.config.webhookToken,
+          },
+        };
+      }
+      return {
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        type: s.type,
+        config,
+        status: "pending" as StepStatus,
+        dependsOn: s.dependsOn,
+        retryPolicy: s.retryPolicy,
+        condition: s.condition,
+        continueOnFailure: s.continueOnFailure,
+        timeout: s.timeout,
+      };
+    });
   }
 
   pipeline.version++;
@@ -3468,6 +3620,22 @@ export function listPipelines(filter: PipelineFilter = {}): {
 // Run Operations
 // ============================================================================
 
+function startRunExecution(
+  pipeline: Pipeline,
+  run: PipelineRun,
+  signal: AbortSignal,
+): void {
+  const execution = executePipeline(pipeline, run, signal).catch(() => {
+    // Error and terminal state are recorded by executePipeline.
+  });
+  activeRunExecutions.set(run.id, execution);
+  void execution.then(() => {
+    if (activeRunExecutions.get(run.id) === execution) {
+      activeRunExecutions.delete(run.id);
+    }
+  });
+}
+
 /**
  * Start a pipeline run.
  */
@@ -3530,9 +3698,7 @@ export async function runPipeline(
   );
 
   // Execute pipeline in background
-  executePipeline(pipeline, run, abortController.signal).catch(() => {
-    // Error already logged in executePipeline
-  });
+  startRunExecution(pipeline, run, abortController.signal);
 
   return run;
 }
@@ -3577,6 +3743,11 @@ export async function resumeRun(
     return undefined;
   }
 
+  // Abort settles asynchronously. Starting a new attempt sooner lets the old
+  // attempt mark its replacement cancelled or clear its live waiters.
+  await activeRunExecutions.get(runId);
+  if (run.status !== "paused") return undefined;
+
   const pipeline = pipelines.get(run.pipelineId);
   if (!pipeline) {
     return undefined;
@@ -3590,9 +3761,7 @@ export async function resumeRun(
   log.info({ runId, pipelineId: run.pipelineId }, "[PIPELINE] Resuming run");
 
   // Resume execution
-  executePipeline(pipeline, run, abortController.signal).catch(() => {
-    // Error already logged
-  });
+  startRunExecution(pipeline, run, abortController.signal);
 
   return run;
 }
@@ -3713,6 +3882,19 @@ export function submitApproval(
   return handler(decision);
 }
 
+/** Deliver one authenticated callback to the current execution of a wait step. */
+export function submitWebhook(
+  runId: string,
+  stepId: string,
+  waitId: string,
+  payload: unknown,
+  token?: string,
+): WebhookDeliveryResult {
+  if (runs.get(runId)?.status !== "running") return "not_pending";
+  const deliver = pendingWebhooks.get(runId)?.get(stepId);
+  return deliver?.(waitId, token, payload) ?? "not_pending";
+}
+
 // ============================================================================
 // Testing Utilities
 // ============================================================================
@@ -3728,6 +3910,8 @@ export function clearAll(): void {
     controller.abort();
   }
   activeRunControllers.clear();
+  activeRunExecutions.clear();
+  pendingWebhooks.clear();
   pipelinesHydrated = true;
   try {
     ensurePipelineTables();

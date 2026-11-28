@@ -216,6 +216,39 @@ DELETE /agents/:agentId?graceful=true
 
 Returns `202 Accepted` with termination status.
 
+## Pipeline Webhook Waits
+
+A pipeline `wait` step with `mode: "webhook"` pauses downstream work until an
+external result arrives. Set `timeout` in milliseconds. You may also configure
+`webhookToken` as an additional shared secret; ordinary gateway authentication
+still applies to every callback.
+
+After starting the pipeline, fetch `GET /pipelines/{pipelineId}/runs/{runId}`.
+The running step includes `webhookWait.id`, `webhookWait.expiresAt`, and
+`webhookWait.callbackPath`. Send the callback to that path:
+
+```http
+POST /pipelines/{pipelineId}/runs/{runId}/steps/{stepId}/webhook
+Authorization: Bearer <gateway-token>
+X-Pipeline-Webhook-Token: <optional-configured-secret>
+Content-Type: application/json
+
+{"waitId":"<webhookWait.id>","payload":{"answer":42}}
+```
+
+On acceptance, the step completes with `reason: "webhook_received"` and the
+payload is available to later steps at `step_{stepId}_output.payload`. The
+callback is consumed once. A duplicate, expired, cancelled, or stale callback
+returns `409 WEBHOOK_NOT_PENDING`; an incorrect configured secret returns `403`.
+Each loop iteration and each pause/resume creates a new wait ID, so callers must
+read the current run before delivering a new result. A timeout fails the step
+with `WEBHOOK_WAIT_TIMEOUT` and is not automatically retried.
+
+Pipeline and run responses omit the secret and report `webhookTokenConfigured`.
+Updating an existing step without a token preserves its configured secret; set
+`webhookToken` to an empty string to remove that optional credential. Waiters are
+active within the gateway process; callbacks are not queued before a step starts.
+
 ## Cost Analytics API
 
 Track AI usage costs, manage budgets, and get optimization recommendations.

@@ -13,6 +13,7 @@ import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
 import {
   type CreatePipelineInput,
+  type PipelineRun,
   type PipelineStatus,
   serializePipeline,
   serializeRun,
@@ -33,6 +34,7 @@ import {
   resumeRun,
   runPipeline,
   submitApproval,
+  submitWebhook,
   TRANSFORM_MAP_ALLOWED_IDENTIFIERS,
   TRANSFORM_REDUCE_ALLOWED_IDENTIFIERS,
   updatePipeline,
@@ -143,8 +145,8 @@ const StepConfigSchema = z.discriminatedUnion("type", [
       mode: z.enum(["duration", "until", "webhook"]),
       duration: z.number().positive().optional(),
       until: z.string().optional(),
-      webhookToken: z.string().optional(),
-      timeout: z.number().positive(),
+      webhookToken: z.string().max(512).optional(),
+      timeout: z.number().positive().max(2_147_483_647),
     }),
   }),
   z.object({
@@ -408,6 +410,11 @@ const ApprovalSchema = z.object({
   comment: z.string().max(1000).optional(),
 });
 
+const WebhookCallbackSchema = z.object({
+  waitId: z.string().uuid(),
+  payload: z.unknown().optional(),
+});
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -486,6 +493,14 @@ function resolveRequiredUserId(c: Context): string | Response {
     return sendError(c, "INVALID_REQUEST", "user_id is required", 400);
   }
   return resolved.userId;
+}
+
+function requirePipelineRun(c: Context, runId: string): PipelineRun | Response {
+  const run = getRun(runId);
+  if (!run || run.pipelineId !== c.req.param("id")) {
+    return sendNotFound(c, "pipeline_run", runId);
+  }
+  return run;
 }
 
 async function parseOptionalJson(c: Context): Promise<unknown | Response> {
@@ -687,6 +702,8 @@ pipelines.post("/:id/pause", (c) => {
       return sendError(c, "INVALID_REQUEST", "run_id is required", 400);
     }
 
+    const existing = requirePipelineRun(c, runId);
+    if (existing instanceof Response) return existing;
     const run = pauseRun(runId);
 
     if (!run) {
@@ -715,6 +732,8 @@ pipelines.post("/:id/resume", async (c) => {
       return sendError(c, "INVALID_REQUEST", "run_id is required", 400);
     }
 
+    const existing = requirePipelineRun(c, runId);
+    if (existing instanceof Response) return existing;
     const run = await resumeRun(runId);
 
     if (!run) {
@@ -743,6 +762,8 @@ pipelines.post("/:id/cancel", (c) => {
       return sendError(c, "INVALID_REQUEST", "run_id is required", 400);
     }
 
+    const existing = requirePipelineRun(c, runId);
+    if (existing instanceof Response) return existing;
     const run = cancelRun(runId);
 
     if (!run) {
@@ -766,6 +787,8 @@ pipelines.post("/:id/cancel", (c) => {
 pipelines.post("/:id/runs/:runId/pause", (c) => {
   try {
     const runId = c.req.param("runId");
+    const existing = requirePipelineRun(c, runId);
+    if (existing instanceof Response) return existing;
     const run = pauseRun(runId);
     if (!run) {
       return sendError(
@@ -787,6 +810,8 @@ pipelines.post("/:id/runs/:runId/pause", (c) => {
 pipelines.post("/:id/runs/:runId/resume", async (c) => {
   try {
     const runId = c.req.param("runId");
+    const existing = requirePipelineRun(c, runId);
+    if (existing instanceof Response) return existing;
     const run = await resumeRun(runId);
     if (!run) {
       return sendError(
@@ -808,6 +833,8 @@ pipelines.post("/:id/runs/:runId/resume", async (c) => {
 pipelines.post("/:id/runs/:runId/cancel", (c) => {
   try {
     const runId = c.req.param("runId");
+    const existing = requirePipelineRun(c, runId);
+    if (existing instanceof Response) return existing;
     const run = cancelRun(runId);
     if (!run) {
       return sendError(
@@ -886,21 +913,7 @@ pipelines.get("/:id/runs/:runId", (c) => {
       return sendNotFound(c, "pipeline_run", runId);
     }
 
-    // Include step details in the response
-    return sendResource(c, "pipeline_run", {
-      ...serializeRun(run),
-      steps: pipeline.steps.map((step) => ({
-        id: step.id,
-        name: step.name,
-        type: step.type,
-        status: step.status,
-        result: step.result,
-        ...(step.startedAt && { startedAt: step.startedAt.toISOString() }),
-        ...(step.completedAt && {
-          completedAt: step.completedAt.toISOString(),
-        }),
-      })),
-    });
+    return sendResource(c, "pipeline_run", serializeRun(run));
   } catch (error) {
     return handleError(error, c);
   }
@@ -909,6 +922,59 @@ pipelines.get("/:id/runs/:runId", (c) => {
 // ============================================================================
 // Approval Routes
 // ============================================================================
+
+/**
+ * POST /pipelines/:id/runs/:runId/steps/:stepId/webhook
+ * Deliver to the current wait instance. Normal gateway authentication applies;
+ * configured webhook secrets are additional credentials, supplied in a header.
+ */
+pipelines.post("/:id/runs/:runId/steps/:stepId/webhook", async (c) => {
+  try {
+    const pipelineId = c.req.param("id");
+    const runId = c.req.param("runId");
+    const stepId = c.req.param("stepId");
+    const run = getRun(runId);
+    if (!run || run.pipelineId !== pipelineId) {
+      return sendNotFound(c, "pipeline_run", runId);
+    }
+    const step = run.steps.find((candidate) => candidate.id === stepId);
+    if (!step) return sendNotFound(c, "pipeline_step", stepId);
+
+    const body = await parseOptionalJson(c);
+    if (body instanceof Response) return body;
+    const parsed = WebhookCallbackSchema.safeParse(body);
+    if (!parsed.success) {
+      return sendValidationError(c, transformZodError(parsed.error));
+    }
+
+    const result = submitWebhook(
+      runId,
+      stepId,
+      parsed.data.waitId,
+      parsed.data.payload ?? null,
+      c.req.header("X-Pipeline-Webhook-Token"),
+    );
+    if (result === "unauthorized") {
+      return sendError(c, "FORBIDDEN", "Webhook token is invalid", 403);
+    }
+    if (result === "not_pending") {
+      return sendError(
+        c,
+        "WEBHOOK_NOT_PENDING",
+        "No active webhook wait matches this callback",
+        409,
+      );
+    }
+    return sendResource(c, "webhook_result", {
+      runId,
+      stepId,
+      waitId: parsed.data.waitId,
+      accepted: true,
+    });
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
 
 /**
  * POST /pipelines/:id/runs/:runId/approve - Submit an approval decision

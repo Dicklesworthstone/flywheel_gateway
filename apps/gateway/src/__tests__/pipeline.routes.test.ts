@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { AgentEvent } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
+import { authMiddleware } from "../middleware/auth";
 import type { AgentTaskConfig, CreatePipelineInput } from "../models/pipeline";
 import { pipelines } from "../routes/pipelines";
 import * as agentService from "../services/agent";
@@ -18,8 +19,11 @@ import {
   getPipeline,
   getRun,
   pauseRun,
+  resumeRun,
   runPipeline,
   submitApproval,
+  submitWebhook,
+  updatePipeline,
 } from "../services/pipeline.service";
 
 // ============================================================================
@@ -100,6 +104,339 @@ function executionPipeline(
     steps,
   };
 }
+
+describe("Pipeline webhook waits", () => {
+  const secret = "test-webhook-secret";
+
+  async function waitUntil(check: () => boolean): Promise<void> {
+    const deadline = Date.now() + 1000;
+    while (!check()) {
+      if (Date.now() > deadline)
+        throw new Error("Timed out waiting for webhook state");
+      await Bun.sleep(1);
+    }
+  }
+
+  function input(
+    timeout = 1000,
+    token: string | undefined = secret,
+  ): CreatePipelineInput {
+    return executionPipeline([
+      {
+        id: "callback",
+        name: "Wait for external result",
+        type: "wait",
+        config: {
+          type: "wait",
+          config: {
+            mode: "webhook",
+            timeout,
+            ...(token !== undefined && { webhookToken: token }),
+          },
+        },
+      },
+      {
+        id: "consume",
+        name: "Use external result",
+        type: "transform",
+        config: {
+          type: "transform",
+          config: {
+            operations: [
+              {
+                op: "extract",
+                source: "step_callback_output",
+                query: "$.payload.answer",
+                target: "answer",
+              },
+            ],
+            outputVariable: "consumed",
+          },
+        },
+      },
+    ]);
+  }
+
+  test("publishes the live wait and consumes a callback exactly once before downstream work", async () => {
+    const pipeline = createPipeline(input());
+    const run = await runPipeline(pipeline.id);
+    const response = await app.request(
+      `/pipelines/${pipeline.id}/runs/${run.id}`,
+    );
+    const body = await response.json();
+    const step = body.data.steps[0];
+    expect(step.status).toBe("running");
+    expect(step.config.config.webhookToken).toBeUndefined();
+    expect(step.config.config.webhookTokenConfigured).toBe(true);
+    expect(step.webhookWait.expiresAt).toBeString();
+    expect(run.context["answer"]).toBeUndefined();
+
+    const deliver = () =>
+      app.request(step.webhookWait.callbackPath, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Pipeline-Webhook-Token": secret,
+        },
+        body: JSON.stringify({
+          waitId: step.webhookWait.id,
+          payload: { answer: 42 },
+        }),
+      });
+    const responses = await Promise.all([deliver(), deliver()]);
+    expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    expect(run.context["answer"]).toBe(42);
+    expect(run.steps[0]?.webhookWait).toBeUndefined();
+    expect(run.steps[0]?.result?.output).toMatchObject({
+      reason: "webhook_received",
+    });
+    const finished = await app.request(
+      `/pipelines/${pipeline.id}/runs/${run.id}`,
+    );
+    expect((await finished.json()).data.steps[0].status).toBe("completed");
+  });
+
+  test("rejects wrong credentials, stale wait IDs, malformed JSON and mismatched pipeline paths", async () => {
+    const pipeline = createPipeline(input());
+    const other = createPipeline(input());
+    const run = await runPipeline(pipeline.id);
+    const wait = run.steps[0]!.webhookWait!;
+    const request = (path: string, token: string, waitId = wait.id) =>
+      app.request(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Pipeline-Webhook-Token": token,
+        },
+        body: JSON.stringify({ waitId }),
+      });
+    expect((await request(wait.callbackPath, "wrong")).status).toBe(403);
+    expect((await request(wait.callbackPath, "")).status).toBe(403);
+    expect(
+      (await request(wait.callbackPath, secret, crypto.randomUUID())).status,
+    ).toBe(409);
+    expect(
+      (await request(wait.callbackPath.replace(pipeline.id, other.id), secret))
+        .status,
+    ).toBe(404);
+    expect(
+      (await app.request(wait.callbackPath, { method: "POST", body: "{" }))
+        .status,
+    ).toBe(400);
+    expect(run.status).toBe("running");
+    expect(run.steps[0]!.webhookWait!.id).toBe(wait.id);
+    cancelRun(run.id);
+    await waitUntil(() => run.steps[0]?.status === "cancelled");
+  });
+
+  test("timeout fails without replaying the wait or running dependent work", async () => {
+    const config = input(10);
+    config.retryPolicy = { maxRetries: 3, initialDelay: 1, maxDelay: 1 };
+    const run = await runPipeline(createPipeline(config).id);
+    const wait = run.steps[0]!.webhookWait!;
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.code).toBe("WEBHOOK_WAIT_TIMEOUT");
+    expect(run.steps[0]?.result?.retryCount).toBe(0);
+    expect(run.steps[0]?.status).toBe("failed");
+    expect(run.context["answer"]).toBeUndefined();
+    expect(submitWebhook(run.id, "callback", wait.id, {}, secret)).toBe(
+      "not_pending",
+    );
+  });
+
+  test("invalid webhook timeouts fail before any pipeline step executes", async () => {
+    for (const timeout of [
+      0,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2_147_483_648,
+    ]) {
+      const config = input(timeout);
+      config.steps.unshift(markerStep("should_not_run"));
+      const run = await runPipeline(createPipeline(config).id);
+      await waitUntil(() => run.status !== "running");
+      expect(run.error?.code).toBe("INVALID_WEBHOOK_WAIT");
+      expect(run.context["should_not_run"]).toBeUndefined();
+    }
+  });
+
+  test("cancellation consumes the wait and cannot be overwritten by a callback", async () => {
+    const run = await runPipeline(createPipeline(input()).id);
+    const wait = run.steps[0]!.webhookWait!;
+    cancelRun(run.id);
+    expect(submitWebhook(run.id, "callback", wait.id, {}, secret)).toBe(
+      "not_pending",
+    );
+    await waitUntil(() => run.steps[0]?.status === "cancelled");
+    expect(run.status).toBe("cancelled");
+    expect(run.steps[0]?.webhookWait).toBeUndefined();
+  });
+
+  test("an expired callback is rejected even before the timeout timer executes", async () => {
+    const run = await runPipeline(createPipeline(input()).id);
+    const wait = run.steps[0]!.webhookWait!;
+    const now = spyOn(Date, "now").mockReturnValue(
+      Date.parse(wait.expiresAt) + 1,
+    );
+    try {
+      expect(submitWebhook(run.id, "callback", wait.id, {}, secret)).toBe(
+        "not_pending",
+      );
+    } finally {
+      now.mockRestore();
+    }
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.code).toBe("WEBHOOK_WAIT_TIMEOUT");
+  });
+
+  test("pause/resume/cancel reject runs belonging to another pipeline before mutation", async () => {
+    for (const operation of ["pause", "resume", "cancel"]) {
+      const pipeline = createPipeline(input());
+      const other = createPipeline(input());
+      const run = await runPipeline(pipeline.id);
+      if (operation === "resume") pauseRun(run.id);
+      const status = run.status;
+      for (const path of [
+        `/pipelines/${other.id}/${operation}?run_id=${run.id}`,
+        `/pipelines/${other.id}/runs/${run.id}/${operation}`,
+      ]) {
+        expect((await app.request(path, { method: "POST" })).status).toBe(404);
+        expect(run.status).toBe(status);
+      }
+      cancelRun(run.id);
+    }
+  });
+
+  test("immediate pause/resume creates a fresh wait without racing the aborted attempt", async () => {
+    const run = await runPipeline(createPipeline(input()).id);
+    const previous = run.steps[0]!.webhookWait!;
+    pauseRun(run.id);
+    const resumed = await resumeRun(run.id);
+    expect(resumed?.status).toBe("running");
+    const current = run.steps[0]!.webhookWait!;
+    expect(current.id).not.toBe(previous.id);
+    expect(submitWebhook(run.id, "callback", previous.id, {}, secret)).toBe(
+      "not_pending",
+    );
+    expect(
+      submitWebhook(run.id, "callback", current.id, { answer: 7 }, secret),
+    ).toBe("accepted");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    expect(run.context["answer"]).toBe(7);
+  });
+
+  test("loop iterations reject callbacks from previous iterations", async () => {
+    const config = input();
+    config.steps = [
+      {
+        id: "repeat",
+        name: "Two external results",
+        type: "loop",
+        config: {
+          type: "loop",
+          config: {
+            mode: "times",
+            count: 2,
+            maxIterations: 2,
+            itemVariable: "item",
+            indexVariable: "index",
+            steps: ["callback"],
+            outputVariable: "results",
+          },
+        },
+      },
+      config.steps[0]!,
+    ];
+    const run = await runPipeline(createPipeline(config).id);
+    const step = run.steps.find((candidate) => candidate.id === "callback")!;
+    const first = step.webhookWait!.id;
+    expect(submitWebhook(run.id, step.id, first, { answer: 1 }, secret)).toBe(
+      "accepted",
+    );
+    await waitUntil(() =>
+      Boolean(step.webhookWait && step.webhookWait.id !== first),
+    );
+    expect(submitWebhook(run.id, step.id, first, { answer: 99 }, secret)).toBe(
+      "not_pending",
+    );
+    expect(
+      submitWebhook(
+        run.id,
+        step.id,
+        step.webhookWait!.id,
+        { answer: 2 },
+        secret,
+      ),
+    ).toBe("accepted");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    expect(run.context["results"]).toMatchObject([
+      { payload: { answer: 1 } },
+      { payload: { answer: 2 } },
+    ]);
+  });
+
+  test("gateway authentication still applies when no additional webhook secret is configured", async () => {
+    const oldKey = process.env["GATEWAY_ADMIN_KEY"];
+    process.env["GATEWAY_ADMIN_KEY"] = "pipeline-test-admin";
+    try {
+      const protectedApp = new Hono();
+      protectedApp.use("*", authMiddleware());
+      protectedApp.route("/pipelines", pipelines);
+      const config = input();
+      if (config.steps[0]!.config.type === "wait")
+        delete config.steps[0]!.config.config.webhookToken;
+      const run = await runPipeline(createPipeline(config).id);
+      const wait = run.steps[0]!.webhookWait!;
+      const body = JSON.stringify({ waitId: wait.id, payload: { answer: 9 } });
+      expect(
+        (
+          await protectedApp.request(wait.callbackPath, {
+            method: "POST",
+            body,
+          })
+        ).status,
+      ).toBe(401);
+      expect(run.status).toBe("running");
+      expect(
+        (
+          await protectedApp.request(wait.callbackPath, {
+            method: "POST",
+            headers: { Authorization: "Bearer pipeline-test-admin" },
+            body,
+          })
+        ).status,
+      ).toBe(200);
+      await waitUntil(() => run.status !== "running");
+      expect(run.context["answer"]).toBe(9);
+    } finally {
+      if (oldKey === undefined) delete process.env["GATEWAY_ADMIN_KEY"];
+      else process.env["GATEWAY_ADMIN_KEY"] = oldKey;
+    }
+  });
+
+  test("redacts secrets and preserves them on a definition edit round-trip", async () => {
+    const pipeline = createPipeline(input());
+    const response = await app.request(`/pipelines/${pipeline.id}`);
+    const body = await response.json();
+    expect(JSON.stringify(body)).not.toContain(secret);
+    updatePipeline(pipeline.id, { steps: body.data.steps });
+    const run = await runPipeline(pipeline.id);
+    const wait = run.steps[0]!.webhookWait!;
+    expect(submitWebhook(run.id, "callback", wait.id, {}, "wrong")).toBe(
+      "unauthorized",
+    );
+    expect(submitWebhook(run.id, "callback", wait.id, {}, secret)).toBe(
+      "accepted",
+    );
+    await waitUntil(() => run.status !== "running");
+  });
+});
 
 // ============================================================================
 // Service Tests
