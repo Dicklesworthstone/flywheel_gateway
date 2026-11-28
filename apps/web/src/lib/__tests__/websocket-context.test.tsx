@@ -6,10 +6,23 @@
  * active connection.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act, render } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import "@testing-library/jest-dom";
+import type { OutputLine } from "../../components/VirtualizedOutput";
+import {
+  type Notification,
+  useNotificationSubscription,
+} from "../../hooks/useNotifications";
+import { AgentsPage } from "../../pages/Agents";
 import { useUiStore } from "../../stores/ui";
 import { useWebSocket, WebSocketProvider } from "../websocket-context";
 
@@ -51,7 +64,24 @@ class MockWebSocket {
     // reconnection timers on close, which we don't want in unit tests.
     this.readyState = MockWebSocket.CLOSED;
   }
+
+  open(): void {
+    this.readyState = MockWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  deliver(channel: string, payload: unknown): void {
+    this.onmessage?.({
+      data: JSON.stringify({
+        type: "message",
+        message: { id: crypto.randomUUID(), channel, payload },
+      }),
+    });
+  }
 }
+
+const createTestWebSocket = (url: string) =>
+  new MockWebSocket(url) as unknown as WebSocket;
 
 describe("WebSocketProvider", () => {
   beforeEach(() => {
@@ -214,5 +244,330 @@ describe("WebSocketProvider", () => {
     // Sanity check: API was captured from the provider.
     expect(api).not.toBeNull();
     unmount();
+  });
+});
+
+describe("notification subscriptions", () => {
+  beforeEach(() => {
+    useUiStore.getState().setMockMode(false);
+    MockWebSocket.instances = [];
+  });
+
+  afterEach(cleanup);
+
+  it("keeps one shared subscription across callback changes and reconnects", () => {
+    let api: ReturnType<typeof useWebSocket> | undefined;
+    const first = mock((_notification: Notification) => {});
+    const latest = mock((_notification: Notification) => {});
+    function Probe({
+      onNotification,
+    }: {
+      onNotification: (notification: Notification) => void;
+    }) {
+      api = useWebSocket();
+      const { connected, lastNotification } = useNotificationSubscription(
+        "operator",
+        onNotification,
+      );
+      return (
+        <div>
+          <span data-testid="notification-connected">{String(connected)}</span>
+          <span data-testid="notification-title">
+            {lastNotification?.title}
+          </span>
+        </div>
+      );
+    }
+    const tree = (callback: (notification: Notification) => void) => (
+      <WebSocketProvider
+        url="ws://example.test/ws"
+        __testCreateWebSocket={createTestWebSocket}
+      >
+        <Probe onNotification={callback} />
+      </WebSocketProvider>
+    );
+
+    const view = render(tree(first));
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    view.rerender(tree(latest));
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(socket.sent.map((message) => JSON.parse(message))).toEqual([
+      { type: "subscribe", channel: "user:notifications:operator" },
+    ]);
+
+    act(() => {
+      socket.deliver("user:notifications:operator", {
+        id: "notification-1",
+        recipientId: "operator",
+        title: "Agent completed",
+      });
+    });
+    expect(view.getByTestId("notification-title").textContent).toBe(
+      "Agent completed",
+    );
+    expect(first).not.toHaveBeenCalled();
+    expect(latest).toHaveBeenCalledTimes(1);
+
+    act(() => api?.reconnect());
+    expect(view.getByTestId("notification-connected").textContent).toBe(
+      "false",
+    );
+    const nextSocket = MockWebSocket.instances[1]!;
+    act(() => nextSocket.open());
+    expect(
+      nextSocket.sent.map((message) => JSON.parse(message)),
+    ).toContainEqual({
+      type: "subscribe",
+      channel: "user:notifications:operator",
+    });
+    act(() => {
+      nextSocket.deliver("user:notifications:operator", {
+        id: "notification-2",
+        recipientId: "operator",
+        title: "Agent restarted",
+      });
+    });
+    expect(view.getByTestId("notification-title").textContent).toBe(
+      "Agent restarted",
+    );
+    expect(latest).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("live agent console", () => {
+  let originalFetch: typeof globalThis.fetch;
+  let queryClient: QueryClient;
+  let requests: string[];
+  let output: Array<Record<string, unknown>>;
+  let resolveOutput: ((response: Response) => void) | undefined;
+  let deferOutput: boolean;
+
+  const agents = ["agent-one", "agent-two"].map((agentId) => ({
+    agentId,
+    name: agentId,
+    state: "ready",
+    driver: "sdk",
+    model: "claude-sonnet",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    lastActivityAt: "2026-01-01T00:00:00.000Z",
+  }));
+
+  beforeEach(() => {
+    useUiStore.getState().setMockMode(false);
+    MockWebSocket.instances = [];
+    originalFetch = globalThis.fetch;
+    requests = [];
+    output = [];
+    deferOutput = false;
+    resolveOutput = undefined;
+    queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, gcTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+    globalThis.fetch = mock((input: RequestInfo | URL) => {
+      const url = String(input);
+      requests.push(url);
+      if (url === "/api/agents")
+        return Promise.resolve(Response.json({ data: agents }));
+      if (url.includes("/output?")) {
+        if (deferOutput) {
+          return new Promise<Response>((resolve) => {
+            resolveOutput = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({ data: output }));
+      }
+      return Promise.resolve(Response.json({ data: [] }));
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    cleanup();
+    queryClient.clear();
+    globalThis.fetch = originalFetch;
+  });
+
+  function renderAgents() {
+    let api: ReturnType<typeof useWebSocket> | undefined;
+    function Probe() {
+      api = useWebSocket();
+      return <AgentsPage />;
+    }
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <WebSocketProvider
+          url="ws://example.test/ws"
+          __testCreateWebSocket={createTestWebSocket}
+        >
+          <Probe />
+        </WebSocketProvider>
+      </QueryClientProvider>,
+    );
+    return { ...view, reconnect: () => api?.reconnect() };
+  }
+
+  it("renders streamed text and lifecycle changes without a request per token", async () => {
+    const view = renderAgents();
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    await waitFor(() =>
+      expect(socket.sent.map((message) => JSON.parse(message))).toContainEqual({
+        type: "subscribe",
+        channel: "agent:output:agent-one",
+      }),
+    );
+    const outputRequestCount = requests.filter((url) =>
+      url.includes("/output?"),
+    ).length;
+    const metadata = { partial: true, messageId: "message-1", blockIndex: 0 };
+
+    act(() => {
+      socket.deliver("agent:output:agent-one", {
+        sequence: 1,
+        content: "Hello",
+        type: "text",
+        metadata,
+      });
+      socket.deliver("agent:output:agent-one", {
+        sequence: 2,
+        content: " world",
+        type: "text",
+        metadata,
+      });
+      socket.deliver("agent:output:agent-one", {
+        sequence: 2,
+        content: " world",
+        type: "text",
+        metadata,
+      });
+      socket.deliver("agent:output:agent-one", {
+        sequence: 3,
+        content: { tool: "read_file", path: "src/main.ts" },
+        type: "tool_call",
+      });
+      socket.deliver("agent:state:agent-one", {
+        currentState: "executing",
+        timestamp: "2026-01-01T00:01:00.000Z",
+      });
+    });
+
+    await waitFor(() => expect(view.getByText("Hello world")).toBeTruthy());
+    expect(
+      view.getByText('{"tool":"read_file","path":"src/main.ts"}'),
+    ).toBeTruthy();
+    expect(view.getByText("executing")).toBeTruthy();
+    expect(
+      queryClient.getQueryData<OutputLine[]>([
+        "agents",
+        "output",
+        "agent-one",
+        false,
+      ]),
+    ).toHaveLength(3);
+    expect(requests.filter((url) => url.includes("/output?"))).toHaveLength(
+      outputRequestCount,
+    );
+  });
+
+  it("preserves chunks received during snapshot loading and reconciles after reconnect", async () => {
+    deferOutput = true;
+    const view = renderAgents();
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    await waitFor(() => expect(resolveOutput).toBeDefined());
+    act(() =>
+      socket.deliver("agent:output:agent-one", {
+        sequence: 2,
+        content: "Live during fetch",
+      }),
+    );
+    await waitFor(() =>
+      expect(view.getByText("Live during fetch")).toBeTruthy(),
+    );
+    await act(async () => {
+      resolveOutput?.(
+        Response.json({ data: [{ sequence: 1, content: "Earlier output" }] }),
+      );
+    });
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(view.getByText("Earlier output")).toBeTruthy();
+    expect(view.getByText("Live during fetch")).toBeTruthy();
+
+    deferOutput = false;
+    output = [
+      { sequence: 1, content: "Earlier output" },
+      { sequence: 2, content: "Live during fetch" },
+      { sequence: 3, content: "Produced while offline" },
+    ];
+    act(() => view.reconnect());
+    const nextSocket = MockWebSocket.instances[1]!;
+    act(() => nextSocket.open());
+    await waitFor(() =>
+      expect(view.getByText("Produced while offline")).toBeTruthy(),
+    );
+    expect(
+      queryClient.getQueryData<OutputLine[]>([
+        "agents",
+        "output",
+        "agent-one",
+        false,
+      ]),
+    ).toHaveLength(3);
+  });
+
+  it("unsubscribes when selection changes and bounds the retained stream", async () => {
+    const view = renderAgents();
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    await waitFor(() =>
+      expect(view.getAllByRole("button", { name: "Inspect" })).toHaveLength(2),
+    );
+    fireEvent.click(view.getAllByRole("button", { name: "Inspect" })[1]!);
+    await waitFor(() =>
+      expect(socket.sent.map((message) => JSON.parse(message))).toContainEqual({
+        type: "subscribe",
+        channel: "agent:output:agent-two",
+      }),
+    );
+    expect(socket.sent.map((message) => JSON.parse(message))).toContainEqual({
+      type: "unsubscribe",
+      channel: "agent:output:agent-one",
+    });
+
+    act(() => {
+      socket.deliver("agent:output:agent-one", {
+        sequence: 1,
+        content: "Wrong agent",
+      });
+      for (let sequence = 1; sequence <= 1005; sequence++) {
+        socket.deliver("agent:output:agent-two", {
+          sequence,
+          content: `Line ${sequence}`,
+        });
+      }
+    });
+    await waitFor(() =>
+      expect(
+        queryClient.getQueryData<OutputLine[]>([
+          "agents",
+          "output",
+          "agent-two",
+          false,
+        ]),
+      ).toHaveLength(1000),
+    );
+    const lines = queryClient.getQueryData<OutputLine[]>([
+      "agents",
+      "output",
+      "agent-two",
+      false,
+    ])!;
+    expect(lines[0]?.id).toBe("6");
+    expect(lines[lines.length - 1]?.id).toBe("1005");
+    expect(view.queryByText("Wrong agent")).toBeNull();
   });
 });

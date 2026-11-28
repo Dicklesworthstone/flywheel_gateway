@@ -96,6 +96,14 @@ export function NotificationCenter({
       [refetch],
     ),
   );
+  const wasConnectedRef = useRef(connected);
+
+  useEffect(() => {
+    // Refresh notifications missed while the shared connection was offline.
+    const reconnected = connected && !wasConnectedRef.current;
+    wasConnectedRef.current = connected;
+    if (reconnected) void refetch();
+  }, [connected, refetch]);
 
   // Extract data
   const notifications = useMemo(

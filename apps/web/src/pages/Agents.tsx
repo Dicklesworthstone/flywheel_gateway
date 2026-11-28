@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   type AgentInfo,
   MobileAgentCard,
@@ -13,6 +13,7 @@ import { useLogParser } from "../hooks/useLogParser";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useAllowMockFallback } from "../hooks/useMockFallback";
 import { mockAgents } from "../lib/mock-data";
+import { useWebSocket } from "../lib/websocket-context";
 import { useUiStore } from "../stores/ui";
 
 interface LiveAgentItem {
@@ -69,16 +70,104 @@ const statusTone: Record<string, "positive" | "warning" | "danger" | "muted"> =
     terminated: "muted",
   };
 
+const MAX_OUTPUT_LINES = 1000;
+const OUTPUT_BATCH_MS = 50;
+
+interface AgentOutputChunk {
+  id?: string;
+  sequence?: number;
+  seq?: number;
+  cursor?: string;
+  content?: unknown;
+  text?: string;
+  data?: unknown;
+  timestamp?: string | number;
+  type?: string;
+  stream?: string;
+  streamType?: string;
+  metadata?: OutputLine["metadata"];
+}
+
+function toOutputLine(chunk: AgentOutputChunk, fallbackId: string): OutputLine {
+  const content = chunk.content ?? chunk.text ?? chunk.data ?? "";
+  const timestamp =
+    typeof chunk.timestamp === "number"
+      ? chunk.timestamp
+      : Date.parse(chunk.timestamp ?? "");
+  const stream = chunk.streamType ?? chunk.stream ?? chunk.type;
+
+  return {
+    // REST snapshots and WebSocket chunks use the same server sequence.
+    id: String(
+      chunk.sequence ?? chunk.seq ?? chunk.cursor ?? chunk.id ?? fallbackId,
+    ),
+    content: typeof content === "string" ? content : JSON.stringify(content),
+    timestamp: Number.isFinite(timestamp) ? timestamp : Date.now(),
+    type:
+      stream === "stderr" || chunk.type === "error"
+        ? "stderr"
+        : stream === "system"
+          ? "system"
+          : chunk.type?.startsWith("tool")
+            ? "tool"
+            : chunk.type === "thinking"
+              ? "thinking"
+              : "stdout",
+    ...(chunk.metadata && { metadata: chunk.metadata }),
+  };
+}
+
+function mergeOutputLines(
+  previous: OutputLine[],
+  incoming: OutputLine[],
+): OutputLine[] {
+  const byId = new Map(previous.map((line) => [line.id, line]));
+  for (const line of incoming) byId.set(line.id, line);
+
+  return [...byId.values()]
+    .sort((a, b) => {
+      const sequenceA = Number(a.id);
+      const sequenceB = Number(b.id);
+      return Number.isFinite(sequenceA) && Number.isFinite(sequenceB)
+        ? sequenceA - sequenceB
+        : a.timestamp - b.timestamp;
+    })
+    .slice(-MAX_OUTPUT_LINES);
+}
+
+function coalesceOutputLines(lines: OutputLine[]): OutputLine[] {
+  const result: OutputLine[] = [];
+  for (const line of lines) {
+    const previous = result[result.length - 1];
+    if (
+      line.metadata?.partial &&
+      line.metadata.messageId &&
+      previous?.metadata?.partial &&
+      previous.metadata.messageId === line.metadata.messageId &&
+      previous.metadata.blockIndex === line.metadata.blockIndex &&
+      previous.type === line.type
+    ) {
+      result[result.length - 1] = {
+        ...previous,
+        content: previous.content + line.content,
+      };
+    } else {
+      result.push(line);
+    }
+  }
+  return result;
+}
+
 export function AgentsPage() {
   const queryClient = useQueryClient();
+  const { status: connectionStatus, subscribe } = useWebSocket();
   const mockMode = useUiStore((state) => state.mockMode);
   const addToast = useUiStore((state) => state.addToast);
   const allowMockFallback = useAllowMockFallback();
-  const {
-    logs: parsedLogs,
-    parse: parseRawLogs,
-    clear: clearParsedLogs,
-  } = useLogParser({ maxLogs: 1000 });
+  const { parse: parseRawLogs } = useLogParser({
+    maxLogs: MAX_OUTPUT_LINES,
+    autoParse: false,
+  });
 
   const [driver, setDriver] = useState<"sdk" | "acp" | "tmux" | "ntm">("sdk");
   const [provider, setProvider] = useState<"claude" | "codex" | "gemini">(
@@ -121,6 +210,9 @@ export function AgentsPage() {
       return Array.isArray(list) ? list : [];
     },
     staleTime: 10_000,
+    // Discovery still needs polling: a newly spawned agent does not yet have
+    // a per-agent subscription in this browser.
+    refetchInterval: mockMode ? false : 10_000,
   });
 
   const { data: detectedClis } = useQuery({
@@ -146,6 +238,7 @@ export function AgentsPage() {
       return Array.isArray(list) ? list : [];
     },
     staleTime: 15_000,
+    refetchInterval: mockMode ? false : 15_000,
   });
 
   const { data: pendingApprovals } = useQuery({
@@ -159,6 +252,7 @@ export function AgentsPage() {
       return Array.isArray(list) ? list : [];
     },
     staleTime: 10_000,
+    refetchInterval: mockMode ? false : 10_000,
   });
 
   const { data: agentTemplates } = useQuery({
@@ -219,7 +313,48 @@ export function AgentsPage() {
         }))
       : []);
 
-  const activeAgentId = selectedAgentId ?? agentsList[0]?.agentId ?? "agent-1";
+  const activeAgentId =
+    agentsList.find((agent) => agent.agentId === selectedAgentId)?.agentId ??
+    agentsList[0]?.agentId ??
+    "";
+  const agentIds = JSON.stringify(agentsList.map((agent) => agent.agentId));
+
+  useEffect(() => {
+    if (mockMode) return;
+    const unsubscribers = (JSON.parse(agentIds) as string[]).map((agentId) =>
+      subscribe(`agent:state:${agentId}`, (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        const event = payload as {
+          currentState?: string;
+          timestamp?: string;
+        };
+        if (typeof event.currentState !== "string") return;
+        const state = event.currentState;
+        queryClient.setQueryData<LiveAgentItem[]>(
+          ["agents", "list", false],
+          (previous) =>
+            previous?.map((agent) =>
+              agent.agentId === agentId
+                ? {
+                    ...agent,
+                    state,
+                    lastActivityAt: event.timestamp ?? agent.lastActivityAt,
+                  }
+                : agent,
+            ),
+        );
+      }),
+    );
+    return () => {
+      for (const unsubscribe of unsubscribers) unsubscribe();
+    };
+  }, [mockMode, agentIds, queryClient, subscribe]);
+
+  useEffect(() => {
+    if (mockMode || connectionStatus.lastConnectedAt === null) return;
+    // Reconcile missed output and state after the shared connection recovers.
+    void queryClient.invalidateQueries({ queryKey: ["agents"] });
+  }, [mockMode, connectionStatus.lastConnectedAt, queryClient]);
   const { isMobile } = useMediaQuery();
   const [touchCardMode, setTouchCardMode] = useState(false);
 
@@ -243,6 +378,8 @@ export function AgentsPage() {
         };
       },
       staleTime: 10_000,
+      enabled: Boolean(activeAgentId),
+      refetchInterval: mockMode ? false : 15_000,
     });
 
   const toggleAutoCheckpointMutation = useMutation({
@@ -287,9 +424,13 @@ export function AgentsPage() {
     ]),
   );
 
-  const { data: agentOutputChunks, refetch: refetchAgentOutput } = useQuery({
+  const {
+    data: agentOutputChunks,
+    error: outputError,
+    refetch: refetchAgentOutput,
+  } = useQuery({
     queryKey: ["agents", "output", activeAgentId, mockMode],
-    queryFn: async (): Promise<OutputLine[]> => {
+    queryFn: async ({ signal }): Promise<OutputLine[]> => {
       if (mockMode) {
         return [
           {
@@ -307,62 +448,96 @@ export function AgentsPage() {
         ];
       }
       const res = await fetch(
-        `/api/agents/${encodeURIComponent(activeAgentId)}/output?limit=100`,
+        `/api/agents/${encodeURIComponent(activeAgentId)}/output?limit=${MAX_OUTPUT_LINES}`,
+        { signal },
       );
-      if (!res.ok) return [];
+      if (!res.ok) throw new Error(`Failed to load output (${res.status})`);
       const json = await res.json();
       const raw = json.data ?? json.chunks ?? [];
-      if (!Array.isArray(raw)) return [];
-      return raw.map(
-        (
-          chunk: {
-            id?: string;
-            seq?: number;
-            content?: string;
-            text?: string;
-            data?: string;
-            timestamp?: string | number;
-            type?: string;
-            stream?: string;
-          },
-          idx: number,
-        ) => ({
-          id: String(chunk.id ?? chunk.seq ?? `line-${idx}`),
-          content: String(chunk.content ?? chunk.text ?? chunk.data ?? ""),
-          timestamp:
-            typeof chunk.timestamp === "number"
-              ? chunk.timestamp
-              : chunk.timestamp
-                ? new Date(chunk.timestamp).getTime()
-                : Date.now(),
-          type: (chunk.type === "stderr" || chunk.stream === "stderr"
-            ? "stderr"
-            : chunk.type === "system"
-              ? "system"
-              : chunk.type === "tool"
-                ? "tool"
-                : chunk.type === "thinking"
-                  ? "thinking"
-                  : "stdout") as OutputLine["type"],
-        }),
+      if (!Array.isArray(raw)) throw new Error("Invalid output response");
+      const snapshot = raw.map((chunk: AgentOutputChunk, index: number) =>
+        toOutputLine(chunk, `snapshot-${index}`),
+      );
+      // A stream chunk may arrive while this HTTP snapshot is in flight.
+      // Preserve it, and deduplicate chunks present in both sources.
+      return mergeOutputLines(
+        snapshot,
+        queryClient.getQueryData<OutputLine[]>([
+          "agents",
+          "output",
+          activeAgentId,
+          mockMode,
+        ]) ?? [],
       );
     },
     staleTime: 5_000,
+    enabled: Boolean(activeAgentId),
+    refetchInterval: mockMode
+      ? false
+      : connectionStatus.state === "connected"
+        ? 10_000
+        : 2_000,
   });
 
   useEffect(() => {
-    clearParsedLogs();
-    if (agentOutputChunks && agentOutputChunks.length > 0) {
-      void parseRawLogs(
-        agentOutputChunks.map((line) => ({
-          id: line.id,
-          content: line.content,
-          timestamp: line.timestamp,
-          type: line.type,
-        })),
+    if (mockMode || !activeAgentId) return;
+    let pending: OutputLine[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flushOutput = () => {
+      timer = undefined;
+      if (pending.length === 0) return;
+      const batch = pending;
+      pending = [];
+      queryClient.setQueryData<OutputLine[]>(
+        ["agents", "output", activeAgentId, false],
+        (previous) => mergeOutputLines(previous ?? [], batch),
       );
-    }
-  }, [agentOutputChunks, clearParsedLogs, parseRawLogs]);
+    };
+    const unsubscribe = subscribe(
+      `agent:output:${activeAgentId}`,
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        pending.push(
+          toOutputLine(payload as AgentOutputChunk, crypto.randomUUID()),
+        );
+        if (pending.length > MAX_OUTPUT_LINES) {
+          pending = pending.slice(-MAX_OUTPUT_LINES);
+        }
+        if (timer !== undefined) return;
+        // Batch token bursts into a single cache update without issuing an HTTP
+        // request for every chunk or rendering once per token.
+        timer = setTimeout(flushOutput, OUTPUT_BATCH_MS);
+      },
+    );
+    return () => {
+      unsubscribe();
+      if (timer !== undefined) clearTimeout(timer);
+      flushOutput();
+    };
+  }, [mockMode, activeAgentId, queryClient, subscribe]);
+
+  const coalescedOutput = useMemo(
+    () => coalesceOutputLines(agentOutputChunks ?? []),
+    [agentOutputChunks],
+  );
+  const [parsedOutput, setParsedOutput] = useState<{
+    source: OutputLine[];
+    lines: OutputLine[];
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void parseRawLogs(coalescedOutput)
+      .then((lines) => {
+        if (!cancelled) setParsedOutput({ source: coalescedOutput, lines });
+      })
+      .catch(() => {
+        // Raw lines remain available if the worker fails or is unmounted.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [coalescedOutput, parseRawLogs]);
 
   const spawnMutation = useMutation({
     mutationFn: async () => {
@@ -382,7 +557,9 @@ export function AgentsPage() {
       }
       return res.json();
     },
-    onSuccess: () => {
+    onSuccess: (body) => {
+      const agentId = body.data?.agentId ?? body.agentId;
+      if (typeof agentId === "string") setSelectedAgentId(agentId);
       queryClient.invalidateQueries({ queryKey: ["agents"] });
     },
   });
@@ -551,14 +728,9 @@ export function AgentsPage() {
   }
 
   const outputLines: OutputLine[] =
-    parsedLogs.length > 0
-      ? parsedLogs.map((l) => ({
-          id: l.id,
-          content: l.content,
-          timestamp: l.timestamp,
-          type: l.type,
-        }))
-      : (agentOutputChunks ?? []);
+    parsedOutput?.source === coalescedOutput
+      ? parsedOutput.lines
+      : coalescedOutput;
 
   return (
     <div className="page">
@@ -780,10 +952,24 @@ export function AgentsPage() {
         <div className="card__header">
           <h3>Live Agent Console & Output Stream</h3>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <StatusPill tone="positive">{activeAgentId}</StatusPill>
+            <StatusPill tone="positive">
+              {activeAgentId || "No agent selected"}
+            </StatusPill>
+            <StatusPill
+              tone={
+                connectionStatus.state === "connected" ? "positive" : "muted"
+              }
+            >
+              {mockMode
+                ? "Demo"
+                : connectionStatus.state === "connected"
+                  ? "Live"
+                  : "Polling"}
+            </StatusPill>
             <button
               type="button"
               onClick={() => void refetchAgentOutput()}
+              disabled={!activeAgentId}
               style={{ fontSize: 12 }}
             >
               Refresh Output
@@ -791,13 +977,20 @@ export function AgentsPage() {
             <button
               type="button"
               onClick={() => interruptMutation.mutate(activeAgentId)}
-              disabled={interruptMutation.isPending || mockMode}
+              disabled={
+                !activeAgentId || interruptMutation.isPending || mockMode
+              }
               style={{ fontSize: 12 }}
             >
               Interrupt (SIGINT)
             </button>
           </div>
         </div>
+        {outputError && !mockMode && (
+          <p className="error-text" role="alert">
+            {outputError.message}
+          </p>
+        )}
         <div
           style={{
             border: "1px solid var(--border, #2a2f3a)",
@@ -817,6 +1010,7 @@ export function AgentsPage() {
           <input
             type="text"
             value={promptInput}
+            disabled={!activeAgentId}
             onChange={(e) => setPromptInput(e.target.value)}
             placeholder={`Send prompt or instruction to ${activeAgentId}...`}
             aria-label="Send prompt to agent"
@@ -826,7 +1020,10 @@ export function AgentsPage() {
             type="button"
             className="primary-button"
             disabled={
-              !promptInput.trim() || sendMessageMutation.isPending || mockMode
+              !activeAgentId ||
+              !promptInput.trim() ||
+              sendMessageMutation.isPending ||
+              mockMode
             }
             onClick={() =>
               sendMessageMutation.mutate({
@@ -862,14 +1059,20 @@ export function AgentsPage() {
             <button
               type="button"
               onClick={() => compactCheckpointsMutation.mutate(activeAgentId)}
-              disabled={compactCheckpointsMutation.isPending}
+              disabled={
+                !activeAgentId ||
+                compactCheckpointsMutation.isPending ||
+                mockMode
+              }
             >
               Compact Checkpoints
             </button>
             <button
               type="button"
               onClick={() => rotateContextMutation.mutate(activeAgentId)}
-              disabled={rotateContextMutation.isPending}
+              disabled={
+                !activeAgentId || rotateContextMutation.isPending || mockMode
+              }
             >
               Rotate Context Window
             </button>
@@ -881,7 +1084,11 @@ export function AgentsPage() {
                   enable: !autoCheckpointStatus?.active,
                 })
               }
-              disabled={toggleAutoCheckpointMutation.isPending}
+              disabled={
+                !activeAgentId ||
+                toggleAutoCheckpointMutation.isPending ||
+                mockMode
+              }
             >
               {autoCheckpointStatus?.active
                 ? `Stop Auto-Checkpoint (${autoCheckpointStatus.checkpointCount ?? 0})`

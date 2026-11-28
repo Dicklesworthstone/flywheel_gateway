@@ -6,7 +6,8 @@
  * Includes real-time WebSocket subscription support.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useWebSocket } from "../lib/websocket-context";
 import { useUiStore } from "../stores/ui";
 import { useAllowMockFallback } from "./useMockFallback";
 
@@ -407,15 +408,56 @@ export function useNotifications(filter: NotificationFilter = {}) {
   const [data, setData] = useState<NotificationListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+
+  // Callers commonly construct filters inline. Depend on their values so a
+  // loading/data update cannot start another request (and another render).
+  const { recipientId, since, until, limit, startingAfter, endingBefore } =
+    filter;
+  const category = filter.category?.join(",");
+  const priority = filter.priority?.join(",");
+  const status = filter.status?.join(",");
+  const stableFilter = useMemo<NotificationFilter>(
+    () => ({
+      ...(recipientId !== undefined && { recipientId }),
+      ...(category && {
+        category: category.split(",") as NotificationCategory[],
+      }),
+      ...(priority && {
+        priority: priority.split(",") as NotificationPriority[],
+      }),
+      ...(status && { status: status.split(",") as NotificationStatus[] }),
+      ...(since !== undefined && { since }),
+      ...(until !== undefined && { until }),
+      ...(limit !== undefined && { limit }),
+      ...(startingAfter !== undefined && { startingAfter }),
+      ...(endingBefore !== undefined && { endingBefore }),
+    }),
+    [
+      recipientId,
+      category,
+      priority,
+      status,
+      since,
+      until,
+      limit,
+      startingAfter,
+      endingBefore,
+    ],
+  );
 
   const refetch = useCallback(async () => {
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
     setLoading(true);
     setError(null);
 
     if (mockMode) {
       // Simulate API delay
       await new Promise((resolve) => setTimeout(resolve, 200));
-      setData(buildFilteredMockNotifications(filter));
+      if (controller.signal.aborted) return;
+      setData(buildFilteredMockNotifications(stableFilter));
       setLoading(false);
       return;
     }
@@ -423,24 +465,28 @@ export function useNotifications(filter: NotificationFilter = {}) {
     try {
       // Build query string
       const params = new URLSearchParams();
-      params.set("recipient_id", filter.recipientId ?? "default");
-      if (filter.category?.length)
-        params.set("category", filter.category.join(","));
-      if (filter.priority?.length)
-        params.set("priority", filter.priority.join(","));
-      if (filter.status?.length) params.set("status", filter.status.join(","));
-      if (filter.since) params.set("since", filter.since);
-      if (filter.until) params.set("until", filter.until);
-      if (filter.limit) params.set("limit", filter.limit.toString());
-      if (filter.startingAfter)
-        params.set("starting_after", filter.startingAfter);
-      if (filter.endingBefore) params.set("ending_before", filter.endingBefore);
+      params.set("recipient_id", stableFilter.recipientId ?? "default");
+      if (stableFilter.category?.length)
+        params.set("category", stableFilter.category.join(","));
+      if (stableFilter.priority?.length)
+        params.set("priority", stableFilter.priority.join(","));
+      if (stableFilter.status?.length)
+        params.set("status", stableFilter.status.join(","));
+      if (stableFilter.since) params.set("since", stableFilter.since);
+      if (stableFilter.until) params.set("until", stableFilter.until);
+      if (stableFilter.limit)
+        params.set("limit", stableFilter.limit.toString());
+      if (stableFilter.startingAfter)
+        params.set("starting_after", stableFilter.startingAfter);
+      if (stableFilter.endingBefore)
+        params.set("ending_before", stableFilter.endingBefore);
 
       const result = await fetchApi<
         NotificationListResponse & {
           meta?: { unreadCount?: number; total?: number; hasMore?: boolean };
         }
-      >(`/notifications?${params.toString()}`);
+      >(`/notifications?${params.toString()}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       setData({
         data: Array.isArray(result.data) ? result.data : [],
         hasMore: Boolean(result.hasMore ?? result.meta?.hasMore),
@@ -456,17 +502,19 @@ export function useNotifications(filter: NotificationFilter = {}) {
         ...(result.prevCursor && { prevCursor: result.prevCursor }),
       });
     } catch (err) {
+      if (controller.signal.aborted) return;
       setError(err instanceof Error ? err : new Error("Unknown error"));
       if (allowMockFallback) {
-        setData(buildFilteredMockNotifications(filter));
+        setData(buildFilteredMockNotifications(stableFilter));
       }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [mockMode, allowMockFallback, filter]);
+  }, [mockMode, allowMockFallback, stableFilter]);
 
   useEffect(() => {
-    refetch();
+    void refetch();
+    return () => requestRef.current?.abort();
   }, [refetch]);
 
   return { data, loading, error, refetch };
@@ -922,16 +970,21 @@ export function useNotificationSubscription(
   recipientId: string,
   onNotification?: (notification: Notification) => void,
 ) {
-  const [connected, setConnected] = useState(false);
+  const { status, subscribe } = useWebSocket();
   const [lastNotification, setLastNotification] = useState<Notification | null>(
     null,
   );
   const mockMode = useUiStore((state) => state.mockMode);
+  const onNotificationRef = useRef(onNotification);
 
   useEffect(() => {
+    onNotificationRef.current = onNotification;
+  }, [onNotification]);
+
+  useEffect(() => {
+    setLastNotification(null);
     if (mockMode) {
       // In mock mode, simulate occasional notifications
-      setConnected(true);
       const interval = setInterval(() => {
         // 10% chance of a mock notification every 30 seconds
         if (Math.random() < 0.1) {
@@ -950,78 +1003,35 @@ export function useNotificationSubscription(
             sentAt: new Date().toISOString(),
           };
           setLastNotification(mockNotif);
-          onNotification?.(mockNotif);
+          onNotificationRef.current?.(mockNotif);
         }
       }, 30000);
 
       return () => {
         clearInterval(interval);
-        setConnected(false);
       };
     }
 
-    // Production WebSocket connection
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = new URL(`${protocol}//${window.location.host}/ws`);
-    const gatewayToken = import.meta.env["VITE_GATEWAY_TOKEN"]?.trim();
-    if (gatewayToken) wsUrl.searchParams.set("token", gatewayToken);
+    // Share the application's reconnecting connection. Callback changes must
+    // not tear down the subscription or lose notifications during a reconnect.
+    return subscribe(`user:notifications:${recipientId}`, (payload) => {
+      if (!payload || typeof payload !== "object") return;
+      const notification = payload as Notification;
+      if (
+        typeof notification.id !== "string" ||
+        notification.recipientId !== recipientId
+      ) {
+        return;
+      }
+      setLastNotification(notification);
+      onNotificationRef.current?.(notification);
+    });
+  }, [mockMode, recipientId, subscribe]);
 
-    try {
-      const ws = new WebSocket(wsUrl.toString());
-
-      ws.onopen = () => {
-        setConnected(true);
-        // Subscribe to notification channel
-        ws.send(
-          JSON.stringify({
-            type: "subscribe",
-            channel: `user:notifications:${recipientId}`,
-          }),
-        );
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const message = JSON.parse(event.data);
-          if (message.type === "message" && message.message) {
-            const hubMessage = message.message;
-            if (hubMessage.type === "notification.created") {
-              const notification = hubMessage.payload as Notification;
-              setLastNotification(notification);
-              onNotification?.(notification);
-            }
-
-            if (message.ackRequired && hubMessage.id) {
-              ws.send(
-                JSON.stringify({
-                  type: "ack",
-                  messageIds: [hubMessage.id],
-                }),
-              );
-            }
-          }
-        } catch {
-          // Ignore invalid messages
-        }
-      };
-
-      ws.onclose = () => {
-        setConnected(false);
-      };
-
-      ws.onerror = () => {
-        setConnected(false);
-      };
-
-      return () => {
-        ws.close();
-      };
-    } catch {
-      setConnected(false);
-    }
-  }, [mockMode, recipientId, onNotification]);
-
-  return { connected, lastNotification };
+  return {
+    connected: mockMode || status.state === "connected",
+    lastNotification,
+  };
 }
 
 // ============================================================================

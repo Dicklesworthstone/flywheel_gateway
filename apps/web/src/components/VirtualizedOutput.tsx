@@ -24,6 +24,9 @@ export interface OutputLine {
     toolName?: string;
     agentId?: string;
     correlationId?: string;
+    partial?: boolean;
+    messageId?: string;
+    blockIndex?: number;
   };
 }
 

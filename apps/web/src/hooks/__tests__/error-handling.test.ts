@@ -7,7 +7,13 @@
 
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { useUiStore } from "../../stores/ui";
 import { getAllowMockFallback, useAllowMockFallback } from "../useMockFallback";
+import {
+  type NotificationCategory,
+  useNotifications,
+} from "../useNotifications";
 
 // Register happy-dom for browser globals (window, localStorage, etc.)
 // Wrap in try-catch to avoid errors when running with other test files that already registered
@@ -394,5 +400,98 @@ describe("Type safety", () => {
 
     expect(dataValue?.value).toBe("test");
     expect(nullData).toBeNull();
+  });
+});
+
+describe("notification request lifecycle", () => {
+  let originalFetch: typeof globalThis.fetch;
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    useUiStore.getState().setMockMode(false);
+  });
+
+  afterEach(() => {
+    cleanup();
+    globalThis.fetch = originalFetch;
+  });
+
+  it("fetches once for equivalent inline filters and refetches when values change", async () => {
+    const requests: string[] = [];
+    globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requests.push(url);
+      const category = new URL(url, "http://localhost").searchParams.get(
+        "category",
+      );
+      return Response.json({
+        data: [{ id: category, title: `${category} notification` }],
+        meta: { unreadCount: 1, total: 1 },
+      });
+    }) as typeof fetch;
+
+    const { result, rerender } = renderHook(
+      ({ category }: { category: NotificationCategory }) =>
+        useNotifications({
+          recipientId: "operator",
+          category: [category],
+          limit: 20,
+        }),
+      { initialProps: { category: "agents" as NotificationCategory } },
+    );
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.data?.data[0]?.title).toBe("agents notification");
+    const refetch = result.current.refetch;
+
+    rerender({ category: "agents" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(requests).toHaveLength(1);
+    expect(result.current.refetch).toBe(refetch);
+
+    rerender({ category: "costs" });
+    await waitFor(() => expect(result.current.data?.data[0]?.id).toBe("costs"));
+    expect(requests).toHaveLength(2);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("aborts obsolete requests and ignores late responses after a filter change", async () => {
+    let resolveFirst: ((response: Response) => void) | undefined;
+    const signals: AbortSignal[] = [];
+    globalThis.fetch = mock((input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      if (String(input).includes("category=agents")) {
+        // Deliberately resolve even after abort to cover transports that have
+        // already received a response when a filter changes.
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ data: [{ id: "current" }] }));
+    }) as typeof fetch;
+
+    const { result, rerender, unmount } = renderHook(
+      ({ category }: { category: NotificationCategory }) =>
+        useNotifications({ recipientId: "operator", category: [category] }),
+      { initialProps: { category: "agents" as NotificationCategory } },
+    );
+
+    rerender({ category: "costs" });
+    await waitFor(() =>
+      expect(result.current.data?.data[0]?.id).toBe("current"),
+    );
+    expect(signals[0]?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveFirst?.(Response.json({ data: [{ id: "obsolete" }] }));
+      await Promise.resolve();
+    });
+    expect(result.current.data?.data[0]?.id).toBe("current");
+    expect(result.current.error).toBeNull();
+
+    unmount();
+    expect(signals[1]?.aborted).toBe(true);
   });
 });
