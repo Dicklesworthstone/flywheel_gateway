@@ -6,6 +6,7 @@ import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { registerDrivers } from "./config/drivers";
 import { db, jobs } from "./db";
+import { registerJobHandlers } from "./jobs/handlers";
 import {
   authMiddleware,
   buildAuthContext,
@@ -114,7 +115,7 @@ app.route("/", routes);
 
 export default app;
 
-if (import.meta.main) {
+export async function startGateway() {
   // Load configuration (async but we block on it during startup)
   await loadConfig({ cwd: process.cwd() });
   const config = getConfig();
@@ -137,6 +138,9 @@ if (import.meta.main) {
   startHeartbeat();
   const agentEvents = startAgentEvents(getHub());
   await initializeAgentService();
+  const jobService = getJobService();
+  registerJobHandlers(jobService);
+  jobService.start();
   startAgentHealthScoreBroadcaster();
 
   // Initialize CASS service
@@ -455,4 +459,6 @@ if (import.meta.main) {
       });
     });
   }
+
+  return bunServer;
 }
