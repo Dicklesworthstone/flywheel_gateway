@@ -20,6 +20,7 @@ import {
 } from "../caam/account.service";
 import { handleRateLimit, peekNextProfile, rotate } from "../caam/rotation";
 import { getCaamRunner } from "../caam/runner";
+import type { AccountProfile } from "../caam/types";
 import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
@@ -75,16 +76,49 @@ const CooldownSchema = z.object({
 
 const StartLoginSchema = z.object({
   workspaceId: z.string().min(1),
+  profileId: z.string().min(1).optional(),
   mode: AuthModeSchema.optional(),
   name: z.string().min(1).max(100).optional(),
 });
 
-const CompleteLoginSchema = z.object({
-  profileId: z.string().min(1),
-  code: z.string().min(1).optional(),
-  authFileHash: z.string().min(1).optional(),
-  skipCliVerification: z.boolean().optional(),
-});
+const CompleteLoginSchema = z.object({ profileId: z.string().min(1) }).strict();
+
+/** Quote a displayed terminal argument; profile names are user-provided. */
+function quoteProfileName(name: string): string {
+  return `'${name.replaceAll("'", "'\\''")}'`;
+}
+
+function loginInstructions(profile: AccountProfile): {
+  command: string;
+  instructions: string;
+} {
+  const { provider, authMode } = profile;
+  const name = quoteProfileName(profile.name);
+  const verification = `caam validate ${provider} ${name} --json`;
+  const finish = `Run \`${verification}\`, then click "I completed login" to verify this saved profile.`;
+
+  if (provider === "claude" && authMode === "oauth_browser") {
+    const command = `caam profile add claude ${name}`;
+    return {
+      command,
+      instructions: `In your workspace terminal:\n1. Create an isolated profile with \`${command}\` if it does not already exist.\n2. Run \`caam exec claude ${name}\`, complete /login inside Claude Code, then /exit.\n3. Save it with \`caam profile backup claude ${name}\`. Keep that isolated session stopped while using the vault copy; both share the same OAuth grant. If the vault entry already exists, use CAAM to update that intended entry first.\n4. ${finish}`,
+    };
+  }
+
+  if (authMode === "oauth_browser" || authMode === "device_code") {
+    const command = `caam add ${provider} ${name}${authMode === "device_code" ? " --device-code" : ""}`;
+    return {
+      command,
+      instructions: `In your workspace terminal:\n1. For a new vault profile, run \`${command}\`. CAAM asks before replacing an existing live login; finish other sessions using that login first. For an existing saved profile, authenticate and update that exact entry through CAAM.\n2. Follow the provider instructions in the terminal. Any login URL or device code is supplied by the provider there.\n3. ${finish}`,
+    };
+  }
+
+  const command = `caam backup ${provider} ${name}`;
+  return {
+    command,
+    instructions: `In your workspace terminal:\n1. Configure the intended ${provider} account using its supported ${authMode === "api_key" ? "API key" : "Vertex ADC"} setup. Keep credentials in the workspace; do not paste them into Gateway.\n2. Save that authentication to the CAAM vault with \`${command}\`.\n3. ${finish}`,
+  };
+}
 
 // ============================================================================
 // Error Handler
@@ -312,44 +346,70 @@ accounts.post("/providers/:provider/login/start", async (c) => {
     const provider = ProviderSchema.parse(c.req.param("provider"));
     const body = await c.req.json();
     const validated = StartLoginSchema.parse(body);
-    const mode = validated.mode ?? "device_code";
+    const existing = validated.profileId
+      ? await getProfile(validated.profileId)
+      : null;
+    if (validated.profileId && !existing) {
+      return sendNotFound(c, "profile", validated.profileId);
+    }
+    if (
+      existing &&
+      (existing.provider !== provider ||
+        existing.workspaceId !== validated.workspaceId ||
+        (validated.mode !== undefined &&
+          validated.mode !== existing.authMode) ||
+        (validated.name !== undefined && validated.name !== existing.name))
+    ) {
+      return sendError(
+        c,
+        "INVALID_REQUEST",
+        "The login request must match the saved profile's workspace, provider, name, and authentication mode",
+        400,
+      );
+    }
+    const mode =
+      existing?.authMode ??
+      validated.mode ??
+      (provider === "codex" ? "device_code" : "oauth_browser");
+    if (
+      (mode === "device_code" && provider !== "codex") ||
+      (mode === "vertex_adc" && provider !== "gemini")
+    ) {
+      return sendError(
+        c,
+        "INVALID_REQUEST",
+        `Authentication mode '${mode}' is not supported for ${provider}`,
+        400,
+      );
+    }
 
-    // Create profile in unlinked state
-    const profile = await createProfile({
-      workspaceId: validated.workspaceId,
-      provider,
-      name: validated.name ?? `${provider}-${Date.now()}`,
-      authMode: mode,
-    });
+    // The wizard and retries reuse one identity instead of leaving an unlinked
+    // profile behind and authenticating an unrelated generated name.
+    const profile =
+      existing ??
+      (await createProfile({
+        workspaceId: validated.workspaceId,
+        provider,
+        name: validated.name ?? `${provider}-${Date.now()}`,
+        authMode: mode,
+      }));
 
     const runner = getCaamRunner();
     const caamAvailable = await runner
       .isAvailable(validated.workspaceId)
       .catch(() => false);
-    const cliStatus = caamAvailable
-      ? await runner
-          .getStatus(validated.workspaceId, provider)
-          .catch(() => null)
-      : null;
-
-    const command = `caam login ${provider} --profile ${profile.name}`;
+    const { command, instructions } = loginInstructions(profile);
     const challenge = {
       provider,
       profileId: profile.id,
       mode,
       caamAvailable,
       command,
-      alreadyLoggedIn: cliStatus?.logged_in ?? false,
+      // This endpoint prepares a local login; it does not invent a provider
+      // challenge, start an OAuth process, or claim that a code will expire.
       instructions: caamAvailable
-        ? `To authenticate with ${provider}:
-1. Run \`${command}\` in your workspace terminal (or complete the ${mode} flow)
-2. Sign in with your ${provider} account
-3. Call POST /accounts/providers/${provider}/login/complete with profileId "${profile.id}" when done`
-        : `To authenticate with ${provider}:
-1. Sign in with your ${provider} account (${mode})
-2. Authorize Flywheel Gateway
-3. Call POST /accounts/providers/${provider}/login/complete with profileId "${profile.id}" when done`,
-      expiresInSeconds: 600,
+        ? instructions
+        : `CAAM is unavailable in this workspace. Install or configure CAAM before verifying the account.\n\n${instructions}`,
     };
 
     return sendResource(c, "login_challenge", { challenge, profile }, 201);
@@ -366,7 +426,7 @@ accounts.post("/providers/:provider/login/complete", async (c) => {
     const provider = ProviderSchema.parse(c.req.param("provider"));
     const body = await c.req.json();
     const validated = CompleteLoginSchema.parse(body);
-    const { profileId, code, authFileHash, skipCliVerification } = validated;
+    const { profileId } = validated;
 
     // Verify the profile exists and belongs to the correct provider
     const existingProfile = await getProfile(profileId);
@@ -385,67 +445,43 @@ accounts.post("/providers/:provider/login/complete", async (c) => {
     }
 
     const runner = getCaamRunner();
-    const cliAvailable = skipCliVerification
-      ? false
-      : await runner
-          .isAvailable(existingProfile.workspaceId)
-          .catch(() => false);
-
-    let resolvedHash = authFileHash;
-    let verifiedVia: "caam_cli" | "verification_code" | "manual" = "manual";
-
-    if (cliAvailable) {
-      const [status, cliProfiles] = await Promise.all([
-        runner.getStatus(existingProfile.workspaceId, provider),
-        runner.listProfiles(existingProfile.workspaceId, provider),
-      ]);
-      const matchedProfile = cliProfiles.find(
-        (p) => p.name === existingProfile.name || p.logged_in,
-      );
-      const isLoggedIn = Boolean(status.logged_in || matchedProfile?.logged_in);
-
-      if (!isLoggedIn && !code && !authFileHash) {
-        await updateProfile(profileId, {
-          status: "error",
-          statusMessage:
-            status.error ??
-            `CAAM CLI verification failed: no active ${provider} session found`,
-        });
-        return sendError(
-          c,
-          "VERIFICATION_FAILED",
-          status.error ??
-            `CAAM CLI verification failed: provider '${provider}' is not logged in`,
-          400,
-        );
-      }
-
-      if (isLoggedIn) {
-        verifiedVia = "caam_cli";
-        await runner
-          .backup(existingProfile.workspaceId, provider, existingProfile.name)
-          .catch(() => undefined);
-        const identityTag =
-          matchedProfile?.account_id ??
-          status.account_id ??
-          matchedProfile?.name ??
-          existingProfile.name;
-        resolvedHash = resolvedHash ?? `caam:${provider}:${identityTag}`;
-      } else if (code) {
-        verifiedVia = "verification_code";
-        resolvedHash = resolvedHash ?? `code:${provider}:${code}`;
-      }
-    } else if (code) {
-      verifiedVia = "verification_code";
-      resolvedHash = resolvedHash ?? `code:${provider}:${code}`;
+    const cliAvailable = await runner
+      .isAvailable(existingProfile.workspaceId)
+      .catch(() => false);
+    if (!cliAvailable) {
+      const message =
+        "CAAM is unavailable; saved credentials could not be verified";
+      await updateProfile(profileId, {
+        status: "error",
+        statusMessage: message,
+      });
+      return sendError(c, "CAAM_UNAVAILABLE", message, 503);
     }
 
-    const profile = await markVerified(profileId, resolvedHash);
+    const validation = await runner.validateProfile(
+      existingProfile.workspaceId,
+      provider,
+      existingProfile.name,
+    );
+    if (!validation.valid) {
+      const message =
+        validation.error ?? "Saved profile credentials failed validation";
+      await updateProfile(profileId, {
+        status: "error",
+        statusMessage: message,
+      });
+      return sendError(c, "VERIFICATION_FAILED", message, 400);
+    }
+
+    // CAAM's passive validator establishes artifact presence and structure. It
+    // does not return a content hash, so never persist an account label or a
+    // user-supplied string as an authentication file hash.
+    const profile = await markVerified(profileId);
 
     return sendResource(c, "login_complete", {
       profile,
       status: "linked",
-      verifiedVia,
+      verifiedVia: "caam_passive",
     });
   } catch (error) {
     return handleError(error, c);

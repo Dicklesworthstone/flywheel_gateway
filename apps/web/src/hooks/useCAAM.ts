@@ -85,8 +85,15 @@ export interface DeviceCodeChallenge {
   userCode?: string;
   verificationUrl?: string;
   instructions: string;
-  expiresInSeconds: number;
+  expiresInSeconds?: number;
+  caamAvailable?: boolean;
   startedAt: number;
+}
+
+export interface LoginOptions {
+  profileId?: string;
+  name?: string;
+  mode?: AuthMode;
 }
 
 export interface RotationResult {
@@ -115,7 +122,7 @@ export const PROVIDER_INFO: Record<
     displayName: "Claude (Anthropic)",
     color: "#D97706",
     icon: "C",
-    authModes: ["oauth_browser", "device_code", "api_key"],
+    authModes: ["oauth_browser", "api_key"],
     verificationUrl: "https://console.anthropic.com/device",
     docsUrl: "https://docs.anthropic.com/",
   },
@@ -124,7 +131,7 @@ export const PROVIDER_INFO: Record<
     displayName: "OpenAI Codex",
     color: "#10B981",
     icon: "O",
-    authModes: ["api_key", "oauth_browser"],
+    authModes: ["oauth_browser", "device_code", "api_key"],
     verificationUrl: "https://platform.openai.com/device",
     docsUrl: "https://platform.openai.com/docs/",
   },
@@ -247,7 +254,9 @@ async function fetchAPI<T>(
     const error = await response
       .json()
       .catch(() => ({ message: "Request failed" }));
-    throw new Error(error.message || `HTTP ${response.status}`);
+    throw new Error(
+      error.error?.message || error.message || `HTTP ${response.status}`,
+    );
   }
 
   const json = await response.json();
@@ -277,33 +286,46 @@ function useQuery<T>(
   const [data, setData] = useState<T | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const mockDataRef = useRef(mockData);
+  mockDataRef.current = mockData;
+  const requestRef = useRef(0);
+  const isMounted = useMountedRef();
 
   const fetch = useCallback(async () => {
+    const requestId = ++requestRef.current;
     setIsLoading(true);
     setError(null);
 
     if (mockMode) {
       await new Promise((r) => setTimeout(r, 300));
-      setData(mockData);
+      if (!isMounted.current || requestId !== requestRef.current) return;
+      setData(mockDataRef.current);
       setIsLoading(false);
       return;
     }
 
     try {
       const result = await fetchAPI<T>(endpoint);
+      if (!isMounted.current || requestId !== requestRef.current) return;
       setData(result);
     } catch (e) {
+      if (!isMounted.current || requestId !== requestRef.current) return;
       setError(e instanceof Error ? e : new Error("Unknown error"));
       if (allowMockFallback) {
-        setData(mockData);
+        setData(mockDataRef.current);
       }
     } finally {
-      setIsLoading(false);
+      if (isMounted.current && requestId === requestRef.current) {
+        setIsLoading(false);
+      }
     }
-  }, [endpoint, mockData, mockMode, allowMockFallback]);
+  }, [endpoint, mockMode, allowMockFallback, isMounted]);
 
   useEffect(() => {
-    fetch();
+    void fetch();
+    return () => {
+      requestRef.current++;
+    };
   }, [fetch, ...deps]);
 
   return { data, isLoading, error, refetch: fetch };
@@ -686,7 +708,11 @@ export interface UseDeviceCodeFlowResult {
   challenge: DeviceCodeChallenge | null;
   error: Error | null;
   remainingSeconds: number;
-  start: (provider: ProviderId, workspaceId?: string) => Promise<void>;
+  start: (
+    provider: ProviderId,
+    workspaceId?: string,
+    options?: LoginOptions,
+  ) => Promise<void>;
   complete: () => Promise<void>;
   cancel: () => void;
   retry: () => void;
@@ -706,51 +732,81 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
   // Track mount status to prevent setState after unmount
   const isMounted = useMountedRef();
 
-  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
     null,
   );
   const providerRef = useRef<ProviderId | null>(null);
   const workspaceIdRef = useRef<string>("default");
+  const optionsRef = useRef<LoginOptions>({});
+  const requestRef = useRef(0);
 
   // Cleanup intervals on unmount
   useEffect(() => {
     return () => {
-      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+      requestRef.current++;
       if (countdownIntervalRef.current)
         clearInterval(countdownIntervalRef.current);
     };
   }, []);
 
   const clearIntervals = useCallback(() => {
-    if (pollIntervalRef.current) {
-      clearInterval(pollIntervalRef.current);
-      pollIntervalRef.current = null;
-    }
     if (countdownIntervalRef.current) {
       clearInterval(countdownIntervalRef.current);
       countdownIntervalRef.current = null;
     }
   }, []);
 
+  const startCountdown = useCallback(
+    (expiresInSeconds: number | undefined, requestId: number) => {
+      if (expiresInSeconds === undefined || expiresInSeconds <= 0) {
+        setRemainingSeconds(0);
+        return;
+      }
+      const deadline = Date.now() + expiresInSeconds * 1000;
+      setRemainingSeconds(expiresInSeconds);
+      countdownIntervalRef.current = setInterval(() => {
+        if (!isMounted.current || requestId !== requestRef.current) return;
+        const remaining = Math.max(
+          0,
+          Math.ceil((deadline - Date.now()) / 1000),
+        );
+        setRemainingSeconds(remaining);
+        if (remaining === 0) {
+          clearIntervals();
+          requestRef.current++;
+          setStatus("expired");
+        }
+      }, 1000);
+    },
+    [clearIntervals, isMounted],
+  );
+
   const start = useCallback(
-    async (provider: ProviderId, workspaceId = "default") => {
+    async (
+      provider: ProviderId,
+      workspaceId = "default",
+      options: LoginOptions = {},
+    ) => {
+      const requestId = ++requestRef.current;
       clearIntervals();
       setStatus("starting");
+      setChallenge(null);
       setError(null);
       providerRef.current = provider;
       workspaceIdRef.current = workspaceId;
+      optionsRef.current = options;
 
       const providerInfo = PROVIDER_INFO[provider];
 
       if (mockMode) {
         await new Promise((r) => setTimeout(r, 500));
         // Guard against setState after unmount
-        if (!isMounted.current) return;
+        if (!isMounted.current || requestId !== requestRef.current) return;
         const mockChallenge: DeviceCodeChallenge = {
           provider,
-          profileId: `prof_mock_${Date.now().toString(36)}`,
-          mode: "device_code",
+          profileId:
+            options.profileId ?? `prof_mock_${Date.now().toString(36)}`,
+          mode: options.mode ?? "device_code",
           userCode: "ABCD-1234",
           verificationUrl: providerInfo.verificationUrl,
           instructions: `To authenticate with ${providerInfo.displayName}:
@@ -761,78 +817,43 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
           expiresInSeconds: 600,
           startedAt: Date.now(),
         };
+        optionsRef.current = { ...options, profileId: mockChallenge.profileId };
         setChallenge(mockChallenge);
-        setRemainingSeconds(600);
         setStatus("awaiting_user");
-
-        // Start countdown
-        countdownIntervalRef.current = setInterval(() => {
-          // Guard against setState after unmount
-          if (!isMounted.current) return;
-
-          setRemainingSeconds((prev) => {
-            if (prev <= 1) {
-              clearIntervals();
-              if (isMounted.current) setStatus("expired");
-              return 0;
-            }
-            return prev - 1;
-          });
-        }, 1000);
+        startCountdown(600, requestId);
 
         return;
       }
 
       try {
         const result = await fetchAPI<{
-          challenge: {
-            provider: ProviderId;
-            profileId: string;
-            mode: AuthMode;
-            instructions: string;
-            expiresInSeconds: number;
-          };
+          challenge: Omit<DeviceCodeChallenge, "startedAt">;
           profile: AccountProfile;
         }>(`/providers/${provider}/login/start`, {
           method: "POST",
-          body: JSON.stringify({ workspaceId, mode: "device_code" }),
+          body: JSON.stringify({ workspaceId, ...options }),
         });
 
         // Guard against setState after unmount
-        if (!isMounted.current) return;
+        if (!isMounted.current || requestId !== requestRef.current) return;
 
         const flowChallenge: DeviceCodeChallenge = {
           ...result.challenge,
-          userCode: "CHECK-TERMINAL",
-          verificationUrl: providerInfo.verificationUrl,
           startedAt: Date.now(),
         };
+        optionsRef.current = { ...options, profileId: flowChallenge.profileId };
         setChallenge(flowChallenge);
-        setRemainingSeconds(result.challenge.expiresInSeconds);
         setStatus("awaiting_user");
-
-        countdownIntervalRef.current = setInterval(() => {
-          // Guard against setState after unmount
-          if (!isMounted.current) return;
-
-          setRemainingSeconds((prev) => {
-            if (prev <= 1) {
-              clearIntervals();
-              if (isMounted.current) setStatus("expired");
-              return 0;
-            }
-            return prev - 1;
-          });
-        }, 1000);
+        startCountdown(flowChallenge.expiresInSeconds, requestId);
       } catch (e) {
         // Guard against setState after unmount
-        if (!isMounted.current) return;
+        if (!isMounted.current || requestId !== requestRef.current) return;
         const err = e instanceof Error ? e : new Error("Failed to start login");
         setError(err);
         setStatus("error");
       }
     },
-    [isMounted, mockMode, clearIntervals],
+    [isMounted, mockMode, clearIntervals, startCountdown],
   );
 
   const complete = useCallback(async () => {
@@ -842,29 +863,42 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
       return;
     }
 
+    const requestId = requestRef.current;
     setStatus("verifying");
+    setError(null);
 
     if (mockMode) {
       await new Promise((r) => setTimeout(r, 1000));
       // Guard against setState after unmount
-      if (!isMounted.current) return;
+      if (!isMounted.current || requestId !== requestRef.current) return;
       clearIntervals();
       setStatus("success");
       return;
     }
 
     try {
-      await fetchAPI(`/providers/${challenge.provider}/login/complete`, {
-        method: "POST",
-        body: JSON.stringify({ profileId: challenge.profileId }),
-      });
+      const result = await fetchAPI<{ profile: AccountProfile }>(
+        `/providers/${challenge.provider}/login/complete`,
+        {
+          method: "POST",
+          body: JSON.stringify({ profileId: challenge.profileId }),
+        },
+      );
       // Guard against setState after unmount
-      if (!isMounted.current) return;
+      if (!isMounted.current || requestId !== requestRef.current) return;
+      if (
+        result.profile?.id !== challenge.profileId ||
+        result.profile.provider !== challenge.provider ||
+        result.profile.status !== "verified" ||
+        !result.profile.artifacts?.authFilesPresent
+      ) {
+        throw new Error("The saved account has not been verified");
+      }
       clearIntervals();
       setStatus("success");
     } catch (e) {
       // Guard against setState after unmount
-      if (!isMounted.current) return;
+      if (!isMounted.current || requestId !== requestRef.current) return;
       const err = e instanceof Error ? e : new Error("Verification failed");
       setError(err);
       setStatus("error");
@@ -872,6 +906,7 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
   }, [challenge, isMounted, mockMode, clearIntervals]);
 
   const cancel = useCallback(() => {
+    requestRef.current++;
     clearIntervals();
     setStatus("cancelled");
     setChallenge(null);
@@ -879,7 +914,11 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
 
   const retry = useCallback(() => {
     if (providerRef.current) {
-      start(providerRef.current, workspaceIdRef.current);
+      void start(
+        providerRef.current,
+        workspaceIdRef.current,
+        optionsRef.current,
+      );
     }
   }, [start]);
 
@@ -920,26 +959,26 @@ export const PROVIDER_ONBOARDING: Record<
 > = {
   claude: {
     prerequisites: [
-      "An Anthropic account (console.anthropic.com)",
-      "API access enabled on your account",
-      "Sufficient API credits or subscription plan",
+      "A Claude account or an Anthropic API key for the selected mode",
+      "Claude Code and CAAM installed in the workspace",
+      "Access to the workspace terminal for the native login flow",
     ],
     warnings: [
       `API ${"keys"} should never be shared or committed to version control`,
       "Rate limits apply based on your subscription tier",
-      "Usage is billed separately from Claude.ai subscriptions",
+      "Choose Browser OAuth for a subscription login or API Key for API billing",
     ],
     securityNotes: [
-      "Auth tokens are stored encrypted on your local machine",
-      `Gateway never logs or transmits your API ${"keys"}`,
-      "Tokens can be revoked anytime from Anthropic console",
+      "Credentials remain in workspace files managed by the provider CLI and CAAM",
+      "Gateway stores account metadata, not OAuth tokens or API keys",
+      "Verification checks the saved CAAM profile without switching the live login",
     ],
   },
   codex: {
     prerequisites: [
-      "An OpenAI account (platform.openai.com)",
-      "API access enabled (may require payment method)",
-      "Sufficient API credits",
+      "An OpenAI account or an API key for the selected mode",
+      "Codex CLI and CAAM installed in the workspace",
+      "Access to the workspace terminal for browser or device-code login",
     ],
     warnings: [
       `API ${"keys"} provide full account access - keep them secure`,
@@ -947,16 +986,16 @@ export const PROVIDER_ONBOARDING: Record<
       "Ensure compliance with OpenAI usage policies",
     ],
     securityNotes: [
-      "Keys are stored using OS secure credential storage",
-      "Gateway implements key rotation on rate limits",
-      "API calls are logged locally for debugging only",
+      "Credentials remain in workspace files managed by Codex and CAAM",
+      "Gateway stores account metadata, not OAuth tokens or API keys",
+      "Verification checks saved credential structure and expiry without a provider request",
     ],
   },
   gemini: {
     prerequisites: [
-      "A Google Cloud account with billing enabled",
-      "Vertex AI API enabled in your project",
-      "Application Default Credentials configured (for vertex_adc)",
+      "A Google account, Gemini API key, or Vertex ADC for the selected mode",
+      "Gemini CLI and CAAM installed in the workspace",
+      "For Vertex ADC: a configured Google Cloud project and application credentials",
     ],
     warnings: [
       "GCP billing can accumulate quickly with heavy usage",
@@ -964,9 +1003,9 @@ export const PROVIDER_ONBOARDING: Record<
       "Some models require additional access request",
     ],
     securityNotes: [
-      "ADC uses your local gcloud credentials securely",
-      "No credentials are stored by Gateway for vertex_adc mode",
-      `API ${"key"} mode stores key in secure local storage`,
+      "Credentials remain in the workspace's provider configuration",
+      "Gateway stores account metadata, not OAuth tokens or API keys",
+      "The saved profile must pass CAAM validation before it becomes ready",
     ],
   },
 };

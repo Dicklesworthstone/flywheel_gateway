@@ -56,6 +56,15 @@ export interface MockCaamStatusTool {
   };
 }
 
+export interface MockCaamValidation {
+  provider: string;
+  profile: string;
+  valid: boolean;
+  method: "passive";
+  error?: string;
+  checked_at?: string;
+}
+
 /**
  * Configuration for MockCaamExecutor.
  */
@@ -63,6 +72,7 @@ export interface MockCaamConfig {
   profiles?: MockCaamProfile[];
   cooldowns?: MockCaamCooldown[];
   statusTools?: MockCaamStatusTool[];
+  validations?: MockCaamValidation[];
   version?: string;
   /** Map of command patterns to error responses */
   failureScenarios?: Map<string, { error: string; exitCode: number }>;
@@ -90,6 +100,7 @@ export class MockCaamExecutor {
       profiles: config.profiles ?? [],
       cooldowns: config.cooldowns ?? [],
       statusTools: config.statusTools ?? [],
+      validations: config.validations ?? [],
       version: config.version ?? "1.0.0-mock",
       failureScenarios: config.failureScenarios ?? new Map(),
     };
@@ -135,6 +146,24 @@ export class MockCaamExecutor {
       case "status":
         result = this.handleStatus(args);
         break;
+
+      case "validate": {
+        const validations =
+          this.config.validations?.filter(
+            (entry) => entry.provider === args[1] && entry.profile === args[2],
+          ) ?? [];
+        const valid =
+          validations.length === 1 && validations[0]?.valid === true;
+        result = {
+          stdout: JSON.stringify(validations),
+          stderr: valid
+            ? ""
+            : (validations[0]?.error ??
+              "Saved profile failed passive validation"),
+          exitCode: valid ? 0 : 1,
+        };
+        break;
+      }
 
       case "activate":
         result = this.handleActivate(args);
@@ -394,6 +423,7 @@ export function createMockCaamExecutor(
       },
     ],
     cooldowns: config?.cooldowns ?? [],
+    validations: config?.validations ?? [],
     version: config?.version ?? "1.0.0-mock",
     ...(config?.failureScenarios !== null &&
       config?.failureScenarios !== undefined && {

@@ -12,6 +12,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  AUTH_MODE_LABELS,
+  type AuthMode,
   type DeviceCodeStatus,
   PROVIDER_INFO,
   type ProviderId,
@@ -233,6 +235,9 @@ function StatusBadge({ status }: StatusBadgeProps) {
 interface DeviceCodeFlowProps {
   provider: ProviderId;
   workspaceId?: string;
+  profileId?: string;
+  mode?: AuthMode;
+  name?: string;
   onSuccess?: () => void;
   onCancel?: () => void;
 }
@@ -240,6 +245,9 @@ interface DeviceCodeFlowProps {
 export function DeviceCodeFlow({
   provider,
   workspaceId = "default",
+  profileId,
+  mode,
+  name,
   onSuccess,
   onCancel,
 }: DeviceCodeFlowProps) {
@@ -270,9 +278,13 @@ export function DeviceCodeFlow({
   // Auto-start on mount
   useEffect(() => {
     if (status === "idle") {
-      start(provider, workspaceId);
+      void start(provider, workspaceId, {
+        ...(profileId && { profileId }),
+        ...(mode && { mode }),
+        ...(name && { name }),
+      });
     }
-  }, [provider, workspaceId, status, start]);
+  }, [provider, workspaceId, profileId, mode, name, status, start]);
 
   // Call onSuccess when verification succeeds
   useEffect(() => {
@@ -309,7 +321,7 @@ export function DeviceCodeFlow({
               Connect {providerInfo.displayName}
             </h3>
             <p className="text-sm text-gray-500 dark:text-gray-400">
-              Device Code Authentication
+              {AUTH_MODE_LABELS[challenge?.mode ?? mode ?? "oauth_browser"]}
             </p>
           </div>
         </div>
@@ -339,24 +351,9 @@ export function DeviceCodeFlow({
               <h4 className="font-medium text-blue-900 dark:text-blue-200 mb-2">
                 Instructions
               </h4>
-              <ol className="text-sm text-blue-800 dark:text-blue-300 space-y-2">
-                <li className="flex gap-2">
-                  <span className="font-semibold">1.</span>
-                  <span>Open the verification URL below</span>
-                </li>
-                <li className="flex gap-2">
-                  <span className="font-semibold">2.</span>
-                  <span>Enter the code when prompted</span>
-                </li>
-                <li className="flex gap-2">
-                  <span className="font-semibold">3.</span>
-                  <span>Sign in and authorize access</span>
-                </li>
-                <li className="flex gap-2">
-                  <span className="font-semibold">4.</span>
-                  <span>Click "I've Authorized" below</span>
-                </li>
-              </ol>
+              <p className="text-sm text-blue-800 dark:text-blue-300 whitespace-pre-wrap break-words">
+                {challenge.instructions}
+              </p>
             </div>
 
             {/* Code Display */}
@@ -398,17 +395,22 @@ export function DeviceCodeFlow({
 
             {/* Timer */}
             <div className="flex items-center justify-between pt-2">
-              <CountdownTimer
-                seconds={remainingSeconds}
-                total={challenge.expiresInSeconds}
-              />
-              <button
-                type="button"
-                onClick={handleOpenUrl}
-                className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors font-medium"
-              >
-                Open URL
-              </button>
+              {challenge.expiresInSeconds !== undefined &&
+                challenge.expiresInSeconds > 0 && (
+                  <CountdownTimer
+                    seconds={remainingSeconds}
+                    total={challenge.expiresInSeconds}
+                  />
+                )}
+              {challenge.verificationUrl && (
+                <button
+                  type="button"
+                  onClick={handleOpenUrl}
+                  className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors font-medium"
+                >
+                  Open URL
+                </button>
+              )}
             </div>
           </>
         )}
@@ -483,9 +485,11 @@ export function DeviceCodeFlow({
                     Common fixes:
                   </h5>
                   <ul className="text-sm text-red-700 dark:text-red-300 list-disc list-inside">
-                    <li>Ensure you completed authorization in the browser</li>
-                    <li>Check that the code wasn't expired</li>
-                    <li>Verify you have API access enabled</li>
+                    <li>Complete the provider's login in the workspace</li>
+                    <li>
+                      Save the credentials under the exact CAAM profile name
+                    </li>
+                    <li>Run CAAM's passive validation, then try again</li>
                   </ul>
                 </div>
               </div>
@@ -545,7 +549,7 @@ export function DeviceCodeFlow({
               onClick={complete}
               className="flex-1 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors font-medium"
             >
-              I've Authorized
+              I completed login
             </button>
           </>
         )}

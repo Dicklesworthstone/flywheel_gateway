@@ -285,6 +285,7 @@ interface WizardState {
   provider: ProviderId | null;
   authMode: AuthMode | null;
   profileName: string;
+  profileId: string | null;
 }
 
 // ============================================================================
@@ -305,13 +306,18 @@ export function OnboardingWizard({
   onCancel,
 }: OnboardingWizardProps) {
   const { data: byoaStatus } = useByoaStatus(workspaceId);
-  const { create, isLoading: creating } = useCreateProfile();
+  const {
+    create,
+    isLoading: creating,
+    error: createError,
+  } = useCreateProfile();
 
   const [state, setState] = useState<WizardState>({
     step: initialProvider ? "select-auth" : "select-provider",
     provider: initialProvider ?? null,
     authMode: null,
     profileName: "",
+    profileId: null,
   });
 
   // Always call hook unconditionally with a fallback provider to satisfy Rules of Hooks
@@ -327,12 +333,22 @@ export function OnboardingWizard({
     setState((s) => ({
       ...s,
       provider,
+      authMode: null,
+      profileId: null,
       profileName: `${PROVIDER_INFO[provider].displayName} Account`,
     }));
   const setAuthMode = (authMode: AuthMode) =>
-    setState((s) => ({ ...s, authMode }));
+    setState((s) => ({
+      ...s,
+      authMode,
+      profileId: s.authMode === authMode ? s.profileId : null,
+    }));
   const setProfileName = (profileName: string) =>
-    setState((s) => ({ ...s, profileName }));
+    setState((s) => ({
+      ...s,
+      profileName,
+      profileId: s.profileName === profileName ? s.profileId : null,
+    }));
 
   const handleCreateAndAuthenticate = useCallback(async () => {
     if (!state.provider || !state.authMode) return;
@@ -342,17 +358,26 @@ export function OnboardingWizard({
       `${PROVIDER_INFO[state.provider].displayName} Account`;
 
     try {
-      await create({
-        workspaceId,
-        provider: state.provider,
-        name: accountName,
-        authMode: state.authMode,
-      });
-      setStep("authenticate");
+      const profileId =
+        state.profileId ??
+        (
+          await create({
+            workspaceId,
+            provider: state.provider,
+            name: accountName,
+            authMode: state.authMode,
+          })
+        ).id;
+      setState((current) => ({
+        ...current,
+        profileId,
+        profileName: accountName,
+        step: "authenticate",
+      }));
     } catch {
       // Error handled by hook
     }
-  }, [state, workspaceId, create, setStep]);
+  }, [state, workspaceId, create]);
 
   const providerInfo = state.provider ? PROVIDER_INFO[state.provider] : null;
   const onboarding = state.provider
@@ -497,7 +522,12 @@ export function OnboardingWizard({
                     provider={state.provider!}
                     selected={state.authMode === mode}
                     onSelect={() => setAuthMode(mode)}
-                    recommended={mode === "device_code"}
+                    recommended={
+                      mode ===
+                      (state.provider === "codex"
+                        ? "device_code"
+                        : "oauth_browser")
+                    }
                   />
                 ))}
               </div>
@@ -515,6 +545,11 @@ export function OnboardingWizard({
         {/* Step: Review */}
         {state.step === "review" && state.provider && onboarding && (
           <div className="space-y-6">
+            {createError && (
+              <p role="alert" className="text-red-600 dark:text-red-400">
+                {createError.message}
+              </p>
+            )}
             {/* Summary */}
             <div className="bg-gray-50 dark:bg-gray-800 rounded-lg p-4">
               <h4 className="font-medium text-gray-900 dark:text-white mb-3">
@@ -585,14 +620,20 @@ export function OnboardingWizard({
         )}
 
         {/* Step: Authenticate */}
-        {state.step === "authenticate" && state.provider && (
-          <DeviceCodeFlow
-            provider={state.provider}
-            workspaceId={workspaceId}
-            onSuccess={() => setStep("complete")}
-            onCancel={() => setStep("review")}
-          />
-        )}
+        {state.step === "authenticate" &&
+          state.provider &&
+          state.authMode &&
+          state.profileId && (
+            <DeviceCodeFlow
+              provider={state.provider}
+              workspaceId={workspaceId}
+              profileId={state.profileId}
+              mode={state.authMode}
+              name={state.profileName}
+              onSuccess={() => setStep("complete")}
+              onCancel={() => setStep("review")}
+            />
+          )}
 
         {/* Step: Complete */}
         {state.step === "complete" && (
@@ -636,6 +677,7 @@ export function OnboardingWizard({
         <div className="flex justify-between gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800">
           <button
             type="button"
+            disabled={creating}
             onClick={() => {
               if (state.step === "select-provider") {
                 onCancel?.();

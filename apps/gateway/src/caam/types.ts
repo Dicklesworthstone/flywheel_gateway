@@ -293,6 +293,16 @@ export interface CaamCliStatus {
   health?: CaamCliProfileHealth;
 }
 
+/** Passive validation of one saved vault profile (`caam validate --json`). */
+export interface CaamCliProfileValidation {
+  provider: string;
+  profile: string;
+  valid: boolean;
+  method: "passive";
+  error?: string;
+  checked_at?: string;
+}
+
 /**
  * Rotation result from `caam activate --auto --json`.
  */

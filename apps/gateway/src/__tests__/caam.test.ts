@@ -906,6 +906,97 @@ describe("CAAM Runner", () => {
     });
   });
 
+  describe("validateProfile", () => {
+    test("validates the exact saved profile using passive CAAM validation", async () => {
+      const executor = createMockCaamExecutor({
+        validations: [
+          {
+            provider: "codex",
+            profile: "work",
+            valid: true,
+            method: "passive",
+          },
+        ],
+      });
+      const result = await new CaamRunner(executor).validateProfile(
+        "test-ws",
+        "codex",
+        "work",
+      );
+      expect(result).toMatchObject({
+        provider: "codex",
+        profile: "work",
+        valid: true,
+        method: "passive",
+      });
+      expect(executor.getCallHistory().map((call) => call.args)).toEqual([
+        ["validate", "codex", "work", "--json"],
+      ]);
+    });
+
+    test.each([
+      "not JSON",
+      JSON.stringify([]),
+      JSON.stringify([
+        {
+          provider: "claude",
+          profile: "other",
+          valid: true,
+          method: "passive",
+        },
+      ]),
+      JSON.stringify([
+        { provider: "codex", profile: "work", valid: true, method: "passive" },
+      ]),
+      JSON.stringify([
+        {
+          provider: "claude",
+          profile: "work",
+          valid: "true",
+          method: "passive",
+        },
+      ]),
+      JSON.stringify([
+        {
+          provider: "claude",
+          profile: "work",
+          valid: true,
+          method: "passive",
+          source: "live",
+        },
+      ]),
+      JSON.stringify([
+        {
+          provider: "claude",
+          profile: "work",
+          valid: true,
+          method: "passive",
+          error: "Invalid credentials",
+        },
+      ]),
+      JSON.stringify([
+        { provider: "claude", profile: "work", valid: true, method: "passive" },
+        {
+          provider: "claude",
+          profile: "other",
+          valid: true,
+          method: "passive",
+        },
+      ]),
+    ])("rejects malformed or mismatched validation even with a successful CLI exit: %s", async (stdout) => {
+      const validator = new CaamRunner({
+        exec: async () => ({ stdout, stderr: "", exitCode: 0 }),
+      });
+      const result = await validator.validateProfile(
+        "test-ws",
+        "claude",
+        "work",
+      );
+      expect(result.valid).toBe(false);
+      expect(result.error).toBeDefined();
+    });
+  });
+
   describe("activateAuto", () => {
     test("activates using smart rotation", async () => {
       const result = await runner.activateAuto("test-ws", "claude");
@@ -1047,27 +1138,19 @@ describe("CAAM Login Routes", () => {
   });
 
   test("POST /providers/:provider/login/start returns CAAM CLI challenge and complete verifies via CaamRunner", async () => {
-    const mockExecutor = createMockCaamExecutor({
-      profiles: [
+    // Only this explicit saved-profile validation authorizes verification;
+    // ambient status and profile-list health are not credential evidence.
+    const validatedExecutor = createMockCaamExecutor({
+      validations: [
         {
-          tool: "claude",
-          name: "work-profile",
-          active: true,
-          health: { status: "healthy", error_count: 0 },
-          identity: { email: "dev@flywheel.ai", plan_type: "pro" },
-        },
-      ],
-      statusTools: [
-        {
-          tool: "claude",
-          logged_in: true,
-          active_profile: "work-profile",
-          health: { status: "healthy", error_count: 0 },
-          identity: { email: "dev@flywheel.ai", plan_type: "pro" },
+          provider: "claude",
+          profile: "work-profile",
+          valid: true,
+          method: "passive",
         },
       ],
     });
-    setCaamRunnerForTesting(new CaamRunner(mockExecutor as any));
+    setCaamRunnerForTesting(new CaamRunner(validatedExecutor));
 
     const startRes = await accountsRoutes.request(
       "/providers/claude/login/start",
@@ -1076,7 +1159,7 @@ describe("CAAM Login Routes", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           workspaceId: "ws-login",
-          mode: "device_code",
+          mode: "oauth_browser",
           name: "work-profile",
         }),
       },
@@ -1085,8 +1168,15 @@ describe("CAAM Login Routes", () => {
     const startBody = (await startRes.json()) as any;
     expect(startBody.data.challenge.caamAvailable).toBe(true);
     expect(startBody.data.challenge.command).toBe(
-      "caam login claude --profile work-profile",
+      "caam profile add claude 'work-profile'",
     );
+    expect(startBody.data.challenge.instructions).toContain("/login");
+    expect(startBody.data.challenge.instructions).toContain(
+      "caam profile backup claude 'work-profile'",
+    );
+    expect(startBody.data.challenge.userCode).toBeUndefined();
+    expect(startBody.data.challenge.verificationUrl).toBeUndefined();
+    expect(startBody.data.challenge.expiresInSeconds).toBeUndefined();
     const profileId = startBody.data.profile.id as string;
 
     const completeRes = await accountsRoutes.request(
@@ -1100,18 +1190,24 @@ describe("CAAM Login Routes", () => {
     expect(completeRes.status).toBe(200);
     const completeBody = (await completeRes.json()) as any;
     expect(completeBody.data.status).toBe("linked");
-    expect(completeBody.data.verifiedVia).toBe("caam_cli");
+    expect(completeBody.data.verifiedVia).toBe("caam_passive");
     expect(completeBody.data.profile.status).toBe("verified");
     expect(completeBody.data.profile.artifacts.authFilesPresent).toBe(true);
-    expect(completeBody.data.profile.artifacts.authFileHash).toBe(
-      "caam:claude:dev@flywheel.ai",
-    );
+    expect(completeBody.data.profile.artifacts.authFileHash).toBeUndefined();
 
-    const calls = mockExecutor.getCallHistory();
-    expect(calls.some((c) => c.args[0] === "backup")).toBe(true);
+    const calls = validatedExecutor.getCallHistory();
+    expect(
+      calls.some((c) => c.args[0] === "backup" || c.args[0] === "activate"),
+    ).toBe(false);
+    expect(
+      calls.some(
+        (c) => c.args.join(" ") === "validate claude work-profile --json",
+      ),
+    ).toBe(true);
+    expect((await getByoaStatus("ws-login")).ready).toBe(true);
   });
 
-  test("POST /providers/:provider/login/complete rejects when CAAM CLI reports not logged in", async () => {
+  test("POST /providers/:provider/login/complete rejects when the saved profile has no credentials", async () => {
     const mockExecutor = createMockCaamExecutor({
       profiles: [],
       statusTools: [
@@ -1145,5 +1241,196 @@ describe("CAAM Login Routes", () => {
 
     const updated = await getProfile(profile.id);
     expect(updated?.status).toBe("error");
+  });
+
+  test("reuses the wizard's profile and selected authentication mode on retries", async () => {
+    setCaamRunnerForTesting(new CaamRunner(createMockCaamExecutor()));
+    const profile = await createProfile({
+      workspaceId: "ws-existing",
+      provider: "codex",
+      name: "Team's account",
+      authMode: "device_code",
+    });
+    const body = {
+      workspaceId: profile.workspaceId,
+      profileId: profile.id,
+      name: profile.name,
+      mode: profile.authMode,
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await accountsRoutes.request("/providers/codex/login/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(201);
+      const result = (await res.json()) as any;
+      expect(result.data.profile.id).toBe(profile.id);
+      expect(result.data.challenge.mode).toBe("device_code");
+      expect(result.data.challenge.command).toBe(
+        "caam add codex 'Team'\\''s account' --device-code",
+      );
+    }
+    expect(
+      (await listProfiles({ workspaceId: profile.workspaceId })).profiles,
+    ).toHaveLength(1);
+  });
+
+  test("rejects login requests that do not match the existing profile", async () => {
+    const profile = await createProfile({
+      workspaceId: "ws-owner",
+      provider: "codex",
+      name: "work",
+      authMode: "oauth_browser",
+    });
+    for (const overrides of [
+      { workspaceId: "another-workspace" },
+      { mode: "api_key" },
+      { name: "another-profile" },
+    ]) {
+      const res = await accountsRoutes.request("/providers/codex/login/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspaceId: profile.workspaceId,
+          profileId: profile.id,
+          ...overrides,
+        }),
+      });
+      expect(res.status).toBe(400);
+    }
+    expect((await listProfiles()).profiles).toHaveLength(1);
+  });
+
+  test("does not verify an account when CAAM is unavailable", async () => {
+    const executor = createMockCaamExecutor();
+    executor.injectFailure("version", "CAAM not installed", 127);
+    setCaamRunnerForTesting(new CaamRunner(executor));
+    const profile = await createProfile({
+      workspaceId: "ws-unavailable",
+      provider: "claude",
+      name: "work",
+      authMode: "oauth_browser",
+    });
+    const res = await accountsRoutes.request(
+      "/providers/claude/login/complete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId: profile.id }),
+      },
+    );
+    expect(res.status).toBe(503);
+    expect((await getProfile(profile.id))?.artifacts.authFilesPresent).toBe(
+      false,
+    );
+    expect((await getByoaStatus(profile.workspaceId)).ready).toBe(false);
+  });
+
+  test("an unrelated active login cannot verify a missing profile or overwrite it from ambient credentials", async () => {
+    const executor = createMockCaamExecutor({
+      profiles: [
+        {
+          tool: "claude",
+          name: "other",
+          active: true,
+          health: { status: "healthy" },
+        },
+      ],
+      statusTools: [
+        { tool: "claude", logged_in: true, active_profile: "other" },
+      ],
+      validations: [
+        {
+          provider: "claude",
+          profile: "other",
+          valid: true,
+          method: "passive",
+        },
+      ],
+    });
+    setCaamRunnerForTesting(new CaamRunner(executor));
+    const profile = await createProfile({
+      workspaceId: "ws-isolation",
+      provider: "claude",
+      name: "requested",
+      authMode: "oauth_browser",
+    });
+    const res = await accountsRoutes.request(
+      "/providers/claude/login/complete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId: profile.id }),
+      },
+    );
+    expect(res.status).toBe(400);
+    expect((await getByoaStatus(profile.workspaceId)).ready).toBe(false);
+    expect(
+      executor
+        .getCallHistory()
+        .some((call) =>
+          ["backup", "activate", "clear"].includes(call.args[0]!),
+        ),
+    ).toBe(false);
+  });
+
+  test.each([
+    { skipCliVerification: true },
+    { code: "unverified-code" },
+    { authFileHash: "caller-supplied-hash" },
+  ])("rejects client-supplied verification bypasses: %j", async (override) => {
+    const profile = await createProfile({
+      workspaceId: "ws-bypass",
+      provider: "codex",
+      name: "work",
+      authMode: "oauth_browser",
+    });
+    const res = await accountsRoutes.request(
+      "/providers/codex/login/complete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId: profile.id, ...override }),
+      },
+    );
+    expect(res.status).toBe(400);
+    expect((await getProfile(profile.id))?.status).toBe("unlinked");
+  });
+
+  test("failed reverification removes BYOA readiness", async () => {
+    const profile = await createProfile({
+      workspaceId: "ws-expired",
+      provider: "codex",
+      name: "expired",
+      authMode: "oauth_browser",
+    });
+    await markVerified(profile.id);
+    expect((await getByoaStatus(profile.workspaceId)).ready).toBe(true);
+    setCaamRunnerForTesting(
+      new CaamRunner(
+        createMockCaamExecutor({
+          validations: [
+            {
+              provider: "codex",
+              profile: "expired",
+              method: "passive",
+              valid: false,
+              error: "Saved credentials expired",
+            },
+          ],
+        }),
+      ),
+    );
+    const res = await accountsRoutes.request(
+      "/providers/codex/login/complete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId: profile.id }),
+      },
+    );
+    expect(res.status).toBe(400);
+    expect((await getByoaStatus(profile.workspaceId)).ready).toBe(false);
   });
 });

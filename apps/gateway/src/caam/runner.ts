@@ -14,6 +14,7 @@ import type {
   CaamCliCooldown,
   CaamCliProfile,
   CaamCliProfileHealth,
+  CaamCliProfileValidation,
   CaamCliRotationResult,
   CaamCliStatus,
   ProviderId,
@@ -147,6 +148,11 @@ export interface ICaamRunner {
     provider?: ProviderId,
   ): Promise<CaamCliProfile[]>;
   getStatus(workspaceId: string, provider?: ProviderId): Promise<CaamCliStatus>;
+  validateProfile(
+    workspaceId: string,
+    provider: ProviderId,
+    profile: string,
+  ): Promise<CaamCliProfileValidation>;
 
   // Activation
   activate(
@@ -314,6 +320,69 @@ export class CaamRunner implements ICaamRunner {
     }
 
     return status;
+  }
+
+  /**
+   * Check the exact saved credential, without activating a profile, copying the
+   * ambient login, refreshing a token, or contacting the provider.
+   */
+  async validateProfile(
+    workspaceId: string,
+    provider: ProviderId,
+    profile: string,
+  ): Promise<CaamCliProfileValidation> {
+    const invalid = (error: string): CaamCliProfileValidation => ({
+      provider,
+      profile,
+      valid: false,
+      method: "passive",
+      error,
+    });
+    const result = await this.exec<unknown>(workspaceId, [
+      "validate",
+      provider,
+      profile,
+      "--json",
+    ]);
+    if (!result.success) {
+      return invalid(result.error ?? "CAAM profile validation failed");
+    }
+
+    // A successful exit alone is insufficient: old CLIs, malformed output, or
+    // a result for another profile must not make this account ready.
+    if (!Array.isArray(result.data) || result.data.length !== 1) {
+      return invalid("CAAM did not return validation for the saved profile");
+    }
+    const entry: unknown = result.data[0];
+    if (!entry || typeof entry !== "object") {
+      return invalid("Invalid CAAM validation response");
+    }
+    const validation = entry as Record<string, unknown>;
+    if (
+      validation["provider"] !== provider ||
+      validation["profile"] !== profile ||
+      validation["method"] !== "passive" ||
+      (validation["source"] !== undefined && validation["source"] !== "vault")
+    ) {
+      return invalid("CAAM validation did not match the saved profile");
+    }
+    if (validation["valid"] !== true || validation["error"]) {
+      return invalid(
+        typeof validation["error"] === "string"
+          ? validation["error"]
+          : "Saved profile credentials failed validation",
+      );
+    }
+
+    return {
+      provider,
+      profile,
+      valid: true,
+      method: "passive",
+      ...(typeof validation["checked_at"] === "string" && {
+        checked_at: validation["checked_at"],
+      }),
+    };
   }
 
   /**
