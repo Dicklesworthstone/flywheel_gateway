@@ -39,6 +39,7 @@ import {
 } from "../models/pipeline";
 import { isPrivateNetworkUrl } from "../utils/url-security";
 import {
+  releaseAgentContextRotationBlocker,
   sendMessage,
   spawnAgent,
   subscribeAgentEvents,
@@ -983,7 +984,12 @@ async function executeAgentTask(
     "[PIPELINE] Executing agent_task step",
   );
 
-  const spawnConfig: Parameters<typeof spawnAgent>[0] = { workingDirectory };
+  const spawnConfig: Parameters<typeof spawnAgent>[0] = {
+    workingDirectory,
+    // This executor owns the source ID from spawn through final output. A
+    // replacement during the idle gap before send would orphan the task.
+    contextRotationBlocker: "pipeline_task",
+  };
   if (workspaceId) spawnConfig.workspaceId = workspaceId;
   if (config.routing) spawnConfig.routing = config.routing;
   if (config.provider) spawnConfig.provider = config.provider;
@@ -1047,6 +1053,7 @@ async function executeAgentTask(
       ]);
       if (signal?.aborted) throw new Error("Execution cancelled");
       detached = true;
+      releaseAgentContextRotationBlocker(spawned.agentId);
       return {
         agentId: spawned.agentId,
         messageId: message.messageId,

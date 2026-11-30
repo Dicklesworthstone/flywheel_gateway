@@ -13,6 +13,7 @@ import {
   getManagedAgent,
   spawnAgent,
   terminateAgent,
+  withAgentContextMutation,
 } from "../services/agent";
 import {
   buildContextPack,
@@ -290,57 +291,66 @@ async function rotateManagedAgent(
   sessionId: string,
   strategy?: RotationStrategy,
 ) {
-  const agent = await getManagedAgent(sessionId);
-  const selectedStrategy = strategy ?? getRotationConfig(sessionId).strategy;
+  return withAgentContextMutation(sessionId, async (assertCurrent) => {
+    const agent = await getManagedAgent(sessionId);
+    assertCurrent();
+    const selectedStrategy = strategy ?? getRotationConfig(sessionId).strategy;
 
-  // Only the SDK driver currently imports conversation history at spawn.
-  // Other drivers must not claim a restored session while discarding its state.
-  if (
-    selectedStrategy === "checkpoint_and_restart" &&
-    agent.driverType !== "sdk"
-  ) {
-    throw new AgentError(
-      "ROTATION_UNSUPPORTED",
-      `Driver ${agent.driverType} does not support restoring conversation history into a replacement agent`,
-    );
-  }
+    // Only the SDK driver currently imports conversation history at spawn.
+    // Other drivers must not claim a restored session while discarding its state.
+    if (
+      selectedStrategy === "checkpoint_and_restart" &&
+      agent.driverType !== "sdk"
+    ) {
+      throw new AgentError(
+        "ROTATION_UNSUPPORTED",
+        `Driver ${agent.driverType} does not support restoring conversation history into a replacement agent`,
+      );
+    }
 
-  let snapshot: ReturnType<typeof captureAgentCheckpointState> | undefined;
-  const capture = () => {
-    snapshot ??= captureAgentCheckpointState(sessionId, {
-      requireDriverCheckpoint: selectedStrategy === "checkpoint_and_restart",
+    let snapshot: ReturnType<typeof captureAgentCheckpointState> | undefined;
+    const capture = () => {
+      snapshot ??= captureAgentCheckpointState(sessionId, {
+        requireDriverCheckpoint: selectedStrategy === "checkpoint_and_restart",
+      }).then((captured) => {
+        assertCurrent();
+        return captured;
+      });
+      return snapshot;
+    };
+
+    return executeRotation(agent, selectedStrategy, {
+      spawnAgent,
+      validateReplacement: async (newAgentId) => {
+        const replacement = await getManagedAgent(newAgentId);
+        assertCurrent();
+        if (
+          replacement.driverType !== agent.driverType ||
+          replacement.config.provider !== agent.config.provider ||
+          ["error", "stalled"].includes(replacement.activityState)
+        ) {
+          throw new Error(
+            "Replacement agent is not ready on the source agent's driver and provider",
+          );
+        }
+      },
+      terminateAgent: async (agentId) => {
+        assertCurrent();
+        const current = await getManagedAgent(agentId);
+        assertCurrent();
+        if (
+          !["idle", "waiting_input"].includes(current.activityState) ||
+          current.lastActivityAt.getTime() !== agent.lastActivityAt.getTime()
+        ) {
+          throw new Error(
+            "Source agent changed during rotation; both agents were preserved",
+          );
+        }
+        await terminateAgent(agentId);
+      },
+      getConversationHistory: async () => (await capture()).conversationHistory,
+      getToolState: async () => (await capture()).toolState,
     });
-    return snapshot;
-  };
-
-  return executeRotation(agent, selectedStrategy, {
-    spawnAgent,
-    validateReplacement: async (newAgentId) => {
-      const replacement = await getManagedAgent(newAgentId);
-      if (
-        replacement.driverType !== agent.driverType ||
-        replacement.config.provider !== agent.config.provider ||
-        ["error", "stalled"].includes(replacement.activityState)
-      ) {
-        throw new Error(
-          "Replacement agent is not ready on the source agent's driver and provider",
-        );
-      }
-    },
-    terminateAgent: async (agentId) => {
-      const current = await getManagedAgent(agentId);
-      if (
-        !["idle", "waiting_input"].includes(current.activityState) ||
-        current.lastActivityAt.getTime() !== agent.lastActivityAt.getTime()
-      ) {
-        throw new Error(
-          "Source agent changed during rotation; both agents were preserved",
-        );
-      }
-      await terminateAgent(agentId);
-    },
-    getConversationHistory: async () => (await capture()).conversationHistory,
-    getToolState: async () => (await capture()).toolState,
   });
 }
 

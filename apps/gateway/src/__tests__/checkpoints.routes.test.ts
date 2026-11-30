@@ -25,6 +25,7 @@ import {
   getManagedAgent,
   spawnAgent,
   terminateAgent,
+  withAgentContextMutation,
 } from "../services/agent";
 import {
   createCheckpoint,
@@ -472,6 +473,39 @@ describe("Live checkpoint restoration routes", () => {
     expect(after.conversationHistory[2]).toMatchObject({
       content: "Work still in flight",
     });
+  });
+
+  test("serializes in-place restore with context maintenance while allowing independent copies", async () => {
+    const sourceId = await createSource();
+    const checkpointId = await saveCheckpoint(sourceId);
+    const before = await captureAgentCheckpointState(sourceId);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const maintenance = withAgentContextMutation(
+      sourceId,
+      async (assertCurrent) => {
+        await gate;
+        assertCurrent();
+      },
+    );
+    try {
+      const inPlace = await restore(sourceId, checkpointId);
+      expect(inPlace.status).toBe(409);
+      expect((await inPlace.json()).error.message).toContain("maintenance");
+      const copy = await restore(sourceId, checkpointId, '{"createNew":true}');
+      expect(copy.status).toBe(200);
+      const result = (await copy.json()).data;
+      managedIds.add(result.sessionId);
+      expect(result.sessionId).not.toBe(sourceId);
+      expect(
+        (await captureAgentCheckpointState(sourceId)).conversationHistory,
+      ).toEqual(before.conversationHistory);
+    } finally {
+      release();
+      await maintenance;
+    }
   });
 
   test("rejects changed state when a prompt arrives during safety capture", async () => {

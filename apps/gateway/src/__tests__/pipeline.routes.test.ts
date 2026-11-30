@@ -1598,6 +1598,9 @@ describe("Pipeline agent tasks", () => {
   let subscribe: ReturnType<
     typeof spyOn<typeof agentService, "subscribeAgentEvents">
   >;
+  let releaseRotationBlocker: ReturnType<
+    typeof spyOn<typeof agentService, "releaseAgentContextRotationBlocker">
+  >;
 
   function emit(event: AgentEvent): void {
     if (deliver) {
@@ -1690,6 +1693,10 @@ describe("Pipeline agent tasks", () => {
     subscriptionClosed = false;
     spawn = spyOn(agentService, "spawnAgent").mockResolvedValue(spawnResult);
     send = spyOn(agentService, "sendMessage").mockResolvedValue(receipt);
+    releaseRotationBlocker = spyOn(
+      agentService,
+      "releaseAgentContextRotationBlocker",
+    ).mockImplementation(() => {});
     terminate = spyOn(agentService, "terminateAgent").mockResolvedValue({
       agentId,
       state: "terminating",
@@ -1723,6 +1730,7 @@ describe("Pipeline agent tasks", () => {
     send.mockRestore();
     terminate.mockRestore();
     subscribe.mockRestore();
+    releaseRotationBlocker.mockRestore();
   });
 
   test("waits for real completion and passes all streamed output to later steps", async () => {
@@ -1741,6 +1749,7 @@ describe("Pipeline agent tasks", () => {
       provider: "codex",
       model: "pipeline-test-model",
       driver: "acp",
+      contextRotationBlocker: "pipeline_task",
     });
 
     state("idle", "idle");
@@ -1764,6 +1773,7 @@ describe("Pipeline agent tasks", () => {
       status: "completed",
     });
     expect(terminate).toHaveBeenCalledWith(agentId, true);
+    expect(releaseRotationBlocker).not.toHaveBeenCalled();
     expect(subscriptionClosed).toBe(true);
     _evictPipelineCacheForTesting();
     expect(getRun(run.id)?.context["answer"]).toBe("part ".repeat(1200));
@@ -1812,6 +1822,7 @@ describe("Pipeline agent tasks", () => {
     expect(spawn.mock.calls[0]?.[0]).toEqual({
       workingDirectory: "/tmp",
       workspaceId: "run-workspace",
+      contextRotationBlocker: "pipeline_task",
       routing: { enabled: true },
       timeout: 1000,
     });
@@ -1832,6 +1843,7 @@ describe("Pipeline agent tasks", () => {
     await waitUntil(() => send.mock.calls.length === 1);
     expect(spawn.mock.calls[0]?.[0]).toEqual({
       workingDirectory: "/tmp",
+      contextRotationBlocker: "pipeline_task",
       routing: { enabled: false },
       timeout: 1000,
     });
@@ -1943,9 +1955,22 @@ describe("Pipeline agent tasks", () => {
   });
 
   test("leaves explicitly detached tasks alive after successful submission", async () => {
+    let acceptMessage: (value: typeof receipt) => void = () => {};
+    send.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          acceptMessage = resolve;
+        }),
+    );
     const run = await runPipeline(
       createTaskPipeline({ waitForCompletion: false }).id,
     );
+    await waitUntil(() => send.mock.calls.length === 1);
+    expect(spawn.mock.calls[0]?.[0].contextRotationBlocker).toBe(
+      "pipeline_task",
+    );
+    expect(releaseRotationBlocker).not.toHaveBeenCalled();
+    acceptMessage(receipt);
     await waitUntil(() => run.status !== "running");
     expect(run.status).toBe("completed");
     expect(run.context["step_task_output"]).toMatchObject({
@@ -1955,6 +1980,7 @@ describe("Pipeline agent tasks", () => {
     });
     expect(terminate).not.toHaveBeenCalled();
     expect(subscribe).not.toHaveBeenCalled();
+    expect(releaseRotationBlocker).toHaveBeenCalledWith(agentId);
   });
 
   test("cleans up a failed prompt submission even for detached tasks", async () => {
@@ -1965,6 +1991,7 @@ describe("Pipeline agent tasks", () => {
     await waitUntil(() => run.status !== "running");
     expect(run.status).toBe("failed");
     expect(terminate).toHaveBeenCalledWith(agentId, false);
+    expect(releaseRotationBlocker).not.toHaveBeenCalled();
   });
 
   test("does not mistake an interrupt followed by idle for completion", async () => {

@@ -990,50 +990,63 @@ export async function restoreManagedCheckpoint(
       };
     }
 
-    if (!source || !["idle", "waiting_input"].includes(source.activityState)) {
-      throw new CheckpointError(
-        "CHECKPOINT_AGENT_BUSY",
-        "The agent must be idle before restoring in place; createNew leaves current work untouched",
-      );
-    }
-    const driver = lifecycle.getAgentDriver(sessionId);
-    if (!driver.applyCheckpoint) {
-      throw new CheckpointError(
-        "CHECKPOINT_RESTORE_UNSUPPORTED",
-        `Driver ${source.driverType} does not support importing durable checkpoints`,
-      );
-    }
-    if (
-      checkpoint.agentConfig &&
-      (checkpoint.agentConfig.driver !== source.driverType ||
-        checkpoint.agentConfig.provider !== source.config.provider)
-    ) {
-      throw new CheckpointError(
-        "CHECKPOINT_RESTORE_UNSUPPORTED",
-        "The checkpoint's driver or provider does not match the live agent",
-      );
-    }
-
-    const before = await lifecycle.captureAgentCheckpointState(sessionId, {
-      requireDriverCheckpoint: true,
-    });
-    const safety = await createCheckpoint(sessionId, before, {
-      description: `Before restoring ${checkpointId}`,
-      tags: ["pre_restore", checkpointId],
-      compress: true,
-    });
-    safetyCheckpointId = safety.id;
-    await driver.applyCheckpoint(sessionId, checkpoint, {
-      expectedState: before,
-    });
-    await lifecycle.getManagedAgent(sessionId);
-    return {
-      checkpoint,
-      sourceSessionId: sessionId,
+    return await lifecycle.withAgentContextMutation(
       sessionId,
-      createdNew: false,
-      safetyCheckpointId,
-    };
+      async (assertCurrent) => {
+        // Resolve the live owner again after acquiring the same lease used by
+        // compaction and rotation. Snapshot inspection above never authorizes a
+        // later mutation of a replacement or concurrently changed session.
+        source = await lifecycle.getManagedAgent(sessionId);
+        assertCurrent();
+        if (!["idle", "waiting_input"].includes(source.activityState)) {
+          throw new CheckpointError(
+            "CHECKPOINT_AGENT_BUSY",
+            "The agent must be idle before restoring in place; createNew leaves current work untouched",
+          );
+        }
+        const driver = lifecycle.getAgentDriver(sessionId);
+        if (!driver.applyCheckpoint) {
+          throw new CheckpointError(
+            "CHECKPOINT_RESTORE_UNSUPPORTED",
+            `Driver ${source.driverType} does not support importing durable checkpoints`,
+          );
+        }
+        if (
+          checkpoint.agentConfig &&
+          (checkpoint.agentConfig.driver !== source.driverType ||
+            checkpoint.agentConfig.provider !== source.config.provider)
+        ) {
+          throw new CheckpointError(
+            "CHECKPOINT_RESTORE_UNSUPPORTED",
+            "The checkpoint's driver or provider does not match the live agent",
+          );
+        }
+
+        const before = await lifecycle.captureAgentCheckpointState(sessionId, {
+          requireDriverCheckpoint: true,
+        });
+        assertCurrent();
+        const safety = await createCheckpoint(sessionId, before, {
+          description: `Before restoring ${checkpointId}`,
+          tags: ["pre_restore", checkpointId],
+          compress: true,
+        });
+        safetyCheckpointId = safety.id;
+        await restoreCheckpoint(safety.id, { verify: true });
+        assertCurrent();
+        await driver.applyCheckpoint(sessionId, checkpoint, {
+          expectedState: before,
+        });
+        await lifecycle.getManagedAgent(sessionId);
+        return {
+          checkpoint,
+          sourceSessionId: sessionId,
+          sessionId,
+          createdNew: false,
+          safetyCheckpointId,
+        };
+      },
+    );
   } catch (error) {
     if (newAgentId) {
       try {
