@@ -12,6 +12,7 @@ import {
   type AgentDriver,
   type AgentDriverType,
   type AgentEvent,
+  type Checkpoint,
   getDriverRegistry,
   type ModelProvider,
   selectDriver,
@@ -280,7 +281,7 @@ async function getDriver(
   return result.driver;
 }
 
-function getAgentDriver(agentId: string): AgentDriver {
+export function getAgentDriver(agentId: string): AgentDriver {
   const ownedDriver = agentDrivers.get(agentId);
   if (ownedDriver) return ownedDriver;
 
@@ -338,8 +339,26 @@ export async function captureAgentCheckpointState(
     completionTokens: number;
     totalTokens: number;
   };
+  agentConfig?: Checkpoint["agentConfig"];
 }> {
   const record = agents.get(agentId);
+  const agentConfig: Checkpoint["agentConfig"] = record
+    ? {
+        provider: record.agent.config.provider,
+        model: record.agent.config.model,
+        workingDirectory: record.agent.config.workingDirectory,
+        driver: record.agent.driverType,
+        ...(record.agent.config.workspaceId !== undefined && {
+          workspaceId: record.agent.config.workspaceId,
+        }),
+        ...(record.agent.config.systemPrompt !== undefined && {
+          systemPrompt: record.agent.config.systemPrompt,
+        }),
+        ...(record.agent.config.maxTokens !== undefined && {
+          maxTokens: record.agent.config.maxTokens,
+        }),
+      }
+    : undefined;
   const fallbackTokenUsage = record?.agent.tokenUsage ?? {
     promptTokens: 0,
     completionTokens: 0,
@@ -384,6 +403,7 @@ export async function captureAgentCheckpointState(
               }
             : baseToolState,
         tokenUsage: driverCheckpoint.tokenUsage ?? fallbackTokenUsage,
+        ...(agentConfig && { agentConfig }),
       };
     } catch (error) {
       if (options.requireDriverCheckpoint) throw error;
@@ -401,6 +421,7 @@ export async function captureAgentCheckpointState(
         })),
         toolState: baseToolState,
         tokenUsage: state.tokenUsage ?? fallbackTokenUsage,
+        ...(agentConfig && { agentConfig }),
       };
     }
   } catch (error) {
@@ -416,6 +437,7 @@ export async function captureAgentCheckpointState(
       })),
       toolState: baseToolState,
       tokenUsage: fallbackTokenUsage,
+      ...(agentConfig && { agentConfig }),
     };
   }
 }
@@ -439,6 +461,7 @@ function generateAgentId(): string {
  */
 export async function spawnAgent(config: {
   workingDirectory: string;
+  workspaceId?: string;
   agentId?: string;
   provider?: ModelProvider;
   model?: string;
@@ -448,6 +471,8 @@ export async function spawnAgent(config: {
   maxTokens?: number;
   conversationHistory?: unknown[];
   toolState?: Record<string, unknown>;
+  /** Internal recovery path: import before publishing a ready session. */
+  initialCheckpoint?: Checkpoint;
 }): Promise<{
   agentId: string;
   state: "spawning" | "ready";
@@ -491,6 +516,9 @@ export async function spawnAgent(config: {
     provider,
     model,
     workingDirectory: config.workingDirectory,
+    ...(config.workspaceId !== undefined && {
+      workspaceId: config.workspaceId,
+    }),
     ...(config.systemPrompt && { systemPrompt: config.systemPrompt }),
     ...(config.maxTokens && { maxTokens: config.maxTokens }),
     providerOptions: {
@@ -501,6 +529,21 @@ export async function spawnAgent(config: {
 
   try {
     drv = await getDriver(config.driver, provider);
+    if (config.initialCheckpoint && !drv.applyCheckpoint) {
+      throw new Error(
+        `Driver ${drv.driverType} cannot import a persisted checkpoint`,
+      );
+    }
+    const savedConfig = config.initialCheckpoint?.agentConfig;
+    if (
+      savedConfig &&
+      (savedConfig.provider !== provider ||
+        savedConfig.driver !== drv.driverType)
+    ) {
+      throw new Error(
+        "Checkpoint recovery requires the original provider and driver",
+      );
+    }
     agentDrivers.set(agentId, drv);
 
     // Persist to DB immediately with spawning status
@@ -516,7 +559,17 @@ export async function spawnAgent(config: {
 
     const result = await drv.spawn(agentConfig);
     spawned = true;
-    const agent = result.agent;
+    let agent = result.agent;
+    if (config.initialCheckpoint) {
+      if (!drv.applyCheckpoint)
+        throw new Error("Driver checkpoint import capability changed");
+      await drv.applyCheckpoint(agentId, config.initialCheckpoint);
+      agent = {
+        ...(await drv.getState(agentId)),
+        driverId: drv.driverId,
+        driverType: drv.driverType,
+      };
+    }
 
     const record: AgentRecord = {
       agent,

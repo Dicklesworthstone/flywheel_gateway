@@ -57,6 +57,8 @@ export interface AgentConfig {
   systemPrompt?: string;
   /** Working directory for the agent */
   workingDirectory: string;
+  /** Workspace used for cost attribution and enforcement; defaults to the working directory. */
+  workspaceId?: string;
   /** Maximum tokens for context window */
   maxTokens?: number;
   /** Temperature setting (0.0 - 1.0) */
@@ -91,6 +93,8 @@ export interface TokenUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  /** Cache-read tokens, included in promptTokens. */
+  cachedTokens?: number;
   estimatedCost?: number;
 }
 
@@ -151,6 +155,7 @@ export type AgentEventType =
   | "interrupt"
   | "checkpoint_created"
   | "context_warning"
+  | "usage"
   | "terminated";
 
 export interface AgentEventBase {
@@ -223,6 +228,17 @@ export interface CheckpointCreatedEvent extends AgentEventBase {
   checkpointId: string;
 }
 
+/** Newly consumed tokens, not a restored or cumulative context snapshot. */
+export interface UsageEvent extends AgentEventBase {
+  type: "usage";
+  /** Stable identity retained if an event is retried or replayed. */
+  eventId: string;
+  provider: ModelProvider;
+  model: string;
+  usage: TokenUsage;
+  success: boolean;
+}
+
 export type AgentEvent =
   | StateChangeEvent
   | OutputEvent
@@ -233,6 +249,7 @@ export type AgentEvent =
   | InterruptEvent
   | ContextWarningEvent
   | TerminatedEvent
+  | UsageEvent
   | CheckpointCreatedEvent;
 
 // ============================================================================
@@ -252,6 +269,16 @@ export interface Checkpoint extends CheckpointMetadata {
   conversationHistory: unknown[];
   toolState: Record<string, unknown>;
   contextPack?: unknown;
+  /** Runtime configuration safe to persist; excludes credentials and provider options. */
+  agentConfig?: Pick<
+    AgentConfig,
+    | "provider"
+    | "model"
+    | "workingDirectory"
+    | "workspaceId"
+    | "systemPrompt"
+    | "maxTokens"
+  > & { driver: AgentDriverType };
 }
 
 // ============================================================================

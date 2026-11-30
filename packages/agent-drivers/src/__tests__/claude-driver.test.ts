@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createDriverOptions } from "../base-driver";
 import { ClaudeSDKDriver } from "../sdk/claude-driver";
-import type { AgentConfig } from "../types";
+import type { AgentConfig, UsageEvent } from "../types";
 
 describe("ClaudeSDKDriver", () => {
   describe("health check", () => {
@@ -137,6 +137,28 @@ describe("ClaudeSDKDriver", () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       throw new Error(`Agent did not reach ${state}`);
+    }
+
+    function watchUsage() {
+      const events: UsageEvent[] = [];
+      const controller = new AbortController();
+      const finished = (async () => {
+        for await (const event of driver.subscribe(
+          agentConfig.id,
+          controller.signal,
+        )) {
+          if (event.type === "usage") events.push(event);
+        }
+      })();
+      return {
+        async finish() {
+          // Let the event iterator consume the usage emitted before idle/exit.
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          controller.abort();
+          await finished;
+          return events;
+        },
+      };
     }
 
     beforeEach(() => {
@@ -289,6 +311,47 @@ describe("ClaudeSDKDriver", () => {
       ]);
     });
 
+    it("emits one incremental billable receipt per real response using the provider's model ID", async () => {
+      globalThis.fetch = (async () =>
+        Response.json({
+          model: "claude-sonnet-4-20250514",
+          content: [{ type: "text", text: "Accounted response" }],
+          usage: { input_tokens: 12, output_tokens: 8 },
+        })) as typeof fetch;
+      await driver.spawn(agentConfig);
+      const usage = watchUsage();
+      await driver.send(agentConfig.id, "First request");
+      await waitForState("idle");
+      await driver.send(agentConfig.id, "Second request");
+      await waitForState("idle");
+      const events = await usage.finish();
+      expect(events).toHaveLength(2);
+      expect(events[0]?.eventId).not.toBe(events[1]?.eventId);
+      for (const event of events) {
+        expect(event).toMatchObject({
+          provider: "claude",
+          model: "claude-sonnet-4-20250514",
+          success: true,
+          usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 },
+        });
+      }
+    });
+
+    it("keeps simulated responses out of billable usage", async () => {
+      driver = new ClaudeSDKDriver(
+        { ...createDriverOptions("sdk"), stallThresholdMs: 0 },
+        { apiKey: "" },
+      );
+      await driver.spawn(agentConfig);
+      const usage = watchUsage();
+      await driver.send(agentConfig.id, "A local simulation");
+      await waitForState("idle");
+      expect(
+        (await driver.getState(agentConfig.id)).tokenUsage.totalTokens,
+      ).toBe(150);
+      expect(await usage.finish()).toHaveLength(0);
+    });
+
     it("ignores late interrupted responses and preserves cancellation of the new request", async () => {
       const pending: Array<{
         signal: AbortSignal;
@@ -321,7 +384,7 @@ describe("ClaudeSDKDriver", () => {
       );
       expect(
         (await driver.getState(agentConfig.id)).tokenUsage.totalTokens,
-      ).toBe(0);
+      ).toBe(40);
     });
     describe("streaming", () => {
       const encoder = new TextEncoder();
@@ -403,6 +466,7 @@ describe("ClaudeSDKDriver", () => {
           );
         }) as typeof fetch;
         await driver.spawn(agentConfig);
+        const usage = watchUsage();
         await driver.send(agentConfig.id, "Stream a response");
         controller.enqueue(
           encoder.encode(startFrame() + textFrame("First part")),
@@ -451,6 +515,12 @@ describe("ClaudeSDKDriver", () => {
             completionTokens: 9,
             totalTokens: 34,
           },
+        });
+        const events = await usage.finish();
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({
+          success: true,
+          usage: { promptTokens: 25, completionTokens: 9, totalTokens: 34 },
         });
       });
 
@@ -511,6 +581,7 @@ describe("ClaudeSDKDriver", () => {
               startFrame() + textFrame("Partial output") + ending,
             )) as unknown as typeof fetch;
           await driver.spawn(agentConfig);
+          const usage = watchUsage();
           await driver.send(agentConfig.id, "A request");
           await waitForState("error");
 
@@ -522,6 +593,12 @@ describe("ClaudeSDKDriver", () => {
             (await driver.getCheckpoint(agentConfig.id, checkpoint.id))
               .conversationHistory,
           ).toHaveLength(1);
+          const events = await usage.finish();
+          expect(events).toHaveLength(1);
+          expect(events[0]).toMatchObject({
+            success: false,
+            usage: { promptTokens: 25, completionTokens: 1, totalTokens: 26 },
+          });
         });
       }
 
@@ -542,6 +619,7 @@ describe("ClaudeSDKDriver", () => {
             { headers: { "content-type": "text/event-stream" } },
           )) as unknown as typeof fetch;
         await driver.spawn(agentConfig);
+        const usage = watchUsage();
         await driver.send(agentConfig.id, "A request");
         await waitForOutput();
         await driver.interrupt(agentConfig.id);
@@ -563,6 +641,37 @@ describe("ClaudeSDKDriver", () => {
         expect(history[2]).toMatchObject({
           role: "assistant",
           content: "New response",
+        });
+        const events = await usage.finish();
+        expect(events).toHaveLength(2);
+        expect(events.map((event) => event.success)).toEqual([false, true]);
+        expect(events.map((event) => event.usage.totalTokens)).toEqual([
+          26, 26,
+        ]);
+      });
+
+      it("settles reported partial usage before termination removes subscribers", async () => {
+        globalThis.fetch = (async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(startFrame() + textFrame("Partial")),
+                );
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          )) as typeof fetch;
+        await driver.spawn(agentConfig);
+        const usage = watchUsage();
+        await driver.send(agentConfig.id, "Cancel an active request");
+        await waitForOutput();
+        await driver.terminate(agentConfig.id);
+        const events = await usage.finish();
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({
+          success: false,
+          usage: { promptTokens: 25, completionTokens: 1, totalTokens: 26 },
         });
       });
 

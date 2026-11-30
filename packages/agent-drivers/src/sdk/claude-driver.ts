@@ -48,7 +48,9 @@ export interface ClaudeDriverOptions extends DriverOptions {
 interface ClaudeAgentSession {
   config: AgentConfig;
   conversationHistory: ConversationMessage[];
+  toolState: Record<string, unknown>;
   currentRequestController: AbortController | undefined;
+  pendingRequests: Set<Promise<void>>;
   checkpoints: Map<string, Checkpoint>;
 }
 
@@ -147,7 +149,9 @@ export class ClaudeSDKDriver extends BaseDriver {
     const session: ClaudeAgentSession = {
       config,
       conversationHistory: history,
+      toolState: {},
       currentRequestController: undefined,
+      pendingRequests: new Set(),
       checkpoints: new Map(),
     };
 
@@ -205,7 +209,11 @@ export class ClaudeSDKDriver extends BaseDriver {
     session.currentRequestController = controller;
 
     // Start async response processing
-    this.processRequest(agentId, session, controller.signal).catch((err) => {
+    const request = this.processRequest(
+      agentId,
+      session,
+      controller.signal,
+    ).catch((err) => {
       if (!controller.signal.aborted) {
         const error = err instanceof Error ? err : new Error(String(err));
         logDriver("error", this.driverType, "request_processing_error", {
@@ -222,6 +230,10 @@ export class ClaudeSDKDriver extends BaseDriver {
         this.updateState(agentId, { activityState: "error" });
       }
     });
+    session.pendingRequests.add(request);
+    void request.finally(() => {
+      session.pendingRequests.delete(request);
+    });
 
     return { messageId, queued: false };
   }
@@ -237,6 +249,9 @@ export class ClaudeSDKDriver extends BaseDriver {
     if (session.currentRequestController) {
       session.currentRequestController.abort();
     }
+    // Settle the aborted stream (including its final usage) before BaseDriver
+    // removes the state and event subscribers.
+    await Promise.all(session.pendingRequests);
 
     // Log termination
     logDriver("info", this.driverType, "action=terminate", {
@@ -260,7 +275,6 @@ export class ClaudeSDKDriver extends BaseDriver {
       session.currentRequestController.abort();
       session.currentRequestController = undefined;
     }
-
     logDriver("info", this.driverType, "action=interrupt", { agentId });
   }
 
@@ -292,8 +306,8 @@ export class ClaudeSDKDriver extends BaseDriver {
       tokenUsage: { ...state.tokenUsage },
       description,
       tags: undefined,
-      conversationHistory: [...session.conversationHistory],
-      toolState: {},
+      conversationHistory: structuredClone(session.conversationHistory),
+      toolState: structuredClone(session.toolState),
     };
 
     session.checkpoints.set(checkpointId, checkpoint);
@@ -351,7 +365,7 @@ export class ClaudeSDKDriver extends BaseDriver {
       throw new Error(`Checkpoint not found: ${checkpointId}`);
     }
 
-    return checkpoint;
+    return structuredClone(checkpoint);
   }
 
   async restoreCheckpoint(
@@ -368,24 +382,86 @@ export class ClaudeSDKDriver extends BaseDriver {
       throw new Error(`Checkpoint not found: ${checkpointId}`);
     }
 
-    // Restore conversation history
-    session.conversationHistory = [
-      ...(checkpoint.conversationHistory as ConversationMessage[]),
-    ];
+    return this.applyCheckpoint(agentId, checkpoint);
+  }
 
-    // Set token usage (replace, not accumulate for checkpoint restore)
-    this.setTokenUsage(agentId, checkpoint.tokenUsage);
+  async applyCheckpoint(
+    agentId: string,
+    checkpoint: Checkpoint,
+    options: {
+      expectedState?: Pick<Checkpoint, "conversationHistory" | "tokenUsage">;
+    } = {},
+  ): Promise<Agent> {
+    const session = this.sessions.get(agentId);
+    const state = this.agents.get(agentId);
+    if (!session || !state) {
+      throw new Error(`Agent not found: ${agentId}`);
+    }
+    if (
+      session.currentRequestController ||
+      !["idle", "waiting_input"].includes(state.activityState)
+    ) {
+      throw new Error("Agent must be idle before applying a checkpoint");
+    }
+
+    // Prepare owned copies and validate every field before touching the live
+    // session. There is no await between the guard and the atomic state swap.
+    if (!Array.isArray(checkpoint.conversationHistory)) {
+      throw new Error("Checkpoint contains invalid conversation history");
+    }
+    const history = this.readConversationHistory(
+      checkpoint.conversationHistory,
+    );
+    const usage = checkpoint.tokenUsage;
+    if (
+      !usage ||
+      ![usage.promptTokens, usage.completionTokens, usage.totalTokens].every(
+        (value) => Number.isSafeInteger(value) && value >= 0,
+      ) ||
+      (usage.estimatedCost !== undefined &&
+        (!Number.isFinite(usage.estimatedCost) || usage.estimatedCost < 0))
+    ) {
+      throw new Error("Checkpoint contains invalid token usage");
+    }
+    if (
+      !checkpoint.toolState ||
+      typeof checkpoint.toolState !== "object" ||
+      Array.isArray(checkpoint.toolState)
+    ) {
+      throw new Error("Checkpoint contains invalid tool state");
+    }
+    const toolState = structuredClone(checkpoint.toolState);
+    if (options.expectedState) {
+      const expectedHistory = this.readConversationHistory(
+        options.expectedState.conversationHistory,
+      );
+      const expectedUsage = options.expectedState.tokenUsage;
+      if (
+        JSON.stringify(session.conversationHistory) !==
+          JSON.stringify(expectedHistory) ||
+        state.tokenUsage.promptTokens !== expectedUsage.promptTokens ||
+        state.tokenUsage.completionTokens !== expectedUsage.completionTokens ||
+        state.tokenUsage.totalTokens !== expectedUsage.totalTokens
+      ) {
+        throw new Error("Agent changed while preparing checkpoint restoration");
+      }
+    }
+
+    session.conversationHistory = history;
+    session.toolState = toolState;
+    this.setTokenUsage(agentId, { ...usage });
+    state.lastActivityAt = new Date();
 
     logDriver("info", this.driverType, "action=checkpoint_restore", {
       agentId,
-      checkpointId,
+      checkpointId: checkpoint.id,
       historyLength: session.conversationHistory.length,
     });
 
     // Return current state
-    const state = await this.getState(agentId);
+    const restoredState = await this.getState(agentId);
     return {
-      ...state,
+      ...restoredState,
       driverId: this.driverId,
       driverType: this.driverType,
     };
@@ -454,9 +530,6 @@ export class ClaudeSDKDriver extends BaseDriver {
 
         // Prune history to prevent unbounded growth
         this.pruneConversationHistory(session);
-
-        // Update token usage
-        this.updateTokenUsage(agentId, tokenUsage);
       } else {
         // Fallback: Simulation for testing/dev without API key
         await this.delay(100, signal);
@@ -487,11 +560,11 @@ export class ClaudeSDKDriver extends BaseDriver {
         // Prune history to prevent unbounded growth
         this.pruneConversationHistory(session);
 
-        this.updateTokenUsage(agentId, {
-          promptTokens: 100,
-          completionTokens: 50,
-          totalTokens: 150,
-        });
+        this.updateTokenUsage(
+          agentId,
+          { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
+          { billable: false },
+        );
       }
 
       // Return to idle
@@ -511,22 +584,31 @@ export class ClaudeSDKDriver extends BaseDriver {
     signal: AbortSignal,
   ): Promise<ClaudeResponse> {
     const data = await response.json();
-    signal.throwIfAborted();
-    if (!Array.isArray(data.content)) {
-      throw new Error("Anthropic API returned an invalid message");
-    }
-    const content = data.content
-      .filter(
-        (block: { type?: string; text?: unknown }) =>
-          block?.type === "text" && typeof block.text === "string",
-      )
-      .map((block: { text: string }) => block.text)
-      .join("");
     const tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     this.readUsage(tokenUsage, data.usage);
-    this.updateState(agentId, { activityState: "working" });
-    this.addOutput(agentId, { timestamp: new Date(), type: "text", content });
-    return { content, tokenUsage };
+    let success = false;
+    try {
+      signal.throwIfAborted();
+      if (!Array.isArray(data.content)) {
+        throw new Error("Anthropic API returned an invalid message");
+      }
+      const content = data.content
+        .filter(
+          (block: { type?: string; text?: unknown }) =>
+            block?.type === "text" && typeof block.text === "string",
+        )
+        .map((block: { text: string }) => block.text)
+        .join("");
+      this.updateState(agentId, { activityState: "working" });
+      this.addOutput(agentId, { timestamp: new Date(), type: "text", content });
+      success = true;
+      return { content, tokenUsage };
+    } finally {
+      this.updateTokenUsage(agentId, tokenUsage, {
+        success,
+        ...(typeof data.model === "string" && { model: data.model }),
+      });
+    }
   }
 
   /**
@@ -562,6 +644,7 @@ export class ClaudeSDKDriver extends BaseDriver {
     let eventLength = 0;
     let started = false;
     let complete = false;
+    let responseModel: string | undefined;
 
     const appendText = (text: unknown) => {
       if (typeof text !== "string") {
@@ -598,6 +681,8 @@ export class ClaudeSDKDriver extends BaseDriver {
           if (started)
             throw new Error("Anthropic stream repeated message_start");
           started = true;
+          if (typeof event.message?.model === "string")
+            responseModel = event.message.model;
           this.readUsage(tokenUsage, event.message?.usage);
           this.updateState(agentId, { activityState: "working" });
           break;
@@ -680,6 +765,12 @@ export class ClaudeSDKDriver extends BaseDriver {
         throw new Error("Anthropic stream ended before message_stop");
       return { content, tokenUsage };
     } finally {
+      // Provider usage is cumulative within a response. Charge the last
+      // reported totals once, including truncated, failed and cancelled work.
+      this.updateTokenUsage(agentId, tokenUsage, {
+        success: complete && !signal.aborted,
+        ...(responseModel !== undefined && { model: responseModel }),
+      });
       signal.removeEventListener("abort", cancelOnAbort);
       await reader.cancel().catch(() => {});
       reader.releaseLock();
@@ -725,12 +816,19 @@ export class ClaudeSDKDriver extends BaseDriver {
         );
       }
 
+      const timestamp = new Date(message.timestamp ?? Date.now());
+      if (Number.isNaN(timestamp.getTime())) {
+        throw new Error(
+          `Invalid conversationHistory timestamp at index ${index}`,
+        );
+      }
+
       // Checkpoints may have been serialized to JSON. Own the restored data so
       // continuing one session cannot mutate its checkpoint or another agent.
       return {
         role: message.role,
         content: message.content,
-        timestamp: new Date(message.timestamp ?? Date.now()),
+        timestamp,
         ...(message.tokenUsage
           ? { tokenUsage: { ...message.tokenUsage } }
           : {}),

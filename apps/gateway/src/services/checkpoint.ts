@@ -15,12 +15,15 @@
  */
 
 import type {
+  Agent,
   Checkpoint,
   CheckpointMetadata,
   TokenUsage,
 } from "@flywheel/agent-drivers";
+import { getDriverRegistry } from "@flywheel/agent-drivers";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
+import { registerDrivers } from "../config/drivers";
 import { agents, checkpoints as checkpointsTable, db } from "../db";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import { incrementCounter, recordHistogram } from "./metrics";
@@ -237,6 +240,7 @@ export async function createCheckpoint(
     toolState: Record<string, unknown>;
     tokenUsage: TokenUsage;
     contextPack?: unknown;
+    agentConfig?: Checkpoint["agentConfig"];
   },
   options: CreateCheckpointOptions = {},
 ): Promise<CheckpointMetadata & { compressionStats?: CompressionStats }> {
@@ -314,6 +318,8 @@ export async function createCheckpoint(
   // Add truly optional properties only if defined
   if (state.contextPack !== undefined)
     checkpoint.contextPack = state.contextPack;
+  if (state.agentConfig !== undefined)
+    checkpoint.agentConfig = structuredClone(state.agentConfig);
   if (compressionMeta) checkpoint.compression = compressionMeta;
   if (compressedConversationHistory)
     checkpoint.compressedConversationHistory = compressedConversationHistory;
@@ -731,6 +737,7 @@ async function resolveDeltaCheckpoint(
       // Merge tool state if needed, or override
       toolState: { ...resolved.toolState, ...next.toolState },
       contextPack: next.contextPack ?? resolved.contextPack,
+      ...(next.agentConfig && { agentConfig: next.agentConfig }),
     };
   }
 
@@ -810,6 +817,210 @@ export async function restoreCheckpoint(
   );
 
   return resolvedCheckpoint;
+}
+
+/** Active restorations serialize competing restore requests for one source. */
+const activeRestorations = new Set<string>();
+
+export interface ManagedCheckpointRestoration {
+  checkpoint: Checkpoint;
+  sourceSessionId: string;
+  sessionId: string;
+  createdNew: boolean;
+  safetyCheckpointId?: string;
+}
+
+/**
+ * Restore persisted conversation state into an actual managed runtime. Loading
+ * a checkpoint alone must never be presented as a successful live restoration.
+ * A new copy keeps the source untouched, including when recovering an offline
+ * session whose effective configuration was saved with the checkpoint.
+ */
+export async function restoreManagedCheckpoint(
+  sessionId: string,
+  checkpointId: string,
+  options: RestoreCheckpointOptions = {},
+): Promise<ManagedCheckpointRestoration> {
+  // Resolve lazily: agent capture also uses this storage module.
+  const lifecycle = await import("./agent");
+  if (activeRestorations.has(sessionId)) {
+    throw new CheckpointError(
+      "CHECKPOINT_RESTORE_BUSY",
+      "A checkpoint restoration is already in progress for this session",
+    );
+  }
+  activeRestorations.add(sessionId);
+  let safetyCheckpointId: string | undefined;
+  let newAgentId: string | undefined;
+  try {
+    const checkpoint = await restoreCheckpoint(checkpointId, {
+      verify: options.verify ?? true,
+    });
+    if (checkpoint.agentId !== sessionId) {
+      throw new CheckpointError(
+        "CHECKPOINT_NOT_FOUND",
+        `Checkpoint ${checkpointId} does not belong to session ${sessionId}`,
+      );
+    }
+
+    let source: Agent | undefined;
+    // Durable configuration is sufficient for a new agent. Recovery must also
+    // work when the original process is unreachable and its getState fails.
+    if (!options.createNew || !checkpoint.agentConfig) {
+      try {
+        source = await lifecycle.getManagedAgent(sessionId);
+      } catch (error) {
+        if (
+          !(error instanceof lifecycle.AgentError) ||
+          error.code !== "AGENT_NOT_FOUND"
+        ) {
+          throw error;
+        }
+        if (!options.createNew) {
+          throw new CheckpointError(
+            "CHECKPOINT_AGENT_UNAVAILABLE",
+            "The source agent is unavailable; use createNew to recover it from this checkpoint",
+          );
+        }
+      }
+    }
+
+    if (options.createNew) {
+      const config =
+        checkpoint.agentConfig ??
+        (source
+          ? {
+              provider: source.config.provider,
+              model: source.config.model,
+              workingDirectory: source.config.workingDirectory,
+              driver: source.driverType,
+              ...(source.config.systemPrompt !== undefined && {
+                systemPrompt: source.config.systemPrompt,
+              }),
+              ...(source.config.maxTokens !== undefined && {
+                maxTokens: source.config.maxTokens,
+              }),
+              ...(source.config.workspaceId !== undefined && {
+                workspaceId: source.config.workspaceId,
+              }),
+            }
+          : undefined);
+      if (!config) {
+        throw new CheckpointError(
+          "CHECKPOINT_CONFIG_MISSING",
+          "This checkpoint has no saved runtime configuration and its source agent is unavailable",
+        );
+      }
+
+      registerDrivers();
+      const recoveryDriver = await getDriverRegistry().getDriver(config.driver);
+      if (!recoveryDriver.applyCheckpoint) {
+        throw new CheckpointError(
+          "CHECKPOINT_RESTORE_UNSUPPORTED",
+          `Driver ${config.driver} does not support importing durable checkpoints`,
+        );
+      }
+
+      // Do not send a prompt or run restored work until the selected backend
+      // has accepted the full snapshot. Driver fallback cannot silently turn a
+      // checkpoint import into an empty, unrelated session.
+      const created = await lifecycle.spawnAgent({
+        ...config,
+        initialCheckpoint: checkpoint,
+      });
+      newAgentId = created.agentId;
+      const replacement = await lifecycle.getManagedAgent(newAgentId);
+      const driver = lifecycle.getAgentDriver(newAgentId);
+      if (
+        replacement.driverType !== config.driver ||
+        replacement.config.provider !== config.provider ||
+        !driver.applyCheckpoint
+      ) {
+        throw new CheckpointError(
+          "CHECKPOINT_RESTORE_UNSUPPORTED",
+          `Driver ${replacement.driverType} cannot import this checkpoint`,
+        );
+      }
+      return {
+        checkpoint,
+        sourceSessionId: sessionId,
+        sessionId: newAgentId,
+        createdNew: true,
+      };
+    }
+
+    if (!source || !["idle", "waiting_input"].includes(source.activityState)) {
+      throw new CheckpointError(
+        "CHECKPOINT_AGENT_BUSY",
+        "The agent must be idle before restoring in place; createNew leaves current work untouched",
+      );
+    }
+    const driver = lifecycle.getAgentDriver(sessionId);
+    if (!driver.applyCheckpoint) {
+      throw new CheckpointError(
+        "CHECKPOINT_RESTORE_UNSUPPORTED",
+        `Driver ${source.driverType} does not support importing durable checkpoints`,
+      );
+    }
+    if (
+      checkpoint.agentConfig &&
+      (checkpoint.agentConfig.driver !== source.driverType ||
+        checkpoint.agentConfig.provider !== source.config.provider)
+    ) {
+      throw new CheckpointError(
+        "CHECKPOINT_RESTORE_UNSUPPORTED",
+        "The checkpoint's driver or provider does not match the live agent",
+      );
+    }
+
+    const before = await lifecycle.captureAgentCheckpointState(sessionId, {
+      requireDriverCheckpoint: true,
+    });
+    const safety = await createCheckpoint(sessionId, before, {
+      description: `Before restoring ${checkpointId}`,
+      tags: ["pre_restore", checkpointId],
+      compress: true,
+    });
+    safetyCheckpointId = safety.id;
+    await driver.applyCheckpoint(sessionId, checkpoint, {
+      expectedState: before,
+    });
+    await lifecycle.getManagedAgent(sessionId);
+    return {
+      checkpoint,
+      sourceSessionId: sessionId,
+      sessionId,
+      createdNew: false,
+      safetyCheckpointId,
+    };
+  } catch (error) {
+    if (newAgentId) {
+      try {
+        await lifecycle.terminateAgent(newAgentId, false);
+        newAgentId = undefined;
+      } catch (cleanupError) {
+        getLogger().error(
+          { cleanupError, newAgentId },
+          "Failed to retire unsuccessful checkpoint recovery agent",
+        );
+      }
+    }
+    const failure =
+      error instanceof CheckpointError
+        ? error
+        : new CheckpointError(
+            "CHECKPOINT_RESTORE_FAILED",
+            error instanceof Error ? error.message : String(error),
+          );
+    failure.details = {
+      ...failure.details,
+      ...(safetyCheckpointId && { safetyCheckpointId }),
+      ...(newAgentId && { newAgentId }),
+    };
+    throw failure;
+  } finally {
+    activeRestorations.delete(sessionId);
+  }
 }
 
 // ============================================================================
@@ -1011,6 +1222,7 @@ async function computeCheckpointHash(checkpoint: Checkpoint): Promise<string> {
 
   const data = stableStringify({
     agentId: checkpoint.agentId,
+    agentConfig: checkpoint.agentConfig,
     createdAt: checkpoint.createdAt,
     conversationHistory: checkpoint.conversationHistory,
     toolState: checkpoint.toolState,
@@ -1195,10 +1407,10 @@ export async function pruneCheckpoints(
 // Error Handling
 // ============================================================================
 
-/**
- * Custom error class for checkpoint operations.
- */
+/** Custom error class for checkpoint operations. */
 export class CheckpointError extends Error {
+  details?: Record<string, unknown>;
+
   constructor(
     public code: string,
     message: string,

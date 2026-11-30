@@ -475,6 +475,7 @@ export abstract class BaseDriver implements AgentDriver {
   protected updateTokenUsage(
     agentId: string,
     usage: Partial<TokenUsage>,
+    details: { model?: string; success?: boolean; billable?: boolean } = {},
   ): void {
     const state = this.agents.get(agentId);
     if (!state) return;
@@ -496,7 +497,41 @@ export abstract class BaseDriver implements AgentDriver {
       nextUsage.totalTokens =
         nextUsage.promptTokens + nextUsage.completionTokens;
     }
+    if (
+      usage.cachedTokens !== undefined ||
+      state.tokenUsage.cachedTokens !== undefined
+    ) {
+      nextUsage.cachedTokens =
+        (state.tokenUsage.cachedTokens ?? 0) + (usage.cachedTokens ?? 0);
+    }
     state.tokenUsage = nextUsage;
+
+    // Only newly consumed tokens are billable. setTokenUsage() intentionally
+    // does not emit this event when a checkpoint restores existing context.
+    if (
+      details.billable !== false &&
+      ((usage.promptTokens ?? 0) > 0 || (usage.completionTokens ?? 0) > 0)
+    ) {
+      this.emitEvent(agentId, {
+        type: "usage",
+        eventId: crypto.randomUUID(),
+        agentId,
+        timestamp: new Date(),
+        provider: state.config.provider,
+        model: details.model ?? state.config.model,
+        usage: {
+          promptTokens: usage.promptTokens ?? 0,
+          completionTokens: usage.completionTokens ?? 0,
+          totalTokens:
+            usage.totalTokens ??
+            (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0),
+          ...(usage.cachedTokens !== undefined && {
+            cachedTokens: usage.cachedTokens,
+          }),
+        },
+        success: details.success ?? true,
+      });
+    }
 
     this.updateContextHealth(agentId, state);
   }
@@ -515,6 +550,9 @@ export abstract class BaseDriver implements AgentDriver {
       totalTokens:
         usage.totalTokens ??
         (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0),
+      ...(usage.cachedTokens !== undefined && {
+        cachedTokens: usage.cachedTokens,
+      }),
     };
 
     this.updateContextHealth(agentId, state);

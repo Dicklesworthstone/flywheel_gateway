@@ -29,7 +29,7 @@ import {
   getCheckpoint,
   importCheckpoint,
   pruneCheckpoints,
-  restoreCheckpoint,
+  restoreManagedCheckpoint,
   verifyCheckpoint,
 } from "../services/checkpoint";
 import { getCompactionService } from "../services/checkpoint-compaction.service";
@@ -68,10 +68,12 @@ const CreateCheckpointSchema = z.object({
     .optional(),
 });
 
-const RestoreCheckpointSchema = z.object({
-  verify: z.boolean().optional(),
-  createNew: z.boolean().optional(),
-});
+const RestoreCheckpointSchema = z
+  .object({
+    verify: z.boolean().optional(),
+    createNew: z.boolean().optional(),
+  })
+  .strict();
 
 const PruneCheckpointsSchema = z.object({
   keepCount: z.number().min(1).max(100).default(5),
@@ -94,6 +96,18 @@ const ImportCheckpointSchema = z.object({
     description: z.string().optional(),
     tags: z.array(z.string()).optional(),
     contextPack: z.unknown().optional(),
+    agentConfig: z
+      .object({
+        provider: z.enum(["claude", "codex", "gemini"]),
+        model: z.string().min(1),
+        workingDirectory: z.string().min(1),
+        driver: z.enum(["sdk", "claude_code_ws", "acp", "tmux", "ntm", "mock"]),
+        systemPrompt: z.string().optional(),
+        maxTokens: z.number().int().positive().optional(),
+        workspaceId: z.string().min(1).optional(),
+      })
+      .strict()
+      .optional(),
   }),
   hash: z.string(),
 });
@@ -106,14 +120,22 @@ function handleError(error: unknown, c: Context) {
   const log = getLogger();
 
   if (error instanceof CheckpointError) {
-    const statusMap: Record<string, 400 | 404 | 500> = {
+    const statusMap: Record<string, 400 | 404 | 409 | 500> = {
       CHECKPOINT_NOT_FOUND: 404,
       PARENT_NOT_FOUND: 404,
       CHECKPOINT_INVALID: 400,
       IMPORT_HASH_MISMATCH: 400,
+      CHECKPOINT_RESTORE_BUSY: 409,
+      CHECKPOINT_AGENT_UNAVAILABLE: 409,
+      CHECKPOINT_AGENT_BUSY: 409,
+      CHECKPOINT_CONFIG_MISSING: 409,
+      CHECKPOINT_RESTORE_UNSUPPORTED: 409,
+      CHECKPOINT_RESTORE_FAILED: 409,
     };
     const status = statusMap[error.code] ?? 500;
-    return sendError(c, error.code, error.message, status);
+    return sendError(c, error.code, error.message, status, {
+      ...(error.details && { details: error.details }),
+    });
   }
 
   if (error instanceof z.ZodError) {
@@ -178,6 +200,7 @@ checkpoints.post("/:sessionId/checkpoints", async (c) => {
           completionTokens: 0,
           totalTokens: 0,
         },
+      ...(liveState?.agentConfig && { agentConfig: liveState.agentConfig }),
     };
 
     const options: { description?: string; tags?: string[]; delta?: boolean } =
@@ -432,6 +455,7 @@ checkpoints.post("/:sessionId/checkpoints/auto", async (c) => {
           completionTokens: 0,
           totalTokens: 0,
         },
+        ...(live.agentConfig && { agentConfig: live.agentConfig }),
       };
     });
     svc.start();
@@ -546,7 +570,8 @@ checkpoints.post("/:sessionId/checkpoints/:checkpointId/restore", async (c) => {
       return sendNotFound(c, "checkpoint", checkpointId);
     }
 
-    const body = await c.req.json().catch(() => ({}));
+    const requestText = await c.req.text();
+    const body = requestText.trim() ? JSON.parse(requestText) : {};
     const validated = RestoreCheckpointSchema.parse(body);
 
     const startTime = Date.now();
@@ -556,20 +581,35 @@ checkpoints.post("/:sessionId/checkpoints/:checkpointId/restore", async (c) => {
     if (validated.createNew !== undefined)
       options.createNew = validated.createNew;
 
-    const restored = await restoreCheckpoint(checkpointId, options);
+    const restoration = await restoreManagedCheckpoint(
+      sessionId,
+      checkpointId,
+      options,
+    );
+    const restored = restoration.checkpoint;
 
     const restorationTimeMs = Date.now() - startTime;
 
     // Publish WebSocket event
     publishCheckpointEvent(sessionId, "checkpoint.restored", {
       checkpointId,
-      sessionId,
+      sessionId: restoration.sessionId,
+      sourceSessionId: sessionId,
+      createdNew: restoration.createdNew,
+      ...(restoration.safetyCheckpointId && {
+        safetyCheckpointId: restoration.safetyCheckpointId,
+      }),
       restorationTimeMs,
     });
 
     const restorationData = {
       checkpointId: restored.id,
-      sessionId: restored.agentId,
+      sessionId: restoration.sessionId,
+      sourceSessionId: sessionId,
+      createdNew: restoration.createdNew,
+      ...(restoration.safetyCheckpointId && {
+        safetyCheckpointId: restoration.safetyCheckpointId,
+      }),
       createdAt:
         restored.createdAt instanceof Date
           ? restored.createdAt.toISOString()
@@ -633,6 +673,9 @@ checkpoints.post("/:sessionId/checkpoints/import", async (c) => {
         description: validated.checkpoint.description ?? undefined,
         tags: validated.checkpoint.tags ?? undefined,
         contextPack: validated.checkpoint.contextPack ?? undefined,
+        ...(validated.checkpoint.agentConfig && {
+          agentConfig: validated.checkpoint.agentConfig,
+        }),
       },
       hash: validated.hash,
     };

@@ -182,6 +182,24 @@ export interface AgentDriver {
     agentId: string,
     checkpointId: string,
   ): Promise<AgentState>;
+
+  /**
+   * Apply a decoded, durable checkpoint to a live idle agent. Unlike
+   * restoreCheckpoint, this accepts checkpoints saved outside this driver.
+   * Implementations must validate the complete snapshot before changing state
+   * and reject busy agents. Restoring history is not newly billable usage.
+   *
+   * expectedState guards against messages arriving while the gateway persists
+   * a safety checkpoint. A mismatch must leave the agent untouched. A snapshot
+   * may belong to another agent when making a copy; the gateway checks access.
+   */
+  applyCheckpoint?(
+    agentId: string,
+    checkpoint: Checkpoint,
+    options?: {
+      expectedState?: Pick<Checkpoint, "conversationHistory" | "tokenUsage">;
+    },
+  ): Promise<AgentState>;
 }
 
 /**
