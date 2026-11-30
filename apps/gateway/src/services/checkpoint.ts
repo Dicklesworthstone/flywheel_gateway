@@ -24,7 +24,7 @@ import { getDriverRegistry } from "@flywheel/agent-drivers";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { registerDrivers } from "../config/drivers";
-import { agents, checkpoints as checkpointsTable, db } from "../db";
+import { agents, checkpoints as checkpointsTable, db, sqlite } from "../db";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import { incrementCounter, recordHistogram } from "./metrics";
 
@@ -109,6 +109,18 @@ export interface DeltaCheckpoint extends Checkpoint {
   /** Compressed tool state (base64 gzip) */
   compressedToolState?: string;
 }
+
+// Rows without a patch include legacy checkpoints marked as deltas which
+// already contain an entire snapshot.
+interface StoredCheckpoint extends DeltaCheckpoint {
+  patch?: {
+    historyPrefix: number;
+    removedToolKeys: string[];
+    depth: number;
+  };
+}
+
+const MAX_DELTA_DEPTH = 4;
 
 /**
  * Result of checkpoint verification.
@@ -243,112 +255,77 @@ export async function createCheckpoint(
     agentConfig?: Checkpoint["agentConfig"];
   },
   options: CreateCheckpointOptions = {},
-): Promise<CheckpointMetadata & { compressionStats?: CompressionStats }> {
+): Promise<
+  CheckpointMetadata & { isDelta: boolean; compressionStats?: CompressionStats }
+> {
   const log = getLogger();
   const correlationId = getCorrelationId();
   const checkpointId = generateCheckpointId();
   const now = new Date();
 
-  // Get latest checkpoint for delta
-  const lastCheckpoint = await getLatestCheckpoint(agentId);
-  const lastCheckpointId = lastCheckpoint?.id;
-
-  // Optionally compress large data
-  let compressionMeta: DeltaCheckpoint["compression"];
-  let compressedConversationHistory: string | undefined;
-  let compressedToolState: string | undefined;
-  let totalCompressionStats: CompressionStats | undefined;
-
-  if (options.compress) {
-    const historyJson = JSON.stringify(state.conversationHistory);
-    const toolStateJson = JSON.stringify(state.toolState);
-
-    const historyResult = compressData(historyJson);
-    const toolStateResult = compressData(toolStateJson);
-
-    compressedConversationHistory = historyResult.compressed;
-    compressedToolState = toolStateResult.compressed;
-
-    const totalOriginal =
-      historyResult.stats.originalSize + toolStateResult.stats.originalSize;
-    const totalCompressed =
-      historyResult.stats.compressedSize + toolStateResult.stats.compressedSize;
-
-    compressionMeta = {
-      enabled: true,
-      algorithm: "gzip",
-      originalSize: totalOriginal,
-      compressedSize: totalCompressed,
-      ratio: totalOriginal / totalCompressed,
-    };
-
-    totalCompressionStats = {
-      originalSize: totalOriginal,
-      compressedSize: totalCompressed,
-      ratio: totalOriginal / totalCompressed,
-      durationMs:
-        historyResult.stats.durationMs + toolStateResult.stats.durationMs,
-    };
-
-    log.debug(
-      {
-        agentId,
-        checkpointId,
-        compression: compressionMeta,
-        correlationId,
-      },
-      `[CHECKPOINT] Compressed checkpoint data (ratio: ${compressionMeta.ratio.toFixed(2)}x)`,
-    );
-  }
-
-  // Build checkpoint (description and tags are required but can be undefined)
-  const checkpoint: DeltaCheckpoint = {
-    id: checkpointId,
-    agentId,
-    createdAt: now,
-    tokenUsage: state.tokenUsage,
-    description: options.description,
-    tags: options.tags,
-    // Store uncompressed if not compressing, or leave undefined if compressed
-    conversationHistory: options.compress ? [] : state.conversationHistory,
-    toolState: options.compress ? {} : state.toolState,
-    isDelta: false,
-    parentCheckpointId: undefined,
-  };
-  // Add truly optional properties only if defined
-  if (state.contextPack !== undefined)
-    checkpoint.contextPack = state.contextPack;
-  if (state.agentConfig !== undefined)
-    checkpoint.agentConfig = structuredClone(state.agentConfig);
-  if (compressionMeta) checkpoint.compression = compressionMeta;
-  if (compressedConversationHistory)
-    checkpoint.compressedConversationHistory = compressedConversationHistory;
-  if (compressedToolState) checkpoint.compressedToolState = compressedToolState;
-
-  // If delta mode and we have a parent
-  if (options.delta && lastCheckpointId) {
-    checkpoint.isDelta = true;
-    checkpoint.parentCheckpointId = lastCheckpointId;
-  }
-
-  // Record checkpoint creation start time for metrics
   const createStartTime = performance.now();
+  const { checkpoint, compressionStats: totalCompressionStats } = sqlite
+    .transaction(() => {
+      const checkpoint: StoredCheckpoint = {
+        id: checkpointId,
+        agentId,
+        createdAt: now,
+        tokenUsage: state.tokenUsage,
+        description: options.description,
+        tags: options.tags,
+        conversationHistory: state.conversationHistory,
+        toolState: state.toolState,
+        isDelta: false,
+        parentCheckpointId: undefined,
+        ...(state.contextPack !== undefined && {
+          contextPack: state.contextPack,
+        }),
+        ...(state.agentConfig && { agentConfig: state.agentConfig }),
+      };
 
-  // Persist to DB (ensure parent agent row exists if session checkpoint is created before agent DB record)
-  try {
-    await db.insert(checkpointsTable).values({
-      id: checkpointId,
-      agentId,
-      state: checkpoint,
-      createdAt: now,
-    });
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      err.message.includes("FOREIGN KEY constraint failed")
-    ) {
-      await db
-        .insert(agents)
+      const parent = options.delta
+        ? readLatestStoredCheckpoint(agentId)
+        : undefined;
+      if (parent && (parent.patch?.depth ?? 0) < MAX_DELTA_DEPTH) {
+        const base = materialize(parent);
+        let historyPrefix = 0;
+        while (
+          historyPrefix < base.conversationHistory.length &&
+          historyPrefix < state.conversationHistory.length &&
+          JSON.stringify(base.conversationHistory[historyPrefix]) ===
+            JSON.stringify(state.conversationHistory[historyPrefix])
+        ) {
+          historyPrefix++;
+        }
+        // Store the common prefix length so history rewrites and truncations
+        // are just as lossless as the usual append-only case.
+        checkpoint.conversationHistory =
+          state.conversationHistory.slice(historyPrefix);
+        checkpoint.toolState = Object.fromEntries(
+          Object.entries(state.toolState).filter(
+            ([key, value]) =>
+              !Object.hasOwn(base.toolState, key) ||
+              JSON.stringify(base.toolState[key]) !== JSON.stringify(value),
+          ),
+        );
+        checkpoint.isDelta = true;
+        checkpoint.parentCheckpointId = parent.id;
+        checkpoint.patch = {
+          depth: (parent.patch?.depth ?? 0) + 1,
+          historyPrefix,
+          removedToolKeys: Object.keys(base.toolState).filter(
+            (key) =>
+              state.toolState[key] === undefined ||
+              !Object.hasOwn(state.toolState, key),
+          ),
+        };
+      }
+      const compressionStats = options.compress
+        ? compressCheckpoint(checkpoint)
+        : undefined;
+
+      // A session checkpoint can precede the managed agent record.
+      db.insert(agents)
         .values({
           id: agentId,
           repoUrl: process.cwd(),
@@ -358,17 +335,20 @@ export async function createCheckpoint(
           createdAt: now,
           updatedAt: now,
         })
-        .onConflictDoNothing();
-      await db.insert(checkpointsTable).values({
-        id: checkpointId,
-        agentId,
-        state: checkpoint,
-        createdAt: now,
-      });
-    } else {
-      throw err;
-    }
-  }
+        .onConflictDoNothing()
+        .run();
+      db.insert(checkpointsTable)
+        .values({
+          id: checkpointId,
+          agentId,
+          state: checkpoint,
+          createdAt: now,
+        })
+        .run();
+      return { checkpoint, compressionStats };
+    })
+    .immediate();
+  const compressionMeta = checkpoint.compression;
 
   // Record metrics
   const createDurationMs = performance.now() - createStartTime;
@@ -421,7 +401,11 @@ export async function createCheckpoint(
   );
 
   // Build result (description and tags are required but can be undefined)
-  const result: CheckpointMetadata & { compressionStats?: CompressionStats } = {
+  const result: CheckpointMetadata & {
+    isDelta: boolean;
+    compressionStats?: CompressionStats;
+  } = {
+    isDelta: checkpoint.isDelta,
     id: checkpointId,
     agentId,
     createdAt: now,
@@ -593,15 +577,10 @@ export async function withErrorCheckpoint<T>(
 export async function getCheckpoint(
   checkpointId: string,
 ): Promise<Checkpoint | undefined> {
-  const result = await db
-    .select()
-    .from(checkpointsTable)
-    .where(eq(checkpointsTable.id, checkpointId))
-    .limit(1);
-
-  const row = result[0];
-  if (!row) return undefined;
-  return normalizeCheckpoint(row.state as DeltaCheckpoint);
+  return sqlite.transaction(() => {
+    const stored = readStoredCheckpoint(checkpointId);
+    return stored && materialize(stored);
+  })();
 }
 
 /**
@@ -647,101 +626,120 @@ export async function getAgentCheckpoints(
 export async function getLatestCheckpoint(
   agentId: string,
 ): Promise<Checkpoint | undefined> {
-  const result = await db
-    .select()
+  return sqlite.transaction(() => {
+    const stored = readLatestStoredCheckpoint(agentId);
+    return stored && materialize(stored);
+  })();
+}
+
+function readStoredCheckpoint(id: string): StoredCheckpoint | undefined {
+  return db
+    .select({ state: checkpointsTable.state })
+    .from(checkpointsTable)
+    .where(eq(checkpointsTable.id, id))
+    .get()?.state as StoredCheckpoint | undefined;
+}
+
+function readLatestStoredCheckpoint(
+  agentId: string,
+): StoredCheckpoint | undefined {
+  return db
+    .select({ state: checkpointsTable.state })
     .from(checkpointsTable)
     .where(eq(checkpointsTable.agentId, agentId))
     .orderBy(desc(checkpointsTable.createdAt), desc(sql`rowid`))
-    .limit(1);
-
-  const row = result[0];
-  if (!row) return undefined;
-  return normalizeCheckpoint(row.state as DeltaCheckpoint);
+    .limit(1)
+    .get()?.state as StoredCheckpoint | undefined;
 }
 
-// ============================================================================
-// Checkpoint Restoration
-// ============================================================================
-
-/**
- * Resolve a delta checkpoint to its full state.
- * Walks the parent chain and merges all deltas.
- */
-async function resolveDeltaCheckpoint(
-  checkpoint: DeltaCheckpoint,
-): Promise<Checkpoint> {
-  // Optimization: If the checkpoint has full state (conversationHistory and toolState),
-  // we don't need to resolve the parent, even if it's marked as a delta.
-  // This avoids unnecessary DB queries and recursion when "delta" checkpoints
-  // actually contain full snapshots (which is the current implementation behavior).
-  if (checkpoint.conversationHistory && checkpoint.toolState) {
-    return checkpoint;
+// Call inside a SQLite transaction to read a consistent chain.
+function materialize(
+  stored: StoredCheckpoint,
+  remaining = MAX_DELTA_DEPTH,
+): DeltaCheckpoint {
+  const { patch, ...row } = stored;
+  const normalized = normalizeCheckpoint(row);
+  if (!patch) return normalized;
+  if (
+    !remaining ||
+    !row.isDelta ||
+    !row.parentCheckpointId ||
+    !Number.isInteger(patch.historyPrefix) ||
+    patch.historyPrefix < 0 ||
+    !Array.isArray(patch.removedToolKeys) ||
+    !patch.removedToolKeys.every((key) => typeof key === "string") ||
+    !Array.isArray(normalized.conversationHistory) ||
+    !normalized.toolState ||
+    typeof normalized.toolState !== "object"
+  ) {
+    throw new CheckpointError(
+      "CHECKPOINT_INVALID",
+      `Invalid delta in checkpoint ${row.id}`,
+    );
   }
-
-  if (!checkpoint.isDelta || !checkpoint.parentCheckpointId) {
-    return checkpoint;
+  const parent = readStoredCheckpoint(row.parentCheckpointId);
+  if (!parent || parent.agentId !== row.agentId) {
+    throw new CheckpointError(
+      "PARENT_NOT_FOUND",
+      `Missing parent for checkpoint ${row.id}`,
+    );
   }
-
-  // Iterative resolution to prevent stack overflow
-  const MAX_CHAIN_DEPTH = 100;
-  const chain: DeltaCheckpoint[] = [checkpoint];
-  let current = checkpoint;
-
-  while (current.isDelta && current.parentCheckpointId) {
-    if (chain.length >= MAX_CHAIN_DEPTH) {
-      throw new CheckpointError(
-        "CHAIN_TOO_DEEP",
-        `Delta checkpoint chain exceeded maximum depth of ${MAX_CHAIN_DEPTH}`,
-      );
-    }
-    // If current has full state, we can stop resolving parents
-    if (
-      current.conversationHistory &&
-      current.toolState &&
-      current !== checkpoint
-    ) {
-      break;
-    }
-
-    const parent = await getCheckpoint(current.parentCheckpointId);
-    if (!parent) {
-      throw new CheckpointError(
-        "PARENT_NOT_FOUND",
-        `Parent checkpoint ${current.parentCheckpointId} not found`,
-      );
-    }
-    const parentDelta = parent as DeltaCheckpoint;
-    chain.push(parentDelta);
-    current = parentDelta;
+  const base = materialize(parent, remaining - 1);
+  if (patch.historyPrefix > base.conversationHistory.length) {
+    throw new CheckpointError(
+      "CHECKPOINT_INVALID",
+      `Invalid history prefix in checkpoint ${row.id}`,
+    );
   }
+  const toolState = { ...base.toolState, ...normalized.toolState };
+  for (const key of patch.removedToolKeys) delete toolState[key];
+  // The compressed fields describe only the patch, so exposing them with the
+  // materialized state would let the next read decompress a partial snapshot.
+  delete normalized.compression;
+  delete normalized.compressedConversationHistory;
+  delete normalized.compressedToolState;
+  return {
+    ...normalized,
+    conversationHistory: base.conversationHistory
+      .slice(0, patch.historyPrefix)
+      .concat(normalized.conversationHistory),
+    toolState,
+  };
+}
 
-  // Apply changes from oldest to newest (reverse order)
-  // Start with the base (oldest loaded parent)
-  const base = chain.pop()!;
-  let resolved: Checkpoint = { ...base };
+function compressCheckpoint(checkpoint: DeltaCheckpoint): CompressionStats {
+  const history = compressData(JSON.stringify(checkpoint.conversationHistory));
+  const tools = compressData(JSON.stringify(checkpoint.toolState));
+  const originalSize = history.stats.originalSize + tools.stats.originalSize;
+  const compressedSize =
+    history.stats.compressedSize + tools.stats.compressedSize;
+  const ratio = originalSize / compressedSize;
+  checkpoint.compression = {
+    enabled: true,
+    algorithm: "gzip",
+    originalSize,
+    compressedSize,
+    ratio,
+  };
+  checkpoint.compressedConversationHistory = history.compressed;
+  checkpoint.compressedToolState = tools.compressed;
+  checkpoint.conversationHistory = [];
+  checkpoint.toolState = {};
+  return {
+    originalSize,
+    compressedSize,
+    ratio,
+    durationMs: history.stats.durationMs + tools.stats.durationMs,
+  };
+}
 
-  // Apply deltas
-  while (chain.length > 0) {
-    const next = chain.pop()!;
-    resolved = {
-      ...resolved,
-      id: next.id,
-      agentId: next.agentId,
-      createdAt: next.createdAt,
-      tokenUsage: next.tokenUsage,
-      description: next.description,
-      tags: next.tags,
-      // If next has history, use it (override). If not, keep resolved (merge logic would go here)
-      conversationHistory:
-        next.conversationHistory ?? resolved.conversationHistory,
-      // Merge tool state if needed, or override
-      toolState: { ...resolved.toolState, ...next.toolState },
-      contextPack: next.contextPack ?? resolved.contextPack,
-      ...(next.agentConfig && { agentConfig: next.agentConfig }),
-    };
-  }
-
-  return resolved;
+/** Make a portable snapshot independent of any parent and storage encoding. */
+function standalone(checkpoint: DeltaCheckpoint): DeltaCheckpoint {
+  const full = { ...checkpoint, isDelta: false, parentCheckpointId: undefined };
+  delete full.compression;
+  delete full.compressedConversationHistory;
+  delete full.compressedToolState;
+  return full;
 }
 
 /**
@@ -786,7 +784,6 @@ export async function restoreCheckpoint(
 
   // Resolve delta chain if needed
   const deltaCheckpoint = checkpoint as DeltaCheckpoint;
-  const resolvedCheckpoint = await resolveDeltaCheckpoint(deltaCheckpoint);
 
   // Record metrics
   const restoreDurationMs = performance.now() - restoreStartTime;
@@ -816,7 +813,7 @@ export async function restoreCheckpoint(
     `[CHECKPOINT] Restored checkpoint ${checkpointId} for agent ${checkpoint.agentId}`,
   );
 
-  return resolvedCheckpoint;
+  return checkpoint;
 }
 
 /** Active restorations serialize competing restore requests for one source. */
@@ -1116,9 +1113,7 @@ export async function exportCheckpoint(
   }
 
   // Resolve delta to full checkpoint for export
-  const fullCheckpoint = await resolveDeltaCheckpoint(
-    checkpoint as DeltaCheckpoint,
-  );
+  const fullCheckpoint = standalone(checkpoint as DeltaCheckpoint);
 
   // Compute hash for integrity
   const hash = await computeCheckpointHash(fullCheckpoint);
@@ -1154,7 +1149,18 @@ export async function importCheckpoint(
   const agentId = targetAgentId ?? exported.checkpoint.agentId;
 
   const importedCheckpoint: DeltaCheckpoint = {
-    ...exported.checkpoint,
+    createdAt: exported.checkpoint.createdAt,
+    conversationHistory: exported.checkpoint.conversationHistory,
+    toolState: exported.checkpoint.toolState,
+    tokenUsage: exported.checkpoint.tokenUsage,
+    description: exported.checkpoint.description,
+    tags: exported.checkpoint.tags,
+    ...(exported.checkpoint.contextPack !== undefined && {
+      contextPack: exported.checkpoint.contextPack,
+    }),
+    ...(exported.checkpoint.agentConfig && {
+      agentConfig: exported.checkpoint.agentConfig,
+    }),
     id: newId,
     agentId,
     isDelta: false,
@@ -1248,26 +1254,31 @@ export async function deleteCheckpoint(checkpointId: string): Promise<void> {
   }
 
   // Check if any other checkpoints depend on this one via delta chain
-  const dependents = await db
-    .select({ id: checkpointsTable.id })
-    .from(checkpointsTable)
-    .where(
-      sql`json_extract(${checkpointsTable.state}, '$.parentCheckpointId') = ${checkpointId}`,
-    )
-    .limit(1);
+  sqlite
+    .transaction(() => {
+      const dependents = db
+        .select({ id: checkpointsTable.id })
+        .from(checkpointsTable)
+        .where(
+          sql`json_extract(${checkpointsTable.state}, '$.parentCheckpointId') = ${checkpointId}`,
+        )
+        .limit(1)
+        .all();
 
-  const firstDependent = dependents[0];
-  if (firstDependent) {
-    throw new CheckpointError(
-      "HAS_DEPENDENTS",
-      `Cannot delete checkpoint ${checkpointId}: it is referenced as parent by ${firstDependent.id}`,
-    );
-  }
+      const firstDependent = dependents[0];
+      if (firstDependent) {
+        throw new CheckpointError(
+          "HAS_DEPENDENTS",
+          `Cannot delete checkpoint ${checkpointId}: it is referenced as parent by ${firstDependent.id}`,
+        );
+      }
 
-  // Remove from storage
-  await db
-    .delete(checkpointsTable)
-    .where(eq(checkpointsTable.id, checkpointId));
+      // Remove from storage
+      db.delete(checkpointsTable)
+        .where(eq(checkpointsTable.id, checkpointId))
+        .run();
+    })
+    .immediate();
 
   incrementCounter("flywheel_checkpoints_deleted_total", 1, {});
 
@@ -1287,28 +1298,47 @@ export async function transferCheckpoint(
 ): Promise<void> {
   const log = getLogger();
 
-  const result = await db
-    .update(checkpointsTable)
-    .set({
-      agentId: targetAgentId,
-      state: sql`json_set(${checkpointsTable.state}, '$.agentId', ${targetAgentId})`,
+  sqlite
+    .transaction(() => {
+      const stored = readStoredCheckpoint(checkpointId);
+      if (
+        !stored ||
+        (expectedSourceAgentId !== undefined &&
+          stored.agentId !== expectedSourceAgentId)
+      ) {
+        throw new CheckpointError(
+          "CHECKPOINT_NOT_FOUND",
+          `Checkpoint ${checkpointId} not found or its owner changed`,
+        );
+      }
+      if (stored.agentId === targetAgentId) return;
+      // Ownership cannot span a chain. Detach immediate children before moving
+      // the source so both agents retain independently recoverable snapshots.
+      const children = db
+        .select({ state: checkpointsTable.state })
+        .from(checkpointsTable)
+        .where(
+          sql`json_extract(${checkpointsTable.state}, '$.parentCheckpointId') = ${checkpointId}`,
+        )
+        .all();
+      for (const child of children) {
+        const row = child.state as StoredCheckpoint;
+        const full = standalone(materialize(row));
+        if (row.compression?.enabled) compressCheckpoint(full);
+        db.update(checkpointsTable)
+          .set({ state: full })
+          .where(eq(checkpointsTable.id, full.id))
+          .run();
+      }
+      const full = standalone(materialize(stored));
+      full.agentId = targetAgentId;
+      if (stored.compression?.enabled) compressCheckpoint(full);
+      db.update(checkpointsTable)
+        .set({ agentId: targetAgentId, state: full })
+        .where(eq(checkpointsTable.id, checkpointId))
+        .run();
     })
-    .where(
-      and(
-        eq(checkpointsTable.id, checkpointId),
-        expectedSourceAgentId === undefined
-          ? undefined
-          : eq(checkpointsTable.agentId, expectedSourceAgentId),
-      ),
-    )
-    .returning({ id: checkpointsTable.id });
-
-  if (result.length === 0) {
-    throw new CheckpointError(
-      "CHECKPOINT_NOT_FOUND",
-      `Checkpoint ${checkpointId} not found or its owner changed`,
-    );
-  }
+    .immediate();
 
   log.info(
     { type: "checkpoint", action: "transfer", checkpointId, targetAgentId },
@@ -1343,44 +1373,18 @@ export async function pruneCheckpoints(
 
   if (candidateIds.length === 0) return 0;
 
-  // Find checkpoints that are referenced as parents by other checkpoints.
-  // These cannot be safely deleted without corrupting delta chains.
-  const referencedParents = await db
-    .select({
-      parentId: sql<
-        string | null
-      >`json_extract(${checkpointsTable.state}, '$.parentCheckpointId')`,
-    })
-    .from(checkpointsTable)
-    .where(eq(checkpointsTable.agentId, agentId));
-
-  const parentIds = new Set(
-    referencedParents
-      .map((r) => r.parentId)
-      .filter((id): id is string => id !== null && id !== undefined),
-  );
-
-  // Filter out candidates that are parents of other checkpoints
-  const safeToDelete = candidateIds.filter((id) => !parentIds.has(id));
-
-  if (safeToDelete.length === 0) {
-    log.debug(
-      {
-        type: "checkpoint",
-        action: "prune",
-        agentId,
-        candidates: candidateIds.length,
-        skipped: candidateIds.length,
-      },
-      "[CHECKPOINT] All prune candidates are delta chain parents, skipping",
-    );
-    return 0;
-  }
-
-  // Batch delete only safe checkpoints
-  await db
+  const deleted = await db
     .delete(checkpointsTable)
-    .where(inArray(checkpointsTable.id, safeToDelete));
+    .where(
+      and(
+        eq(checkpointsTable.agentId, agentId),
+        inArray(checkpointsTable.id, candidateIds),
+        sql`NOT EXISTS (SELECT 1 FROM checkpoints AS child WHERE
+      json_extract(child.state, '$.parentCheckpointId') = ${checkpointsTable.id})`,
+      ),
+    )
+    .returning({ id: checkpointsTable.id });
+  const safeToDelete = deleted.map((row) => row.id);
 
   incrementCounter(
     "flywheel_checkpoints_pruned_total",

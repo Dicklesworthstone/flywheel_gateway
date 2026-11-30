@@ -222,7 +222,7 @@ checkpoints.post("/:sessionId/checkpoints", async (c) => {
     publishCheckpointEvent(sessionId, "checkpoint.created", {
       checkpointId: metadata.id,
       sessionId,
-      type: validated.delta ? "delta" : "full",
+      type: metadata.isDelta ? "delta" : "full",
       createdAt: metadata.createdAt.toISOString(),
     });
 

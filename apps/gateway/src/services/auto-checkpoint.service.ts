@@ -303,6 +303,7 @@ export class AutoCheckpointService {
         description: `${this.config.descriptionPrefix}: ${trigger}`,
         tags: ["auto", trigger],
         compress: this.config.compressAutoCheckpoints,
+        delta: true,
       };
 
       // Create checkpoint

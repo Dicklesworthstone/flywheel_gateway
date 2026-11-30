@@ -5,7 +5,7 @@
 import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-import { agents, db } from "../db";
+import { agents, db, sqlite } from "../db";
 import {
   CheckpointError,
   type CreateCheckpointOptions,
@@ -123,6 +123,126 @@ describe("Checkpoint Service", () => {
       // Retrieve and verify
       const checkpoint = await getCheckpoint(second.id);
       expect(checkpoint).toBeDefined();
+    });
+  });
+
+  describe("durable delta storage", () => {
+    test("stores only a suffix and tool edits, restores revisions, and starts a new full snapshot at the depth bound", async () => {
+      const agentId = uniqueId();
+      const firstTurn = { text: "unchanged".repeat(2048) };
+      const initial = {
+        conversationHistory: [firstTurn, "old"],
+        toolState: { stable: firstTurn, gone: "value" },
+        tokenUsage: testTokenUsage,
+      };
+      await createCheckpoint(agentId, initial);
+      const tools = JSON.parse(
+        '{"__proto__":{"file":"new"},"constructor":null}',
+      );
+      const edited = {
+        conversationHistory: [firstTurn, "new"],
+        toolState: { stable: firstTurn, ...tools },
+        tokenUsage: testTokenUsage,
+      };
+      const second = await createCheckpoint(agentId, edited, { delta: true });
+      const row = sqlite
+        .query<{ data: string }, [string]>(
+          "SELECT CAST(state AS TEXT) AS data FROM checkpoints WHERE id = ?",
+        )
+        .get(second.id)!;
+      expect(row.data).not.toContain("unchanged");
+      expect(JSON.parse(row.data).conversationHistory).toEqual(["new"]);
+      expect((await getLatestCheckpoint(agentId))?.toolState).toEqual(
+        edited.toolState,
+      );
+      expect((await restoreCheckpoint(second.id)).conversationHistory).toEqual(
+        edited.conversationHistory,
+      );
+      expect((await verifyCheckpoint(second.id)).valid).toBe(true);
+      const truncated = {
+        ...edited,
+        conversationHistory: [firstTurn],
+        toolState: {},
+      };
+      for (const isDelta of [true, true, true, false]) {
+        const next = await createCheckpoint(agentId, truncated, {
+          delta: true,
+          compress: true,
+        });
+        expect(next.isDelta).toBe(isDelta);
+        const restored = await restoreCheckpoint(next.id);
+        expect(restored.conversationHistory).toEqual(
+          truncated.conversationHistory,
+        );
+        expect(restored.toolState).toEqual({});
+      }
+    });
+
+    test("detaches related checkpoints on transfer and exports independent full snapshots", async () => {
+      const source = uniqueId();
+      const target = uniqueId();
+      await ensureAgent(target);
+      const state = {
+        conversationHistory: ["a"],
+        toolState: { file: "a" },
+        tokenUsage: testTokenUsage,
+      };
+      const base = await createCheckpoint(source, state);
+      const mid = await createCheckpoint(
+        source,
+        { ...state, conversationHistory: ["a", "b"] },
+        { delta: true, compress: true },
+      );
+      const leaf = await createCheckpoint(
+        source,
+        { ...state, conversationHistory: ["a", "b", "c"] },
+        { delta: true },
+      );
+      const portable = JSON.parse(
+        JSON.stringify(await exportCheckpoint(mid.id)),
+      );
+      const imported = await importCheckpoint(portable, target);
+      await transferCheckpoint(mid.id, target, source);
+      await deleteCheckpoint(base.id);
+      await deleteCheckpoint(mid.id);
+      expect((await restoreCheckpoint(leaf.id)).conversationHistory).toEqual([
+        "a",
+        "b",
+        "c",
+      ]);
+      expect(
+        (await restoreCheckpoint(imported.id)).conversationHistory,
+      ).toEqual(["a", "b"]);
+    });
+
+    test("legacy nominal deltas remain full snapshots and corrupt new chains fail verification", async () => {
+      const agentId = uniqueId();
+      const state = {
+        conversationHistory: ["one"],
+        toolState: { a: 1 },
+        tokenUsage: testTokenUsage,
+      };
+      const first = await createCheckpoint(agentId, state);
+      const legacy = await createCheckpoint(agentId, {
+        ...state,
+        conversationHistory: ["two"],
+      });
+      sqlite
+        .query(
+          "UPDATE checkpoints SET state = json_set(state, '$.isDelta', json('true'), '$.parentCheckpointId', ?) WHERE id = ?",
+        )
+        .run(first.id, legacy.id);
+      expect((await restoreCheckpoint(legacy.id)).conversationHistory).toEqual([
+        "two",
+      ]);
+      const next = await createCheckpoint(agentId, state, { delta: true });
+      sqlite
+        .query(
+          "UPDATE checkpoints SET state=json_set(state, '$.parentCheckpointId', ?) WHERE id=?",
+        )
+        .run(next.id, next.id);
+      expect((await verifyCheckpoint(next.id)).valid).toBe(false);
+      await expect(restoreCheckpoint(next.id)).rejects.toThrow(CheckpointError);
     });
   });
 
