@@ -57,7 +57,7 @@ export class RingBuffer<T> {
   private readonly capacity: number;
   private readonly ttlMs: number;
   private readonly buffer: BufferEntry<T>[] = [];
-  private sequence = 0;
+  private sequence: number;
   private _dropStats: RingBufferDropStats = {
     capacityEvictions: 0,
     ttlExpirations: 0,
@@ -65,7 +65,8 @@ export class RingBuffer<T> {
     lastExpirationAt: null,
   };
 
-  constructor(config: RingBufferConfig) {
+  constructor(config: RingBufferConfig, firstSequence = 0) {
+    this.sequence = firstSequence;
     if (config.capacity < 1) {
       throw new Error("Ring buffer capacity must be at least 1");
     }

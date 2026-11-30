@@ -312,6 +312,16 @@ describe("WebSocketProvider", () => {
       type: "message",
       message: { channel: "system:dcg", cursor: "c3", payload: "replayed" },
     });
+    frame(second, {
+      type: "replay_continuation",
+      channel: "system:dcg",
+      cursor: "c3",
+    });
+    expect(JSON.parse(second.sent.at(-1)!)).toEqual({
+      type: "subscribe",
+      channel: "system:dcg",
+      cursor: "c3",
+    });
     expect(onMessage.mock.calls).toEqual([["before"], ["replayed"]]);
     stop();
     api.subscribe("system:dcg", onMessage);

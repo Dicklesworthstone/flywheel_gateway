@@ -8,20 +8,18 @@ import {
 import type { ServerWebSocket } from "bun";
 import { InMemoryRateLimiter } from "../middleware/rate-limit";
 import { logger } from "../services/logger";
-import { replayEvents } from "../services/ws-event-log.service";
 import { canSubscribe } from "./authorization";
-import { channelRequiresAck, channelToString, parseChannel } from "./channels";
+import { type Channel, channelToString, parseChannel } from "./channels";
+import { compareCursors } from "./cursor";
 import { type ConnectionData, getHub } from "./hub";
 import {
   createWSError,
-  type HubMessage,
   parseClientMessage,
   type ServerMessage,
   type SubscribedMessage,
+  type ReplayContinuation,
   serializeServerMessage,
 } from "./messages";
-
-const MAX_CONCURRENT_REPLAYS_PER_CONNECTION = 2;
 
 export interface WsRateLimitConfig {
   enabled: boolean;
@@ -153,38 +151,36 @@ function getTracer() {
   return trace.getTracer("flywheel-gateway");
 }
 
-function sendMissedMessages(
+function subscribeAndReplay(
   ws: ServerWebSocket<ConnectionData>,
-  channel: ReturnType<typeof parseChannel>,
-  messages: HubMessage[],
-): void {
-  if (!channel) return;
+  channel: Channel,
+  cursor?: string,
+): SubscribedMessage | ReplayContinuation | undefined {
   const channelStr = channelToString(channel);
-  const requiresAck = channelRequiresAck(channel);
-  for (const msg of messages) {
-    const serverMsg: ServerMessage = {
-      type: "message",
-      message: msg,
-      ...(requiresAck && { ackRequired: true }),
+  const result = getHub().subscribe(ws.data.connectionId, channel, cursor);
+  if (
+    result.missedMessages &&
+    getHub().deliverReplayMessages(ws, channel, result.missedMessages, cursor) <
+      result.missedMessages.length
+  )
+    return undefined;
+  if (result.continuation) {
+    return {
+      type: "replay_continuation",
+      channel: channelStr,
+      cursor: result.continuation,
+      ...(result.retryAfterMs !== undefined && {
+        retryAfterMs: result.retryAfterMs,
+      }),
+      ...(result.expired && { cursorExpired: true }),
     };
-    try {
-      ws.send(serializeServerMessage(serverMsg));
-    } catch (err) {
-      logger.warn(
-        { connectionId: ws.data.connectionId, channel: channelStr, error: err },
-        "Failed to send missed message, connection may be closed",
-      );
-      return; // Stop sending if connection is dead
-    }
-    ws.data.subscriptions.set(channelStr, msg.cursor);
-    if (requiresAck) {
-      ws.data.pendingAcks.set(msg.id, {
-        message: msg,
-        sentAt: new Date(),
-        replayCount: 1,
-      });
-    }
   }
+  return {
+    type: "subscribed",
+    channel: channelStr,
+    ...(result.cursor !== undefined && { cursor: result.cursor }),
+    ...(result.expired && { cursorExpired: true }),
+  };
 }
 
 /**
@@ -241,11 +237,10 @@ export function handleWSOpen(ws: ServerWebSocket<ConnectionData>): void {
               continue;
             }
 
-            const result = hub.subscribe(connectionId, channel, cursor);
-
-            // Send missed messages immediately
-            if (result.missedMessages && result.missedMessages.length > 0) {
-              sendMissedMessages(ws, channel, result.missedMessages);
+            const reply = subscribeAndReplay(ws, channel, cursor);
+            if (!reply) return;
+            if (reply.type === "replay_continuation" || reply.cursorExpired) {
+              if (!hub.sendReplayFrame(ws, reply)) return;
             }
           }
         }
@@ -299,7 +294,6 @@ export function handleWSMessage(
   const connectionId = ws.data.connectionId;
   const startedAt = performance.now();
   let span: Span | undefined;
-  let deferSpanEnd = false;
   let caughtError: unknown | undefined;
 
   try {
@@ -373,23 +367,8 @@ export function handleWSMessage(
             break;
           }
 
-          const cursor = clientMsg.cursor;
-
-          // Subscribe and get missed messages
-          const result = hub.subscribe(connectionId, channel, cursor);
-
-          // Replay missed messages FIRST (so client state is consistent)
-          if (result.missedMessages && result.missedMessages.length > 0) {
-            sendMissedMessages(ws, channel, result.missedMessages);
-          }
-
-          // THEN send acknowledgement with the latest cursor
-          const subMsg: SubscribedMessage = {
-            type: "subscribed",
-            channel: channelStr,
-          };
-          if (result.cursor !== undefined) subMsg.cursor = result.cursor;
-          ws.send(serializeServerMessage(subMsg));
+          const reply = subscribeAndReplay(ws, channel, clientMsg.cursor);
+          if (reply) hub.sendReplayFrame(ws, reply);
           break;
         }
 
@@ -485,7 +464,7 @@ export function handleWSMessage(
 
           // Handle reconnection logic for authorized channels only
           const result = hub.handleReconnect(connectionId, allowedCursors);
-          ws.send(serializeServerMessage(result));
+          if (hub.getConnection(connectionId)) hub.sendReplayFrame(ws, result);
           break;
         }
 
@@ -527,98 +506,25 @@ export function handleWSMessage(
             break;
           }
 
-          const replayResult = hub.replay(
+          const replayResult = hub.replayForConnection(
+            ws.data,
             channel,
             clientMsg.fromCursor,
             clientMsg.limit,
           );
-
-          const shouldUseDbReplay =
-            replayResult.expired && replayResult.messages.length === 0;
-
-          if (shouldUseDbReplay) {
-            if (
-              ws.data.activeReplays >= MAX_CONCURRENT_REPLAYS_PER_CONNECTION
-            ) {
-              ws.send(
-                serializeServerMessage({
-                  type: "throttled",
-                  message: "Too many concurrent replay requests",
-                  resumeAfterMs: 1000,
-                  currentCount: ws.data.activeReplays,
-                  limit: MAX_CONCURRENT_REPLAYS_PER_CONNECTION,
-                }),
-              );
-              break;
-            }
-
-            deferSpanEnd = true;
-            ws.data.activeReplays++;
-            void (async () => {
-              try {
-                const dbReplay = await replayEvents(
+          if (replayResult.retryAfterMs !== undefined) {
+            ws.send(
+              serializeServerMessage(
+                createWSError(
+                  "WS_RATE_LIMITED",
+                  "Replay rate limit exceeded",
+                  channelStr,
                   {
-                    connectionId,
-                    ...(ws.data.auth.userId !== undefined && {
-                      userId: ws.data.auth.userId,
-                    }),
-                    channel: channelStr,
-                    fromCursor: clientMsg.fromCursor,
+                    retryAfterMs: replayResult.retryAfterMs,
                   },
-                  clientMsg.limit ?? 100,
-                );
-
-                const backfillResponse: ServerMessage = {
-                  type: "backfill_response",
-                  channel: channelStr,
-                  messages: dbReplay.messages,
-                  hasMore: dbReplay.hasMore,
-                  ...(dbReplay.lastCursor !== undefined && {
-                    lastCursor: dbReplay.lastCursor,
-                  }),
-                  cursorExpired: dbReplay.cursorExpired,
-                };
-
-                ws.send(serializeServerMessage(backfillResponse));
-
-                if (
-                  dbReplay.lastCursor !== undefined &&
-                  ws.data.subscriptions.has(channelStr)
-                ) {
-                  ws.data.subscriptions.set(channelStr, dbReplay.lastCursor);
-                }
-
-                span?.setStatus({ code: SpanStatusCode.OK });
-              } catch (error) {
-                span?.setStatus({ code: SpanStatusCode.ERROR });
-                const err =
-                  error instanceof Error ? error : new Error(String(error));
-                span?.recordException(err);
-
-                logger.error(
-                  { connectionId, channel: channelStr, error },
-                  "WS backfill DB replay failed",
-                );
-                ws.send(
-                  serializeServerMessage(
-                    createWSError(
-                      "INTERNAL_ERROR",
-                      "Backfill replay failed",
-                      channelStr,
-                    ),
-                  ),
-                );
-              } finally {
-                ws.data.activeReplays = Math.max(0, ws.data.activeReplays - 1);
-                if (span) {
-                  span.setAttribute(
-                    "ws.duration_ms",
-                    Math.round(performance.now() - startedAt),
-                  );
-                  span.end();
-                }
-              }
-            })();
+                ),
+              ),
+            );
             break;
           }
 
@@ -632,11 +538,14 @@ export function handleWSMessage(
             }),
             ...(replayResult.expired && { cursorExpired: true }),
           };
-          ws.send(serializeServerMessage(backfillResponse));
+          if (!hub.sendReplayFrame(ws, backfillResponse)) break;
 
+          const previous = ws.data.subscriptions.get(channelStr);
           if (
             replayResult.lastCursor !== undefined &&
-            ws.data.subscriptions.has(channelStr)
+            ws.data.subscriptions.has(channelStr) &&
+            (!previous ||
+              compareCursors(replayResult.lastCursor, previous) !== -1)
           ) {
             ws.data.subscriptions.set(channelStr, replayResult.lastCursor);
           }
@@ -670,7 +579,7 @@ export function handleWSMessage(
       ),
     );
   } finally {
-    if (span && !deferSpanEnd) {
+    if (span) {
       span.setAttribute(
         "ws.duration_ms",
         Math.round(performance.now() - startedAt),

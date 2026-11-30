@@ -11,7 +11,12 @@
 
 import type { ServerWebSocket } from "bun";
 import { logger } from "../services/logger";
-import { persistEvent } from "../services/ws-event-log.service";
+import {
+  clearConnectionRateLimits,
+  getDurableChannelHead,
+  persistEvent,
+  readEventReplay,
+} from "../services/ws-event-log.service";
 import { redactWsPayload } from "../utils/redaction";
 import {
   type Channel,
@@ -20,7 +25,7 @@ import {
   getChannelTypePrefix,
   parseChannel,
 } from "./channels";
-import { decodeCursor } from "./cursor";
+import { compareCursors, decodeCursor } from "./cursor";
 import {
   type AckResponseMessage,
   type ChannelMessage,
@@ -160,9 +165,14 @@ export interface HubStats {
   };
 }
 
-/**
- * The WebSocket Hub implementation.
- */
+interface ChannelReplay {
+  messages: HubMessage[];
+  hasMore: boolean;
+  lastCursor?: string;
+  expired: boolean;
+  retryAfterMs?: number;
+}
+
 export class WebSocketHub {
   /** Active connections by ID */
   private connections = new Map<string, ServerWebSocket<ConnectionData>>();
@@ -231,6 +241,7 @@ export class WebSocketHub {
 
     // Clear pending acks to prevent memory leaks
     ws.data.pendingAcks.clear();
+    clearConnectionRateLimits(connectionId);
 
     // Unsubscribe from all channels
     for (const channelStr of ws.data.subscriptions.keys()) {
@@ -300,7 +311,13 @@ export class WebSocketHub {
     connectionId: string,
     channel: Channel,
     cursor?: string,
-  ): { cursor?: string; missedMessages?: HubMessage[] } {
+  ): {
+    cursor?: string;
+    missedMessages?: HubMessage[];
+    expired?: boolean;
+    continuation?: string;
+    retryAfterMs?: number;
+  } {
     const ws = this.connections.get(connectionId);
     if (!ws) {
       logger.warn({ connectionId }, "Subscribe failed: connection not found");
@@ -309,7 +326,21 @@ export class WebSocketHub {
 
     const channelStr = channelToString(channel);
 
-    // Add to subscriptions
+    const replay = cursor
+      ? this.replayForConnection(ws.data, channel, cursor, 1000)
+      : undefined;
+    if (replay?.retryAfterMs || (replay?.hasMore && replay.lastCursor)) {
+      // Join live fan-out only after every replay page has been delivered.
+      this.unsubscribe(connectionId, channel);
+      return {
+        missedMessages: replay.messages,
+        expired: replay.expired,
+        continuation: replay.lastCursor ?? cursor!,
+        ...(replay.retryAfterMs !== undefined && {
+          retryAfterMs: replay.retryAfterMs,
+        }),
+      };
+    }
     ws.data.subscriptions.set(channelStr, cursor);
 
     // Add to subscriber set
@@ -320,31 +351,17 @@ export class WebSocketHub {
     }
     subs.add(connectionId);
 
-    // Get current cursor and any missed messages
-    const buffer = this.getOrCreateBuffer(channelStr);
-    const currentCursor = buffer.getLatestCursor();
-
-    let missedMessages: HubMessage[] | undefined;
-    if (cursor) {
-      // Replay messages since the cursor (or full buffer if cursor expired/invalid)
-      missedMessages = buffer.isValidCursor(cursor)
-        ? buffer.slice(cursor)
-        : buffer.getAll();
-    }
-
-    logger.debug(
-      {
-        connectionId,
-        channel: channelStr,
-        cursor,
-        missedCount: missedMessages?.length,
-      },
-      "Connection subscribed to channel",
-    );
-
+    const currentCursor =
+      replay?.lastCursor ??
+      this.buffers.get(channelStr)?.getLatestCursor() ??
+      cursor ??
+      getDurableChannelHead(channelStr);
     return {
       ...(currentCursor !== undefined && { cursor: currentCursor }),
-      ...(missedMessages !== undefined && { missedMessages }),
+      ...(replay && {
+        missedMessages: replay.messages,
+        expired: replay.expired,
+      }),
     };
   }
 
@@ -675,24 +692,17 @@ export class WebSocketHub {
         )
       : Array.from(ws.data.pendingAcks.entries());
 
-    for (const [msgId, pending] of entries) {
+    for (const [, pending] of entries) {
       if (!pending) continue;
       const serverMessage: ChannelMessage = {
         type: "message",
         message: pending.message,
         ackRequired: true,
       };
-      try {
-        ws.send(serializeServerMessage(serverMessage));
-        pending.replayCount++;
-        pending.sentAt = new Date();
-        replayed++;
-      } catch (err) {
-        logger.warn(
-          { connectionId, messageId: msgId, error: err },
-          "Failed to replay pending ack message",
-        );
-      }
+      if (!this.sendReplayFrame(ws, serverMessage)) break;
+      pending.replayCount++;
+      pending.sentAt = new Date();
+      replayed++;
     }
 
     if (replayed > 0) {
@@ -703,6 +713,69 @@ export class WebSocketHub {
     }
 
     return replayed;
+  }
+
+  /** An incomplete replay must not be followed by a head cursor or live frames. */
+  sendReplayFrame(
+    ws: ServerWebSocket<ConnectionData>,
+    message: ServerMessage,
+  ): boolean {
+    try {
+      if (!ws.data.backpressured) {
+        const status = ws.send(serializeServerMessage(message));
+        if (status !== 0 && status !== -1) return true;
+      }
+    } catch (error) {
+      logger.warn(
+        { error, connectionId: ws.data.connectionId },
+        "Replay send failed",
+      );
+    }
+    this.closeConnection(ws.data.connectionId, 1013, "resume_replay");
+    return false;
+  }
+
+  deliverReplayMessages(
+    ws: ServerWebSocket<ConnectionData>,
+    channel: Channel,
+    messages: HubMessage[],
+    cursor?: string,
+  ): number {
+    const key = channelToString(channel);
+    const requiresAck = channelRequiresAck(channel);
+    let sent = 0;
+    for (const message of messages) {
+      const pending = ws.data.pendingAcks.get(message.id);
+      if (
+        requiresAck &&
+        !pending &&
+        ws.data.pendingAcks.size >= MAX_PENDING_ACKS_PER_CONNECTION
+      ) {
+        this.closeConnection(ws.data.connectionId, 1013, "replay_ack_limit");
+        break;
+      }
+      if (
+        !this.sendReplayFrame(ws, {
+          type: "message",
+          message,
+          ...(requiresAck && { ackRequired: true }),
+        })
+      )
+        break;
+      sent++;
+      cursor = message.cursor;
+      if (ws.data.subscriptions.has(key))
+        ws.data.subscriptions.set(key, cursor);
+      if (requiresAck) {
+        ws.data.pendingAcks.set(message.id, {
+          message,
+          sentAt: new Date(),
+          replayCount: (pending?.replayCount ?? 0) + 1,
+        });
+      }
+    }
+    if (sent < messages.length) ws.data.subscriptions.set(key, cursor);
+    return sent;
   }
 
   /**
@@ -765,6 +838,64 @@ export class WebSocketHub {
     };
   }
 
+  /** Read the next ordered page for a channel the caller has authorized. */
+  replayForConnection(
+    data: ConnectionData,
+    channel: Channel,
+    cursor: string,
+    requestedLimit = 100,
+  ): ChannelReplay {
+    const limit = Math.max(1, Math.min(1000, Math.trunc(requestedLimit)));
+    const memory = this.replay(channel, cursor, limit);
+    if (!memory.expired) return memory;
+
+    const durable = readEventReplay(
+      {
+        connectionId: data.connectionId,
+        ...(data.auth.userId !== undefined && { userId: data.auth.userId }),
+        channel: channelToString(channel),
+        ...(cursor !== "0" && { fromCursor: cursor }),
+      },
+      limit,
+    );
+
+    if (durable.retryAfterMs !== undefined) {
+      return {
+        messages: [],
+        hasMore: false,
+        expired: false,
+        retryAfterMs: durable.retryAfterMs,
+      };
+    }
+
+    const messages = durable.messages;
+    let hasMore = durable.hasMore;
+    if (!hasMore) {
+      // Persistence can be disabled or fail for the newest publications. Only
+      // append the live suffix beyond the durable boundary, never its overlap.
+      const boundary =
+        durable.lastCursor ??
+        (!durable.cursorExpired && cursor !== "0" ? cursor : undefined);
+      const buffer = this.buffers.get(channelToString(channel));
+      const remaining = limit - messages.length;
+      const tail =
+        boundary && buffer?.isValidCursor(boundary)
+          ? buffer.slice(boundary, remaining + 1)
+          : (buffer?.getAll() ?? []).filter(
+              (msg) => !boundary || compareCursors(msg.cursor, boundary) === 1,
+            );
+      hasMore = tail.length > remaining;
+      messages.push(...tail.slice(0, remaining));
+    }
+    const lastCursor = messages.at(-1)?.cursor;
+    return {
+      messages,
+      hasMore,
+      expired: durable.cursorExpired,
+      ...(lastCursor !== undefined && { lastCursor }),
+    };
+  }
+
   /**
    * Handle reconnection with multiple cursors.
    *
@@ -787,6 +918,7 @@ export class WebSocketHub {
     }
 
     const pendingAckIdsBefore = new Set(ws.data.pendingAcks.keys());
+    let pendingAcksReplayed = 0;
 
     const replayed: Record<string, number> = {};
     const expired: string[] = [];
@@ -799,55 +931,33 @@ export class WebSocketHub {
       // Subscribe to the channel
       const result = this.subscribe(connectionId, channel, cursor);
 
-      // Check if this channel requires acks
-      const requiresAck = channelRequiresAck(channel);
-
-      // Track results
       if (result.missedMessages) {
-        let sentCount = 0;
-
-        // Send missed messages
-        for (const msg of result.missedMessages) {
-          if (requiresAck && ws.data.pendingAcks.has(msg.id)) {
-            // Avoid double-sending messages that are already pending ack.
-            // These will be replayed via replayPendingAcks().
-            ws.data.subscriptions.set(channelStr, msg.cursor);
-            continue;
-          }
-
-          const serverMessage: ChannelMessage = {
-            type: "message",
-            message: msg,
-            ...(requiresAck && { ackRequired: true }),
-          };
-          try {
-            ws.send(serializeServerMessage(serverMessage));
-            ws.data.subscriptions.set(channelStr, msg.cursor);
-            sentCount++;
-
-            // Track as pending ack if required
-            if (requiresAck) {
-              ws.data.pendingAcks.set(msg.id, {
-                message: msg,
-                sentAt: new Date(),
-                replayCount: 1, // This is a replay
-              });
-            }
-          } catch (err) {
-            logger.warn(
-              { connectionId, error: err },
-              "Failed to replay message",
-            );
-          }
+        const sent = this.deliverReplayMessages(
+          ws,
+          channel,
+          result.missedMessages,
+          cursor,
+        );
+        replayed[channelStr] = sent;
+        for (const message of result.missedMessages.slice(0, sent)) {
+          if (pendingAckIdsBefore.delete(message.id)) pendingAcksReplayed++;
         }
-
-        replayed[channelStr] = sentCount;
+        if (sent < result.missedMessages.length) break;
       }
-
-      // Check if cursor was expired
-      const buffer = this.buffers.get(channelStr);
-      if (buffer && cursor && !buffer.isValidCursor(cursor)) {
-        expired.push(channelStr);
+      if (result.expired) expired.push(channelStr);
+      if (result.continuation) {
+        if (
+          !this.sendReplayFrame(ws, {
+            type: "replay_continuation",
+            channel: channelStr,
+            cursor: result.continuation,
+            ...(result.retryAfterMs !== undefined && {
+              retryAfterMs: result.retryAfterMs,
+            }),
+            ...(result.expired && { cursorExpired: true }),
+          })
+        )
+          break;
       }
 
       // Record new cursor
@@ -857,7 +967,7 @@ export class WebSocketHub {
     }
 
     // Also replay any previously pending acks that weren't acknowledged
-    const pendingAcksReplayed = this.replayPendingAcks(
+    pendingAcksReplayed += this.replayPendingAcks(
       connectionId,
       pendingAckIdsBefore,
     );
@@ -1175,7 +1285,13 @@ export class WebSocketHub {
       const prefix = channel ? getChannelTypePrefix(channel) : "default";
       const config = getBufferConfig(prefix);
 
-      buffer = new RingBuffer(config);
+      // Resume the channel sequence as well as its history on process restart.
+      const previous = getDurableChannelHead(channelStr);
+      const sequence = previous ? decodeCursor(previous)?.sequence : undefined;
+      buffer = new RingBuffer(
+        config,
+        sequence !== undefined ? sequence + 1 : 0,
+      );
       this.buffers.set(channelStr, buffer);
     }
     return buffer;

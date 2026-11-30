@@ -307,6 +307,17 @@ export interface SubscribedMessage {
   channel: string;
   /** Current cursor for the channel (for future reconnection) */
   cursor?: string;
+  /** Some history before this subscription was outside retention. */
+  cursorExpired?: boolean;
+}
+
+/** Send subscribe with this cursor to receive the next page and join live delivery. */
+export interface ReplayContinuation {
+  type: "replay_continuation";
+  channel: string;
+  cursor: string;
+  retryAfterMs?: number;
+  cursorExpired?: boolean;
 }
 
 /**
@@ -463,6 +474,7 @@ export interface SystemRateLimitedMessage {
 export type ServerMessage =
   | ConnectedMessage
   | SubscribedMessage
+  | ReplayContinuation
   | UnsubscribedMessage
   | ChannelMessage
   | BackfillResponse

@@ -4,7 +4,10 @@ import {
   createGuestAuthContext,
   createInternalAuthContext,
 } from "../ws/authorization";
-import type { Channel } from "../ws/channels";
+import { channelToString, type Channel } from "../ws/channels";
+import { db, wsEventLog } from "../db";
+import { eq } from "drizzle-orm";
+import type { ServerMessage } from "../ws/messages";
 import { handleWSMessage, handleWSOpen } from "../ws/handlers";
 import { type ConnectionData, setHub, WebSocketHub } from "../ws/hub";
 
@@ -14,7 +17,7 @@ function createMockWs(
 ): ServerWebSocket<ConnectionData> {
   return {
     data: {
-      connectionId: "ws_test",
+      connectionId: crypto.randomUUID(),
       connectedAt: new Date(),
       auth,
       subscriptions: new Map(initialSubscriptions),
@@ -110,5 +113,210 @@ describe("ws/handlers handleWSOpen", () => {
 
     // Backfill should advance cursors to reflect delivered history.
     expect(ws.data.subscriptions.get("agent:output:agent-1")).toBe(last.cursor);
+  });
+});
+
+function recordingConnection(auth = createInternalAuthContext()) {
+  const ws = createMockWs(auth, []);
+  const frames: ServerMessage[] = [];
+  ws.send = (data) => {
+    frames.push(JSON.parse(String(data)) as ServerMessage);
+    return 1;
+  };
+  handleWSOpen(ws);
+  frames.length = 0;
+  return { ws, frames };
+}
+
+describe("durable WebSocket resume", () => {
+  for (const kind of ["subscribe", "reconnect", "backfill"] as const) {
+    test(`${kind} recovers old and new process events in order despite a populated ring`, () => {
+      const channel: Channel = {
+        type: "agent:output",
+        agentId: crypto.randomUUID(),
+      };
+      const key = channelToString(channel);
+      const previous = new WebSocketHub();
+      const anchor = previous.publish(channel, "output.chunk", {});
+      const firstMissed = previous.publish(channel, "output.chunk", {});
+      const hub = new WebSocketHub();
+      setHub(hub);
+      const secondMissed = hub.publish(channel, "output.chunk", {});
+      const { ws, frames } = recordingConnection();
+      const message =
+        kind === "reconnect"
+          ? { type: kind, cursors: { [key]: anchor.cursor } }
+          : kind === "backfill"
+            ? { type: kind, channel: key, fromCursor: anchor.cursor, limit: 2 }
+            : { type: kind, channel: key, cursor: anchor.cursor };
+      handleWSMessage(ws, JSON.stringify(message));
+      const ack = frames.at(-1);
+      const expected = [firstMissed.id, secondMissed.id];
+      if (kind === "backfill") {
+        expect(ack?.type).toBe("backfill_response");
+        if (ack?.type !== "backfill_response") throw Error("missing backfill");
+        expect(ack.messages.map((msg) => msg.id)).toEqual(expected);
+        expect(ack.cursorExpired).not.toBe(true);
+      } else {
+        expect(
+          frames.filter((f) => f.type === "message").map((f) => f.message.id),
+        ).toEqual(expected);
+        if (kind === "subscribe")
+          expect(ack).toEqual({
+            type: "subscribed",
+            channel: key,
+            cursor: secondMissed.cursor,
+          });
+        else
+          expect(ack).toMatchObject({
+            type: "reconnect_ack",
+            expired: [],
+            newCursors: { [key]: secondMissed.cursor },
+          });
+        const live = hub.publish(channel, "output.chunk", {});
+        expect(frames.at(-1)).toMatchObject({
+          type: "message",
+          message: { id: live.id },
+        });
+      }
+    });
+  }
+
+  for (const failure of [0, -1, "throw"] as const) {
+    test(`stops a partial replay at the last delivered cursor when send returns ${failure}`, () => {
+      const channel: Channel = {
+        type: "workspace:conflicts",
+        workspaceId: crypto.randomUUID(),
+      };
+      const key = channelToString(channel);
+      const old = new WebSocketHub();
+      const anchor = old.publish(channel, "conflict.detected", {});
+      const first = old.publish(channel, "conflict.detected", {});
+      old.publish(channel, "conflict.detected", {});
+      old.publish(channel, "conflict.detected", {});
+      const hub = new WebSocketHub();
+      setHub(hub);
+      const { ws, frames } = recordingConnection();
+      const original = ws.send;
+      let attempts = 0;
+      ws.send = (data) => {
+        if (++attempts === 1) return original.call(ws, data);
+        if (failure === "throw") throw Error("socket closed");
+        return failure;
+      };
+      handleWSMessage(
+        ws,
+        JSON.stringify({
+          type: "subscribe",
+          channel: key,
+          cursor: anchor.cursor,
+        }),
+      );
+      expect(attempts).toBe(2);
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({
+        type: "message",
+        ackRequired: true,
+        message: { id: first.id },
+      });
+      expect(ws.close).toHaveBeenCalledWith(1013, "resume_replay");
+      expect(ws.data.subscriptions.get(key)).toBe(first.cursor);
+      expect(hub.getConnection(ws.data.connectionId)).toBeUndefined();
+    });
+  }
+
+  test("scopes replay by authorization and reports retention loss", () => {
+    const channel: Channel = {
+      type: "agent:output",
+      agentId: crypto.randomUUID(),
+    };
+    const key = channelToString(channel);
+    const previous = new WebSocketHub();
+    const removed = previous.publish(channel, "output.chunk", {});
+    const retained = previous.publish(channel, "output.chunk", {});
+    db.delete(wsEventLog).where(eq(wsEventLog.id, removed.id)).run();
+    setHub(new WebSocketHub());
+    const denied = recordingConnection(createGuestAuthContext());
+    const request = JSON.stringify({
+      type: "subscribe",
+      channel: key,
+      cursor: removed.cursor,
+    });
+    handleWSMessage(denied.ws, request);
+    expect(denied.frames).toHaveLength(1);
+    expect(denied.frames[0]).toMatchObject({
+      type: "error",
+      code: "WS_SUBSCRIPTION_DENIED",
+    });
+    const allowed = recordingConnection();
+    handleWSMessage(allowed.ws, request);
+    expect(allowed.frames).toHaveLength(2);
+    expect(allowed.frames[0]).toMatchObject({
+      type: "message",
+      message: { id: retained.id },
+    });
+    expect(allowed.frames[1]).toMatchObject({
+      type: "subscribed",
+      cursorExpired: true,
+      cursor: retained.cursor,
+    });
+    const fresh = recordingConnection();
+    handleWSMessage(
+      fresh.ws,
+      JSON.stringify({ type: "subscribe", channel: key }),
+    );
+    expect(fresh.frames).toEqual([
+      { type: "subscribed", channel: key, cursor: retained.cursor },
+    ]);
+  });
+
+  test("defers live delivery until the final catch-up page, including intervening publications", () => {
+    const channel: Channel = {
+      type: "agent:output",
+      agentId: crypto.randomUUID(),
+    };
+    const key = channelToString(channel);
+    const previous = new WebSocketHub();
+    const anchor = previous.publish(channel, "output.chunk", {});
+    const events = db.transaction(() =>
+      Array.from({ length: 1001 }, () =>
+        previous.publish(channel, "output.chunk", {}),
+      ),
+    );
+    const hub = new WebSocketHub();
+    setHub(hub);
+    const { ws, frames } = recordingConnection();
+    handleWSMessage(
+      ws,
+      JSON.stringify({
+        type: "subscribe",
+        channel: key,
+        cursor: anchor.cursor,
+      }),
+    );
+    const continuation = frames.at(-1);
+    expect(continuation).toMatchObject({
+      type: "replay_continuation",
+      cursor: events[999]!.cursor,
+    });
+    expect(ws.data.subscriptions.has(key)).toBe(false);
+    const newest = hub.publish(channel, "output.chunk", {});
+    expect(frames.at(-1)).toBe(continuation);
+    handleWSMessage(
+      ws,
+      JSON.stringify({
+        type: "subscribe",
+        channel: key,
+        cursor: events[999]!.cursor,
+      }),
+    );
+    expect(
+      frames.filter((f) => f.type === "message").map((f) => f.message.id),
+    ).toEqual([...events, newest].map((e) => e.id));
+    expect(frames.at(-1)).toMatchObject({
+      type: "subscribed",
+      cursor: newest.cursor,
+    });
+    expect(ws.data.subscriptions.get(key)).toBe(newest.cursor);
   });
 });

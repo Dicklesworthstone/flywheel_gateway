@@ -245,6 +245,8 @@ export function WebSocketProvider({
             type?: unknown;
             channel?: unknown;
             cursor?: unknown;
+            retryAfterMs?: unknown;
+            cursorExpired?: unknown;
             payload?: unknown;
             id?: unknown;
             ackRequired?: unknown;
@@ -259,6 +261,34 @@ export function WebSocketProvider({
           if (data.type === "heartbeat") {
             // The gateway expires connections that receive but never send.
             ws.send(JSON.stringify({ type: "ping", timestamp: Date.now() }));
+            return;
+          }
+
+          if (data.type === "replay_continuation") {
+            const { channel, cursor } = data;
+            if (typeof channel !== "string" || typeof cursor !== "string")
+              return;
+            const listeners = subscriptionsRef.current.get(channel);
+            if (!listeners) return;
+            cursorsRef.current.set(channel, cursor);
+            const resume = () => {
+              if (
+                wsRef.current === ws &&
+                ws.readyState === WS_READY_STATE_OPEN &&
+                subscriptionsRef.current.get(channel) === listeners &&
+                cursorsRef.current.get(channel) === cursor
+              ) {
+                ws.send(JSON.stringify({ type: "subscribe", channel, cursor }));
+              }
+            };
+            if (
+              typeof data.retryAfterMs === "number" &&
+              data.retryAfterMs > 0
+            ) {
+              setTimeout(resume, data.retryAfterMs);
+            } else {
+              resume();
+            }
             return;
           }
 

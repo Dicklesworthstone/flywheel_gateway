@@ -290,9 +290,9 @@ describe("WebSocket Ack Mode", () => {
 
       const channel: Channel = {
         type: "workspace:conflicts",
-        workspaceId: "workspace-1",
+        workspaceId: "workspace-reconnect-tracking",
       };
-      const channelStr = "workspace:conflicts:workspace-1";
+      const channelStr = "workspace:conflicts:workspace-reconnect-tracking";
 
       // First, publish a message without the connection subscribed
       const published = hub.publish(channel, "conflict.detected", {

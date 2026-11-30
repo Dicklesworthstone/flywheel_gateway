@@ -296,6 +296,41 @@ function replayRetryAfterMs(
   return 0;
 }
 
+function retainedChannelEvents(channel: string) {
+  return and(
+    eq(wsEventLog.channel, channel),
+    or(
+      sql`${wsEventLog.expiresAt} IS NULL`,
+      gt(wsEventLog.expiresAt, new Date()),
+    ),
+  );
+}
+
+export function channelEventPersistenceEnabled(channel: string): boolean {
+  return isEnabled() && resolveChannelConfig(channel).persistEvents;
+}
+
+/** New subscribers start at the durable head even if the process has just restarted. */
+export function getDurableChannelHead(channel: string): string | undefined {
+  try {
+    if (!channelEventPersistenceEnabled(channel)) return undefined;
+    return db
+      .select({ cursor: wsEventLog.cursor })
+      .from(wsEventLog)
+      .where(retainedChannelEvents(channel))
+      .orderBy(sql`rowid DESC`)
+      .limit(1)
+      .get()?.cursor;
+  } catch (error) {
+    // Persistence is best effort. New channels can still stream during a DB outage.
+    logger.warn(
+      { error, channel },
+      "Could not read durable WebSocket channel head",
+    );
+    return undefined;
+  }
+}
+
 export async function replayEvents(
   request: ReplayRequest,
   limit = 100,
@@ -311,8 +346,6 @@ export function readEventReplay(
 ): ReplayResult {
   const startedAt = Date.now();
   const safeLimit = Math.max(1, Math.min(limit, 1000));
-
-  const now = new Date();
 
   const emptyResult: ReplayResult = {
     messages: [],
@@ -343,10 +376,7 @@ export function readEventReplay(
   }
 
   // Only return non-expired events (cleanup job is best-effort).
-  const baseWhere = and(
-    eq(wsEventLog.channel, request.channel),
-    or(sql`${wsEventLog.expiresAt} IS NULL`, gt(wsEventLog.expiresAt, now)),
-  );
+  const baseWhere = retainedChannelEvents(request.channel);
 
   // Sequence counters restart with the gateway and created_at stores seconds.
   // SQLite insertion order survives a restart even within the same second.
