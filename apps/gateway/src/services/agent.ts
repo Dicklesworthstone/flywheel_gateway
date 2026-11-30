@@ -18,7 +18,7 @@ import {
   selectDriver,
 } from "@flywheel/agent-drivers";
 import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
-import { eq, not } from "drizzle-orm";
+import { eq, notInArray } from "drizzle-orm";
 import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db } from "../db";
 import { getLogger } from "../middleware/correlation";
@@ -1272,9 +1272,10 @@ export function getFleetHealth() {
 }
 
 /**
- * Initialize the agent service by restoring active agents from the database.
- * Agents that are found in the DB but cannot be recovered from the driver
- * (e.g., process died) are marked as terminated.
+ * Recover only sessions that an instantiated backend actually owns. Selecting a
+ * healthy default driver cannot recover an existing session, and a provider
+ * outage must not prevent the gateway and its recovery APIs from starting.
+ * Unreachable sessions are recorded as failed, not as successful terminations.
  */
 export async function initializeAgentService(): Promise<void> {
   const log = getLogger();
@@ -1282,14 +1283,14 @@ export async function initializeAgentService(): Promise<void> {
   const activeAgents = await db
     .select()
     .from(agentsTable)
-    .where(not(eq(agentsTable.status, "terminated")));
+    .where(notInArray(agentsTable.status, ["terminated", "failed"]));
 
   if (activeAgents.length === 0) {
     log.info("No active agents found in database to restore");
     return;
   }
 
-  const drv = await getDriver();
+  const drivers = getDriverRegistry().getInstances();
 
   log.info(
     { count: activeAgents.length },
@@ -1297,16 +1298,38 @@ export async function initializeAgentService(): Promise<void> {
   );
 
   let restored = 0;
-  let cleaned = 0;
+  let failed = 0;
 
   for (const row of activeAgents) {
-    try {
-      // Check if driver knows about this agent
-      const state = await drv.getState(row.id);
+    // A service reload must not replace a live monitor or reset its counters.
+    if (agents.has(row.id)) continue;
 
-      // Reconstruct AgentRecord
-      // Note: Some config data (timeout, systemPrompt) is not in DB schema currently.
-      // We use safe defaults.
+    try {
+      const candidates = await Promise.allSettled(
+        drivers.map(async (driver) => ({
+          driver,
+          state: await driver.getState(row.id),
+        })),
+      );
+      const owners = candidates.flatMap((candidate) =>
+        candidate.status === "fulfilled" ? [candidate.value] : [],
+      );
+      if (owners.length !== 1) {
+        throw new Error(
+          owners.length === 0
+            ? "No running backend owns this saved session; restore a checkpoint or start a new agent"
+            : "Multiple backends claim this saved session; resolve ownership before recovery",
+        );
+      }
+      const owner = owners[0]!;
+      const drv = owner.driver;
+      const state = owner.state;
+      if (state.id !== row.id || state.config.id !== row.id) {
+        throw new Error("Backend returned a different session during recovery");
+      }
+
+      // Preserve the owner's provider, workspace, instructions, and restored
+      // context instead of reconstructing a Claude config from a model label.
       const record: AgentRecord = {
         agent: {
           id: row.id,
@@ -1316,14 +1339,7 @@ export async function initializeAgentService(): Promise<void> {
           lastActivityAt: state.lastActivityAt,
           tokenUsage: state.tokenUsage,
           contextHealth: state.contextHealth,
-          config: {
-            id: row.id,
-            name: `Agent ${row.id}`,
-            provider: "claude",
-            model: row.model,
-            workingDirectory: row.repoUrl,
-            maxTokens: 100000, // Default
-          },
+          config: state.config,
           startedAt: state.startedAt,
         },
         createdAt: row.createdAt,
@@ -1346,12 +1362,16 @@ export async function initializeAgentService(): Promise<void> {
         );
       });
 
-      // Hydrate state machine
-      // Map DB status to LifecycleState if possible, or default to READY
-      // DB status: idle, spawning, ready, failed, terminated
       let lifecycleState = LifecycleState.READY;
-      if (row.status === "spawning") lifecycleState = LifecycleState.SPAWNING;
-      // ... others map to READY or EXECUTING mostly
+      if (
+        ["working", "thinking", "tool_calling"].includes(state.activityState)
+      ) {
+        lifecycleState = LifecycleState.EXECUTING;
+      } else if (state.activityState === "error") {
+        lifecycleState = LifecycleState.FAILED;
+      } else if (state.activityState === "stalled" || row.status === "paused") {
+        lifecycleState = LifecycleState.PAUSED;
+      }
 
       hydrateAgentState(row.id, lifecycleState);
 
@@ -1362,23 +1382,30 @@ export async function initializeAgentService(): Promise<void> {
 
       restored++;
     } catch (err) {
-      // Driver cannot find agent - assume it died while we were down
       log.warn(
         { agentId: row.id, error: String(err) },
-        "Agent found in DB but unreachable - marking terminated",
+        "Saved agent could not be recovered; recording recovery failure",
       );
 
-      // Mark as terminated in DB
+      // Failed recovery is not evidence that an external process terminated.
+      // Keep checkpoints/history intact for an explicit operator recovery.
+      activeMonitors.get(row.id)?.abort();
+      activeMonitors.delete(row.id);
+      removeAutoCheckpointService(row.id);
+      agents.delete(row.id);
+      agentDrivers.delete(row.id);
       await db
         .update(agentsTable)
-        .set({ status: "terminated", updatedAt: new Date() })
+        .set({ status: "failed", updatedAt: new Date() })
         .where(eq(agentsTable.id, row.id));
+      hydrateAgentState(row.id, LifecycleState.FAILED);
+      recordAgentErrorEvent(row.id, "recovery_failed");
 
-      cleaned++;
+      failed++;
     }
   }
 
-  log.info({ restored, cleaned }, "Agent service initialization complete");
+  log.info({ restored, failed }, "Agent service initialization complete");
 }
 
 // ============================================================================

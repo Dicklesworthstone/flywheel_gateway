@@ -109,6 +109,14 @@ export class DriverRegistry {
   }
 
   /**
+   * Snapshot instantiated backends without selecting or health-checking one.
+   * Recovery must find the existing session owner, not choose a new backend.
+   */
+  getInstances(): AgentDriver[] {
+    return Array.from(this.instances.values());
+  }
+
+  /**
    * Get or create a driver of the specified type.
    *
    * @param type - Driver type to get/create
