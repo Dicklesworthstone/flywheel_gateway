@@ -105,13 +105,26 @@ export interface TokenUsage {
 }
 
 /**
+ * Tokens occupying the active context, independently of lifetime billed usage.
+ * Provider measurements apply to the latest completed request. History edits
+ * and pending prompts use retained-text estimates until the next measurement.
+ */
+export interface ContextUsage {
+  tokens: number;
+  estimated: boolean;
+}
+
+/**
  * Represents the current state of an agent.
  */
 export interface AgentState {
   id: string;
   config: AgentConfig;
   activityState: ActivityState;
+  /** Cumulative consumption for accounting; not context-window occupancy. */
   tokenUsage: TokenUsage;
+  /** Absent when this driver cannot report active context usage. */
+  contextUsage?: ContextUsage;
   contextHealth: "healthy" | "warning" | "critical" | "emergency";
   startedAt: Date;
   lastActivityAt: Date;

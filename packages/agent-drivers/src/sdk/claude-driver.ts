@@ -22,6 +22,7 @@ import type {
   AgentConfig,
   Checkpoint,
   CheckpointMetadata,
+  ContextUsage,
   SendResult,
   TokenUsage,
 } from "../types";
@@ -187,6 +188,7 @@ export class ClaudeSDKDriver extends BaseDriver {
         completionTokens: 0,
         totalTokens: 0,
       },
+      contextUsage: this.estimateContextUsage(session),
       contextHealth: "healthy",
       startedAt: now,
       lastActivityAt: now,
@@ -211,8 +213,10 @@ export class ClaudeSDKDriver extends BaseDriver {
       timestamp: new Date(),
     });
 
-    // Prune history to prevent unbounded growth
+    // Prune history to prevent unbounded growth. Until the provider measures
+    // this prompt, report an explicit estimate of the retained conversation.
     this.pruneConversationHistory(session);
+    this.setContextUsage(agentId, this.estimateContextUsage(session));
 
     // Create abort controller for interruption
     const controller = new AbortController();
@@ -480,6 +484,7 @@ export class ClaudeSDKDriver extends BaseDriver {
     session.conversationHistory = history;
     session.toolState = toolState;
     this.setTokenUsage(agentId, { ...usage });
+    this.setContextUsage(agentId, this.estimateContextUsage(session));
     state.lastActivityAt = new Date();
 
     logDriver("info", this.driverType, "action=checkpoint_restore", {
@@ -558,8 +563,16 @@ export class ClaudeSDKDriver extends BaseDriver {
           tokenUsage,
         });
 
-        // Prune history to prevent unbounded growth
-        this.pruneConversationHistory(session);
+        // Input (including cached input) plus output measures this request's
+        // active window, not the sum of every request billed to the session.
+        // Pruning changes the next prompt, so that snapshot must be estimated.
+        const pruned = this.pruneConversationHistory(session);
+        this.setContextUsage(
+          agentId,
+          pruned || tokenUsage.totalTokens === 0
+            ? this.estimateContextUsage(session)
+            : { tokens: tokenUsage.totalTokens, estimated: false },
+        );
       } else {
         // Fallback: Simulation for testing/dev without API key
         await this.delay(100, signal);
@@ -587,8 +600,9 @@ export class ClaudeSDKDriver extends BaseDriver {
           },
         });
 
-        // Prune history to prevent unbounded growth
+        // Simulated billing counts are not measurements of retained context.
         this.pruneConversationHistory(session);
+        this.setContextUsage(agentId, this.estimateContextUsage(session));
 
         this.updateTokenUsage(
           agentId,
@@ -948,23 +962,41 @@ export class ClaudeSDKDriver extends BaseDriver {
   }
 
   /**
-   * Prune conversation history to prevent unbounded memory growth.
-   * Preserves the first message (typically system prompt) and keeps
-   * the most recent messages up to maxHistoryMessages.
+   * Estimate the next text-only prompt after spawn, sends, or history changes.
+   * This includes system instructions and per-message overhead, and is always
+   * labeled as an estimate rather than a provider token count.
    */
-  private pruneConversationHistory(session: ClaudeAgentSession): void {
+  private estimateContextUsage(session: ClaudeAgentSession): ContextUsage {
+    const systemTokens = session.config.systemPrompt
+      ? Math.ceil(session.config.systemPrompt.length / 4) + 4
+      : 0;
+    return {
+      tokens: session.conversationHistory.reduce(
+        (total, message) => total + Math.ceil(message.content.length / 4) + 4,
+        systemTokens,
+      ),
+      estimated: true,
+    };
+  }
+
+  /**
+   * Prune conversation history to prevent unbounded memory growth.
+   * Preserves the first message and keeps the most recent messages up to
+   * maxHistoryMessages. Returns whether the provider's prompt was changed.
+   */
+  private pruneConversationHistory(session: ClaudeAgentSession): boolean {
     const history = session.conversationHistory;
     const max = this.maxHistoryMessages;
 
     if (history.length <= max) {
-      return;
+      return false;
     }
 
     // Keep first message (system prompt) + most recent (max - 1) messages
     const firstMessage = history[0];
     if (!firstMessage) {
       // Edge case: empty history, nothing to prune
-      return;
+      return false;
     }
     const recentMessages = history.slice(-(max - 1));
     session.conversationHistory = [firstMessage, ...recentMessages];
@@ -974,6 +1006,7 @@ export class ClaudeSDKDriver extends BaseDriver {
       newLength: session.conversationHistory.length,
       maxHistoryMessages: max,
     });
+    return true;
   }
 }
 

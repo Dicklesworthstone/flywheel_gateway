@@ -88,6 +88,13 @@ class TestDriver extends BaseDriver {
     this.updateTokenUsage(agentId, usage);
   }
 
+  public testSetContextUsage(
+    agentId: string,
+    usage: { tokens: number; estimated: boolean },
+  ): void {
+    this.setContextUsage(agentId, usage);
+  }
+
   public testEmitEvent(agentId: string, event: AgentEvent): void {
     this.emitEvent(agentId, event);
   }
@@ -476,6 +483,58 @@ describe("BaseDriver", () => {
       expect(state.tokenUsage.totalTokens).toBe(150);
     });
 
+    it("keeps billing totals independent of context health and compaction", async () => {
+      const agentConfig = { ...createTestConfig(), maxTokens: 1000 };
+      await driver.spawn(agentConfig);
+      driver.testUpdateTokenUsage(agentConfig.id, {
+        promptTokens: 2000,
+        totalTokens: 2000,
+      });
+      expect((await driver.getState(agentConfig.id)).contextUsage).toBeUndefined();
+      expect((await driver.getState(agentConfig.id)).contextHealth).toBe("healthy");
+
+      driver.testSetContextUsage(agentConfig.id, {
+        tokens: 850,
+        estimated: false,
+      });
+      driver.testUpdateTokenUsage(agentConfig.id, {
+        promptTokens: 1000,
+        totalTokens: 1000,
+      });
+      expect((await driver.getState(agentConfig.id)).contextHealth).toBe("critical");
+
+      driver.testSetContextUsage(agentConfig.id, {
+        tokens: 100,
+        estimated: true,
+      });
+      const state = await driver.getState(agentConfig.id);
+      expect(state.contextHealth).toBe("healthy");
+      expect(state.contextUsage).toEqual({ tokens: 100, estimated: true });
+      expect(state.tokenUsage.totalTokens).toBe(3000);
+      await driver.terminate(agentConfig.id);
+    });
+
+    it("uses inclusive context thresholds and rejects invalid measurements", async () => {
+      const agentConfig = { ...createTestConfig(), maxTokens: 1000 };
+      await driver.spawn(agentConfig);
+      for (const [tokens, expected] of [
+        [749, "healthy"],
+        [750, "warning"],
+        [850, "critical"],
+        [950, "emergency"],
+      ] as const) {
+        driver.testSetContextUsage(agentConfig.id, { tokens, estimated: false });
+        expect((await driver.getState(agentConfig.id)).contextHealth).toBe(expected);
+      }
+      for (const tokens of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+        expect(() =>
+          driver.testSetContextUsage(agentConfig.id, { tokens, estimated: false }),
+        ).toThrow("Context usage");
+      }
+      expect((await driver.getState(agentConfig.id)).contextUsage?.tokens).toBe(950);
+      await driver.terminate(agentConfig.id);
+    });
+
     it("should emit context warning when usage is high", async () => {
       const agentConfig = { ...createTestConfig(), maxTokens: 1000 };
       await driver.spawn(agentConfig);
@@ -491,11 +550,10 @@ describe("BaseDriver", () => {
         }
       })();
 
-      // Update to high usage (>75%)
-      driver.testUpdateTokenUsage(agentConfig.id, {
-        promptTokens: 800,
-        completionTokens: 0,
-        totalTokens: 800,
+      // Only active context occupancy can trigger a context warning.
+      driver.testSetContextUsage(agentConfig.id, {
+        tokens: 800,
+        estimated: false,
       });
 
       // Wait a bit then terminate

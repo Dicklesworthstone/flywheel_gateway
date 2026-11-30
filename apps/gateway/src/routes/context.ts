@@ -359,7 +359,9 @@ context.get("/:sessionId/context/health", async (c) => {
     return sendResource(c, "context_health", {
       sessionId,
       status: health.level,
-      currentTokens: health.tokenUsage.totalTokens,
+      currentTokens: health.currentTokens,
+      tokenEstimate: health.tokenEstimate,
+      usageKnown: health.usageKnown,
       maxTokens: health.maxTokens,
       percentUsed: health.usagePercent,
       projectedOverflowInMessages: null,

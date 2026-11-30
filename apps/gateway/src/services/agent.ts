@@ -351,6 +351,11 @@ async function refreshAgentRecord(
     record.agent.lastActivityAt = state.lastActivityAt;
     record.agent.tokenUsage = state.tokenUsage;
     record.agent.contextHealth = state.contextHealth;
+    if (state.contextUsage) {
+      record.agent.contextUsage = { ...state.contextUsage };
+    } else {
+      delete record.agent.contextUsage;
+    }
   } catch {
     // Ignore refresh failures; caller can proceed with cached state.
   }
@@ -401,6 +406,11 @@ export async function getManagedAgent(agentId: string): Promise<Agent> {
   record.agent.lastActivityAt = state.lastActivityAt;
   record.agent.tokenUsage = state.tokenUsage;
   record.agent.contextHealth = state.contextHealth;
+  if (state.contextUsage) {
+    record.agent.contextUsage = { ...state.contextUsage };
+  } else {
+    delete record.agent.contextUsage;
+  }
   return structuredClone(record.agent);
 }
 

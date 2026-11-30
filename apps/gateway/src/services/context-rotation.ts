@@ -92,9 +92,13 @@ export interface RotationResult {
  */
 export interface ContextHealthStatus {
   agentId: string;
-  level: ContextHealthLevel;
+  level: ContextHealthLevel | "unknown";
+  /** Lifetime consumed tokens, retained for accounting consumers. */
   tokenUsage: TokenUsage;
-  usagePercent: number;
+  currentTokens: number | null;
+  usagePercent: number | null;
+  usageKnown: boolean;
+  tokenEstimate: boolean;
   maxTokens: number;
   suggestion: string;
 }
@@ -193,7 +197,10 @@ export function calculateHealthLevel(
   maxTokens: number,
   thresholds = DEFAULT_CONFIG.thresholds,
 ): ContextHealthLevel {
-  const safeMaxTokens = maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS;
+  const safeMaxTokens =
+    Number.isFinite(maxTokens) && maxTokens > 0
+      ? maxTokens
+      : DEFAULT_MAX_TOKENS;
   const usagePercent = (tokenUsage.totalTokens / safeMaxTokens) * 100;
 
   if (usagePercent >= thresholds.emergency) {
@@ -212,21 +219,43 @@ export function calculateHealthLevel(
 export function getContextHealth(agent: Agent): ContextHealthStatus {
   const configuredMaxTokens = agent.config.maxTokens ?? DEFAULT_MAX_TOKENS;
   const maxTokens =
-    configuredMaxTokens > 0 ? configuredMaxTokens : DEFAULT_MAX_TOKENS;
-  if (configuredMaxTokens <= 0) {
+    Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0
+      ? configuredMaxTokens
+      : DEFAULT_MAX_TOKENS;
+  if (maxTokens !== configuredMaxTokens) {
     const log = getLogger();
     log.warn(
       { agentId: agent.id, maxTokens: configuredMaxTokens },
       "Invalid maxTokens; using default",
     );
   }
+  const usage = agent.contextUsage;
+  if (!usage || !Number.isSafeInteger(usage.tokens) || usage.tokens < 0) {
+    return {
+      agentId: agent.id,
+      level: "unknown",
+      tokenUsage: { ...agent.tokenUsage },
+      currentTokens: null,
+      usagePercent: null,
+      usageKnown: false,
+      tokenEstimate: false,
+      maxTokens,
+      suggestion:
+        "Active context usage is unavailable for this driver. Automatic rotation is disabled.",
+    };
+  }
+
   const config = getRotationConfig(agent.id);
   const level = calculateHealthLevel(
-    agent.tokenUsage,
+    {
+      promptTokens: usage.tokens,
+      completionTokens: 0,
+      totalTokens: usage.tokens,
+    },
     maxTokens,
     config.thresholds,
   );
-  const usagePercent = (agent.tokenUsage.totalTokens / maxTokens) * 100;
+  const usagePercent = (usage.tokens / maxTokens) * 100;
 
   let suggestion: string;
   switch (level) {
@@ -246,8 +275,11 @@ export function getContextHealth(agent: Agent): ContextHealthStatus {
   return {
     agentId: agent.id,
     level,
-    tokenUsage: agent.tokenUsage,
+    tokenUsage: { ...agent.tokenUsage },
+    currentTokens: usage.tokens,
     usagePercent,
+    usageKnown: true,
+    tokenEstimate: usage.estimated,
     maxTokens,
     suggestion,
   };
@@ -260,7 +292,7 @@ export function needsRotation(agent: Agent): boolean {
   const config = getRotationConfig(agent.id);
   const health = getContextHealth(agent);
 
-  if (config.autoRotate && health.level === "emergency") {
+  if (config.autoRotate && health.usageKnown && health.level === "emergency") {
     return true;
   }
 

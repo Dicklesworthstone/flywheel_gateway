@@ -15,6 +15,7 @@ import type {
   AgentDriverType,
   AgentEvent,
   AgentState,
+  ContextUsage,
   DriverCapabilities,
   OutputLine,
   SendResult,
@@ -207,8 +208,9 @@ export abstract class BaseDriver implements AgentDriver {
     }
 
     this.agents.set(config.id, internalState);
+    this.updateContextHealth(config.id, internalState);
 
-    return { agent };
+    return { agent: { ...agent, contextHealth: internalState.contextHealth } };
   }
 
   async getState(agentId: string): Promise<AgentState> {
@@ -223,7 +225,12 @@ export abstract class BaseDriver implements AgentDriver {
       stallCheckInterval,
       ...agentState
     } = state;
-    return agentState;
+    return {
+      ...agentState,
+      ...(agentState.contextUsage && {
+        contextUsage: { ...agentState.contextUsage },
+      }),
+    };
   }
 
   async terminate(agentId: string, graceful = true): Promise<void> {
@@ -569,8 +576,6 @@ export abstract class BaseDriver implements AgentDriver {
         success: details.success ?? true,
       });
     }
-
-    this.updateContextHealth(agentId, state);
   }
 
   /**
@@ -597,27 +602,47 @@ export abstract class BaseDriver implements AgentDriver {
         cacheCreation1hTokens: usage.cacheCreation1hTokens,
       }),
     };
+  }
 
+  /**
+   * Report the active window separately from cumulative billed token usage.
+   * History rewrites may lower this value without undoing consumed tokens.
+   */
+  protected setContextUsage(agentId: string, usage: ContextUsage): void {
+    if (!Number.isSafeInteger(usage.tokens) || usage.tokens < 0) {
+      throw new Error("Context usage must be a non-negative safe integer");
+    }
+    const state = this.agents.get(agentId);
+    if (!state) return;
+    state.contextUsage = { ...usage };
     this.updateContextHealth(agentId, state);
   }
 
   /**
-   * Update context health based on current token usage.
+   * Update context health from active context occupancy, when known.
    */
   private updateContextHealth(
     agentId: string,
     state: InternalAgentState,
   ): void {
-    // Calculate context health
-    const maxTokens = state.config.maxTokens ?? 100000;
-    const usagePercent = (state.tokenUsage.totalTokens / maxTokens) * 100;
+    // A backend that only reports billing totals cannot infer its live window.
+    const usage = state.contextUsage;
+    if (!usage || !Number.isSafeInteger(usage.tokens) || usage.tokens < 0) {
+      return;
+    }
+    const configuredMaxTokens = state.config.maxTokens ?? 100000;
+    const maxTokens =
+      Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0
+        ? configuredMaxTokens
+        : 100000;
+    const usagePercent = (usage.tokens / maxTokens) * 100;
 
     let contextHealth: AgentState["contextHealth"];
-    if (usagePercent > 95) {
+    if (usagePercent >= 95) {
       contextHealth = "emergency";
-    } else if (usagePercent > 85) {
+    } else if (usagePercent >= 85) {
       contextHealth = "critical";
-    } else if (usagePercent > 75) {
+    } else if (usagePercent >= 75) {
       contextHealth = "warning";
     } else {
       contextHealth = "healthy";

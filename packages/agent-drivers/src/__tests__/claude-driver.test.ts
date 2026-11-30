@@ -183,6 +183,112 @@ describe("ClaudeSDKDriver", () => {
       }
     });
 
+    it("measures the latest context separately from repeated billed prompts", async () => {
+      globalThis.fetch = (async () =>
+        Response.json({
+          content: [{ type: "text", text: "Retain this result." }],
+          usage: { input_tokens: 800, output_tokens: 100 },
+        })) as typeof fetch;
+      await driver.spawn({ ...agentConfig, maxTokens: 1000 });
+      await driver.send(agentConfig.id, "First task");
+      await waitForState("idle");
+      await driver.send(agentConfig.id, "Continue the task");
+      await waitForState("idle");
+
+      const state = await driver.getState(agentConfig.id);
+      expect(state.tokenUsage.totalTokens).toBe(1800);
+      expect(state.contextUsage).toEqual({ tokens: 900, estimated: false });
+      expect(state.contextHealth).toBe("critical");
+    });
+
+    it("refreshes context after history replacement without refunding or rebilling usage", async () => {
+      globalThis.fetch = (async (_input, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          content: [{ type: "text", text: "A previous detailed response." }],
+          usage: { input_tokens: 900, output_tokens: 100 },
+        });
+      }) as typeof fetch;
+      await driver.spawn({ ...agentConfig, maxTokens: 1000 });
+      const usage = watchUsage();
+      await driver.send(agentConfig.id, "Finish the previous task");
+      await waitForState("idle");
+      const checkpoint = await driver.createCheckpoint(agentConfig.id);
+      const saved = await driver.getCheckpoint(agentConfig.id, checkpoint.id);
+      const state = await driver.applyCheckpoint(
+        agentConfig.id,
+        {
+          ...saved,
+          conversationHistory: [
+            { role: "user", content: "Preserve the decision.", timestamp: new Date() },
+          ],
+        },
+        { expectedState: saved },
+      );
+      expect(state.tokenUsage).toEqual(saved.tokenUsage);
+      expect(state.tokenUsage.totalTokens).toBe(1000);
+      expect(state.contextUsage?.estimated).toBe(true);
+      expect(state.contextUsage?.tokens).toBeLessThan(100);
+      expect(state.contextHealth).toBe("healthy");
+      expect(await usage.finish()).toHaveLength(1);
+
+      await driver.send(agentConfig.id, "Continue from the decision");
+      await waitForState("idle");
+      expect(requests[1]?.["messages"]).toEqual([
+        { role: "user", content: "Preserve the decision." },
+        { role: "user", content: "Continue from the decision" },
+      ]);
+    });
+
+    it("estimates restored history and system instructions before the first request", async () => {
+      const { agent } = await driver.spawn({
+        ...agentConfig,
+        maxTokens: 100,
+        systemPrompt: "s".repeat(400),
+        providerOptions: {
+          conversationHistory: [
+            { role: "user", content: "u".repeat(400), timestamp: new Date() },
+          ],
+        },
+      });
+      expect(agent.tokenUsage.totalTokens).toBe(0);
+      expect(agent.contextUsage?.estimated).toBe(true);
+      expect(agent.contextUsage?.tokens).toBeGreaterThanOrEqual(200);
+      expect(agent.contextHealth).toBe("emergency");
+      expect((await driver.getState(agentConfig.id)).contextHealth).toBe("emergency");
+      expect(requests).toHaveLength(0);
+    });
+
+    it("remeasures retained context after automatic history pruning", async () => {
+      driver = new ClaudeSDKDriver(
+        {
+          ...createDriverOptions("sdk", { driverId: "claude-context-prune" }),
+          stallThresholdMs: 0,
+        },
+        { apiKey: "test-value", streaming: false, maxHistoryMessages: 3 },
+      );
+      globalThis.fetch = (async () =>
+        Response.json({
+          content: [{ type: "text", text: "A short response." }],
+          usage: { input_tokens: 800, output_tokens: 100 },
+        })) as typeof fetch;
+      await driver.spawn({ ...agentConfig, maxTokens: 1000 });
+      await driver.send(agentConfig.id, "First prompt");
+      await waitForState("idle");
+      await driver.send(agentConfig.id, "Second prompt");
+      await waitForState("idle");
+
+      const state = await driver.getState(agentConfig.id);
+      expect(state.tokenUsage.totalTokens).toBe(1800);
+      expect(state.contextUsage?.estimated).toBe(true);
+      expect(state.contextUsage?.tokens).toBeLessThan(100);
+      expect(state.contextHealth).toBe("healthy");
+      const checkpoint = await driver.createCheckpoint(agentConfig.id);
+      expect(
+        (await driver.getCheckpoint(agentConfig.id, checkpoint.id)).conversationHistory,
+      ).toHaveLength(3);
+    });
+
     it("sends system instructions, restored context and model options on every request", async () => {
       const history = [
         {

@@ -68,6 +68,7 @@ function createMockAgent(
     startedAt: new Date(),
     lastActivityAt: new Date(),
     tokenUsage,
+    contextUsage: { tokens: tokenUsage.totalTokens, estimated: false },
     contextHealth,
   };
 }
@@ -203,6 +204,42 @@ describe("Context Rotation Service", () => {
       expect(health.suggestion).toBe(
         "Immediate rotation required. Context at capacity.",
       );
+    });
+
+    test("does not rotate based on lifetime billed usage", () => {
+      const agent = createMockAgent("billed-history", {
+        promptTokens: 900000,
+        completionTokens: 100000,
+        totalTokens: 1000000,
+      });
+      agent.contextUsage = { tokens: 20000, estimated: true };
+      const health = getContextHealth(agent);
+      expect(health.level).toBe("healthy");
+      expect(health.currentTokens).toBe(20000);
+      expect(health.usagePercent).toBe(20);
+      expect(health.tokenUsage.totalTokens).toBe(1000000);
+      expect(health.tokenEstimate).toBe(true);
+      expect(health.usageKnown).toBe(true);
+      expect(needsRotation(agent)).toBe(false);
+    });
+
+    test("reports unknown context and disables automatic rotation without a measurement", () => {
+      const agent = createMockAgent("unknown-context", {
+        promptTokens: 900000,
+        completionTokens: 100000,
+        totalTokens: 1000000,
+      });
+      delete agent.contextUsage;
+      const health = getContextHealth(agent);
+      expect(health.level).toBe("unknown");
+      expect(health.currentTokens).toBeNull();
+      expect(health.usagePercent).toBeNull();
+      expect(health.usageKnown).toBe(false);
+      expect(needsRotation(agent)).toBe(false);
+
+      agent.contextUsage = { tokens: Number.NaN, estimated: false };
+      expect(getContextHealth(agent).usageKnown).toBe(false);
+      expect(needsRotation(agent)).toBe(false);
     });
 
     test("uses default maxTokens when configured value is invalid", () => {
