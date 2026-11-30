@@ -16,10 +16,11 @@ import { sqlite } from "../db/connection";
 import { getLogger } from "../middleware/correlation";
 import { LifecycleState } from "../models/agent-state";
 import { getHub } from "../ws/hub";
-import { getAgent, listAgents } from "./agent";
+import { getAgent, getManagedAgent, listAgents } from "./agent";
 import { getAgentErrorRatePerMinute } from "./agent-health-score.events";
 import { getAgentState } from "./agent-state-machine";
 import { routeAlert } from "./alert-channel.service";
+import { getContextHealth } from "./context-rotation";
 import { getCostSummary } from "./cost-tracker.service";
 import { getActiveReservationConflictCount } from "./reservation.service";
 
@@ -27,8 +28,8 @@ export type HealthScoreBand = "green" | "yellow" | "red";
 export type HealthScoreTrend = "improving" | "declining" | "stable";
 
 export interface HealthComponents {
-  /** 0-100, higher = more utilized (less headroom) */
-  contextUtilization: number;
+  /** 0-100 active occupancy; null when the owning driver cannot report it. */
+  contextUtilization: number | null;
   /** Ratio to expected (1.0 = normal). >1 = burning faster than baseline. */
   costBurnRate: number;
   /** 0-100 based on lifecycle state duration norms */
@@ -40,7 +41,8 @@ export interface HealthComponents {
 }
 
 export interface HealthComponentScores {
-  contextScore: number;
+  /** Null means context was excluded from the weighted score. */
+  contextScore: number | null;
   costScore: number;
   stateScore: number;
   errorScore: number;
@@ -93,6 +95,7 @@ function ensureHealthHistoryTable(): void {
         score INTEGER NOT NULL,
         band TEXT NOT NULL,
         context_score INTEGER NOT NULL,
+        context_known INTEGER NOT NULL DEFAULT 1,
         cost_score INTEGER NOT NULL,
         state_score INTEGER NOT NULL,
         error_score INTEGER NOT NULL,
@@ -102,6 +105,16 @@ function ensureHealthHistoryTable(): void {
       CREATE INDEX IF NOT EXISTS idx_health_history_agent_time
         ON agent_health_history (agent_id, recorded_at DESC);
     `);
+    const columns = sqlite
+      .query("PRAGMA table_info(agent_health_history)")
+      .all() as {
+      name: string;
+    }[];
+    if (!columns.some((column) => column.name === "context_known")) {
+      sqlite.exec(
+        "ALTER TABLE agent_health_history ADD COLUMN context_known INTEGER NOT NULL DEFAULT 1",
+      );
+    }
     historyTableEnsured = true;
   } catch {
     // Non-fatal fallback
@@ -125,7 +138,11 @@ export function calculateCompositeHealthScore(components: HealthComponents): {
   score: number;
   componentScores: HealthComponentScores;
 } {
-  const contextScore = clamp(100 - components.contextUtilization, 0, 100);
+  const contextScore =
+    components.contextUtilization !== null &&
+    Number.isFinite(components.contextUtilization)
+      ? clamp(100 - components.contextUtilization, 0, 100)
+      : null;
   const costScore = clamp(100 - (components.costBurnRate - 1) * 50, 0, 100);
   const stateScore = clamp(components.stateHealth, 0, 100);
   const errorScore = clamp(100 - components.errorRate * 20, 0, 100);
@@ -136,16 +153,20 @@ export function calculateCompositeHealthScore(components: HealthComponents): {
   );
 
   const weighted =
-    contextScore * 0.25 +
+    (contextScore ?? 0) * 0.25 +
     costScore * 0.2 +
     stateScore * 0.25 +
     errorScore * 0.2 +
     conflictScore * 0.1;
 
   return {
-    score: Math.round(clamp(weighted, 0, 100)),
+    // Unknown context contributes neither a penalty nor fabricated headroom.
+    // Normalize the available components so the overall scale stays 0-100.
+    score: Math.round(
+      clamp(weighted / (contextScore === null ? 0.75 : 1), 0, 100),
+    ),
     componentScores: {
-      contextScore: Math.round(contextScore),
+      contextScore: contextScore === null ? null : Math.round(contextScore),
       costScore: Math.round(costScore),
       stateScore: Math.round(stateScore),
       errorScore: Math.round(errorScore),
@@ -187,18 +208,10 @@ function calculateStateHealthScore(
   return { score: Math.round(100 - ratio * 100), durationSeconds };
 }
 
-function computeContextUtilizationPercent(input: {
-  tokensUsed: number;
-  maxTokens: number;
-}): number {
-  const maxTokens = Math.max(1, input.maxTokens);
-  const used = clamp(input.tokensUsed, 0, Number.MAX_SAFE_INTEGER);
-  return Math.round(clamp((used / maxTokens) * 100, 0, 100));
-}
-
 export class AgentHealthScoreService {
   private scoreCache = new Map<string, ScoreCacheEntry>();
   private lastPublishedScore = new Map<string, number>();
+  private lastPublishedContextKnown = new Map<string, boolean>();
   private consecutiveDropsByAgent = new Map<string, number>();
   private lastAlertBandByAgent = new Map<string, string>();
 
@@ -213,12 +226,14 @@ export class AgentHealthScoreService {
     if (agentId) {
       this.scoreCache.delete(agentId);
       this.lastPublishedScore.delete(agentId);
+      this.lastPublishedContextKnown.delete(agentId);
       this.consecutiveDropsByAgent.delete(agentId);
       this.lastAlertBandByAgent.delete(agentId);
       return;
     }
     this.scoreCache.clear();
     this.lastPublishedScore.clear();
+    this.lastPublishedContextKnown.clear();
     this.consecutiveDropsByAgent.clear();
     this.lastAlertBandByAgent.clear();
   }
@@ -241,8 +256,8 @@ export class AgentHealthScoreService {
     const costWindowMs = this.config.costWindowMs ?? DEFAULT_COST_WINDOW_MS;
     const errorWindowMs = 60_000;
 
-    // Agent details (tokens, maxTokens, etc.)
-    const agent = await getAgent(agentId);
+    // Validate the managed session even if its driver is temporarily unavailable.
+    await getAgent(agentId);
 
     // State duration health
     const stateRecord = getAgentState(agentId);
@@ -253,10 +268,18 @@ export class AgentHealthScoreService {
         ? calculateStateHealthScore(state, stateEnteredAt)
         : { score: 100, durationSeconds: 0 };
 
-    const contextUtilization = computeContextUtilizationPercent({
-      tokensUsed: agent.stats.tokensUsed,
-      maxTokens: agent.config.maxTokens,
-    });
+    let contextUtilization: number | null = null;
+    try {
+      const context = getContextHealth(await getManagedAgent(agentId));
+      if (context.usagePercent !== null) {
+        contextUtilization = Math.round(clamp(context.usagePercent, 0, 100));
+      }
+    } catch (error) {
+      log.debug(
+        { agentId, error },
+        "health-score: active context usage unavailable",
+      );
+    }
 
     // Reservation conflict count (in-memory reservation service)
     const reservationConflicts = getActiveReservationConflictCount(agentId);
@@ -373,6 +396,7 @@ export class AgentHealthScoreService {
             score: number;
             band: HealthScoreBand;
             context_score: number;
+            context_known: number;
             cost_score: number;
             state_score: number;
             error_score: number;
@@ -381,7 +405,7 @@ export class AgentHealthScoreService {
           },
           [string, number]
         >(
-          `SELECT id, agent_id, score, band, context_score, cost_score, state_score, error_score, conflict_score, recorded_at
+          `SELECT id, agent_id, score, band, context_score, context_known, cost_score, state_score, error_score, conflict_score, recorded_at
            FROM agent_health_history
            WHERE agent_id = ?
            ORDER BY recorded_at DESC
@@ -396,7 +420,7 @@ export class AgentHealthScoreService {
           score: r.score,
           band: r.band,
           componentScores: {
-            contextScore: r.context_score,
+            contextScore: r.context_known === 0 ? null : r.context_score,
             costScore: r.cost_score,
             stateScore: r.state_score,
             errorScore: r.error_score,
@@ -434,15 +458,18 @@ export class AgentHealthScoreService {
       sqlite
         .query(
           `INSERT INTO agent_health_history
-            (id, agent_id, score, band, context_score, cost_score, state_score, error_score, conflict_score, recorded_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            (id, agent_id, score, band, context_score, context_known, cost_score, state_score, error_score, conflict_score, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
           value.agentId,
           value.score,
           value.band,
-          value.componentScores.contextScore,
+          // Existing databases require a numeric context_score. The explicit
+          // marker preserves unknown values without rebuilding their history.
+          value.componentScores.contextScore ?? 0,
+          value.componentScores.contextScore === null ? 0 : 1,
           value.componentScores.costScore,
           value.componentScores.stateScore,
           value.componentScores.errorScore,
@@ -510,11 +537,17 @@ export class AgentHealthScoreService {
 
   private publishIfChanged(value: Omit<AgentHealthScoreResult, "cache">): void {
     const previous = this.lastPublishedScore.get(value.agentId);
-    if (previous !== undefined && previous === value.score) {
+    const contextKnown = value.componentScores.contextScore !== null;
+    if (
+      previous !== undefined &&
+      previous === value.score &&
+      this.lastPublishedContextKnown.get(value.agentId) === contextKnown
+    ) {
       return;
     }
 
     this.lastPublishedScore.set(value.agentId, value.score);
+    this.lastPublishedContextKnown.set(value.agentId, contextKnown);
 
     getHub().publish(
       { type: "agent:health", agentId: value.agentId },
