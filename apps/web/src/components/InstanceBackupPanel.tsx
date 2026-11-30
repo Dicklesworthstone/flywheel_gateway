@@ -1,0 +1,322 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { useUiStore } from "../stores/ui";
+import { StatusPill } from "./ui/StatusPill";
+
+interface InstanceSnapshot {
+  id: string;
+  scope: "instance";
+  label: string;
+  integrityCheck: "ok" | "corrupt";
+  checksumSha256: string;
+  createdAt: string;
+  snapshotBytes: number;
+  storage: "protected_local";
+  encryption: "none";
+  containsPrivateData: true;
+}
+
+interface StagedRecovery {
+  stageId: string;
+  backupId: string;
+  status: "staged";
+  activated: false;
+  integrityVerified: true;
+  databasePath: string;
+  quarantine: {
+    quarantined: Record<string, number>;
+    instructions: string[];
+  };
+  startup: {
+    environment: Record<string, string> & { DB_FILE_NAME: string };
+    instructions: string[];
+  };
+}
+
+async function readResponse<T>(response: Response): Promise<T> {
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(
+      body.error?.message ?? body.message ?? `HTTP ${response.status}`,
+    );
+  }
+  return (body.data ?? body) as T;
+}
+
+function shellValue(value: string): string {
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+export function InstanceBackupPanel() {
+  const queryClient = useQueryClient();
+  const mockMode = useUiStore((state) => state.mockMode);
+  const addToast = useUiStore((state) => state.addToast);
+  const [label, setLabel] = useState("manual-snapshot");
+  const [stagedRecovery, setStagedRecovery] = useState<StagedRecovery | null>(
+    null,
+  );
+  const snapshots = useQuery({
+    queryKey: ["settings", "instance-backups", mockMode],
+    queryFn: async (): Promise<InstanceSnapshot[]> => {
+      if (mockMode)
+        return [
+          {
+            id: "bkp_mock_01",
+            scope: "instance",
+            label: "Demo snapshot (not stored)",
+            integrityCheck: "ok",
+            checksumSha256: "e3b0c44298fc1c149afbf4c8996fb924",
+            createdAt: new Date().toISOString(),
+            snapshotBytes: 1048576,
+            storage: "protected_local",
+            encryption: "none",
+            containsPrivateData: true,
+          },
+        ];
+      const response = await fetch("/api/instance-backups");
+      const result = await readResponse<InstanceSnapshot[]>(response);
+      if (!Array.isArray(result))
+        throw new Error("Invalid snapshot list response");
+      return result;
+    },
+    staleTime: 15_000,
+  });
+
+  const create = useMutation({
+    mutationFn: async () => {
+      if (mockMode)
+        throw new Error("Turn off demo mode to create an instance snapshot.");
+      const response = await fetch("/api/instance-backups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scope: "instance",
+          label: label.trim() || "manual-snapshot",
+        }),
+      });
+      return readResponse<InstanceSnapshot>(response);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["settings", "instance-backups"],
+      });
+      addToast({
+        type: "success",
+        title: "Instance snapshot created",
+        message:
+          "Verified database snapshot saved locally, including all workspaces and private data.",
+      });
+    },
+  });
+
+  const stage = useMutation({
+    onMutate: () => setStagedRecovery(null),
+    mutationFn: async (backupId: string) => {
+      if (mockMode) throw new Error("Turn off demo mode to stage recovery.");
+      const response = await fetch(
+        `/api/instance-backups/${encodeURIComponent(backupId)}/restore`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        },
+      );
+      const result = await readResponse<StagedRecovery>(response);
+      if (
+        result.status !== "staged" ||
+        result.activated !== false ||
+        result.integrityVerified !== true ||
+        result.backupId !== backupId ||
+        !result.databasePath ||
+        result.startup?.environment?.DB_FILE_NAME !== result.databasePath ||
+        !Array.isArray(result.startup.instructions) ||
+        !Array.isArray(result.quarantine?.instructions) ||
+        !result.quarantine.quarantined
+      ) {
+        throw new Error(
+          "The gateway did not confirm a verified, inactive recovery copy.",
+        );
+      }
+      return result;
+    },
+    onSuccess: (result) => {
+      setStagedRecovery(result);
+      addToast({
+        type: "info",
+        title: "Recovery copy staged",
+        message:
+          "The active database is unchanged. Follow the startup instructions to activate the staged copy.",
+      });
+    },
+  });
+
+  const items = snapshots.data ?? [];
+  return (
+    <div className="card card--wide" style={{ marginTop: 16 }}>
+      <div className="card__header">
+        <h3>Instance Snapshots & Recovery</h3>
+        <StatusPill tone="positive">{items.length} snapshots</StatusPill>
+      </div>
+      <p className="muted">
+        Snapshots contain the whole gateway database, including all workspaces
+        and private data. Files are stored locally with restricted filesystem
+        permissions and are not encrypted. SQLite integrity and SHA-256 checks
+        verify each snapshot; staging a recovery does not replace the running
+        database.
+      </p>
+      {mockMode && (
+        <p role="status">
+          Demo data. Snapshot creation and recovery staging are disabled.
+        </p>
+      )}
+      {snapshots.error && (
+        <p role="alert">Could not load snapshots: {snapshots.error.message}</p>
+      )}
+      {create.error && (
+        <p role="alert">Snapshot creation failed: {create.error.message}</p>
+      )}
+      {stage.error && (
+        <p role="alert">Recovery staging failed: {stage.error.message}</p>
+      )}
+      <div
+        style={{
+          display: "flex",
+          gap: 8,
+          flexWrap: "wrap",
+          marginBottom: 12,
+          alignItems: "center",
+        }}
+      >
+        <input
+          type="text"
+          value={label}
+          maxLength={120}
+          onChange={(event) => setLabel(event.target.value)}
+          placeholder="Snapshot label"
+          aria-label="Backup snapshot label"
+        />
+        <button
+          type="button"
+          className="primary-button"
+          disabled={create.isPending || mockMode}
+          onClick={() => create.mutate()}
+        >
+          {create.isPending
+            ? "Creating Snapshot..."
+            : "Create Instance Snapshot"}
+        </button>
+        <button
+          type="button"
+          disabled={snapshots.isLoading}
+          onClick={() => void snapshots.refetch()}
+        >
+          Refresh snapshots
+        </button>
+      </div>
+      {snapshots.isLoading && <p>Loading snapshots…</p>}
+      {!snapshots.isLoading && !snapshots.error && items.length === 0 && (
+        <p className="muted">No instance snapshots have been created.</p>
+      )}
+      {items.length > 0 && (
+        <div className="table">
+          <div
+            className="table__row table__row--header"
+            style={{ gridTemplateColumns: "2fr 1fr 1fr 1fr" }}
+          >
+            <span>ID / Label</span>
+            <span>Integrity / Size</span>
+            <span>SHA-256</span>
+            <span>Recovery</span>
+          </div>
+          {items.map((snapshot) => (
+            <div
+              key={snapshot.id}
+              className="table__row"
+              style={{ gridTemplateColumns: "2fr 1fr 1fr 1fr" }}
+            >
+              <span className="mono">
+                {snapshot.label} ({snapshot.id.slice(0, 10)})
+              </span>
+              <span>
+                <StatusPill
+                  tone={
+                    snapshot.integrityCheck === "ok" ? "positive" : "danger"
+                  }
+                >
+                  {snapshot.integrityCheck}
+                </StatusPill>
+                <span className="muted">
+                  {" "}
+                  {(snapshot.snapshotBytes / 1024 / 1024).toFixed(2)} MiB
+                </span>
+              </span>
+              <span className="mono muted">
+                {snapshot.checksumSha256.slice(0, 16)}...
+              </span>
+              <button
+                type="button"
+                aria-label={`Stage recovery from ${snapshot.label}`}
+                disabled={
+                  mockMode ||
+                  stage.isPending ||
+                  snapshot.integrityCheck !== "ok"
+                }
+                onClick={() => stage.mutate(snapshot.id)}
+              >
+                {stage.isPending && stage.variables === snapshot.id
+                  ? "Staging…"
+                  : "Stage recovery"}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {stagedRecovery && !mockMode && (
+        <section
+          aria-labelledby="staged-recovery-heading"
+          style={{ marginTop: 20 }}
+        >
+          <h4 id="staged-recovery-heading">Recovery staged — not activated</h4>
+          <p role="status">
+            Integrity verified. This gateway still uses its active database.
+          </p>
+          <p>
+            Snapshot: <code>{stagedRecovery.backupId}</code>
+          </p>
+          <p>
+            Staged database: <code>{stagedRecovery.databasePath}</code>
+          </p>
+          <ol>
+            {stagedRecovery.startup.instructions.map((instruction, index) => (
+              <li key={String(index) + ":" + instruction}>{instruction}</li>
+            ))}
+          </ol>
+          <p>
+            Use this environment when restarting the gateway, or configure it in
+            your service manager:
+          </p>
+          <pre>
+            {Object.entries(stagedRecovery.startup.environment)
+              .map(([key, value]) => "export " + key + "=" + shellValue(value))
+              .join("\n")}
+          </pre>
+          <h4>Staged recovery safeguards</h4>
+          <ul>
+            {stagedRecovery.quarantine.instructions.map(
+              (instruction, index) => (
+                <li key={String(index) + ":" + instruction}>{instruction}</li>
+              ),
+            )}
+            {Object.entries(stagedRecovery.quarantine.quarantined).map(
+              ([kind, count]) => (
+                <li key={kind}>
+                  {kind}: {count}
+                </li>
+              ),
+            )}
+          </ul>
+        </section>
+      )}
+    </div>
+  );
+}

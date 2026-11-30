@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { InstanceBackupPanel } from "../components/InstanceBackupPanel";
 import { StatusPill } from "../components/ui/StatusPill";
 import { WorkspacePolicyBackups } from "../components/WorkspacePolicyBackups";
 import { useSendTestNotification } from "../hooks/useNotifications";
@@ -191,17 +192,26 @@ export function SettingsPage() {
 
   const purgeRetentionMutation = useMutation({
     mutationFn: async () => {
+      if (mockMode)
+        throw new Error("Turn off demo mode to evaluate retention.");
       const res = await fetch("/api/backups/retention/purge", {
         method: "POST",
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+      return (body.data ?? body) as {
+        markedCount: number;
+        purgedCount: number;
+        protectedAuditCount: number;
+        remainingCount: number;
+      };
     },
     onSuccess: () => {
       addToast({
         type: "info",
-        title: "Retention Purge Completed",
-        message: "Expired session/job/event logs evaluated",
+        title: "Retention preview evaluated",
+        message:
+          "Preview data only. No database records or snapshot files were removed.",
       });
     },
   });
@@ -305,6 +315,7 @@ export function SettingsPage() {
   });
 
   const evaluateRoutingMutation = useMutation({
+    onMutate: () => setRoutingResult(null),
     mutationFn: async () => {
       const res = await fetch("/api/routing/evaluate", {
         method: "POST",
@@ -314,13 +325,25 @@ export function SettingsPage() {
           contextHeadroomPercent: 55,
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok)
+        throw new Error(
+          body.error?.message ?? `Routing preview failed (${res.status})`,
+        );
+      return body;
     },
     onSuccess: (body) => {
       const data = body?.data ?? body;
+      if (
+        data?.status === "no_eligible_model" ||
+        typeof data?.provider !== "string" ||
+        typeof data?.model !== "string"
+      ) {
+        setRoutingResult("Routing preview found no eligible model.");
+        return;
+      }
       setRoutingResult(
-        `Selected ${data?.provider ?? "anthropic"}/${data?.model ?? "claude-sonnet-4-20250514"} (failovers: ${data?.failoverCount ?? 0})`,
+        `Preview: ${data.provider}/${data.model}. No session was started.`,
       );
     },
   });
@@ -514,8 +537,8 @@ export function SettingsPage() {
             </StatusPill>
           </div>
           <p className="muted">
-            Control Gateway drain/maintenance mode, evaluate model routing
-            failover chains, and export redacted diagnostic bundles.
+            Control Gateway drain/maintenance mode, preview model routing for a
+            coding task, and export redacted diagnostic bundles.
           </p>
           <div
             style={{
@@ -541,9 +564,10 @@ export function SettingsPage() {
             </button>
             <button
               type="button"
+              disabled={evaluateRoutingMutation.isPending}
               onClick={() => evaluateRoutingMutation.mutate()}
             >
-              Evaluate Model Routing
+              Preview model routing
             </button>
             <button
               type="button"
@@ -552,7 +576,16 @@ export function SettingsPage() {
               Export Support Bundle
             </button>
           </div>
-          {routingResult && <p className="mono">{routingResult}</p>}
+          {routingResult && (
+            <p className="mono" role="status">
+              {routingResult}
+            </p>
+          )}
+          {evaluateRoutingMutation.error && (
+            <p role="alert">
+              Routing preview failed: {evaluateRoutingMutation.error.message}
+            </p>
+          )}
           {supportBundleInfo && <p className="mono">{supportBundleInfo}</p>}
           {costCapsList.length > 0 && (
             <p className="muted">
@@ -564,19 +597,38 @@ export function SettingsPage() {
       </div>
 
       <WorkspacePolicyBackups />
+      <InstanceBackupPanel />
       <div className="card card--wide" style={{ marginTop: 16 }}>
         <div className="card__header">
           <h3>Data retention</h3>
         </div>
+        <p className="muted">
+          Retention evaluation uses preview data; it does not delete database
+          records or snapshot files.
+        </p>
+        {purgeRetentionMutation.error && (
+          <p role="alert">
+            Retention preview failed: {purgeRetentionMutation.error.message}
+          </p>
+        )}
         <button
           type="button"
-          disabled={purgeRetentionMutation.isPending}
+          disabled={purgeRetentionMutation.isPending || mockMode}
           onClick={() => purgeRetentionMutation.mutate()}
         >
           {purgeRetentionMutation.isPending
-            ? "Purging..."
-            : "Run Retention Purge"}
+            ? "Evaluating..."
+            : "Evaluate retention preview"}
         </button>
+        {purgeRetentionMutation.data && (
+          <p role="status">
+            Retention preview: {purgeRetentionMutation.data.markedCount} marked,{" "}
+            {purgeRetentionMutation.data.purgedCount} preview rows purged,{" "}
+            {purgeRetentionMutation.data.protectedAuditCount} protected,{" "}
+            {purgeRetentionMutation.data.remainingCount} remaining. No database
+            records or snapshot files were removed.
+          </p>
+        )}
       </div>
 
       {/* Wave 10 Security, RBAC, Secrets, Retry Profiles & Alert Channels */}
