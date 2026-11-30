@@ -1,0 +1,338 @@
+import { expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
+
+async function runRoutingScenario(scenario: string): Promise<void> {
+  const serviceUrl = new URL("../services/agent.ts", import.meta.url).href;
+  const routingUrl = new URL(
+    "../services/model-router.service.ts",
+    import.meta.url,
+  ).href;
+  const costUrl = new URL(
+    "../services/cost-tracker.service.ts",
+    import.meta.url,
+  ).href;
+  const capsUrl = new URL("../services/cost-cap.service.ts", import.meta.url)
+    .href;
+  const dbUrl = new URL("../db/index.ts", import.meta.url).href;
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--smol",
+      "--eval",
+      `
+      import assert from "node:assert/strict";
+      import { BaseDriver, createDriverOptions, DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
+      const { spawnAgent, sendMessage, getAgent, getManagedAgent, recoverAgent, _clearAgentsForTest } =
+        await import(${JSON.stringify(serviceUrl)});
+      const { createRoutingPolicy, updateRoutingPolicy, listRoutingDecisions } =
+        await import(${JSON.stringify(routingUrl)});
+      const { upsertRateCard } = await import(${JSON.stringify(costUrl)});
+      const { upsertCostCapPolicy, recordWorkspaceSpend } = await import(${JSON.stringify(capsUrl)});
+      const { db, sqlite, agents, costRecords } = await import(${JSON.stringify(dbUrl)});
+      class RoutingDriver extends BaseDriver {
+        spawns = [];
+        sends = [];
+        history = new Map();
+        metered = true;
+        healthy = true;
+        failSpawn = false;
+        wrongModel = false;
+        failStop = false;
+        healthGate;
+        healthEntered;
+        constructor(type = "sdk") {
+          super({ ...createDriverOptions(type, { driverId: "routing-" + type }), stallThresholdMs: 0 });
+        }
+        getCapabilities() { return { ...super.getCapabilities(), usageAccounting: this.metered }; }
+        async doHealthCheck() {
+          this.healthEntered?.();
+          await this.healthGate;
+          return this.healthy;
+        }
+        async doSpawn(config) {
+          const decision = listRoutingDecisions({ agentId: config.id, purpose: "execution" })[0];
+          if (decision) assert.equal(decision.status, "admitted", "journal must precede driver execution");
+          this.spawns.push(structuredClone(config));
+          if (this.failSpawn) throw new Error("fixture spawn failed");
+          this.history.set(config.id, []);
+          return {
+            id: config.id,
+            config: this.wrongModel ? { ...config, model: "unexpected-backend-model" } : config,
+            driverId: this.driverId, driverType: this.driverType,
+            activityState: "idle", startedAt: new Date(), lastActivityAt: new Date(),
+            tokenUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, contextHealth: "healthy",
+          };
+        }
+        async doSend(id, message) {
+          this.sends.push({ id, message });
+          this.history.get(id).push({ role: "user", content: message });
+          return { messageId: crypto.randomUUID(), queued: false };
+        }
+        async doInterrupt() {}
+        async doTerminate() { if (this.failStop) throw new Error("fixture process still alive"); }
+        async createCheckpoint(id) {
+          const state = await this.getState(id);
+          return { id: "snapshot-" + id, agentId: id, createdAt: new Date(), tokenUsage: state.tokenUsage };
+        }
+        async getCheckpoint(id) {
+          return { ...await this.createCheckpoint(id), conversationHistory: structuredClone(this.history.get(id)), toolState: {} };
+        }
+        async applyCheckpoint(id, checkpoint) {
+          this.history.set(id, structuredClone(checkpoint.conversationHistory));
+          this.setTokenUsage(id, checkpoint.tokenUsage);
+          return this.getState(id);
+        }
+      }
+      const driver = new RoutingDriver();
+      const registry = new DriverRegistry();
+      const register = (backend) => registry.register({
+        type: backend.driverType, description: "Model routing fixture",
+        supportedProviders: ["claude"], defaultCapabilities: backend.getCapabilities(), factory: async () => backend,
+      });
+      register(driver);
+      setDriverRegistry(registry);
+      const start = (options = {}) => spawnAgent({
+        workingDirectory: "/tmp", workspaceId: "routing-workspace", driver: "sdk", ...options,
+      });
+      const policy = (preferred = [{ provider: "anthropic", model: "selected-model" }], extra = {}) =>
+        createRoutingPolicy({ name: "initial-model", route: { preferred }, ...extra });
+      const price = async (model, provider = "anthropic") => upsertRateCard({
+        model, provider, promptCostPer1kTokens: 1000, completionCostPer1kTokens: 2000,
+      });
+      const cap = (actions, extra = {}) => upsertCostCapPolicy({
+        workspaceId: "routing-workspace", softCapUsd: 0.5, hardCapUsd: 2, actions, ...extra,
+      });
+      try {
+        ${scenario}
+        console.log("routing-ok");
+      } finally {
+        _clearAgentsForTest();
+      }
+    `,
+    ],
+    {
+      cwd: fileURLToPath(new URL("../../../../", import.meta.url)),
+      env: {
+        ...process.env,
+        NODE_ENV: "test",
+        LOG_LEVEL: "silent",
+        DB_FILE_NAME: ":memory:",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const watchdog = setTimeout(() => child.kill(), 6000);
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect({ code, stdout, stderr }).toEqual({
+      code: 0,
+      stdout: "routing-ok\n",
+      stderr: "",
+    });
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+
+test("creation only routes when explicitly enabled and runtime defaults are not model pins", async () => {
+  await runRoutingScenario(`
+    policy();
+    const direct = await start();
+    assert.equal(direct.model, "sonnet-4");
+    assert.equal(direct.routingDecisionId, undefined);
+    assert.equal(listRoutingDecisions().length, 0);
+    const routed = await start({ routing: { enabled: true } });
+    assert.equal(routed.model, "selected-model");
+    assert.equal(routed.provider, "claude");
+    assert.equal(listRoutingDecisions()[0].id, routed.routingDecisionId);
+    assert.equal(listRoutingDecisions()[0].status, "spawned");
+    assert.equal(driver.sends.length, 0);
+  `);
+});
+
+test("skips adapters that cannot enforce models before choosing a real compatible backend", async () => {
+  await runRoutingScenario(`
+    policy([{ provider: "openai", model: "external-model" }, { provider: "anthropic", model: "selected-model" }]);
+    const result = await start({ routing: { enabled: true } });
+    assert.equal(result.model, "selected-model");
+    const decision = listRoutingDecisions()[0];
+    assert.equal(decision.steps[0].outcome, "skipped_unavailable");
+    assert.match(decision.steps[0].reason, /cannot enforce/);
+    assert.equal(driver.spawns.length, 1);
+    await assert.rejects(start({ driver: "ntm", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(driver.spawns.length, 1);
+  `);
+});
+
+test("explicit model and driver pins are honored without accepting registry fallback", async () => {
+  await runRoutingScenario(`
+    policy([{ provider: "anthropic", model: "first" }, { provider: "anthropic", model: "pinned" }]);
+    const result = await start({ model: "pinned", routing: { enabled: true } });
+    assert.equal(result.model, "pinned");
+    await assert.rejects(start({ model: "not-in-policy", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    const alternative = new RoutingDriver("acp");
+    register(alternative);
+    driver.healthy = false;
+    await assert.rejects(start({ routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(driver.spawns.length, 1);
+    assert.equal(alternative.spawns.length, 0);
+  `);
+});
+
+test("context import cannot opt into routing and checkpoint recovery never reroutes or replays", async () => {
+  await runRoutingScenario(`
+    const initial = policy();
+    await assert.rejects(start({ conversationHistory: [], routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    const source = await start({ routing: { enabled: true } });
+    await sendMessage(source.agentId, "user", "An explicit instruction");
+    await driver.interrupt(source.agentId);
+    updateRoutingPolicy(initial.id, { route: { preferred: [{ provider: "anthropic", model: "must-not-migrate" }] } });
+    const recovered = await recoverAgent(source.agentId, "restart");
+    assert.equal((await getManagedAgent(recovered.replacementAgentId)).config.model, "selected-model");
+    assert.equal(listRoutingDecisions({ purpose: "execution" }).length, 1);
+    assert.equal(driver.sends.length, 1);
+    assert.equal(driver.spawns.length, 2);
+    assert.equal(db.select().from(costRecords).all().length, 0);
+  `);
+});
+
+test("cost controls can adjust an unpinned model while preserving the recommendation", async () => {
+  await runRoutingScenario(`
+    await price("large"); await price("small");
+    policy([{ provider: "anthropic", model: "large" }, { provider: "anthropic", model: "small" }]);
+    cap({ onSoftCap: "downgrade", onHardCap: "pause" }, { downgradeModel: { provider: "anthropic", model: "small" } });
+    await recordWorkspaceSpend({ workspaceId: "routing-workspace", amountUsd: 0.75 });
+    const result = await start({ routing: { enabled: true } });
+    assert.equal(result.model, "small");
+    const decision = listRoutingDecisions({ agentId: result.agentId })[0];
+    assert.equal(decision.model, "large");
+    assert.equal(decision.effective.model, "small");
+    assert.equal(decision.status, "spawned");
+    await assert.rejects(start({ model: "large", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(driver.spawns.length, 1);
+  `);
+});
+
+test("hard budgets still block routed creation before the driver spawns", async () => {
+  await runRoutingScenario(`
+    await price("selected-model"); policy();
+    cap({ onSoftCap: "notify", onHardCap: "pause" });
+    await recordWorkspaceSpend({ workspaceId: "routing-workspace", amountUsd: 3 });
+    await assert.rejects(start({ routing: { enabled: true } }), error => error.code === "QUOTA_EXCEEDED");
+    assert.equal(driver.spawns.length, 0);
+    assert.equal(listRoutingDecisions()[0].status, "failed");
+    assert.equal(db.select().from(agents).all().length, 0);
+  `);
+});
+
+test("candidate checks do not reserve extra throttle slots", async () => {
+  await runRoutingScenario(`
+    await price("selected-model"); await price("unavailable", "openai");
+    policy([{ provider: "openai", model: "unavailable" }, { provider: "anthropic", model: "selected-model" }]);
+    cap({ onSoftCap: "throttle", onHardCap: "pause" });
+    await recordWorkspaceSpend({ workspaceId: "routing-workspace", amountUsd: 0.75 });
+    const result = await start({ routing: { enabled: true } });
+    assert.equal(result.model, "selected-model");
+    await assert.rejects(start({ routing: { enabled: true } }), error => error.code === "RATE_LIMITED");
+    assert.equal(driver.spawns.length, 1);
+  `);
+});
+
+test("known pricing and actual usage accounting remain eligibility requirements", async () => {
+  await runRoutingScenario(`
+    policy([{ provider: "anthropic", model: "unknown-price" }, { provider: "anthropic", model: "selected-model" }]);
+    await price("selected-model");
+    cap({ onSoftCap: "notify", onHardCap: "pause" });
+    const result = await start({ routing: { enabled: true } });
+    assert.equal(result.model, "selected-model");
+    assert.match(listRoutingDecisions({ agentId: result.agentId })[0].steps[0].reason, /rate card/);
+    driver.metered = false;
+    register(driver);
+    await assert.rejects(start({ routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(driver.spawns.length, 1);
+  `);
+});
+
+test("a policy disabled during backend inspection cannot reach execution", async () => {
+  await runRoutingScenario(`
+    const selected = policy();
+    let release; let entered;
+    driver.healthGate = new Promise(resolve => { release = resolve; });
+    const inspecting = new Promise(resolve => { entered = resolve; });
+    driver.healthEntered = entered;
+    const starting = start({ routing: { enabled: true } });
+    await inspecting;
+    updateRoutingPolicy(selected.id, { enabled: false });
+    release();
+    await assert.rejects(starting, error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(driver.spawns.length, 0);
+    assert.equal(listRoutingDecisions()[0].status, "failed");
+  `);
+});
+
+test("failure to persist routing admission prevents driver execution", async () => {
+  await runRoutingScenario(`
+    policy();
+    sqlite.exec("CREATE TEMP TRIGGER reject_admission BEFORE UPDATE ON model_routing_decisions " +
+      "WHEN json_extract(NEW.decision_trace, '$.status') = 'admitted' " +
+      "BEGIN SELECT RAISE(ABORT, 'routing journal unavailable'); END;");
+    await assert.rejects(start({ routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(driver.spawns.length, 0);
+    assert.equal(listRoutingDecisions()[0].status, "failed");
+  `);
+});
+
+test("failed spawn and retained cleanup failures are journaled without prompt replay", async () => {
+  await runRoutingScenario(`
+    policy();
+    driver.failSpawn = true;
+    await assert.rejects(start({ agentId: "failed-start", routing: { enabled: true } }));
+    assert.equal(listRoutingDecisions({ agentId: "failed-start" })[0].status, "failed");
+    driver.failSpawn = false; driver.wrongModel = true; driver.failStop = true;
+    await assert.rejects(start({ agentId: "retained-start", routing: { enabled: true } }));
+    const decision = listRoutingDecisions({ agentId: "retained-start" })[0];
+    assert.equal(decision.status, "failed");
+    assert.equal(decision.agentRetained, true);
+    assert.equal((await getAgent("retained-start")).state, "paused");
+    await assert.rejects(sendMessage("retained-start", "user", "must not run"), error => error.code === "AGENT_PAUSED");
+    assert.equal(driver.sends.length, 0);
+  `);
+});
+
+test("REST creation forwards workspace/task/tags and returns the durable routing decision", async () => {
+  await runRoutingScenario(`
+    const { Hono } = await import(${JSON.stringify(import.meta.resolve("hono"))});
+    const { agents: routes } = await import(${JSON.stringify(new URL("../routes/agents.ts", import.meta.url).href)});
+    const app = new Hono();
+    app.use("*", async (context, next) => { context.set("auth", { isAdmin: true, userId: "routing-test", workspaceIds: [] }); await next(); });
+    app.route("/agents", routes);
+    policy(undefined, { match: { workspaceId: "routing-workspace", taskType: "code_edit", agentTags: { team: "platform" } } });
+    const response = await app.request("/agents", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workingDirectory: "/tmp", workspaceId: "routing-workspace", driver: "sdk",
+        routing: { enabled: true, taskType: "code_edit", agentTags: { team: "platform" } } }),
+    });
+    assert.equal(response.status, 201);
+    const envelope = await response.json();
+    const result = envelope.data;
+    assert.equal(result.model, "selected-model");
+    assert.equal(listRoutingDecisions({ agentId: result.agentId })[0].id, result.routingDecisionId);
+    const { spawnAgent: spawnCommand } = await import(${JSON.stringify(new URL("../../../../packages/shared/src/commands/commands/agent.ts", import.meta.url).href)});
+    spawnCommand.outputSchema.parse({ ...result, links: envelope.links });
+    const commandInput = spawnCommand.inputSchema.parse({ workingDirectory: "/tmp", routing: { enabled: true } });
+    assert.equal(commandInput.provider, undefined);
+    assert.equal(commandInput.model, undefined);
+    assert.equal(commandInput.driver, undefined);
+    const invalid = await app.request("/agents", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workingDirectory: "/tmp", routing: { enabled: true, simulatedErrors: [] } }),
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(driver.spawns.length, 1);
+  `);
+});

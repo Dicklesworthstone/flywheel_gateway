@@ -18,6 +18,10 @@ import {
   selectDriver,
 } from "@flywheel/agent-drivers";
 import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
+import {
+  type AgentRoutingOptions,
+  AgentRoutingOptionsSchema,
+} from "@flywheel/shared/schemas";
 import { eq, notInArray } from "drizzle-orm";
 import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db } from "../db";
@@ -29,6 +33,7 @@ import {
   CostControlError,
   reconcileAgentUsage,
   recordAgentUsage,
+  requiresAgentUsageAccounting,
 } from "./agent-cost.service";
 import {
   clearAgentHealth,
@@ -69,6 +74,13 @@ import {
   type ManagedContextCompactionOptions,
   planContextCompaction,
 } from "./context-health.service";
+import {
+  type ModelProvider as RoutingModelProvider,
+  RoutingSelectionError,
+  recordRoutingOutcome,
+  type SelectedRoutingDecision,
+  selectModelForNewAgent,
+} from "./model-router.service";
 import {
   cleanupOutputBuffer,
   getOutput as getOutputFromBuffer,
@@ -398,6 +410,112 @@ async function getDriver(
   return result.driver;
 }
 
+const routingProviders: Record<ModelProvider, RoutingModelProvider> = {
+  claude: "anthropic",
+  codex: "openai",
+  gemini: "google",
+};
+const agentProviders: Record<RoutingModelProvider, ModelProvider> = {
+  anthropic: "claude",
+  openai: "codex",
+  google: "gemini",
+};
+
+/**
+ * Check only backends whose current adapters enforce the selected model.
+ * NTM adopts an existing pane without applying config.model. Tmux's configured
+ * binary is Claude, so vendor-name mapping cannot make it execute Codex/Gemini.
+ */
+async function getRoutingDriver(
+  provider: ModelProvider,
+  pinnedDriver: AgentDriverType | undefined,
+  requiresUsageAccounting: boolean,
+): Promise<AgentDriver> {
+  if (provider !== "claude") {
+    throw new AgentError(
+      "MODEL_ROUTING_UNAVAILABLE",
+      "The current " +
+        provider +
+        " adapters cannot enforce a routed model selection",
+    );
+  }
+  const supported = new Set<AgentDriverType>(["sdk", "acp", "tmux"]);
+  if (pinnedDriver && !supported.has(pinnedDriver)) {
+    throw new AgentError(
+      "MODEL_ROUTING_UNAVAILABLE",
+      "Driver " + pinnedDriver + " cannot enforce a routed model selection",
+    );
+  }
+  registerDrivers();
+  const order = pinnedDriver
+    ? [pinnedDriver]
+    : [
+        ...new Set<AgentDriverType>([
+          getConfig().agent.defaultDriver,
+          "sdk",
+          "acp",
+          "tmux",
+        ]),
+      ].filter((type) => supported.has(type));
+  let lastReason = "No compatible model-selecting backend is available";
+  for (const type of order) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        selectDriver({
+          preferredType: type,
+          provider,
+          ...(requiresUsageAccounting && {
+            requiredCapabilities: ["usageAccounting" as const],
+          }),
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("Backend availability check timed out")),
+            3000,
+          );
+        }),
+      ]);
+      // Registry preference is a fallback policy, while an explicit routing
+      // driver is a pin. Never accept a backend selected as that fallback.
+      if (result.driver.driverType !== type) {
+        lastReason =
+          "Requested driver " + type + " is unavailable or incompatible";
+        continue;
+      }
+      requireUsageAccounting(result.driver, requiresUsageAccounting);
+      return result.driver;
+    } catch (error) {
+      lastReason = error instanceof Error ? error.message : String(error);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+  throw new AgentError("MODEL_ROUTING_UNAVAILABLE", lastReason);
+}
+
+function recordFailedRouting(
+  decision: SelectedRoutingDecision | undefined,
+  error: unknown,
+  agentRetained = false,
+): void {
+  if (!decision) return;
+  try {
+    recordRoutingOutcome(decision.id, {
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+      agentRetained,
+    });
+  } catch (journalError) {
+    // selected/admitted remains an honest unresolved record if storage fails.
+    // Never turn failure to journal a failure into permission to execute work.
+    getLogger().error(
+      { journalError, decisionId: decision.id, agentId: decision.agentId },
+      "Could not persist the failed routing outcome",
+    );
+  }
+}
+
 export function getAgentDriver(agentId: string): AgentDriver {
   const ownedDriver = agentDrivers.get(agentId);
   if (ownedDriver) return ownedDriver;
@@ -663,7 +781,10 @@ export async function compactAgentContext(
     });
     safetyCheckpointId = safety.id;
     const saved = await restoreCheckpoint(safety.id, { verify: true });
-    if (agents.get(agentId) !== ownedRecord || getAgentDriver(agentId) !== driver) {
+    if (
+      agents.get(agentId) !== ownedRecord ||
+      getAgentDriver(agentId) !== driver
+    ) {
       throw new AgentError(
         "AGENT_NOT_FOUND",
         "The source agent ended while preparing context compaction",
@@ -715,14 +836,21 @@ export async function compactAgentContext(
         method: result.method,
         timestamp: result.appliedAt.toISOString(),
       };
-      getHub().publish({ type: "system:context" }, "context.compacted", payload);
+      getHub().publish(
+        { type: "system:context" },
+        "context.compacted",
+        payload,
+      );
       getHub().publish(
         { type: "session:health", id: agentId },
         "context.compacted",
         payload,
       );
     } catch (error) {
-      getLogger().warn({ error, agentId }, "Could not publish context compaction");
+      getLogger().warn(
+        { error, agentId },
+        "Could not publish context compaction",
+      );
     }
     return result;
   } catch (error) {
@@ -756,7 +884,8 @@ function generateAgentId(): string {
 }
 
 /**
- * Spawn a new agent.
+ * Spawn a new agent. Routing is explicitly opt-in and only selects an initial
+ * model; imported sessions and recovery replacements retain their exact owner.
  */
 export async function spawnAgent(config: {
   workingDirectory: string;
@@ -765,6 +894,7 @@ export async function spawnAgent(config: {
   provider?: ModelProvider;
   model?: string;
   driver?: AgentDriverType;
+  routing?: AgentRoutingOptions;
   systemPrompt?: string;
   timeout?: number;
   maxTokens?: number;
@@ -785,6 +915,7 @@ export async function spawnAgent(config: {
   driver: string;
   provider: ModelProvider;
   model: string;
+  routingDecisionId?: string;
 }> {
   const log = getLogger();
   const agentId = config.agentId ?? generateAgentId();
@@ -801,29 +932,156 @@ export async function spawnAgent(config: {
     );
   }
 
+  const routing =
+    config.routing === undefined
+      ? undefined
+      : AgentRoutingOptionsSchema.safeParse(config.routing);
+  if (routing && !routing.success) {
+    throw new AgentError(
+      "INVALID_REQUEST",
+      "Invalid new-session routing options",
+    );
+  }
+  const routingOptions = routing?.success ? routing.data : undefined;
+  if (
+    routingOptions?.enabled &&
+    (config.initialCheckpoint !== undefined ||
+      config.recoveryDriver !== undefined ||
+      config.recoverySource !== undefined ||
+      config.conversationHistory !== undefined ||
+      config.toolState !== undefined)
+  ) {
+    throw new AgentError(
+      "MODEL_ROUTING_UNAVAILABLE",
+      "Model routing is only available for new sessions without imported context",
+    );
+  }
+
   let drv: AgentDriver | undefined;
   let spawned = false;
   let spawnedAgent: Agent | undefined;
+  let routingDecision: SelectedRoutingDecision | undefined;
 
   const defaultModelsByProvider: Record<ModelProvider, string> = {
     claude: "sonnet-4",
     codex: "codex-mini-latest",
     gemini: "gemini-2.5-pro",
   };
-  const requestedProvider: ModelProvider = config.provider ?? "claude";
-  const requestedModel =
+  let requestedProvider: ModelProvider = config.provider ?? "claude";
+  let requestedModel =
     config.model ?? defaultModelsByProvider[requestedProvider] ?? "sonnet-4";
   const workspaceId = config.workspaceId ?? config.workingDirectory;
-  const { provider, model, requiresUsageAccounting } = await checkAgentCost(
-    {
-      id: agentId,
-      provider: requestedProvider,
-      model: requestedModel,
-      workingDirectory: config.workingDirectory,
-      workspaceId,
-    },
-    "spawn",
-  );
+  const candidateDrivers = new Map<string, Promise<AgentDriver>>();
+  const resolveCandidateDriver = (
+    provider: ModelProvider,
+    accounting: boolean,
+  ) => {
+    const key = provider + ":" + accounting;
+    let pending = candidateDrivers.get(key);
+    if (!pending) {
+      pending = getRoutingDriver(provider, config.driver, accounting);
+      candidateDrivers.set(key, pending);
+    }
+    return pending;
+  };
+
+  let costAdmission: Awaited<ReturnType<typeof checkAgentCost>>;
+  try {
+    if (routingOptions?.enabled) {
+      let accounting: boolean;
+      try {
+        accounting = await requiresAgentUsageAccounting(workspaceId);
+      } catch (error) {
+        throw new AgentError(
+          "COST_ACCOUNTING_UNAVAILABLE",
+          "Cannot verify routing accounting requirements: " + String(error),
+        );
+      }
+      routingDecision = await selectModelForNewAgent(
+        {
+          agentId,
+          workspaceId,
+          defaultProvider: routingProviders[requestedProvider],
+          defaultModel: requestedModel,
+          ...(routingOptions.taskType !== undefined && {
+            taskType: routingOptions.taskType,
+          }),
+          ...(routingOptions.agentTags !== undefined && {
+            agentTags: routingOptions.agentTags,
+          }),
+          // Only caller-supplied choices are pins. Runtime defaults remain eligible
+          // for policy selection. A model-only pin also pins its resolved provider.
+          pins: {
+            ...((config.provider !== undefined ||
+              config.model !== undefined) && {
+              provider: routingProviders[requestedProvider],
+            }),
+            ...(config.model !== undefined && { model: config.model }),
+            ...(config.driver !== undefined && { driver: config.driver }),
+          },
+        },
+        async (candidate) => {
+          if (accounting) {
+            const { getRateCard } = await import("./cost-tracker.service");
+            if (!(await getRateCard(candidate.model, candidate.provider))) {
+              return {
+                available: false,
+                reason:
+                  "Configured cost controls require a known rate card for this model",
+              };
+            }
+          }
+          try {
+            await resolveCandidateDriver(
+              agentProviders[candidate.provider],
+              accounting,
+            );
+            return { available: true };
+          } catch (error) {
+            return {
+              available: false,
+              reason: error instanceof Error ? error.message : String(error),
+            };
+          }
+        },
+      );
+      requestedProvider = agentProviders[routingDecision.provider];
+      requestedModel = routingDecision.model;
+    }
+
+    // Reserve cost/throttle admission once, after read-only candidate checks.
+    costAdmission = await checkAgentCost(
+      {
+        id: agentId,
+        provider: requestedProvider,
+        model: requestedModel,
+        workingDirectory: config.workingDirectory,
+        workspaceId,
+      },
+      "spawn",
+    );
+    if (routingDecision) {
+      drv = await resolveCandidateDriver(
+        costAdmission.provider,
+        costAdmission.requiresUsageAccounting,
+      );
+    }
+  } catch (error) {
+    recordFailedRouting(routingDecision, error);
+    if (error instanceof RoutingSelectionError) {
+      throw new AgentError(
+        error.code,
+        error.message + " (decision " + error.decision.id + ")",
+      );
+    }
+    if (error instanceof AgentError) throw error;
+    if (!routingOptions?.enabled) throw error;
+    throw new AgentError(
+      "MODEL_ROUTING_UNAVAILABLE",
+      "Cannot safely select the initial agent model: " + String(error),
+    );
+  }
+  const { provider, model, requiresUsageAccounting } = costAdmission;
 
   // Admission can yield to another spawn using this ID. Claim lifecycle state
   // only after checking again, before the next asynchronous operation.
@@ -832,10 +1090,12 @@ export async function spawnAgent(config: {
     agents.has(agentId) ||
     (currentState && !isTerminalState(currentState.currentState))
   ) {
-    throw new AgentError(
+    const error = new AgentError(
       "AGENT_ALREADY_EXISTS",
       `Agent ${agentId} already exists`,
     );
+    recordFailedRouting(routingDecision, error);
+    throw error;
   }
 
   // Cost admission happens before publishing any lifecycle or spawning work.
@@ -859,7 +1119,10 @@ export async function spawnAgent(config: {
   };
 
   try {
-    drv = config.recoveryDriver ?? (await getDriver(config.driver, provider));
+    drv =
+      config.recoveryDriver ??
+      drv ??
+      (await getDriver(config.driver, provider));
     requireUsageAccounting(drv, requiresUsageAccounting);
     if (config.initialCheckpoint && !drv.applyCheckpoint) {
       throw new Error(
@@ -889,10 +1152,38 @@ export async function spawnAgent(config: {
       updatedAt: new Date(),
     });
 
+    if (routingDecision) {
+      try {
+        // This synchronous transaction rechecks current policy priority/version,
+        // pins and constraints immediately before the driver can create work.
+        recordRoutingOutcome(routingDecision.id, {
+          status: "admitted",
+          effective: {
+            provider: routingProviders[provider],
+            model,
+            driver: drv.driverType,
+          },
+        });
+      } catch (error) {
+        throw new AgentError("MODEL_ROUTING_UNAVAILABLE", String(error));
+      }
+    }
+
     const result = await drv.spawn(agentConfig);
     spawned = true;
     spawnedAgent = result.agent;
     let agent = result.agent;
+    if (
+      routingDecision &&
+      (agent.config.provider !== provider ||
+        agent.config.model !== model ||
+        agent.driverType !== drv.driverType)
+    ) {
+      throw new AgentError(
+        "MODEL_ROUTING_UNAVAILABLE",
+        "The backend did not preserve the admitted model and driver selection",
+      );
+    }
     if (config.initialCheckpoint) {
       if (!drv.applyCheckpoint)
         throw new Error("Driver checkpoint import capability changed");
@@ -960,8 +1251,11 @@ export async function spawnAgent(config: {
         workingDirectory: config.workingDirectory,
         provider: agentConfig.provider,
         model: agentConfig.model,
+        ...(routingDecision && { routingDecisionId: routingDecision.id }),
       },
     });
+    if (routingDecision)
+      recordRoutingOutcome(routingDecision.id, { status: "spawned" });
 
     return {
       agentId,
@@ -970,6 +1264,7 @@ export async function spawnAgent(config: {
       driver: agent.driverType,
       provider: agent.config.provider,
       model: agent.config.model,
+      ...(routingDecision && { routingDecisionId: routingDecision.id }),
     };
   } catch (error) {
     let retainedSession = false;
@@ -1052,6 +1347,7 @@ export async function spawnAgent(config: {
       log.error({ dbError }, "Failed to update agent status to failed");
     }
 
+    recordFailedRouting(routingDecision, error, retainedSession);
     log.error({ error, agentId }, "Failed to spawn agent");
     audit({
       action: "agent.spawn",

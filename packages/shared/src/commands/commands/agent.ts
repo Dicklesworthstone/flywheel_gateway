@@ -1,10 +1,17 @@
 import { z } from "zod";
+import { AgentRoutingOptionsSchema } from "../../schemas";
 import { defineCommand } from "../define";
 
 /** Schema for agent spawn configuration */
 const SpawnConfigSchema = z.object({
   /** Working directory for the agent */
   workingDirectory: z.string().min(1),
+  /** Workspace identity used by routing and cost controls */
+  workspaceId: z.string().min(1).optional(),
+  /** Explicit choices remain pins when new-session routing is enabled */
+  provider: z.enum(["claude", "codex", "gemini"]).optional(),
+  model: z.string().min(1).optional(),
+  routing: AgentRoutingOptionsSchema.optional(),
   /** Optional custom agent ID */
   agentId: z.string().optional(),
   /** Optional system prompt */
@@ -16,7 +23,7 @@ const SpawnConfigSchema = z.object({
   /** Maximum tokens for the agent session */
   maxTokens: z.number().min(1000).max(1000000).optional(),
   /** Agent driver type */
-  driver: z.enum(["sdk", "acp", "tmux", "mock"]).optional(),
+  driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),
   /** PTY configuration */
   pty: z
     .object({
@@ -33,6 +40,9 @@ const SpawnedAgentSchema = z.object({
   state: z.enum(["spawning", "ready"]),
   createdAt: z.string().datetime(),
   driver: z.string(),
+  provider: z.enum(["claude", "codex", "gemini"]),
+  model: z.string(),
+  routingDecisionId: z.string().optional(),
   links: z.object({
     self: z.string().url(),
     output: z.string().url(),

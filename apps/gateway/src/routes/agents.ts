@@ -4,6 +4,7 @@
 
 import { type ErrorCode, getHttpStatus } from "@flywheel/shared";
 import { parseListQuery } from "@flywheel/shared/api/pagination";
+import { AgentRoutingOptionsSchema } from "@flywheel/shared/schemas";
 import { type Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
@@ -67,6 +68,7 @@ const SpawnRequestSchema = z.object({
   provider: z.enum(["claude", "codex", "gemini"]).optional(),
   model: z.string().min(1).optional(),
   driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),
+  routing: AgentRoutingOptionsSchema.optional(),
   systemPrompt: z.string().min(1).optional(),
   timeout: z.number().min(1000).max(86400000).optional(),
   maxTokens: z.number().min(1000).max(1000000).optional(),
@@ -114,6 +116,7 @@ function handleAgentError(error: unknown, c: Context) {
         "AGENT_RECOVERY_CONFLICT",
         "AGENT_RECOVERY_UNSUPPORTED",
         "AGENT_RECOVERY_FAILED",
+        "MODEL_ROUTING_UNAVAILABLE",
       ].includes(error.code)
     ) {
       httpStatus = 409;
@@ -160,6 +163,7 @@ agents.post("/", async (c) => {
       ...(validated.provider && { provider: validated.provider }),
       ...(validated.model && { model: validated.model }),
       ...(validated.driver && { driver: validated.driver }),
+      ...(validated.routing !== undefined && { routing: validated.routing }),
       ...(validated.systemPrompt && { systemPrompt: validated.systemPrompt }),
       ...(validated.timeout && { timeout: validated.timeout }),
       ...(validated.maxTokens && { maxTokens: validated.maxTokens }),

@@ -176,6 +176,17 @@ function reserveThrottles(
 }
 
 /**
+ * Read-only routing eligibility. This does not reconcile usage, reserve a
+ * throttle slot, or authorize execution; authorizeAgentCost rechecks admission.
+ */
+export async function requiresAgentUsageAccounting(
+  workspaceId: string,
+): Promise<boolean> {
+  const budgets = await getApplicableBudgets({ projectId: workspaceId });
+  return budgets.length > 0 || getCostCapPolicy(workspaceId) !== undefined;
+}
+
+/**
  * Gate the service layer, so REST, jobs and pipelines share the same limits.
  * Existing sessions cannot silently switch provider/model; require a new
  * session when a downgrade policy changes their effective configuration.
