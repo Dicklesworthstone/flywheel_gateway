@@ -1,0 +1,181 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Buffer } from "node:buffer";
+import { quarantineStagedDatabase } from "../services/backup-activation.service";
+
+let database: Database;
+
+beforeEach(() => {
+  database = new Database(":memory:");
+});
+
+afterEach(() => {
+  database.close();
+});
+
+function createFixture(): void {
+  database.exec(
+    [
+      "CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT, progress_message TEXT, error_code TEXT, error_message TEXT, retry_next_at INTEGER, output TEXT)",
+      "CREATE TABLE agents (id TEXT PRIMARY KEY, status TEXT, checkpoint_id TEXT)",
+      "CREATE TABLE pipelines (id TEXT PRIMARY KEY, enabled INTEGER, trigger_enabled INTEGER)",
+      "CREATE TABLE pipeline_schedules (id TEXT PRIMARY KEY, enabled INTEGER)",
+      "CREATE TABLE pipeline_runs (id TEXT PRIMARY KEY, status TEXT, error_code TEXT, error_message TEXT)",
+      "CREATE TABLE pipeline_step_results (id TEXT PRIMARY KEY, run_id TEXT, status TEXT, success INTEGER, error_code TEXT, error_message TEXT, output TEXT)",
+      "CREATE TABLE pipeline_approvals (id TEXT PRIMARY KEY, run_id TEXT, status TEXT)",
+      "CREATE TABLE pipeline_run_snapshots (run_id TEXT PRIMARY KEY, execution_state BLOB)",
+      "CREATE TABLE approval_requests (id TEXT PRIMARY KEY, status TEXT, decision_reason TEXT)",
+      "CREATE TABLE dcg_pending_exceptions (id TEXT PRIMARY KEY, status TEXT)",
+      "CREATE TABLE agent_runbooks (id TEXT PRIMARY KEY, enabled INTEGER)",
+      "CREATE TABLE agent_recovery_history (id TEXT PRIMARY KEY, status TEXT, block_reason TEXT, reason TEXT)",
+      "CREATE TABLE alert_channels (id TEXT PRIMARY KEY, enabled INTEGER, config TEXT)",
+      "CREATE TABLE alert_routing_rules (id TEXT PRIMARY KEY, enabled INTEGER)",
+      "CREATE TABLE alert_deliveries (id TEXT PRIMARY KEY, status TEXT, next_retry_at INTEGER, attempts INTEGER, max_attempts INTEGER, last_error_code TEXT, last_error TEXT)",
+      "CREATE TABLE audit_logs (id TEXT PRIMARY KEY, message TEXT)",
+      "INSERT INTO jobs (id,status,output) VALUES ('queued','pending',NULL),('active','running','partial result'),('done','completed','receipt')",
+      "INSERT INTO agents VALUES ('active','working','checkpoint-1'),('paused','paused','checkpoint-2'),('done','terminated','checkpoint-3')",
+      "INSERT INTO pipelines VALUES ('workflow',1,1)",
+      "INSERT INTO pipeline_schedules VALUES ('schedule',1)",
+      "INSERT INTO pipeline_runs (id,status) VALUES ('active','running'),('paused','paused'),('done','completed')",
+      "INSERT INTO pipeline_step_results (id,run_id,status,success,output) VALUES ('active-step','active','running',NULL,'partial'),('done-step','active','completed',1,'effect receipt')",
+      "INSERT INTO pipeline_approvals VALUES ('pending','active','pending'),('historical','done','approved')",
+      "INSERT INTO approval_requests (id,status) VALUES ('pending','pending'),('approved','approved'),('denied','denied')",
+      "INSERT INTO dcg_pending_exceptions VALUES ('approved','approved'),('used','executed')",
+      "INSERT INTO agent_runbooks VALUES ('recovery',1)",
+      "INSERT INTO agent_recovery_history (id,status) VALUES ('running','running'),('waiting','pending_approval'),('done','executed')",
+      "INSERT INTO alert_channels VALUES ('channel',1,'preserve credential configuration')",
+      "INSERT INTO alert_routing_rules VALUES ('rule',1)",
+      "INSERT INTO alert_deliveries (id,status,next_retry_at,attempts,max_attempts) VALUES ('pending','pending',123,0,3),('retry','failed',456,1,3),('sent','sent',NULL,1,3)",
+      "INSERT INTO audit_logs VALUES ('audit','original action and approval evidence')",
+    ].join(";"),
+  );
+  database.query("INSERT INTO pipeline_run_snapshots VALUES (?, ?)").run(
+    "active",
+    Buffer.from(
+      JSON.stringify({
+        approvals: {
+          gate: {
+            records: [{ userId: "operator", decision: "approved" }],
+            deadlineAt: 1,
+          },
+        },
+        retainedMetadata: "keep",
+      }),
+    ),
+  );
+}
+
+function row(table: string, id: string): Record<string, unknown> {
+  return database
+    .query("SELECT * FROM " + table + " WHERE id = ?")
+    .get(id) as Record<string, unknown>;
+}
+
+describe("staged database activation quarantine", () => {
+  test("prevents startup replay while preserving completed work and evidence", () => {
+    createFixture();
+
+    const report = quarantineStagedDatabase(database);
+
+    expect(report.quarantined["jobs"]).toBe(2);
+    expect(row("jobs", "queued")["status"]).toBe("paused");
+    expect(row("jobs", "active")["status"]).toBe("paused");
+    expect(row("jobs", "active")["output"]).toBe("partial result");
+    expect(row("jobs", "done")["status"]).toBe("completed");
+    expect(row("jobs", "done")["output"]).toBe("receipt");
+    expect(row("agents", "active")["status"]).toBe("failed");
+    expect(row("agents", "paused")["status"]).toBe("failed");
+    expect(row("agents", "active")["checkpoint_id"]).toBe("checkpoint-1");
+    expect(row("agents", "done")["status"]).toBe("terminated");
+    expect(row("pipelines", "workflow")["enabled"]).toBe(0);
+    expect(row("pipelines", "workflow")["trigger_enabled"]).toBe(0);
+    expect(row("pipeline_schedules", "schedule")["enabled"]).toBe(0);
+    expect(row("pipeline_runs", "active")["status"]).toBe("paused");
+    expect(row("pipeline_runs", "paused")["error_code"]).toBe(
+      "SNAPSHOT_RECOVERY_REVIEW_REQUIRED",
+    );
+    expect(row("pipeline_runs", "done")["status"]).toBe("completed");
+    expect(row("pipeline_step_results", "active-step")["status"]).toBe(
+      "pending",
+    );
+    expect(row("pipeline_step_results", "done-step")["output"]).toBe(
+      "effect receipt",
+    );
+    expect(row("pipeline_step_results", "done-step")["status"]).toBe(
+      "completed",
+    );
+    expect(row("pipeline_approvals", "pending")["status"]).toBe("expired");
+    expect(row("pipeline_approvals", "historical")["status"]).toBe("approved");
+
+    const snapshot = database
+      .query(
+        "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = 'active'",
+      )
+      .get() as { execution_state: string };
+    expect(JSON.parse(snapshot.execution_state)).toEqual({
+      approvals: {},
+      retainedMetadata: "keep",
+    });
+    expect(row("audit_logs", "audit")["message"]).toBe(
+      "original action and approval evidence",
+    );
+    expect(report.instructions.join(" ")).toContain("DB_FILE_NAME");
+    expect(report.instructions.join(" ")).toContain("does not rewind");
+  });
+
+  test("revokes stale consent, blocks recovery, and prevents outbound alert retries", () => {
+    createFixture();
+
+    quarantineStagedDatabase(database);
+
+    expect(row("approval_requests", "pending")["status"]).toBe("cancelled");
+    expect(row("approval_requests", "approved")["status"]).toBe("cancelled");
+    expect(row("approval_requests", "denied")["status"]).toBe("denied");
+    expect(row("dcg_pending_exceptions", "approved")["status"]).toBe("expired");
+    expect(row("dcg_pending_exceptions", "used")["status"]).toBe("executed");
+    expect(row("agent_runbooks", "recovery")["enabled"]).toBe(0);
+    expect(row("agent_recovery_history", "running")["status"]).toBe(
+      "interrupted",
+    );
+    expect(row("agent_recovery_history", "running")["block_reason"]).toBe(
+      "recovery_unresolved",
+    );
+    expect(row("agent_recovery_history", "waiting")["status"]).toBe("denied");
+    expect(row("agent_recovery_history", "done")["status"]).toBe("executed");
+    expect(row("alert_channels", "channel")["enabled"]).toBe(0);
+    expect(row("alert_channels", "channel")["config"]).toBe(
+      "preserve credential configuration",
+    );
+    expect(row("alert_routing_rules", "rule")["enabled"]).toBe(0);
+    for (const id of ["pending", "retry"]) {
+      expect(row("alert_deliveries", id)["status"]).toBe("failed");
+      expect(row("alert_deliveries", id)["next_retry_at"]).toBeNull();
+      expect(row("alert_deliveries", id)["attempts"]).toBe(3);
+    }
+    expect(row("alert_deliveries", "sent")["status"]).toBe("sent");
+  });
+
+  test("is idempotent and preserves the first recovery explanation", () => {
+    createFixture();
+    quarantineStagedDatabase(database);
+    const firstReason = row("jobs", "active")["error_message"];
+
+    const repeated = quarantineStagedDatabase(database);
+
+    expect(
+      Object.values(repeated.quarantined).every((count) => count === 0),
+    ).toBe(true);
+    expect(row("jobs", "active")["error_message"]).toBe(firstReason);
+  });
+
+  test("rolls back every quarantine change when a known table is incompatible", () => {
+    database.exec(
+      "CREATE TABLE jobs (id TEXT, status TEXT, progress_message TEXT, error_code TEXT, error_message TEXT, retry_next_at INTEGER); INSERT INTO jobs (id,status) VALUES ('active','running'); CREATE TABLE pipelines (id TEXT, enabled INTEGER)",
+    );
+
+    expect(() => quarantineStagedDatabase(database)).toThrow();
+
+    expect(row("jobs", "active")["status"]).toBe("running");
+    expect(row("jobs", "active")["error_code"]).toBeNull();
+  });
+});

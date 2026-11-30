@@ -1,0 +1,88 @@
+# Instance database backup and recovery
+
+The gateway can create a consistent SQLite snapshot and prepare a verified recovery database. A recovery is staged in a new file. The running gateway continues using its existing database until an operator stops it and changes its startup configuration.
+
+The instance workflow uses `/instance-backups`. The separate `/backups` API manages portable workspace policy archives. A workspace policy archive and a complete instance database snapshot have different scopes and are not interchangeable.
+
+## What an instance snapshot contains
+
+An instance snapshot contains the complete gateway SQLite database, including all workspaces, agent checkpoints, policies, execution history, event records, and private data stored in database fields. It is not a redacted workspace export.
+
+Snapshots do not include working tree files, external configuration files, environment variables, provider credential files, external secret stores, or external agent processes. Restoring SQLite does not rewind those resources or provider usage.
+
+Snapshot files are stored locally with owner-only access: directories use mode `0700`, and files use mode `0600`. The manifest states `storage: "protected_local"`, `encryption: "none"`, and `containsPrivateData: true`. There is no raw instance snapshot download endpoint. Keep these files under the same access controls as the production database.
+
+The default directory is `instance-backups` next to the database actually opened by the gateway. Set `GATEWAY_BACKUP_DIR` to use another private directory. Existing backup directories must already belong to the gateway user, have owner-only permissions, and not be symbolic links.
+
+## Create and inspect a snapshot
+
+Instance backup APIs require an authenticated administrator. Send:
+
+```http
+POST /instance-backups
+Content-Type: application/json
+
+{"scope":"instance","label":"before-maintenance"}
+```
+
+A successful response contains a ready manifest with the actual file size, SHA-256 checksum, schema and migration fingerprints, SQLite version, table count, and event count. These values come from the snapshot itself. Caller-supplied database payloads, synthetic counts, workspace-scoped requests, and test-only corruption controls are rejected.
+
+`GET /instance-backups` lists ready snapshots from durable manifests. Restarting the gateway does not discard this list. Incomplete snapshot attempts are not reported as ready.
+
+Creation uses SQLite's consistent snapshot operation, including committed WAL data, and validates both SQLite integrity and foreign keys before publishing the manifest. A failed integrity check or insufficient free space prevents a ready snapshot from being published.
+
+## Prepare a recovery
+
+Send an empty object to the chosen snapshot's restore endpoint:
+
+```http
+POST /instance-backups/bkp_REPLACE_WITH_REAL_ID/restore
+Content-Type: application/json
+
+{}
+```
+
+The response is a staged recovery:
+
+```json
+{
+  "status": "staged",
+  "activated": false,
+  "integrityVerified": true,
+  "databasePath": "/private/backup-directory/staged/stage_ID/database.sqlite",
+  "checksumSha256": "checksum-of-the-prepared-recovery-database"
+}
+```
+
+Use the actual path and startup environment returned in `data.startup`. The example path above is illustrative.
+
+Before staging, the gateway verifies the snapshot's bytes, schema, migration history, integrity, and foreign keys. It requires the current database schema and migration history to match; automatic schema migration during recovery is not supported. Even lazily created extension tables can change the schema, so a schema mismatch needs investigation using the matching gateway/database version.
+
+The gateway then copies the snapshot into a newly created private file and verifies that copy independently. Recovery controls are applied only to this new file, followed by another integrity check and checksum. The live database and original snapshot are preserved.
+
+## Start the recovered instance
+
+1. Inspect the returned quarantine report and identify external effects performed after the snapshot. Keep the original database and immutable snapshot available for rollback.
+2. Stop every gateway process using the original database. Review externally managed agents and working directories before restarting their work.
+3. Use the same gateway version, external configuration, and secret-provider keys required by the recovered data.
+4. Set the returned `DB_FILE_NAME` path in the gateway service environment. Keep `DB_AUTO_MIGRATE=false`, `RUNBOOK_AUTO_RECOVERY_ENABLED=false`, and `NTM_ENABLED=false` for the first recovery startup.
+5. Start the gateway through its normal service entry point. Confirm the recovered data before enabling automated execution.
+
+Staging deliberately changes operational state so a restart does not automatically repeat old work:
+
+- Pending and running jobs are paused, and active pipeline runs require explicit review.
+- Pipeline triggers, schedules, runbooks, and outbound alert delivery are disabled.
+- Saved agent IDs are detached from external backends. Restore agents explicitly from verified checkpoints.
+- Pending or reusable operation approvals are invalidated. Active pipeline approval gates require fresh decisions and deadlines.
+- Uncertain recovery attempts remain interrupted, requiring explicit acknowledgement.
+- Completed execution results, checkpoints, and audit evidence remain available.
+
+Review and re-enable these capabilities individually. Resuming an interrupted operation can repeat an external effect that happened after the snapshot; the restored database cannot establish what happened outside SQLite.
+
+## Storage and retention
+
+Snapshots and staged databases consume additional disk space. Creation and staging check available space before writing, and interrupted attempts never receive a ready manifest.
+
+The retention preview in Settings does not prune real instance snapshot files or database records. This release does not automatically delete instance recovery artifacts. Manage retention through your existing protected storage procedures, keeping at least the required recovery point and rollback database.
+
+A SHA-256 checksum detects changed snapshot bytes relative to the manifest. It is not a cryptographic signature; protect the manifest and snapshot together from unauthorized modification.

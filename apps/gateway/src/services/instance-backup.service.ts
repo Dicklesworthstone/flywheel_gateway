@@ -1,0 +1,691 @@
+/**
+ * Protected instance database snapshots and validated staged recovery.
+ *
+ * Contains every workspace and private data. Local artifacts stay owner-only;
+ * there is no raw download export. Staging never replaces the live database.
+ */
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  statfsSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { ulid } from "ulid";
+import { z } from "zod";
+import { sqlite } from "../db";
+import { quarantineStagedDatabase } from "./backup-activation.service";
+
+export const CreateInstanceBackupSchema = z
+  .object({
+    scope: z.literal("instance"),
+    label: z.string().trim().min(1).max(120).default("manual-backup"),
+  })
+  .strict();
+export const StageInstanceBackupSchema = z.object({}).strict();
+
+const BackupIdSchema = z.string().regex(/^bkp_[0-9A-HJKMNP-TV-Z]{26}$/);
+const ChecksumSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const ManifestSchema = z
+  .object({
+    formatVersion: z.literal(1),
+    id: BackupIdSchema,
+    scope: z.literal("instance"),
+    label: z.string().min(1).max(120),
+    createdAt: z.string().datetime(),
+    status: z.literal("ready"),
+    integrityCheck: z.literal("ok"),
+    sqliteIntegrityDetail: z.literal("ok"),
+    checksumSha256: ChecksumSchema,
+    schemaSha256: ChecksumSchema,
+    migrationSha256: ChecksumSchema,
+    snapshotBytes: z.number().int().positive().safe(),
+    sqliteVersion: z.string().min(1),
+    tableCount: z.number().int().nonnegative(),
+    eventLogCount: z.number().int().nonnegative(),
+    storage: z.literal("protected_local"),
+    encryption: z.literal("none"),
+    containsPrivateData: z.literal(true),
+    excludes: z.array(z.string()),
+  })
+  .strict();
+
+export type InstanceBackupManifest = z.infer<typeof ManifestSchema>;
+
+export interface StagedDatabaseRecovery {
+  stageId: string;
+  backupId: string;
+  status: "staged";
+  activated: false;
+  integrityVerified: true;
+  databasePath: string;
+  checksumSha256: string;
+  createdAt: string;
+  quarantine: { quarantined: Record<string, number>; instructions: string[] };
+  startup: {
+    environment: {
+      DB_FILE_NAME: string;
+      DB_AUTO_MIGRATE: "false";
+      RUNBOOK_AUTO_RECOVERY_ENABLED: "false";
+      NTM_ENABLED: "false";
+    };
+    instructions: string[];
+  };
+}
+
+export class InstanceBackupError extends Error {
+  constructor(
+    public readonly code:
+      | "INVALID_BACKUP_ID"
+      | "BACKUP_NOT_FOUND"
+      | "BACKUP_MANIFEST_INVALID"
+      | "BACKUP_INTEGRITY_FAILED"
+      | "BACKUP_SCHEMA_INCOMPATIBLE"
+      | "BACKUP_STORAGE_UNSAFE"
+      | "BACKUP_STORAGE_FULL"
+      | "BACKUP_OPERATION_FAILED",
+    message: string,
+    public readonly status: 400 | 404 | 409 | 422 | 500 | 507 = 409,
+  ) {
+    super(message);
+    this.name = "InstanceBackupError";
+  }
+}
+
+function isMissing(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "ENOENT",
+  );
+}
+function ownedByCurrentUser(uid: number): boolean {
+  return typeof process.getuid !== "function" || uid === process.getuid();
+}
+function ensurePrivateDirectory(path: string, create = true): string {
+  if (create) mkdirSync(path, { recursive: true, mode: 0o700 });
+  const info = lstatSync(path);
+  if (
+    !info.isDirectory() ||
+    info.isSymbolicLink() ||
+    !ownedByCurrentUser(info.uid) ||
+    (info.mode & 0o077) !== 0
+  ) {
+    throw new InstanceBackupError(
+      "BACKUP_STORAGE_UNSAFE",
+      "Backup directories must belong to the gateway user, have mode 0700, and not be symlinks",
+    );
+  }
+  return realpathSync(path);
+}
+function openPrivateFile(path: string): number {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if (
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "ELOOP"
+    ) {
+      throw new InstanceBackupError(
+        "BACKUP_STORAGE_UNSAFE",
+        "Backup files cannot be symbolic links",
+      );
+    }
+    throw error;
+  }
+  const info = fstatSync(fd);
+  if (
+    !info.isFile() ||
+    info.nlink !== 1 ||
+    !ownedByCurrentUser(info.uid) ||
+    (info.mode & 0o077) !== 0
+  ) {
+    closeSync(fd);
+    throw new InstanceBackupError(
+      "BACKUP_STORAGE_UNSAFE",
+      "Backup files must belong to the gateway user, have mode 0600, and not be links",
+    );
+  }
+  return fd;
+}
+function createPrivateFile(path: string): number {
+  return openSync(
+    path,
+    constants.O_RDWR |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      constants.O_NOFOLLOW,
+    0o600,
+  );
+}
+function syncDirectory(path: string): void {
+  const fd = openSync(
+    path,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+function publishJson(path: string, value: unknown): void {
+  const pending = path + ".pending";
+  const fd = createPrivateFile(pending);
+  try {
+    writeFileSync(fd, JSON.stringify(value, null, 2) + "\n", "utf8");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  if (existsSync(path)) {
+    throw new InstanceBackupError(
+      "BACKUP_STORAGE_UNSAFE",
+      "Refusing to replace an existing recovery manifest",
+    );
+  }
+  renameSync(pending, path);
+  syncDirectory(dirname(path));
+}
+function fingerprintFile(path: string): {
+  checksumSha256: string;
+  bytes: number;
+} {
+  const fd = openPrivateFile(path);
+  try {
+    const before = fstatSync(fd);
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let bytes = 0;
+    while (true) {
+      const count = readSync(fd, buffer, 0, buffer.length, null);
+      if (count === 0) break;
+      hash.update(buffer.subarray(0, count));
+      bytes += count;
+    }
+    const after = fstatSync(fd);
+    if (
+      bytes !== before.size ||
+      after.size !== before.size ||
+      after.mtimeMs !== before.mtimeMs
+    ) {
+      throw new InstanceBackupError(
+        "BACKUP_INTEGRITY_FAILED",
+        "Snapshot changed while its checksum was being verified",
+        422,
+      );
+    }
+    return { checksumSha256: hash.digest("hex"), bytes };
+  } finally {
+    closeSync(fd);
+  }
+}
+function copyPrivateFile(source: string, destination: string): void {
+  const sourceFd = openPrivateFile(source);
+  let destinationFd: number | undefined;
+  try {
+    destinationFd = createPrivateFile(destination);
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const count = readSync(sourceFd, buffer, 0, buffer.length, null);
+      if (count === 0) break;
+      let written = 0;
+      while (written < count) {
+        const progress = writeSync(
+          destinationFd,
+          buffer,
+          written,
+          count - written,
+        );
+        if (progress === 0)
+          throw new Error("Could not finish writing the staged database");
+        written += progress;
+      }
+    }
+    fsyncSync(destinationFd);
+  } finally {
+    closeSync(sourceFd);
+    if (destinationFd !== undefined) closeSync(destinationFd);
+  }
+}
+function hashJson(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+function hasTable(database: Database, name: string): boolean {
+  return Boolean(
+    database
+      .query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+      .get(name),
+  );
+}
+function databaseIdentity(database: Database): {
+  schemaSha256: string;
+  migrationSha256: string;
+  sqliteVersion: string;
+  tableCount: number;
+  eventLogCount: number;
+} {
+  const schema = database
+    .query(
+      "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+    )
+    .all() as {
+    type: string;
+    name: string;
+    tbl_name: string;
+    sql: string | null;
+  }[];
+  const userVersion = database.query("PRAGMA user_version").get();
+  const applicationId = database.query("PRAGMA application_id").get();
+  const migrations = hasTable(database, "__drizzle_migrations")
+    ? database.query('SELECT * FROM "__drizzle_migrations" ORDER BY id').all()
+    : null;
+  const version = database
+    .query("SELECT sqlite_version() AS version")
+    .get() as { version: string };
+  const eventLogCount = hasTable(database, "ws_event_log")
+    ? (
+        database.query("SELECT count(*) AS count FROM ws_event_log").get() as {
+          count: number;
+        }
+      ).count
+    : 0;
+  return {
+    schemaSha256: hashJson({ schema, userVersion, applicationId }),
+    migrationSha256: hashJson(migrations),
+    sqliteVersion: version.version,
+    tableCount: schema.filter((entry) => entry.type === "table").length,
+    eventLogCount,
+  };
+}
+function verifyDatabase(database: Database): void {
+  try {
+    const rows = database.query("PRAGMA integrity_check").all() as {
+      integrity_check?: string;
+    }[];
+    if (rows.length !== 1 || rows[0]?.integrity_check !== "ok") {
+      throw new InstanceBackupError(
+        "BACKUP_INTEGRITY_FAILED",
+        "SQLite integrity_check did not return ok",
+        422,
+      );
+    }
+    if (database.query("PRAGMA foreign_key_check").get()) {
+      throw new InstanceBackupError(
+        "BACKUP_INTEGRITY_FAILED",
+        "SQLite foreign_key_check found invalid references",
+        422,
+      );
+    }
+  } catch (error) {
+    if (error instanceof InstanceBackupError) throw error;
+    throw new InstanceBackupError(
+      "BACKUP_INTEGRITY_FAILED",
+      "SQLite could not validate the database",
+      422,
+    );
+  }
+}
+function assertSpace(directory: string, bytes: number): void {
+  const capacity = statfsSync(directory);
+  const available = Number(capacity.bavail) * Number(capacity.bsize);
+  // Allow room for a journal and metadata without exhausting the volume.
+  if (
+    !Number.isFinite(bytes) ||
+    bytes < 0 ||
+    available < bytes * 2 + 4 * 1024 * 1024
+  ) {
+    throw new InstanceBackupError(
+      "BACKUP_STORAGE_FULL",
+      "Insufficient free space for a verified database snapshot",
+      507,
+    );
+  }
+}
+function checkedBackupId(id: string): string {
+  const parsed = BackupIdSchema.safeParse(id);
+  if (!parsed.success)
+    throw new InstanceBackupError(
+      "INVALID_BACKUP_ID",
+      "Invalid instance backup ID",
+      400,
+    );
+  return parsed.data;
+}
+
+/** Uses a real SQLite connection; no in-memory catalog or caller-supplied data. */
+export class InstanceBackupService {
+  constructor(
+    private readonly options: { database: Database; directory: string },
+  ) {}
+
+  private root(): string {
+    return ensurePrivateDirectory(resolve(this.options.directory));
+  }
+  private directory(id: string): string {
+    const path = join(this.root(), checkedBackupId(id));
+    try {
+      return ensurePrivateDirectory(path, false);
+    } catch (error) {
+      if (isMissing(error))
+        throw new InstanceBackupError(
+          "BACKUP_NOT_FOUND",
+          "Instance backup not found",
+          404,
+        );
+      throw error;
+    }
+  }
+  get(id: string): InstanceBackupManifest {
+    const path = join(this.directory(id), "manifest.json");
+    let fd: number;
+    try {
+      fd = openPrivateFile(path);
+    } catch (error) {
+      if (isMissing(error))
+        throw new InstanceBackupError(
+          "BACKUP_NOT_FOUND",
+          "Instance backup manifest not found",
+          404,
+        );
+      throw error;
+    }
+    try {
+      if (fstatSync(fd).size > 256 * 1024) {
+        throw new InstanceBackupError(
+          "BACKUP_MANIFEST_INVALID",
+          "Backup manifest exceeds the supported size",
+        );
+      }
+      const parsed = ManifestSchema.safeParse(
+        JSON.parse(readFileSync(fd, "utf8")),
+      );
+      if (!parsed.success || parsed.data.id !== id) {
+        throw new InstanceBackupError(
+          "BACKUP_MANIFEST_INVALID",
+          "Backup manifest is incompatible or malformed",
+        );
+      }
+      return parsed.data;
+    } catch (error) {
+      if (error instanceof InstanceBackupError) throw error;
+      throw new InstanceBackupError(
+        "BACKUP_MANIFEST_INVALID",
+        "Backup manifest is not valid JSON",
+      );
+    } finally {
+      closeSync(fd);
+    }
+  }
+  list(): InstanceBackupManifest[] {
+    const root = this.root();
+    const manifests: InstanceBackupManifest[] = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!BackupIdSchema.safeParse(entry.name).success) continue;
+      try {
+        manifests.push(this.get(entry.name));
+      } catch (error) {
+        // Interrupted creation has no published manifest and is not ready.
+        if (
+          error instanceof InstanceBackupError &&
+          error.code === "BACKUP_NOT_FOUND"
+        )
+          continue;
+        throw error;
+      }
+    }
+    return manifests.sort(
+      (a, b) =>
+        b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
+    );
+  }
+  create(
+    input: z.input<typeof CreateInstanceBackupSchema>,
+  ): InstanceBackupManifest {
+    const parsed = CreateInstanceBackupSchema.parse(input);
+    verifyDatabase(this.options.database);
+    const root = this.root();
+    const pageCount = this.options.database
+      .query("PRAGMA page_count")
+      .get() as { page_count: number };
+    const pageSize = this.options.database.query("PRAGMA page_size").get() as {
+      page_size: number;
+    };
+    assertSpace(root, pageCount.page_count * pageSize.page_size);
+    const id = "bkp_" + ulid();
+    const directory = join(root, id);
+    mkdirSync(directory, { mode: 0o700 });
+    const snapshotPath = join(directory, "database.sqlite");
+    closeSync(createPrivateFile(snapshotPath));
+    try {
+      // Includes committed WAL contents; the live database is not replaced.
+      this.options.database.query("VACUUM main INTO ?").run(snapshotPath);
+      const snapshot = new Database(snapshotPath, { strict: true });
+      let identity: ReturnType<typeof databaseIdentity>;
+      try {
+        snapshot.exec("PRAGMA journal_mode = DELETE");
+        verifyDatabase(snapshot);
+        identity = databaseIdentity(snapshot);
+      } finally {
+        snapshot.close();
+      }
+      const fd = openPrivateFile(snapshotPath);
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      const fingerprint = fingerprintFile(snapshotPath);
+      const manifest: InstanceBackupManifest = {
+        formatVersion: 1,
+        id,
+        scope: "instance",
+        label: parsed.label,
+        createdAt: new Date().toISOString(),
+        status: "ready",
+        integrityCheck: "ok",
+        sqliteIntegrityDetail: "ok",
+        checksumSha256: fingerprint.checksumSha256,
+        ...identity,
+        snapshotBytes: fingerprint.bytes,
+        storage: "protected_local",
+        encryption: "none",
+        containsPrivateData: true,
+        excludes: [
+          "External configuration files and environment variables",
+          "Provider credential files and external secret stores",
+          "Working tree files and external agent processes",
+        ],
+      };
+      publishJson(join(directory, "manifest.json"), manifest);
+      syncDirectory(root);
+      return manifest;
+    } catch (error) {
+      if (error instanceof InstanceBackupError) throw error;
+      throw new InstanceBackupError(
+        "BACKUP_OPERATION_FAILED",
+        "Could not finish the database snapshot; no ready manifest was published",
+        500,
+      );
+    }
+  }
+  stage(id: string): StagedDatabaseRecovery {
+    const manifest = this.get(id);
+    const snapshotPath = join(this.directory(id), "database.sqlite");
+    let archived: ReturnType<typeof databaseIdentity>;
+    try {
+      const stored = fingerprintFile(snapshotPath);
+      if (
+        stored.bytes !== manifest.snapshotBytes ||
+        stored.checksumSha256 !== manifest.checksumSha256
+      ) {
+        throw new InstanceBackupError(
+          "BACKUP_INTEGRITY_FAILED",
+          "Snapshot SHA-256 checksum or size does not match its manifest",
+          422,
+        );
+      }
+      const snapshot = new Database(snapshotPath, {
+        readonly: true,
+        strict: true,
+      });
+      try {
+        verifyDatabase(snapshot);
+        archived = databaseIdentity(snapshot);
+      } finally {
+        snapshot.close();
+      }
+    } catch (error) {
+      if (error instanceof InstanceBackupError) throw error;
+      throw new InstanceBackupError(
+        "BACKUP_INTEGRITY_FAILED",
+        "Snapshot is missing, unreadable, or is not a valid SQLite database",
+        422,
+      );
+    }
+    if (
+      archived.schemaSha256 !== manifest.schemaSha256 ||
+      archived.migrationSha256 !== manifest.migrationSha256
+    ) {
+      throw new InstanceBackupError(
+        "BACKUP_INTEGRITY_FAILED",
+        "Snapshot schema or migration history does not match its manifest",
+        422,
+      );
+    }
+    const current = databaseIdentity(this.options.database);
+    // Deliberately conservative: lazily initialized extension tables also count
+    // as schema drift. Recovery never silently migrates historical data.
+    if (
+      archived.schemaSha256 !== current.schemaSha256 ||
+      archived.migrationSha256 !== current.migrationSha256
+    ) {
+      throw new InstanceBackupError(
+        "BACKUP_SCHEMA_INCOMPATIBLE",
+        "This snapshot requires the same database schema and migration history; automatic migration during recovery is not supported",
+      );
+    }
+    const root = this.root();
+    assertSpace(root, manifest.snapshotBytes);
+    const stages = ensurePrivateDirectory(join(root, "staged"));
+    const stageId = "stage_" + ulid();
+    const directory = join(stages, stageId);
+    mkdirSync(directory, { mode: 0o700 });
+    const databasePath = join(directory, "database.sqlite");
+    try {
+      copyPrivateFile(snapshotPath, databasePath);
+      const copied = fingerprintFile(databasePath);
+      if (
+        copied.checksumSha256 !== manifest.checksumSha256 ||
+        copied.bytes !== manifest.snapshotBytes
+      ) {
+        throw new InstanceBackupError(
+          "BACKUP_INTEGRITY_FAILED",
+          "Staged database differs from the verified snapshot",
+          422,
+        );
+      }
+      const staged = new Database(databasePath, { strict: true });
+      let quarantine: StagedDatabaseRecovery["quarantine"];
+      try {
+        staged.exec("PRAGMA journal_mode = DELETE");
+        staged.exec("PRAGMA foreign_keys = ON");
+        verifyDatabase(staged);
+        quarantine = quarantineStagedDatabase(staged);
+        verifyDatabase(staged);
+      } finally {
+        staged.close();
+      }
+      const fd = openPrivateFile(databasePath);
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      const result: StagedDatabaseRecovery = {
+        stageId,
+        backupId: id,
+        status: "staged",
+        activated: false,
+        integrityVerified: true,
+        databasePath,
+        checksumSha256: fingerprintFile(databasePath).checksumSha256,
+        createdAt: new Date().toISOString(),
+        quarantine,
+        startup: {
+          environment: {
+            DB_FILE_NAME: databasePath,
+            DB_AUTO_MIGRATE: "false",
+            RUNBOOK_AUTO_RECOVERY_ENABLED: "false",
+            NTM_ENABLED: "false",
+          },
+          instructions: [
+            "Stop every gateway process that uses the original instance before starting a recovered instance.",
+            "Use the same gateway version and set the listed startup environment variables in the gateway service.",
+            "Keep the original database and snapshot for rollback. This operation has not changed the live database.",
+            "External configuration, credentials, working trees, and external agent processes are not restored.",
+            ...quarantine.instructions,
+          ],
+        },
+      };
+      publishJson(join(directory, "manifest.json"), result);
+      syncDirectory(stages);
+      return result;
+    } catch (error) {
+      if (error instanceof InstanceBackupError) throw error;
+      throw new InstanceBackupError(
+        "BACKUP_OPERATION_FAILED",
+        "Could not finish staging a safe recovery database; the live database was not changed",
+        500,
+      );
+    }
+  }
+}
+
+function productionBackupService(): InstanceBackupService {
+  const main = (
+    sqlite.query("PRAGMA database_list").all() as {
+      name: string;
+      file: string;
+    }[]
+  ).find((entry) => entry.name === "main");
+  const baseDirectory = main?.file ? dirname(main.file) : resolve("./data");
+  return new InstanceBackupService({
+    database: sqlite,
+    directory:
+      process.env["GATEWAY_BACKUP_DIR"]?.trim() ||
+      join(baseDirectory, "instance-backups"),
+  });
+}
+export function createInstanceBackup(
+  input: z.input<typeof CreateInstanceBackupSchema>,
+): InstanceBackupManifest {
+  return productionBackupService().create(input);
+}
+export function listInstanceBackups(): InstanceBackupManifest[] {
+  return productionBackupService().list();
+}
+export function getInstanceBackup(id: string): InstanceBackupManifest {
+  return productionBackupService().get(id);
+}
+export function stageInstanceBackup(id: string): StagedDatabaseRecovery {
+  return productionBackupService().stage(id);
+}

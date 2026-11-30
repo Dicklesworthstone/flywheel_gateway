@@ -1,0 +1,134 @@
+/**
+ * Administrator-only protected instance snapshots and staged database recovery.
+ * Existing workspace policy archives remain under /backups.
+ */
+import { type Context, Hono } from "hono";
+import { z } from "zod";
+import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
+import { audit } from "../services/audit";
+import {
+  CreateInstanceBackupSchema,
+  createInstanceBackup,
+  getInstanceBackup,
+  InstanceBackupError,
+  listInstanceBackups,
+  StageInstanceBackupSchema,
+  stageInstanceBackup,
+} from "../services/instance-backup.service";
+import {
+  sendCreated,
+  sendError,
+  sendList,
+  sendResource,
+  sendValidationError,
+} from "../utils/response";
+import { transformZodError } from "../utils/validation";
+
+const instanceBackups = new Hono<{ Variables: { auth: AuthContext } }>();
+instanceBackups.use("*", requireAdminMiddleware());
+instanceBackups.onError((error, c) => {
+  if (error instanceof InstanceBackupError) {
+    return sendError(c, "INVALID_REQUEST", error.message, error.status, {
+      details: { code: error.code },
+    });
+  }
+  throw error;
+});
+
+function recordBackupAudit(
+  c: Context<{ Variables: { auth: AuthContext } }>,
+  action: "backup.create" | "backup.stage",
+  resource: string,
+  outcome: "success" | "failure",
+  metadata: Record<string, unknown>,
+): void {
+  const auth = c.get("auth");
+  audit({
+    action,
+    resource,
+    resourceType: "instance_backup",
+    outcome,
+    metadata: {
+      actorId: auth?.userId ?? auth?.apiKeyId ?? "local-admin",
+      scope: "instance",
+      ...metadata,
+    },
+  });
+}
+
+instanceBackups.get("/", (c) => {
+  const parsed = z
+    .object({ scope: z.literal("instance").optional() })
+    .strict()
+    .safeParse(c.req.query());
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  const items = listInstanceBackups();
+  return sendList(c, items, { total: items.length });
+});
+
+instanceBackups.get("/:id", (c) => {
+  return sendResource(
+    c,
+    "instance_backup",
+    getInstanceBackup(c.req.param("id")),
+  );
+});
+
+instanceBackups.post("/", async (c) => {
+  const parsed = CreateInstanceBackupSchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  try {
+    const manifest = createInstanceBackup(parsed.data);
+    recordBackupAudit(c, "backup.create", manifest.id, "success", {
+      snapshotBytes: manifest.snapshotBytes,
+      checksumSha256: manifest.checksumSha256,
+      storage: manifest.storage,
+      containsPrivateData: true,
+    });
+    const location = "/instance-backups/" + manifest.id;
+    c.header("Location", location);
+    return sendCreated(c, "instance_backup", manifest, location);
+  } catch (error) {
+    recordBackupAudit(c, "backup.create", "instance", "failure", {
+      code:
+        error instanceof InstanceBackupError
+          ? error.code
+          : "BACKUP_OPERATION_FAILED",
+    });
+    throw error;
+  }
+});
+
+instanceBackups.post("/:id/restore", async (c) => {
+  const id = c.req.param("id");
+  const parsed = StageInstanceBackupSchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  try {
+    const result = stageInstanceBackup(id);
+    recordBackupAudit(c, "backup.stage", id, "success", {
+      stageId: result.stageId,
+      activated: false,
+      checksumSha256: result.checksumSha256,
+      quarantined: result.quarantine.quarantined,
+    });
+    return sendResource(c, "staged_database_recovery", result);
+  } catch (error) {
+    recordBackupAudit(c, "backup.stage", id, "failure", {
+      activated: false,
+      code:
+        error instanceof InstanceBackupError
+          ? error.code
+          : "BACKUP_OPERATION_FAILED",
+    });
+    throw error;
+  }
+});
+
+export { instanceBackups };

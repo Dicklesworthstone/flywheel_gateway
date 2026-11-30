@@ -1,0 +1,425 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Hono } from "hono";
+import { sqlite } from "../db";
+import type { AuthContext } from "../middleware/auth";
+import { instanceBackups } from "../routes/instance-backups";
+import {
+  type InstanceBackupManifest,
+  InstanceBackupService,
+  type StagedDatabaseRecovery,
+} from "../services/instance-backup.service";
+
+const opened: Database[] = [];
+let previousBackupDirectory: string | undefined;
+let previousAdminKey: string | undefined;
+
+function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), "flywheel-instance-backup-"));
+  const database = new Database(join(directory, "source.sqlite"), {
+    strict: true,
+  });
+  opened.push(database);
+  database.exec("PRAGMA journal_mode = WAL");
+  database.exec("PRAGMA foreign_keys = ON");
+  database.exec(
+    "CREATE TABLE documents (id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+  );
+  database.exec(
+    "CREATE TABLE revisions (id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id), body TEXT NOT NULL)",
+  );
+  database.exec(
+    "CREATE TABLE ws_event_log (id TEXT PRIMARY KEY, workspace_id TEXT, payload TEXT NOT NULL)",
+  );
+  database.exec(
+    "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)",
+  );
+  database
+    .query("INSERT INTO documents VALUES (?, ?)")
+    .run("document", "original document");
+  database
+    .query("INSERT INTO revisions VALUES (?, ?, ?)")
+    .run("revision", "document", "original revision");
+  database
+    .query("INSERT INTO ws_event_log VALUES (?, ?, ?)")
+    .run("event", "workspace-a", JSON.stringify({ event: "persisted" }));
+  database
+    .query("INSERT INTO __drizzle_migrations VALUES (?, ?, ?)")
+    .run(1, "migration-one", 1234);
+  const backupDirectory = join(directory, "snapshots");
+  const service = new InstanceBackupService({
+    database,
+    directory: backupDirectory,
+  });
+  return { directory, database, backupDirectory, service };
+}
+
+function privateMode(path: string): number {
+  return statSync(path).mode & 0o777;
+}
+
+function snapshotPath(directory: string, id: string): string {
+  return join(directory, id, "database.sqlite");
+}
+
+function manifestPath(directory: string, id: string): string {
+  return join(directory, id, "manifest.json");
+}
+
+function createApp(isAdmin = true) {
+  const app = new Hono<{ Variables: { auth: AuthContext } }>();
+  app.use("*", async (c, next) => {
+    c.set("auth", {
+      isAdmin,
+      userId: "backup-test-reviewer",
+      workspaceIds: [],
+    });
+    await next();
+  });
+  app.route("/instance-backups", instanceBackups);
+  return app;
+}
+
+beforeEach(() => {
+  previousBackupDirectory = process.env["GATEWAY_BACKUP_DIR"];
+  previousAdminKey = process.env["GATEWAY_ADMIN_KEY"];
+});
+
+afterEach(() => {
+  for (const database of opened.splice(0)) database.close();
+  if (previousBackupDirectory === undefined)
+    delete process.env["GATEWAY_BACKUP_DIR"];
+  else process.env["GATEWAY_BACKUP_DIR"] = previousBackupDirectory;
+  if (previousAdminKey === undefined) delete process.env["GATEWAY_ADMIN_KEY"];
+  else process.env["GATEWAY_ADMIN_KEY"] = previousAdminKey;
+  // Fixtures remain in the system temporary directory; no recovery file is deleted.
+});
+
+describe("Protected instance database snapshots and staged recovery", () => {
+  test("captures committed WAL data, reloads manifests, and restores original rows into a new database", () => {
+    const { database, backupDirectory, service } = fixture();
+    const backup = service.create({ scope: "instance", label: "before edits" });
+    expect(backup.scope).toBe("instance");
+    expect(backup.storage).toBe("protected_local");
+    expect(backup.encryption).toBe("none");
+    expect(backup.containsPrivateData).toBe(true);
+    expect(backup.integrityCheck).toBe("ok");
+    expect(backup.eventLogCount).toBe(1);
+    expect(backup.snapshotBytes).toBeGreaterThan(0);
+    expect(backup.tableCount).toBe(4);
+    expect(privateMode(backupDirectory)).toBe(0o700);
+    expect(privateMode(join(backupDirectory, backup.id))).toBe(0o700);
+    expect(privateMode(snapshotPath(backupDirectory, backup.id))).toBe(0o600);
+    expect(privateMode(manifestPath(backupDirectory, backup.id))).toBe(0o600);
+
+    database
+      .query("UPDATE documents SET body = ? WHERE id = ?")
+      .run("later document", "document");
+    database
+      .query("UPDATE revisions SET body = ? WHERE id = ?")
+      .run("later revision", "revision");
+    database
+      .query("INSERT INTO ws_event_log VALUES (?, ?, ?)")
+      .run("later-event", "workspace-b", "{}");
+
+    const reloaded = new InstanceBackupService({
+      database,
+      directory: backupDirectory,
+    });
+    expect(reloaded.list()).toEqual([backup]);
+    const result = reloaded.stage(backup.id);
+    expect(result.status).toBe("staged");
+    expect(result.activated).toBe(false);
+    expect(result.integrityVerified).toBe(true);
+    expect("restored" in result).toBe(false);
+    expect(result.startup.environment).toEqual({
+      DB_FILE_NAME: result.databasePath,
+      DB_AUTO_MIGRATE: "false",
+      RUNBOOK_AUTO_RECOVERY_ENABLED: "false",
+      NTM_ENABLED: "false",
+    });
+    expect(result.databasePath).not.toBe(database.filename);
+    expect(privateMode(result.databasePath)).toBe(0o600);
+    const restored = new Database(result.databasePath, { readonly: true });
+    opened.push(restored);
+    expect(
+      restored.query("SELECT body FROM documents WHERE id = ?").get("document"),
+    ).toEqual({ body: "original document" });
+    expect(
+      restored.query("SELECT body FROM revisions WHERE id = ?").get("revision"),
+    ).toEqual({ body: "original revision" });
+    expect(
+      restored.query("SELECT count(*) AS count FROM ws_event_log").get(),
+    ).toEqual({ count: 1 });
+    expect(restored.query("PRAGMA integrity_check").get()).toEqual({
+      integrity_check: "ok",
+    });
+    expect(restored.query("PRAGMA foreign_key_check").get()).toBe(null);
+    expect(
+      database.query("SELECT body FROM documents WHERE id = ?").get("document"),
+    ).toEqual({ body: "later document" });
+    expect(
+      database.query("SELECT count(*) AS count FROM ws_event_log").get(),
+    ).toEqual({ count: 2 });
+    expect(
+      createHash("sha256")
+        .update(readFileSync(result.databasePath))
+        .digest("hex"),
+    ).toBe(result.checksumSha256);
+    expect(
+      JSON.parse(
+        readFileSync(
+          join(dirname(result.databasePath), "manifest.json"),
+          "utf8",
+        ),
+      ).activated,
+    ).toBe(false);
+    expect(reloaded.list()).toEqual([backup]);
+  });
+
+  test("creates independent staged files on repeated requests without overwriting either source", () => {
+    const { service, database } = fixture();
+    const backup = service.create({ scope: "instance" });
+    const first = service.stage(backup.id);
+    const second = service.stage(backup.id);
+    expect(second.stageId).not.toBe(first.stageId);
+    expect(second.databasePath).not.toBe(first.databasePath);
+    expect(existsSync(first.databasePath)).toBe(true);
+    expect(existsSync(second.databasePath)).toBe(true);
+    expect(database.query("SELECT body FROM documents").get()).toEqual({
+      body: "original document",
+    });
+  });
+
+  test("rejects tampered snapshot bytes before creating a staged database", () => {
+    const { service, database, backupDirectory } = fixture();
+    const backup = service.create({ scope: "instance" });
+    const path = snapshotPath(backupDirectory, backup.id);
+    const bytes = readFileSync(path);
+    bytes[bytes.length - 1] = (bytes[bytes.length - 1] ?? 0) ^ 1;
+    writeFileSync(path, bytes);
+    expect(() => service.stage(backup.id)).toThrow(/checksum or size/);
+    expect(existsSync(join(backupDirectory, "staged"))).toBe(false);
+    expect(database.query("SELECT body FROM documents").get()).toEqual({
+      body: "original document",
+    });
+  });
+
+  test("checks SQLite integrity even when a corrupted file has a recomputed manifest checksum", () => {
+    const { service, database, backupDirectory } = fixture();
+    const backup = service.create({ scope: "instance" });
+    const path = snapshotPath(backupDirectory, backup.id);
+    const bytes = readFileSync(path);
+    bytes.fill(0, 0, 16);
+    writeFileSync(path, bytes);
+    backup.checksumSha256 = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(
+      manifestPath(backupDirectory, backup.id),
+      JSON.stringify(backup),
+    );
+    expect(() => service.stage(backup.id)).toThrow();
+    expect(existsSync(join(backupDirectory, "staged"))).toBe(false);
+    expect(database.query("SELECT body FROM documents").get()).toEqual({
+      body: "original document",
+    });
+  });
+
+  test("refuses schema and migration drift without changing the running database", () => {
+    const { service, database, backupDirectory } = fixture();
+    const original = service.create({ scope: "instance" });
+    database
+      .query("UPDATE __drizzle_migrations SET hash = ? WHERE id = ?")
+      .run("different-migration", 1);
+    expect(() => service.stage(original.id)).toThrow(
+      /same database schema and migration history/,
+    );
+    database
+      .query("UPDATE __drizzle_migrations SET hash = ? WHERE id = ?")
+      .run("migration-one", 1);
+    database.exec("CREATE TABLE newer_feature (id TEXT PRIMARY KEY)");
+    expect(() => service.stage(original.id)).toThrow(
+      /same database schema and migration history/,
+    );
+    expect(existsSync(join(backupDirectory, "staged"))).toBe(false);
+    expect(database.query("SELECT body FROM documents").get()).toEqual({
+      body: "original document",
+    });
+    expect(
+      database
+        .query("SELECT name FROM sqlite_schema WHERE name = 'newer_feature'")
+        .get(),
+    ).toEqual({ name: "newer_feature" });
+  });
+
+  test("rejects foreign-key corruption and never publishes a ready backup", () => {
+    const { service, database, backupDirectory } = fixture();
+    database.exec("PRAGMA foreign_keys = OFF");
+    database
+      .query("INSERT INTO revisions VALUES (?, ?, ?)")
+      .run("orphan", "missing", "invalid relation");
+    expect(() => service.create({ scope: "instance" })).toThrow(
+      /foreign_key_check/,
+    );
+    expect(service.list()).toEqual([]);
+    expect(readdirSync(backupDirectory)).toEqual([]);
+  });
+
+  test("rejects unprotected storage, path traversal, symlinked directories, and malformed manifests", () => {
+    const { service, database, backupDirectory, directory } = fixture();
+    const backup = service.create({ scope: "instance" });
+    expect(() => service.get("../../outside")).toThrow(
+      /Invalid instance backup ID/,
+    );
+    const link = join(directory, "linked-backups");
+    symlinkSync(backupDirectory, link, "dir");
+    const linked = new InstanceBackupService({ database, directory: link });
+    expect(() => linked.list()).toThrow(/not be symlinks/);
+    chmodSync(backupDirectory, 0o755);
+    expect(() => service.list()).toThrow(/mode 0700/);
+    chmodSync(backupDirectory, 0o700);
+    writeFileSync(
+      manifestPath(backupDirectory, backup.id),
+      '{"formatVersion":999}',
+    );
+    expect(() => service.stage(backup.id)).toThrow(/incompatible or malformed/);
+  });
+
+  test("REST requires instance scope, rejects simulation controls, and restricts configured access to admins", async () => {
+    const directory = mkdtempSync(
+      join(tmpdir(), "flywheel-backup-api-validation-"),
+    );
+    process.env["GATEWAY_BACKUP_DIR"] = directory;
+    process.env["GATEWAY_ADMIN_KEY"] = "test-admin-key";
+    const app = createApp();
+    for (const body of [
+      {},
+      { scope: "workspace", workspaceId: "workspace-a" },
+      { scope: "instance", workspaceId: "workspace-a" },
+      { scope: "instance", configSnapshot: { provided: true } },
+      { scope: "instance", secretsSnapshot: { password: "not a backup" } },
+      { scope: "instance", eventLogCount: 123 },
+      { scope: "instance", simulateCorruptIntegrity: true },
+    ]) {
+      const response = await app.request("/instance-backups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(400);
+    }
+    const malformed = await app.request("/instance-backups", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{",
+    });
+    expect(malformed.status).toBe(400);
+    const tamperControl = await app.request(
+      "/instance-backups/bkp_01ARZ3NDEKTSV4RRFFQ69G5FAV/restore",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tamperPayloadForTest: true }),
+      },
+    );
+    expect(tamperControl.status).toBe(400);
+    expect(
+      (await app.request("/instance-backups?workspaceId=workspace-a")).status,
+    ).toBe(400);
+    expect((await createApp(false).request("/instance-backups")).status).toBe(
+      403,
+    );
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  test("REST produces a real staged database with quarantined agents and auditable outcomes", async () => {
+    process.env["GATEWAY_BACKUP_DIR"] = mkdtempSync(
+      join(tmpdir(), "flywheel-backup-api-roundtrip-"),
+    );
+    process.env["GATEWAY_ADMIN_KEY"] = "test-admin-key";
+    const agentId = "backup-agent-" + crypto.randomUUID();
+    const now = Date.now();
+    sqlite
+      .query(
+        "INSERT INTO agents (id, repo_url, task, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        agentId,
+        "/test/repository",
+        "original task",
+        "ready",
+        "test-model",
+        now,
+        now,
+      );
+    const app = createApp();
+    const created = await app.request("/instance-backups", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        scope: "instance",
+        label: "verified API roundtrip",
+      }),
+    });
+    expect(created.status).toBe(201);
+    const backup = ((await created.json()) as { data: InstanceBackupManifest })
+      .data;
+    expect(created.headers.get("Location")).toBe(
+      "/instance-backups/" + backup.id,
+    );
+    sqlite
+      .query("UPDATE agents SET task = ? WHERE id = ?")
+      .run("later task", agentId);
+    const listed = (
+      (await (await app.request("/instance-backups")).json()) as {
+        data: InstanceBackupManifest[];
+      }
+    ).data;
+    expect(listed.some((entry) => entry.id === backup.id)).toBe(true);
+    expect((await app.request("/instance-backups/" + backup.id)).status).toBe(
+      200,
+    );
+    const staged = await app.request(
+      "/instance-backups/" + backup.id + "/restore",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      },
+    );
+    expect(staged.status).toBe(200);
+    const recovery = ((await staged.json()) as { data: StagedDatabaseRecovery })
+      .data;
+    expect(recovery.status).toBe("staged");
+    expect(recovery.activated).toBe(false);
+    expect(recovery.integrityVerified).toBe(true);
+    const restored = new Database(recovery.databasePath, { readonly: true });
+    opened.push(restored);
+    expect(
+      restored
+        .query("SELECT task, status FROM agents WHERE id = ?")
+        .get(agentId),
+    ).toEqual({ task: "original task", status: "failed" });
+    expect(
+      sqlite.query("SELECT task, status FROM agents WHERE id = ?").get(agentId),
+    ).toEqual({ task: "later task", status: "ready" });
+    expect(recovery.quarantine.quarantined["agents"]).toBeGreaterThanOrEqual(1);
+    const auditRows = sqlite
+      .query("SELECT action FROM audit_logs WHERE resource = ?")
+      .all(backup.id) as { action: string }[];
+    expect(auditRows.map((entry) => entry.action)).toContain("backup.create");
+    expect(auditRows.map((entry) => entry.action)).toContain("backup.stage");
+  });
+});

@@ -20,6 +20,8 @@ export type AuditAction =
   | "agent.send"
   | "session.create"
   | "session.restore"
+  | "backup.create"
+  | "backup.stage"
   | "ws.replay"
   | "auth.login"
   | "auth.logout"
@@ -43,6 +45,7 @@ export type ResourceType =
   | "agent"
   | "session"
   | "checkpoint"
+  | "instance_backup"
   | "ws_channel"
   | "api_key"
   | "user"
@@ -127,7 +130,14 @@ export function audit(options: AuditEventOptions): AuditEvent {
       type: "audit",
       audit: redactSensitiveData(event),
     },
-    `[AUDIT] ${options.action} ${options.resourceType}:${options.resource} → ${options.outcome}`,
+    "[AUDIT] " +
+      options.action +
+      " " +
+      options.resourceType +
+      ":" +
+      options.resource +
+      " → " +
+      options.outcome,
   );
 
   // Persist to audit table (fire-and-forget to avoid blocking the request)
