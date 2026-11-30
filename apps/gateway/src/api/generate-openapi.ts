@@ -6,6 +6,7 @@
  */
 
 import { OpenApiGeneratorV31 } from "@asteasolutions/zod-to-openapi";
+import { BrAddDependencyInputSchema } from "@flywheel/flywheel-clients";
 import { z } from "zod";
 import {
   AgentListResponseSchema,
@@ -13,6 +14,7 @@ import {
   AgentStateSchema,
   ApiErrorResponseSchema,
   // Beads (BR/BV)
+  BeadDependencyResponseSchema,
   BeadListResponseSchema,
   BeadResponseSchema,
   BrSyncResultResponseSchema,
@@ -2535,6 +2537,44 @@ registry.registerPath({
           schema: ApiErrorResponseSchema,
         },
       },
+    },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/beads/{id}/deps",
+  summary: "Add a bead dependency",
+  description:
+    "The bead in the URL depends on dependsOnId. The default relationship is blocks.",
+  tags: ["Beads"],
+  request: {
+    params: z.object({ id: z.string() }),
+    body: {
+      required: true,
+      content: { "application/json": { schema: BrAddDependencyInputSchema } },
+    },
+  },
+  responses: {
+    201: {
+      description: "Dependency added",
+      content: { "application/json": { schema: BeadDependencyResponseSchema } },
+    },
+    200: {
+      description: "Dependency already exists",
+      content: { "application/json": { schema: BeadDependencyResponseSchema } },
+    },
+    400: {
+      description: "Invalid dependency request",
+      content: { "application/json": { schema: ApiErrorResponseSchema } },
+    },
+    404: {
+      description: "Bead not found",
+      content: { "application/json": { schema: ApiErrorResponseSchema } },
+    },
+    422: {
+      description: "Dependency would introduce a cycle",
+      content: { "application/json": { schema: ApiErrorResponseSchema } },
     },
   },
 });

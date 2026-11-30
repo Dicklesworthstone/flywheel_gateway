@@ -111,6 +111,38 @@ const BrIssueSchema = z
 
 const BrIssueListSchema = z.array(BrIssueSchema);
 
+export const BrAddDependencyInputSchema = z.object({
+  dependsOnId: z.string().trim().min(1),
+  type: z
+    .enum([
+      "blocks",
+      "parent-child",
+      "conditional-blocks",
+      "waits-for",
+      "related",
+      "discovered-from",
+      "replies-to",
+      "relates-to",
+      "duplicates",
+      "supersedes",
+      "caused-by",
+    ])
+    .optional(),
+});
+
+export const BrAddDependencyResultSchema = z
+  .object({
+    issue_id: z.string(),
+    depends_on_id: z.string(),
+    type: z.string(),
+    status: z.enum(["ok", "exists"]),
+    action: z.enum(["added", "already_exists"]),
+  })
+  .passthrough();
+
+export type BrAddDependencyInput = z.infer<typeof BrAddDependencyInputSchema>;
+export type BrAddDependencyResult = z.infer<typeof BrAddDependencyResultSchema>;
+
 const BrIssueEnvelopeSchema = z
   .object({
     issues: z.array(BrIssueSchema),
@@ -252,6 +284,11 @@ export interface BrSyncOptions extends BrCommandOptions {
 // ============================================================================
 
 export interface BrClient {
+  addDependency: (
+    id: string,
+    input: BrAddDependencyInput,
+    options?: BrCommandOptions,
+  ) => Promise<BrAddDependencyResult>;
   ready: (options?: BrReadyOptions) => Promise<BrIssue[]>;
   list: (options?: BrListOptions) => Promise<BrIssue[]>;
   show: (
@@ -446,6 +483,17 @@ async function runBrCommand(
 
 export function createBrClient(options: BrClientOptions): BrClient {
   return {
+    addDependency: async (id, input, opts) => {
+      const args = ["dep", "add", "--json", ...buildGlobalArgs(options, opts)];
+      if (input.type) args.push("--type", input.type);
+      args.push("--", id, input.dependsOnId);
+      const stdout = await runBrCommand(
+        options.runner,
+        args,
+        buildRunOptions(options, opts),
+      );
+      return parseJson(stdout, BrAddDependencyResultSchema, "dep add");
+    },
     ready: async (opts) => {
       const args = ["ready", "--json"];
       if (opts?.limit !== undefined) args.push("--limit", String(opts.limit));

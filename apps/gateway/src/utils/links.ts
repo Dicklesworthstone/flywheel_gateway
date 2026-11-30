@@ -199,6 +199,7 @@ export const beadLinks: LinkGenerator<{ id: string }> = (bead, ctx) => ({
   update: `${ctx.baseUrl}/beads/${bead.id}`,
   close: `${ctx.baseUrl}/beads/${bead.id}/close`,
   claim: `${ctx.baseUrl}/beads/${bead.id}/claim`,
+  add_dependency: `${ctx.baseUrl}/beads/${bead.id}/deps`,
   mail_thread: `${ctx.baseUrl}/mail/threads/${bead.id}`,
 });
 

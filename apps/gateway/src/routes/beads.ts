@@ -3,6 +3,7 @@
  */
 
 import {
+  BrAddDependencyInputSchema,
   BrClientError,
   type BrCreateInput,
   type BrUpdateInput,
@@ -11,6 +12,7 @@ import {
 import type { GatewayError } from "@flywheel/shared/errors";
 import {
   createGatewayError,
+  fromCode,
   serializeGatewayError,
   toGatewayError,
 } from "@flywheel/shared/errors";
@@ -184,6 +186,11 @@ function handleError(error: unknown, c: Context) {
       typeof error.details?.["stdout"] === "string"
         ? error.details["stdout"]
         : "";
+    // BR writes its structured error to stdout or stderr depending on version.
+    const cycleCode = /"code"\s*:\s*"(?:CYCLE_DETECTED|SELF_DEPENDENCY)"/;
+    if (cycleCode.test(stdout) || cycleCode.test(stderr)) {
+      return respondWithGatewayError(c, fromCode("CIRCULAR_DEPENDENCY"));
+    }
     if (
       error.details?.["exitCode"] === 3 ||
       stderr.includes("ISSUE_NOT_FOUND") ||
@@ -767,6 +774,25 @@ function createBeadsRoutes(service?: BeadsService) {
         links: beadLinks({ id: bead.id }, ctx),
         threading: beadThreadingHints({ id: bead.id }),
       });
+    } catch (error) {
+      return handleError(error, c);
+    }
+  });
+
+  router.post("/:id/deps", async (c) => {
+    try {
+      const input = BrAddDependencyInputSchema.parse(
+        await c.req.json().catch(() => null),
+      );
+      const result = await c
+        .get("beadsService")
+        .addDependency(c.req.param("id"), input);
+      return sendResource(
+        c,
+        "bead_dependency",
+        result,
+        result.action === "added" ? 201 : 200,
+      );
     } catch (error) {
       return handleError(error, c);
     }

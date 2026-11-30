@@ -77,6 +77,13 @@ function createMockService(
     create: async () => sampleIssue,
     update: async () => [sampleIssue],
     close: async () => [sampleIssue],
+    addDependency: async (id, input) => ({
+      issue_id: id,
+      depends_on_id: input.dependsOnId,
+      type: input.type ?? "blocks",
+      status: "ok",
+      action: "added",
+    }),
     syncStatus: async () => sampleSyncStatus,
     sync: async () => sampleSyncResult,
     ...overrides,
@@ -84,6 +91,21 @@ function createMockService(
 }
 
 describe("beads routes", () => {
+  test("validates the dependency body before invoking BR", async () => {
+    const app = new Hono();
+    app.route("/beads", createBeadsRoutes(createMockService()));
+    for (const body of [
+      '{"dependsOnId":""}',
+      '{"dependsOnId":"bd-2","type":"typo"}',
+      "{",
+    ]) {
+      const res = await app.request("/beads/bd-1/deps", {
+        method: "POST",
+        body,
+      });
+      expect(res.status).toBe(400);
+    }
+  });
   test("GET /beads/triage returns BV output", async () => {
     const app = new Hono();
     app.route("/beads", createBeadsRoutes(createMockService()));

@@ -19,6 +19,7 @@ import type {
 import {
   closeBrIssues,
   createBrIssue,
+  getBrClient,
   getBrList,
   getBrReady,
   getBrShow,
@@ -27,6 +28,7 @@ import {
   updateBrIssues,
 } from "./br.service";
 import {
+  clearBvCache,
   getBvGraph,
   getBvInsights,
   getBvPlan,
@@ -38,6 +40,7 @@ export interface CreateBeadsServiceOptions {
 }
 
 export interface BeadsService {
+  addDependency: BrClient["addDependency"];
   // BV (triage/insights/plan/graph)
   getTriage: () => Promise<BvTriageResult>;
   getInsights: () => Promise<BvInsightsResult>;
@@ -76,6 +79,15 @@ export function createBeadsService(
   const brClient = options.brClient;
 
   return {
+    addDependency: async (id, input, options) => {
+      const dependency = await (brClient ?? getBrClient()).addDependency(
+        id,
+        input,
+        options,
+      );
+      clearBvCache();
+      return dependency;
+    },
     // BV operations
     getTriage: () => getBvTriage(),
     getInsights: () => getBvInsights(),

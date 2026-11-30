@@ -4180,6 +4180,65 @@
         },
         "additionalProperties": {}
       },
+      "BeadDependencyResponse": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "enum": ["bead_dependency"],
+            "description": "Always 'bead_dependency' for this response type"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "issue_id": {
+                "type": "string"
+              },
+              "depends_on_id": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": ["ok", "exists"]
+              },
+              "action": {
+                "type": "string",
+                "enum": ["added", "already_exists"]
+              }
+            },
+            "required": [
+              "issue_id",
+              "depends_on_id",
+              "type",
+              "status",
+              "action"
+            ],
+            "additionalProperties": {}
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Unique request identifier for debugging",
+            "example": "req_abc123xyz"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 timestamp",
+            "example": "2024-01-15T10:30:00.000Z"
+          },
+          "links": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "HATEOAS links for resource navigation"
+          }
+        },
+        "required": ["object", "data", "requestId", "timestamp"]
+      },
       "BeadResponse": {
         "type": "object",
         "properties": {
@@ -10069,6 +10128,108 @@
           },
           "404": {
             "description": "Bead not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/beads/{id}/deps": {
+      "post": {
+        "summary": "Add a bead dependency",
+        "description": "The bead in the URL depends on dependsOnId. The default relationship is blocks.",
+        "tags": ["Beads"],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "dependsOnId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "blocks",
+                      "parent-child",
+                      "conditional-blocks",
+                      "waits-for",
+                      "related",
+                      "discovered-from",
+                      "replies-to",
+                      "relates-to",
+                      "duplicates",
+                      "supersedes",
+                      "caused-by"
+                    ]
+                  }
+                },
+                "required": ["dependsOnId"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Dependency already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BeadDependencyResponse"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Dependency added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BeadDependencyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid dependency request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Bead not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Dependency would introduce a cycle",
             "content": {
               "application/json": {
                 "schema": {

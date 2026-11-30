@@ -206,6 +206,47 @@ describe.skipIf(!BR_AVAILABLE)("Beads Filter Parity Tests (bd-3kes)", () => {
   // Label Filter Tests
   // ==========================================================================
 
+  test(
+    "dependencies change ready work, survive retries, and reject cycles",
+    async () => {
+      const prerequisite = await service.create({ title: getTestBeadTitle() });
+      const dependent = await service.create({ title: getTestBeadTitle() });
+      createdBeadIds.push(dependent.id, prerequisite.id);
+      const add = (id: string, dependsOnId: string) =>
+        app.request(`/beads/${id}/deps`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dependsOnId }),
+        });
+      const added = await add(dependent.id, prerequisite.id);
+      expect(added.status).toBe(201);
+      expect((await added.json()).data).toMatchObject({
+        issue_id: dependent.id,
+        depends_on_id: prerequisite.id,
+        type: "blocks",
+        action: "added",
+      });
+      const retried = await add(dependent.id, prerequisite.id);
+      expect(retried.status).toBe(200);
+      expect((await retried.json()).data.action).toBe("already_exists");
+      const cycle = await add(prerequisite.id, dependent.id);
+      expect(cycle.status).toBe(422);
+      expect((await cycle.json()).error.code).toBe("CIRCULAR_DEPENDENCY");
+      expect((await add(dependent.id, "unknown-bead")).status).toBe(404);
+
+      const readyIds = async () => {
+        const res = await app.request("/beads/list/ready");
+        return (await res.json()).data.beads.map(
+          (bead: { id: string }) => bead.id,
+        );
+      };
+      expect(await readyIds()).not.toContain(dependent.id);
+      await service.close(prerequisite.id);
+      expect(await readyIds()).toContain(dependent.id);
+    },
+    TEST_TIMEOUT,
+  );
+
   describe("Label Filtering (AND logic)", () => {
     test(
       "should filter by single label",
