@@ -315,6 +315,23 @@ export class ClaudeSDKDriver extends BaseDriver {
     await this.settleRequests(this.requireSession(agentId));
   }
 
+  async captureCheckpointState(
+    agentId: string,
+  ): Promise<
+    Pick<Checkpoint, "conversationHistory" | "toolState" | "tokenUsage">
+  > {
+    const session = this.requireSession(agentId);
+    const state = this.agents.get(agentId);
+    if (!state) throw new Error(`Agent state not found: ${agentId}`);
+    // Clone all fields before yielding so they describe the same live state.
+    // Monitoring and context preparation must not retain native checkpoints.
+    return structuredClone({
+      conversationHistory: session.conversationHistory,
+      toolState: session.toolState,
+      tokenUsage: state.tokenUsage,
+    });
+  }
+
   async createCheckpoint(
     agentId: string,
     description?: string,
@@ -423,9 +440,15 @@ export class ClaudeSDKDriver extends BaseDriver {
       );
       if (
         !isDeepStrictEqual(session.conversationHistory, expectedHistory) ||
-        !isDeepStrictEqual(state.tokenUsage, options.expectedState.tokenUsage) ||
+        !isDeepStrictEqual(
+          state.tokenUsage,
+          options.expectedState.tokenUsage,
+        ) ||
         (options.expectedState.toolState !== undefined &&
-          !isDeepStrictEqual(session.toolState, options.expectedState.toolState))
+          !isDeepStrictEqual(
+            session.toolState,
+            options.expectedState.toolState,
+          ))
       ) {
         throw new Error("Agent changed while preparing checkpoint restoration");
       }

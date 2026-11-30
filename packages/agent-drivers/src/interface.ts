@@ -147,6 +147,17 @@ export interface AgentDriver {
   // ============================================================================
 
   /**
+   * Read one coherent snapshot of live history, tool state, and lifetime usage.
+   * The returned data is detached from live state. This operation must not
+   * retain a checkpoint, allocate a checkpoint ID, or emit checkpoint events.
+   */
+  captureCheckpointState?(
+    agentId: string,
+  ): Promise<
+    Pick<Checkpoint, "conversationHistory" | "toolState" | "tokenUsage">
+  >;
+
+  /**
    * Create a checkpoint of the agent's current state.
    * Only available if driver supports checkpointing.
    *

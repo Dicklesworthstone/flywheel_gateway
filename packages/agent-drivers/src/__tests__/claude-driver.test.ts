@@ -278,6 +278,159 @@ describe("ClaudeSDKDriver", () => {
     expect(state.contextHealth).toBe("critical");
   });
 
+  it("captures detached live snapshots without retaining native checkpoints or emitting checkpoint events", async () => {
+    responses[0] = [
+      assistant([
+        {
+          type: "tool_use",
+          id: "read-snapshot",
+          name: "Read",
+          input: { file_path: "/tmp/context.ts", options: { offset: 2 } },
+        },
+      ]),
+      event({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "read-snapshot",
+              content: [{ type: "text", text: "Actual file contents" }],
+              is_error: false,
+            },
+          ],
+        },
+      }),
+      result(),
+    ];
+    responses.push([
+      assistant(
+        [{ type: "text", text: "Continue from that evidence." }],
+        "next",
+      ),
+      result(24, 16),
+    ]);
+    await driver.spawn(config);
+    const watched = watch(driver);
+    await driver.send(config.id, "Read the file");
+    await waitFor(driver, "idle");
+    await driver.send(config.id, "Continue");
+    await waitFor(driver, "idle");
+
+    const captured = await driver.captureCheckpointState(config.id);
+    const expected = structuredClone(captured);
+    expect(Object.keys(captured).sort()).toEqual([
+      "conversationHistory",
+      "tokenUsage",
+      "toolState",
+    ]);
+    expect(captured.tokenUsage).toMatchObject({
+      promptTokens: 24,
+      completionTokens: 16,
+      totalTokens: 40,
+    });
+    expect(captured.toolState["lastTool"]).toMatchObject({
+      id: "read-snapshot",
+      input: { file_path: "/tmp/context.ts", options: { offset: 2 } },
+      output: [{ type: "text", text: "Actual file contents" }],
+      success: true,
+    });
+    expect(JSON.stringify(captured.conversationHistory)).toContain(
+      "Actual file contents",
+    );
+    for (let i = 0; i < 100; i++)
+      await driver.captureCheckpointState(config.id);
+    expect(await driver.listCheckpoints(config.id)).toHaveLength(0);
+
+    const message = captured.conversationHistory[0] as {
+      content: string;
+      timestamp: Date;
+    };
+    message.content = "Caller mutation";
+    message.timestamp.setFullYear(2000);
+    captured.conversationHistory.pop();
+    const tool = captured.toolState["lastTool"] as {
+      input: { options: { offset: number } };
+      output: { text: string }[];
+    };
+    tool.input.options.offset = 999;
+    tool.output[0]!.text = "Changed output";
+    captured.tokenUsage.totalTokens = 0;
+    expect(await driver.captureCheckpointState(config.id)).toEqual(expected);
+    expect((await driver.getState(config.id)).tokenUsage).toEqual(
+      expected.tokenUsage,
+    );
+
+    const explicit = await driver.createCheckpoint(config.id, "Keep this one");
+    for (let i = 0; i < 20; i++) await driver.captureCheckpointState(config.id);
+    expect(
+      (await driver.listCheckpoints(config.id)).map((item) => item.id),
+    ).toEqual([explicit.id]);
+    expect(
+      (await watched.finish())
+        .filter((item) => item.type === "checkpoint_created")
+        .map((item) => item.checkpointId),
+    ).toEqual([explicit.id]);
+  });
+
+  it("captures all snapshot fields before a subsequent live checkpoint application", async () => {
+    await driver.spawn(config);
+    await driver.send(config.id, "Establish the source state");
+    await waitFor(driver, "idle");
+    const before = await driver.captureCheckpointState(config.id);
+    const next = {
+      id: "imported-context",
+      agentId: config.id,
+      createdAt: new Date(),
+      description: undefined,
+      tags: undefined,
+      conversationHistory: [
+        {
+          role: "user",
+          content: "A new compacted context",
+          timestamp: new Date(),
+        },
+      ],
+      toolState: { preserved: { files: ["/tmp/current.ts"] } },
+      tokenUsage: {
+        promptTokens: 120,
+        completionTokens: 30,
+        totalTokens: 150,
+        cachedTokens: 12,
+        cacheCreationTokens: 6,
+        cacheCreation1hTokens: 2,
+        estimatedCost: 1.25,
+      },
+    };
+    const pendingSnapshot = driver.captureCheckpointState(config.id);
+    const applying = driver.applyCheckpoint(config.id, next, {
+      expectedState: before,
+    });
+    expect(await pendingSnapshot).toEqual(before);
+    await applying;
+    expect(await driver.captureCheckpointState(config.id)).toEqual({
+      conversationHistory: next.conversationHistory,
+      toolState: next.toolState,
+      tokenUsage: next.tokenUsage,
+    });
+    expect((await driver.getState(config.id)).tokenUsage).toEqual(
+      next.tokenUsage,
+    );
+    expect(await driver.listCheckpoints(config.id)).toHaveLength(0);
+  });
+
+  it("rejects snapshots of missing or terminated sessions", async () => {
+    await expect(
+      driver.captureCheckpointState("missing-agent"),
+    ).rejects.toThrow("Session not found");
+    await driver.spawn(config);
+    await driver.terminate(config.id);
+    await expect(driver.captureCheckpointState(config.id)).rejects.toThrow(
+      "Session not found",
+    );
+  });
+
   it("refreshes restored context without refunding or rebilling consumed usage", async () => {
     responses[0] = [
       assistant(
