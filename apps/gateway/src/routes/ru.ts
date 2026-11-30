@@ -9,7 +9,7 @@
 
 import { type Context, Hono } from "hono";
 import { z } from "zod";
-import { requireAdminMiddleware } from "../middleware/auth";
+import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
   createExceptionsForPlan,
@@ -48,7 +48,9 @@ import {
   type PlanApprovalStatus,
   type PlanExecutionStatus,
   rejectSweepPlan,
+  SweepCapabilityError,
   type SweepConfig,
+  SweepStateError,
   type SweepStatus,
   startAgentSweep,
 } from "../services/ru-sweep.service";
@@ -173,18 +175,14 @@ const ListLogsQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).optional(),
 });
 
-const ApproveSessionSchema = z.object({
-  approvedBy: z.string().min(1).max(100),
-});
-
-const ApprovePlanSchema = z.object({
-  approvedBy: z.string().min(1).max(100),
-});
-
 const RejectPlanSchema = z.object({
-  rejectedBy: z.string().min(1).max(100),
   reason: z.string().min(1).max(500),
 });
+
+function resolveSweepActor(c: Context): string {
+  const auth = c.get("auth") as AuthContext | undefined;
+  return auth?.userId ?? (auth?.isAdmin ? "admin" : "local");
+}
 
 // ============================================================================
 // Error Handler
@@ -201,8 +199,12 @@ function handleError(error: unknown, c: Context) {
     return sendError(c, "NOT_FOUND", error.message, 404);
   }
 
-  if (error instanceof Error && error.message.includes("not in pending")) {
+  if (error instanceof SweepStateError) {
     return sendConflict(c, "INVALID_STATE", error.message);
+  }
+
+  if (error instanceof SweepCapabilityError) {
+    return sendError(c, error.code, error.message, 409);
   }
 
   log.error({ error }, "Unexpected error in RU route");
@@ -539,6 +541,7 @@ ru.get("/sweeps", async (c) => {
         slbApprovedBy: s.slbApprovedBy,
         slbApprovedAt: s.slbApprovedAt?.toISOString?.() ?? s.slbApprovedAt,
         triggeredBy: s.triggeredBy,
+        notes: s.notes,
         createdAt: s.createdAt?.toISOString?.() ?? s.createdAt,
         updatedAt: s.updatedAt?.toISOString?.() ?? s.updatedAt,
       })),
@@ -557,9 +560,7 @@ ru.post("/sweeps", async (c) => {
     const body = await c.req.json();
     const validated = StartSweepSchema.parse(body);
 
-    // Get triggeredBy from header or body
-    const triggeredBy =
-      c.req.header("X-Triggered-By") ?? body.triggeredBy ?? "api";
+    const triggeredBy = resolveSweepActor(c);
 
     const config: SweepConfig = {
       targetRepos: validated.targetRepos,
@@ -587,6 +588,7 @@ ru.post("/sweeps", async (c) => {
         status: session.status,
         slbApprovalRequired: session.slbApprovalRequired,
         triggeredBy: session.triggeredBy,
+        notes: session.notes,
         createdAt: session.createdAt?.toISOString?.() ?? session.createdAt,
       },
       `/ru/sweeps/${session.id}`,
@@ -650,15 +652,14 @@ ru.get("/sweeps/:id", async (c) => {
 ru.post("/sweeps/:id/approve", async (c) => {
   try {
     const id = c.req.param("id");
-    const body = await c.req.json();
-    const validated = ApproveSessionSchema.parse(body);
+    const approvedBy = resolveSweepActor(c);
 
-    await approveSweepSession(id, validated.approvedBy);
+    await approveSweepSession(id, approvedBy);
 
     return sendResource(c, "approval_result", {
       approved: true,
       sessionId: id,
-      approvedBy: validated.approvedBy,
+      approvedBy,
     });
   } catch (error) {
     return handleError(error, c);
@@ -847,15 +848,14 @@ ru.get("/plans/:id", async (c) => {
 ru.post("/plans/:id/approve", async (c) => {
   try {
     const id = c.req.param("id");
-    const body = await c.req.json();
-    const validated = ApprovePlanSchema.parse(body);
+    const approvedBy = resolveSweepActor(c);
 
-    await approveSweepPlan(id, validated.approvedBy);
+    await approveSweepPlan(id, approvedBy);
 
     return sendResource(c, "approval_result", {
       approved: true,
       planId: id,
-      approvedBy: validated.approvedBy,
+      approvedBy,
     });
   } catch (error) {
     return handleError(error, c);
@@ -870,13 +870,14 @@ ru.post("/plans/:id/reject", async (c) => {
     const id = c.req.param("id");
     const body = await c.req.json();
     const validated = RejectPlanSchema.parse(body);
+    const rejectedBy = resolveSweepActor(c);
 
-    await rejectSweepPlan(id, validated.rejectedBy, validated.reason);
+    await rejectSweepPlan(id, rejectedBy, validated.reason);
 
     return sendResource(c, "rejection_result", {
       rejected: true,
       planId: id,
-      rejectedBy: validated.rejectedBy,
+      rejectedBy,
       reason: validated.reason,
     });
   } catch (error) {
