@@ -224,6 +224,11 @@ function parseLimit(value: string | undefined): number | undefined {
   return Number.isNaN(parsed) || parsed < 1 ? undefined : parsed;
 }
 
+// BR list commands use zero to request the entire result set.
+function parseBrLimit(value: string | undefined): number | undefined {
+  return value === "0" ? 0 : parseLimit(value);
+}
+
 function parseScore(value: string | undefined): number | undefined {
   if (!value) return undefined;
   const parsed = Number.parseFloat(value);
@@ -503,7 +508,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const descContains = c.req.query("descContains");
       const notesContains = c.req.query("notesContains");
       const all = c.req.query("all") === "true";
-      const limit = parseLimit(c.req.query("limit"));
+      const limit = parseBrLimit(c.req.query("limit"));
       const sort = c.req.query("sort") as
         | "priority"
         | "created_at"
@@ -624,7 +629,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const assignee = c.req.query("assignee");
       const unassigned = c.req.query("unassigned") === "true";
       const labels = c.req.queries("label");
-      const limit = parseLimit(c.req.query("limit"));
+      const limit = parseBrLimit(c.req.query("limit"));
       const sort = c.req.query("sort") as
         | "hybrid"
         | "priority"
@@ -652,6 +657,29 @@ function createBeadsRoutes(service?: BeadsService) {
         beads: beadsWithLinks,
         count: beadsWithLinks.length,
       });
+    } catch (error) {
+      return handleError(error, c);
+    }
+  });
+
+  router.get("/list/blocked", async (c) => {
+    try {
+      const limit = z
+        .string()
+        .regex(/^\d+$/)
+        .pipe(z.coerce.number().int().nonnegative())
+        .optional()
+        .parse(c.req.query("limit"));
+      const { issues, ...page } = await c
+        .get("beadsService")
+        .blocked(limit === undefined ? {} : { limit });
+      const ctx = getLinkContext(c);
+      const beads = issues.map((bead) => ({
+        ...bead,
+        links: beadLinks(bead, ctx),
+        threading: beadThreadingHints(bead),
+      }));
+      return sendResource(c, "beads", { beads, count: beads.length, ...page });
     } catch (error) {
       return handleError(error, c);
     }

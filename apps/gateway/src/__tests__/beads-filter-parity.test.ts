@@ -241,8 +241,25 @@ describe.skipIf(!BR_AVAILABLE)("Beads Filter Parity Tests (bd-3kes)", () => {
         );
       };
       expect(await readyIds()).not.toContain(dependent.id);
+      const blockedPage = async () => {
+        const res = await app.request("/beads/list/blocked?limit=0");
+        expect(res.status).toBe(200);
+        return (await res.json()).data;
+      };
+      const page = await blockedPage();
+      expect(page.beads).toContainEqual(
+        expect.objectContaining({
+          id: dependent.id,
+          blocked_by: [prerequisite.id],
+          blocked_by_count: 1,
+        }),
+      );
+      expect(page.count).toBe(page.beads.length);
       await service.close(prerequisite.id);
       expect(await readyIds()).toContain(dependent.id);
+      expect((await blockedPage()).beads).not.toContainEqual(
+        expect.objectContaining({ id: dependent.id }),
+      );
     },
     TEST_TIMEOUT,
   );

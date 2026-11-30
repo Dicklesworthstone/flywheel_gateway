@@ -72,6 +72,7 @@ function createMockService(
     getPlan: async () => samplePlan,
     getGraph: async () => sampleGraph,
     ready: async () => [],
+    blocked: async () => ({ issues: [] }),
     list: async () => [],
     show: async () => [],
     create: async () => sampleIssue,

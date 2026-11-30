@@ -111,6 +111,26 @@ const BrIssueSchema = z
 
 const BrIssueListSchema = z.array(BrIssueSchema);
 
+export const BrBlockedIssueSchema = BrIssueSchema.extend({
+  blocked_by: z.array(z.string()),
+  blocked_by_count: z.number().int().nonnegative(),
+});
+
+const BrBlockedPageSchema = z.object({
+  issues: z.array(BrBlockedIssueSchema),
+  total: z.number().int().nonnegative().optional(),
+  limit: z.number().int().nonnegative().optional(),
+  offset: z.number().int().nonnegative().optional(),
+  has_more: z.boolean().optional(),
+});
+type BrBlockedPage = z.infer<typeof BrBlockedPageSchema>;
+const BrBlockedOutputSchema = z.union([
+  BrBlockedPageSchema,
+  z
+    .array(BrBlockedIssueSchema)
+    .transform((issues): BrBlockedPage => ({ issues })),
+]);
+
 export const BrAddDependencyInputSchema = z.object({
   dependsOnId: z.string().trim().min(1),
   type: z
@@ -284,6 +304,9 @@ export interface BrSyncOptions extends BrCommandOptions {
 // ============================================================================
 
 export interface BrClient {
+  blocked: (
+    options?: BrCommandOptions & { limit?: number },
+  ) => Promise<BrBlockedPage>;
   addDependency: (
     id: string,
     input: BrAddDependencyInput,
@@ -483,6 +506,16 @@ async function runBrCommand(
 
 export function createBrClient(options: BrClientOptions): BrClient {
   return {
+    blocked: async (opts) => {
+      const args = ["blocked", "--json", ...buildGlobalArgs(options, opts)];
+      if (opts?.limit !== undefined) args.push("--limit", String(opts.limit));
+      const stdout = await runBrCommand(
+        options.runner,
+        args,
+        buildRunOptions(options, opts),
+      );
+      return parseJson(stdout, BrBlockedOutputSchema, "blocked");
+    },
     addDependency: async (id, input, opts) => {
       const args = ["dep", "add", "--json", ...buildGlobalArgs(options, opts)];
       if (input.type) args.push("--type", input.type);

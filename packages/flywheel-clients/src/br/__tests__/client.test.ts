@@ -37,6 +37,30 @@ function createRunnerWithMap(
 }
 
 describe("BR client", () => {
+  test("reads legacy blocked arrays and preserves pagination from newer BR", async () => {
+    const issue = {
+      id: "bd-work",
+      title: "Blocked",
+      blocked_by: ["bd-first"],
+      blocked_by_count: 1,
+    };
+    const legacy = createBrClient({
+      runner: createRunner(JSON.stringify([issue])),
+    });
+    expect(await legacy.blocked()).toEqual({ issues: [issue] });
+    const page = {
+      issues: [issue],
+      total: 2,
+      limit: 1,
+      offset: 0,
+      has_more: true,
+    };
+    const runner = createRunner(JSON.stringify(page));
+    expect(await createBrClient({ runner }).blocked({ limit: 1 })).toEqual(
+      page,
+    );
+    expect(runner.calls[0]?.args).toEqual(["blocked", "--json", "--limit", "1"]);
+  });
   describe("ready command", () => {
     test("parses ready output as issue list", async () => {
       const issues = [

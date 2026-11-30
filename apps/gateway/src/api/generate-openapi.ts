@@ -17,6 +17,7 @@ import {
   BeadDependencyResponseSchema,
   BeadListResponseSchema,
   BeadResponseSchema,
+  BlockedBeadsResponseSchema,
   BrSyncResultResponseSchema,
   BrSyncStatusResponseSchema,
   // Cost Analytics
@@ -2608,6 +2609,32 @@ registry.registerPath({
           schema: ApiErrorResponseSchema,
         },
       },
+    },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/beads/list/blocked",
+  summary: "List work waiting on dependencies",
+  description:
+    "BR returns blocked issues with their prerequisite IDs. Recent BR versions also report the total before limiting.",
+  tags: ["Beads"],
+  request: {
+    query: z.object({
+      limit: z.string().regex(/^\d+$/).optional().openapi({
+        description: "Maximum results, or 0 for all blocked work",
+      }),
+    }),
+  },
+  responses: {
+    200: {
+      description: "Blocked work and its prerequisites",
+      content: { "application/json": { schema: BlockedBeadsResponseSchema } },
+    },
+    400: {
+      description: "Invalid limit",
+      content: { "application/json": { schema: ApiErrorResponseSchema } },
     },
   },
 });

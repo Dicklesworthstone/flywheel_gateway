@@ -9,7 +9,10 @@ import {
   extendZodWithOpenApi,
   OpenAPIRegistry,
 } from "@asteasolutions/zod-to-openapi";
-import { BrAddDependencyResultSchema } from "@flywheel/flywheel-clients";
+import {
+  BrAddDependencyResultSchema,
+  BrBlockedIssueSchema,
+} from "@flywheel/flywheel-clients";
 import { z } from "zod";
 
 // Extend Zod with OpenAPI methods
@@ -2102,6 +2105,18 @@ export const BrSyncResultSchema = z
 registry.register("BrSyncResult", BrSyncResultSchema);
 
 // Beads response wrappers
+export const BlockedBeadsResponseSchema = createApiResponseSchema(
+  "BlockedBeadsResponse",
+  z.object({
+    beads: z.array(BrBlockedIssueSchema),
+    count: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative().optional(),
+    limit: z.number().int().nonnegative().optional(),
+    offset: z.number().int().nonnegative().optional(),
+    has_more: z.boolean().optional(),
+  }),
+  "beads",
+);
 export const BeadDependencyResponseSchema = createApiResponseSchema(
   "BeadDependencyResponse",
   BrAddDependencyResultSchema,

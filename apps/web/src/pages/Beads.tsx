@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useMemo, useState } from "react";
 import { BottomSheet } from "../components/ui/BottomSheet";
 import { Modal } from "../components/ui/Modal";
 import { StatusPill } from "../components/ui/StatusPill";
@@ -15,7 +16,10 @@ type Bead = {
   priority?: number;
   issue_type?: string;
   assignee?: string;
+  blocked_by?: string[];
 };
+
+type WorkView = "all" | "ready" | "blocked";
 
 const statusTone: Record<string, "positive" | "warning" | "danger" | "muted"> =
   {
@@ -37,8 +41,13 @@ type BvTriageSummary = {
   blockers: Array<{ id: string; title: string; unblocks_count?: number }>;
 };
 
-async function fetchBeads(): Promise<Bead[]> {
-  const res = await fetch(`${API_BASE}/beads?all=true`);
+async function fetchBeads(
+  view: WorkView,
+  signal: AbortSignal,
+): Promise<Bead[]> {
+  const path =
+    view === "all" ? "?all=true&limit=0" : `/list/${view}?limit=0`;
+  const res = await fetch(`${API_BASE}/beads${path}`, { signal });
   if (!res.ok) {
     throw new Error(`Failed to fetch beads: ${res.statusText}`);
   }
@@ -129,12 +138,31 @@ export function BeadsPage() {
   "use no memo";
 
   const mockMode = useUiStore((state) => state.mockMode);
-  const [beads, setBeads] = useState<Bead[]>([]);
-  const [triage, setTriage] = useState<BvTriageSummary | null>(null);
+  const [view, setView] = useState<WorkView>("all");
+  const [demoBeads, setDemoBeads] = useState<Bead[]>(mockBeads);
+  const client = useQueryClient();
+  const work = useQuery({
+    queryKey: ["beads", "work", view],
+    queryFn: ({ signal }) => fetchBeads(view, signal),
+    enabled: !mockMode,
+  });
+  const recommendations = useQuery({
+    queryKey: ["beads", "triage"],
+    queryFn: fetchBvTriage,
+    enabled: !mockMode,
+  });
+  const beads = mockMode
+    ? demoBeads.filter(
+        (bead) =>
+          view === "all" ||
+          bead.status === (view === "ready" ? "open" : "blocked"),
+      )
+    : (work.data ?? []);
+  const triage = mockMode ? null : recommendations.data;
+  const loading = !mockMode && work.isFetching;
+  const error = !mockMode && work.error?.message;
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
@@ -175,28 +203,10 @@ export function BeadsPage() {
     return [...defaultTypeOptions, ...uniqueCustomTypes.sort()];
   }, [beads]);
 
-  const loadBeads = useCallback(async () => {
-    setError(null);
-    if (mockMode) {
-      setBeads(mockBeads);
-      setTriage(null);
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    try {
-      const [data, triageData] = await Promise.all([
-        fetchBeads(),
-        fetchBvTriage(),
-      ]);
-      setBeads(data);
-      setTriage(triageData);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to fetch beads");
-    } finally {
-      setLoading(false);
-    }
-  }, [mockMode]);
+  const loadBeads = useCallback(
+    () => client.invalidateQueries({ queryKey: ["beads"] }),
+    [client],
+  );
 
   const handleSyncJsonl = useCallback(async () => {
     if (mockMode) return;
@@ -216,17 +226,17 @@ export function BeadsPage() {
     }
   }, [loadBeads, mockMode]);
 
-  useEffect(() => {
-    loadBeads();
-  }, [loadBeads]);
-
-  const applyBeadUpdate = useCallback((updated: Bead) => {
-    setBeads((prev) => {
-      const found = prev.some((bead) => bead.id === updated.id);
-      if (!found) return [updated, ...prev];
-      return prev.map((bead) => (bead.id === updated.id ? updated : bead));
-    });
-  }, []);
+  const applyBeadUpdate = useCallback(
+    (updated: Bead) => {
+      if (!mockMode) return loadBeads();
+      setDemoBeads((prev) => {
+        const found = prev.some((bead) => bead.id === updated.id);
+        if (!found) return [updated, ...prev];
+        return prev.map((bead) => (bead.id === updated.id ? updated : bead));
+      });
+    },
+    [loadBeads, mockMode],
+  );
 
   const handleCreate = useCallback(async () => {
     setActionError(null);
@@ -244,7 +254,7 @@ export function BeadsPage() {
           issue_type: createType,
         };
         if (priorityValue !== undefined) newBead.priority = priorityValue;
-        setBeads((prev) => [newBead, ...prev]);
+        setDemoBeads((prev) => [newBead, ...prev]);
       } else {
         const payload: Record<string, unknown> = {
           title: createTitle.trim(),
@@ -254,7 +264,7 @@ export function BeadsPage() {
           payload["description"] = createDescription.trim();
         if (priorityValue !== undefined) payload["priority"] = priorityValue;
         const created = await createBead(payload);
-        applyBeadUpdate(created);
+        await applyBeadUpdate(created);
       }
       setCreateOpen(false);
       setCreateTitle("");
@@ -304,7 +314,7 @@ export function BeadsPage() {
         if (editStatus) updated.status = editStatus;
         if (priorityValue !== undefined) updated.priority = priorityValue;
         if (editTarget.assignee) updated.assignee = editTarget.assignee;
-        applyBeadUpdate(updated);
+        await applyBeadUpdate(updated);
       } else {
         const payload: Record<string, unknown> = {};
         if (editTitle.trim() !== editTarget.title)
@@ -317,7 +327,7 @@ export function BeadsPage() {
           return;
         }
         const updated = await updateBead(editTarget.id, payload);
-        applyBeadUpdate(updated);
+        await applyBeadUpdate(updated);
       }
       setEditOpen(false);
       setEditTarget(null);
@@ -347,7 +357,7 @@ export function BeadsPage() {
           return;
         }
         const updated = await claimBead(bead.id);
-        applyBeadUpdate(updated);
+        await applyBeadUpdate(updated);
       } catch (err) {
         setActionError(
           err instanceof Error ? err.message : "Failed to claim bead",
@@ -369,7 +379,7 @@ export function BeadsPage() {
           closeTarget.id,
           closeReason.trim() || undefined,
         );
-        applyBeadUpdate(updated);
+        await applyBeadUpdate(updated);
       }
       setCloseTarget(null);
       setCloseReason("");
@@ -390,7 +400,7 @@ export function BeadsPage() {
             <h3>Beads</h3>
             <p className="card__subtitle">
               {mockMode ? "Mock data mode" : "Live br data"} · {totalCount}{" "}
-              tracked
+              {view === "all" ? "tracked" : view}
             </p>
           </div>
           <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
@@ -427,6 +437,30 @@ export function BeadsPage() {
             {syncMessage}
           </p>
         )}
+
+        <div
+          role="group"
+          aria-label="Work view"
+          style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
+        >
+          {(["all", "ready", "blocked"] as const).map((option) => (
+            <button
+              type="button"
+              key={option}
+              aria-pressed={view === option}
+              className={
+                view === option ? "btn btn--primary" : "btn btn--secondary"
+              }
+              onClick={() => setView(option)}
+            >
+              {
+                { all: "All beads", ready: "Ready work", blocked: "Blocked work" }[
+                  option
+                ]
+              }
+            </button>
+          ))}
+        </div>
 
         {triage &&
           (triage.quickWins.length > 0 || triage.blockers.length > 0) && (
@@ -585,6 +619,9 @@ export function BeadsPage() {
             ))
           )}
         </div>
+        {!loading && !error && beads.length === 0 && (
+          <p>No {view === "all" ? "" : `${view} `}beads.</p>
+        )}
       </div>
 
       <BottomSheet
@@ -597,6 +634,9 @@ export function BeadsPage() {
             <div>
               <strong>{inspectTarget.title}</strong>
             </div>
+            {!!inspectTarget.blocked_by?.length && (
+              <div>Blocked by {inspectTarget.blocked_by.join(", ")}</div>
+            )}
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
               <StatusPill
                 tone={statusTone[inspectTarget.status ?? ""] ?? "muted"}

@@ -40,6 +40,7 @@ export interface CreateBeadsServiceOptions {
 }
 
 export interface BeadsService {
+  blocked: BrClient["blocked"];
   addDependency: BrClient["addDependency"];
   // BV (triage/insights/plan/graph)
   getTriage: () => Promise<BvTriageResult>;
@@ -79,6 +80,7 @@ export function createBeadsService(
   const brClient = options.brClient;
 
   return {
+    blocked: (options) => (brClient ?? getBrClient()).blocked(options),
     addDependency: async (id, input, options) => {
       const dependency = await (brClient ?? getBrClient()).addDependency(
         id,
