@@ -181,7 +181,7 @@ describe("WebSocketProvider", () => {
     unmount();
   });
 
-  it("routes hub envelope messages to subscribers and acknowledges when required", () => {
+  it("routes hub messages and batches acknowledgements before the next catch-up page", async () => {
     let api: ReturnType<typeof useWebSocket> | null = null;
     let lastPayload: unknown = null;
 
@@ -236,10 +236,61 @@ describe("WebSocketProvider", () => {
     });
 
     expect(lastPayload).toEqual({ ok: true });
-    expect(ws.sent.map((m) => JSON.parse(m))).toContainEqual({
-      type: "ack",
-      messageIds: ["msg_123"],
+    await waitFor(() => {
+      expect(ws.sent.map((m) => JSON.parse(m))).toContainEqual({
+        type: "ack",
+        messageIds: ["msg_123"],
+      });
     });
+    ws.sent.length = 0;
+    const ids = Array.from({ length: 1000 }, (_, i) => `replay-${i}`);
+    act(() => {
+      for (const id of ids) {
+        ws.onmessage?.({
+          data: JSON.stringify({
+            type: "message",
+            ackRequired: true,
+            message: { id, channel: "system:dcg" },
+          }),
+        });
+      }
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "replay_continuation",
+          channel: "system:dcg",
+          cursor: "page-end",
+        }),
+      });
+    });
+    const frames = ws.sent.map((m) => JSON.parse(m));
+    expect(frames.at(-1)).toEqual({
+      type: "subscribe",
+      channel: "system:dcg",
+      cursor: "page-end",
+    });
+    const acks = frames.filter((f) => f.type === "ack");
+    expect(acks).toHaveLength(4);
+    expect(acks.flatMap((f) => f.messageIds)).toEqual(ids);
+
+    // An ACK queued by the old socket cannot leak onto its replacement.
+    ws.sent.length = 0;
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "message",
+          ackRequired: true,
+          message: { id: "old", channel: "system:dcg" },
+        }),
+      });
+      api?.reconnect();
+      MockWebSocket.instances[1]?.open();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(
+      [...ws.sent, ...MockWebSocket.instances[1]!.sent].map(
+        (s) => JSON.parse(s).type,
+      ),
+    ).not.toContain("ack");
 
     // Sanity check: API was captured from the provider.
     expect(api).not.toBeNull();

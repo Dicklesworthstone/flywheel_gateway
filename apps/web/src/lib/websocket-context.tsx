@@ -21,6 +21,8 @@ import {
 
 const gatewayToken = import.meta.env["VITE_GATEWAY_TOKEN"]?.trim();
 const WS_READY_STATE_OPEN = 1;
+const MAX_ACK_BATCH = 256;
+const ACK_DELAY_MS = 25;
 
 // ============================================================================
 // Types
@@ -220,6 +222,42 @@ export function WebSocketProvider({
         ? __testCreateWebSocket(wsUrl)
         : new WebSocket(wsUrl);
 
+      const pendingAcks = new Set<string>();
+      let ackTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const flushAcks = () => {
+        clearTimeout(ackTimer);
+        ackTimer = undefined;
+        if (
+          pendingAcks.size === 0 ||
+          wsRef.current !== ws ||
+          ws.readyState !== WS_READY_STATE_OPEN
+        )
+          return;
+        try {
+          ws.send(
+            JSON.stringify({ type: "ack", messageIds: [...pendingAcks] }),
+          );
+        } finally {
+          pendingAcks.clear();
+        }
+      };
+
+      const acknowledge = (id: string) => {
+        pendingAcks.add(id);
+        if (pendingAcks.size >= MAX_ACK_BATCH) {
+          flushAcks();
+        } else if (ackTimer === undefined) {
+          ackTimer = setTimeout(() => {
+            try {
+              flushAcks();
+            } catch {
+              // A closing socket cannot receive an acknowledgement.
+            }
+          }, ACK_DELAY_MS);
+        }
+      };
+
       ws.onopen = () => {
         // Guard against setState after unmount
         if (!isMounted.current) return;
@@ -265,6 +303,8 @@ export function WebSocketProvider({
           }
 
           if (data.type === "replay_continuation") {
+            // Release this page's pending ACKs before requesting another page.
+            flushAcks();
             const { channel, cursor } = data;
             if (typeof channel !== "string" || typeof cursor !== "string")
               return;
@@ -293,6 +333,7 @@ export function WebSocketProvider({
           }
 
           if (data.type === "subscribed") {
+            flushAcks();
             if (
               typeof data.channel === "string" &&
               subscriptionsRef.current.has(data.channel)
@@ -337,9 +378,7 @@ export function WebSocketProvider({
               data.ackRequired === true &&
               typeof hubMessage.id === "string"
             ) {
-              ws.send(
-                JSON.stringify({ type: "ack", messageIds: [hubMessage.id] }),
-              );
+              acknowledge(hubMessage.id);
             }
 
             return;
@@ -362,7 +401,7 @@ export function WebSocketProvider({
 
           // Handle ack requirement
           if (data.ackRequired === true && typeof data.id === "string") {
-            ws.send(JSON.stringify({ type: "ack", messageIds: [data.id] }));
+            acknowledge(data.id);
           }
         } catch {
           // Invalid message format, ignore
@@ -370,6 +409,8 @@ export function WebSocketProvider({
       };
 
       ws.onclose = (event) => {
+        clearTimeout(ackTimer);
+        pendingAcks.clear();
         // Guard against stale socket callbacks after reconnect
         if (wsRef.current !== ws) return;
         wsRef.current = null;
