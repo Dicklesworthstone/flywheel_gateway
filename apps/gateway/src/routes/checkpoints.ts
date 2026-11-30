@@ -82,16 +82,16 @@ const PruneCheckpointsSchema = z.object({
   keepCount: z.number().min(1).max(100).default(5),
 });
 
-const ImportCheckpointSchema = z.object({
+const ImportCheckpointSchema = z.looseObject({
   version: z.string(),
   exportedAt: z.string(),
-  checkpoint: z.object({
+  checkpoint: z.looseObject({
     id: z.string(),
     agentId: z.string(),
     createdAt: z.string().or(z.date()),
     conversationHistory: z.array(z.unknown()),
     toolState: z.record(z.string(), z.unknown()),
-    tokenUsage: z.object({
+    tokenUsage: z.looseObject({
       promptTokens: z.number(),
       completionTokens: z.number(),
       totalTokens: z.number(),
@@ -116,6 +116,7 @@ const ImportCheckpointSchema = z.object({
       .optional(),
   }),
   hash: z.string(),
+  archiveHash: z.string().optional(),
 });
 
 // ============================================================================
@@ -664,26 +665,16 @@ checkpoints.post("/:sessionId/checkpoints/import", async (c) => {
     const body = await c.req.json();
     const validated = ImportCheckpointSchema.parse(body);
 
-    // Convert to the expected format with Date objects
-    // Explicitly handle optional fields to match exactOptionalPropertyTypes
+    // Preserve the validated envelope until its checksum has been verified.
+    // Current exports use ISO timestamps; the service also accepts Dates.
     const exportedData = {
-      version: validated.version,
-      exportedAt: validated.exportedAt,
+      ...validated,
       checkpoint: {
-        id: validated.checkpoint.id,
-        agentId: validated.checkpoint.agentId,
+        ...validated.checkpoint,
         createdAt: new Date(validated.checkpoint.createdAt),
-        conversationHistory: validated.checkpoint.conversationHistory,
-        toolState: validated.checkpoint.toolState,
-        tokenUsage: validated.checkpoint.tokenUsage,
-        description: validated.checkpoint.description ?? undefined,
-        tags: validated.checkpoint.tags ?? undefined,
-        contextPack: validated.checkpoint.contextPack ?? undefined,
-        ...(validated.checkpoint.agentConfig && {
-          agentConfig: validated.checkpoint.agentConfig,
-        }),
+        description: validated.checkpoint.description,
+        tags: validated.checkpoint.tags,
       },
-      hash: validated.hash,
     };
 
     // Import to this session (override agentId)

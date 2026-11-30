@@ -9,8 +9,10 @@ import { agents, db, sqlite } from "../db";
 import {
   CheckpointError,
   type CreateCheckpointOptions,
+  type ExportedCheckpoint,
   compressData,
   createCheckpoint,
+  createCheckpointArchive,
   createErrorCheckpoint,
   decompressData,
   deleteCheckpoint,
@@ -542,7 +544,8 @@ describe("Checkpoint Service", () => {
       });
 
       const exported = await exportCheckpoint(metadata.id);
-      expect(exported.version).toBe("1.0.0");
+      expect(exported.version).toBe("1.1.0");
+      expect(exported.archiveHash).toMatch(/^[a-f0-9]{64}$/);
       expect(exported.exportedAt).toBeDefined();
       expect(exported.checkpoint.id).toBe(metadata.id);
       expect(exported.hash).toMatch(/^[a-f0-9]{64}$/); // SHA-256 hash
@@ -552,6 +555,67 @@ describe("Checkpoint Service", () => {
       await expect(exportCheckpoint("chk_nonexistent_123456")).rejects.toThrow(
         CheckpointError,
       );
+    });
+  });
+
+  describe("portable archive integrity", () => {
+    test("reads a fixed v1.0.0 archive and retains the historical checksum for older readers", async () => {
+      const target = uniqueId();
+      const legacy: ExportedCheckpoint = {
+        version: "1.0.0",
+        exportedAt: "2025-01-02T04:00:00.000Z",
+        hash: "6217f82e9aaeb1b1d8770e6cc3a0e25b88e90f74d04e7ebced98230fd7bd559f",
+        checkpoint: {
+          id: "chk_archivefixture",
+          agentId: "archive-fixture-owner",
+          createdAt: new Date("2025-01-02T03:04:05.000Z"),
+          conversationHistory: ["earlier release"],
+          toolState: { step: 1 },
+          tokenUsage: { promptTokens: 1, completionTokens: 2, totalTokens: 3 },
+          tags: ["original"], description: "Legacy archive",
+        },
+      };
+      expect((await createCheckpointArchive(legacy.checkpoint)).hash).toBe(legacy.hash);
+      const restored = await importCheckpoint(JSON.parse(JSON.stringify(legacy)), target);
+      expect(restored.createdAt.toISOString()).toBe("2025-01-02T03:04:05.000Z");
+      expect((await getCheckpoint(restored.id))?.conversationHistory).toEqual(["earlier release"]);
+      legacy.checkpoint.toolState = { step: 2 };
+      await expect(importCheckpoint(legacy, target)).rejects.toThrow("Checkpoint hash verification failed");
+      expect(await getAgentCheckpoints(target)).toHaveLength(1);
+    });
+
+    test("verifies the entire archive on HTTP import before storing any recovery state", async () => {
+      const { checkpoints: router } = await import("../routes/checkpoints");
+      const target = uniqueId();
+      const saved = await createCheckpoint(uniqueId(), {
+        conversationHistory: ["recover me"], toolState: { status: "ready" },
+        contextPack: { files: ["original.ts"] }, tokenUsage: testTokenUsage,
+      }, { description: "before move", tags: ["preflight"], compress: true });
+      const archive = await exportCheckpoint(saved.id);
+      const submit = (body: unknown) => router.request("/" + target + "/checkpoints/import", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      const { archiveHash, ...unsigned } = archive;
+      expect(archiveHash).toMatch(/^[a-f0-9]{64}$/);
+      for (const changed of [
+        { ...archive, checkpoint: { ...archive.checkpoint, contextPack: { files: ["other.ts"] } } },
+        { ...archive, checkpoint: { ...archive.checkpoint, tags: ["rewritten"] } },
+        { ...archive, checkpoint: { ...archive.checkpoint, description: "edited" } },
+        { ...archive, checkpoint: { ...archive.checkpoint, id: "chk_other" } },
+        { ...archive, exportedAt: "2000-01-01T00:00:00.000Z" },
+        { ...archive, addedField: "unsigned metadata" }, unsigned,
+        { ...archive, version: "1.0.0" },
+      ]) {
+        const response = await submit(changed);
+        expect(response.status).toBe(400);
+      }
+      expect(await getAgentCheckpoints(target)).toHaveLength(0);
+      const accepted = await submit(archive);
+      expect(accepted.status).toBe(201);
+      const stored = await getCheckpoint((await accepted.json()).data.id);
+      expect(stored?.contextPack).toEqual(archive.checkpoint.contextPack);
+      expect(stored?.description).toBe("before move");
+      expect(stored?.tags).toEqual(["preflight"]);
     });
   });
 

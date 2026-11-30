@@ -162,8 +162,15 @@ export interface ExportedCheckpoint {
   version: string;
   exportedAt: string;
   checkpoint: Checkpoint;
-  /** SHA-256 hash of checkpoint data */
+  /** Original 1.0.0 checksum, retained for readers of the first format. */
   hash: string;
+  /** Since 1.1.0, covers the envelope and every portable checkpoint field. */
+  archiveHash?: string;
+}
+
+export interface CurrentCheckpointArchive extends ExportedCheckpoint {
+  version: "1.1.0";
+  archiveHash: string;
 }
 
 // ============================================================================
@@ -1140,7 +1147,7 @@ export async function verifyCheckpoint(
  */
 export async function exportCheckpoint(
   checkpointId: string,
-): Promise<ExportedCheckpoint> {
+): Promise<CurrentCheckpointArchive> {
   const checkpoint = await getCheckpoint(checkpointId);
   if (!checkpoint) {
     throw new CheckpointError(
@@ -1153,19 +1160,28 @@ export async function exportCheckpoint(
 }
 
 /** Encode an already materialized checkpoint without reopening its delta chain. */
-export async function createCheckpointArchive(checkpoint: Checkpoint): Promise<ExportedCheckpoint> {
-  // Resolve delta to full checkpoint for export
-  const fullCheckpoint = standalone(checkpoint as DeltaCheckpoint);
-
-  // Compute hash for integrity
-  const hash = await computeCheckpointHash(fullCheckpoint);
-
-  return {
-    version: "1.0.0",
+export async function createCheckpointArchive(checkpoint: Checkpoint): Promise<CurrentCheckpointArchive> {
+  // The input is already materialized. Export the portable checkpoint type;
+  // delta ancestry and compression metadata describe local database rows.
+  const portable: Checkpoint = structuredClone({
+    id: checkpoint.id,
+    agentId: checkpoint.agentId,
+    createdAt: checkpoint.createdAt,
+    conversationHistory: checkpoint.conversationHistory,
+    toolState: checkpoint.toolState,
+    tokenUsage: checkpoint.tokenUsage,
+    description: checkpoint.description,
+    tags: checkpoint.tags,
+    ...(checkpoint.contextPack !== undefined && { contextPack: checkpoint.contextPack }),
+    ...(checkpoint.agentConfig && { agentConfig: checkpoint.agentConfig }),
+  });
+  const archive = {
+    version: "1.1.0" as const,
     exportedAt: new Date().toISOString(),
-    checkpoint: fullCheckpoint,
-    hash,
+    checkpoint: portable,
+    hash: await computeCheckpointHash(portable),
   };
+  return { ...archive, archiveHash: await stableHash(archive) };
 }
 
 /**
@@ -1176,6 +1192,23 @@ export async function importCheckpoint(
   targetAgentId?: string,
 ): Promise<CheckpointMetadata> {
   const log = getLogger();
+
+  // Snapshot before any asynchronous digest. The exact state verified here is
+  // the state persisted below, even for in-process callers with mutable data.
+  exported = structuredClone(exported);
+  const createdAt = new Date(exported.checkpoint.createdAt);
+  if (!Number.isFinite(createdAt.getTime())) {
+    throw new CheckpointError("CHECKPOINT_INVALID", "Invalid checkpoint creation time");
+  }
+  exported.checkpoint.createdAt = createdAt;
+  const { archiveHash, ...payload } = exported;
+  if (exported.version === "1.1.0") {
+    if (typeof archiveHash !== "string" || archiveHash !== await stableHash(payload)) {
+      throw new CheckpointError("IMPORT_HASH_MISMATCH", "Archive checksum verification failed");
+    }
+  } else if (exported.version !== "1.0.0" || archiveHash !== undefined) {
+    throw new CheckpointError("CHECKPOINT_INVALID", "Unsupported checkpoint archive version or checksum");
+  }
 
   // Verify hash
   const computedHash = await computeCheckpointHash(exported.checkpoint);
@@ -1244,6 +1277,17 @@ export async function importCheckpoint(
  * Compute SHA-256 hash of checkpoint data.
  */
 async function computeCheckpointHash(checkpoint: Checkpoint): Promise<string> {
+  return stableHash({
+    agentId: checkpoint.agentId,
+    agentConfig: checkpoint.agentConfig,
+    createdAt: checkpoint.createdAt,
+    conversationHistory: checkpoint.conversationHistory,
+    toolState: checkpoint.toolState,
+    tokenUsage: checkpoint.tokenUsage,
+  });
+}
+
+async function stableHash(value: unknown): Promise<string> {
   // Use a stable stringify function (sort keys)
   const stableStringify = (obj: unknown): string => {
     if (obj instanceof Date) {
@@ -1266,15 +1310,7 @@ async function computeCheckpointHash(checkpoint: Checkpoint): Promise<string> {
     return `{${parts.join(",")}}`;
   };
 
-  const data = stableStringify({
-    agentId: checkpoint.agentId,
-    agentConfig: checkpoint.agentConfig,
-    createdAt: checkpoint.createdAt,
-    conversationHistory: checkpoint.conversationHistory,
-    toolState: checkpoint.toolState,
-    tokenUsage: checkpoint.tokenUsage,
-  });
-
+  const data = stableStringify(value);
   const encoder = new TextEncoder();
   const buffer = encoder.encode(data);
   const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
