@@ -12,19 +12,25 @@
 
 import { Hono } from "hono";
 import { z } from "zod";
-import { requireAdminMiddleware } from "../middleware/auth";
+import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
+import { AgentError } from "../services/agent";
 import {
+  acknowledgeInterruptedRecovery,
   CreateRunbookSchema,
+  collectAgentRecoveryTelemetry,
   createRunbook,
   getAgentRecoveryHistory,
   getRunbook,
   listRunbooks,
+  RunbookRecoveryError,
+  recoverInterruptedRunbookRecoveries,
   simulateRunbookSandbox,
   triggerAgentRecovery,
   updateRunbook,
 } from "../services/runbook.service";
 import {
   sendCreated,
+  sendError,
   sendList,
   sendNotFound,
   sendResource,
@@ -35,27 +41,59 @@ import { transformZodError } from "../utils/validation";
 const TelemetrySampleSchema = z.object({
   agentId: z.string().min(1),
   workspaceId: z.string().optional(),
-  stuckDurationSeconds: z.number().optional(),
-  healthScore: z.number().optional(),
-  errorRatePercent: z.number().optional(),
-  contextUsagePercent: z.number().optional(),
-  reservationConflictCount: z.number().optional(),
-  timestamp: z.string().optional(),
+  stuckDurationSeconds: z.number().finite().min(0).optional(),
+  healthScore: z.number().finite().min(0).max(100).optional(),
+  errorRatePercent: z.number().finite().min(0).max(100).optional(),
+  errorsPerMinute: z.number().finite().min(0).optional(),
+  contextUsagePercent: z.number().finite().min(0).max(100).optional(),
+  reservationConflictCount: z.number().int().min(0).optional(),
+  timestamp: z.iso.datetime().optional(),
 });
 
 const SimulateBodySchema = z.object({
-  samples: z.array(TelemetrySampleSchema).min(1),
+  samples: z.array(TelemetrySampleSchema).min(1).max(10_000),
 });
 
-const TriggerRecoveryBodySchema = z.object({
-  runbookId: z.string().optional(),
-  approved: z.boolean().optional(),
-  reason: z.string().optional(),
-  telemetry: TelemetrySampleSchema.omit({ agentId: true }).optional(),
-});
+const TriggerRecoveryBodySchema = z
+  .object({
+    runbookId: z.string().min(1).optional(),
+    approvalId: z.string().min(1).optional(),
+    reason: z.string().trim().min(1).max(2000).optional(),
+  })
+  .strict();
+
+const AcknowledgeBodySchema = z
+  .object({
+    reason: z.string().trim().min(1).max(2000),
+  })
+  .strict();
 
 const runbooks = new Hono();
 runbooks.use("*", requireAdminMiddleware());
+
+runbooks.onError((error, c) => {
+  if (error instanceof RunbookRecoveryError) {
+    if (error.code === "RUNBOOK_NOT_FOUND")
+      return sendNotFound(c, "runbook", c.req.param("id") ?? "");
+    if (error.code === "RECOVERY_NOT_FOUND")
+      return sendNotFound(c, "recovery", c.req.param("id") ?? "");
+    return sendError(c, "INVALID_REQUEST", error.message, 409);
+  }
+  if (error instanceof AgentError) {
+    if (error.code === "AGENT_NOT_FOUND")
+      return sendNotFound(c, "agent", c.req.param("agentId") ?? "");
+    return sendError(c, "INVALID_REQUEST", error.message, 409);
+  }
+  throw error;
+});
+
+function operatorIdentity(auth: AuthContext | undefined): string {
+  return (
+    auth?.userId ??
+    auth?.apiKeyId ??
+    (auth?.isAdmin ? "admin-key" : "local-admin")
+  );
+}
 
 runbooks.get("/", (c) => {
   const workspaceId = c.req.query("workspaceId")?.trim();
@@ -64,7 +102,7 @@ runbooks.get("/", (c) => {
 });
 
 runbooks.post("/", async (c) => {
-  const body = await c.req.json();
+  const body = await c.req.json().catch(() => null);
   const parsed = CreateRunbookSchema.safeParse(body);
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
@@ -76,7 +114,7 @@ runbooks.post("/", async (c) => {
 
 runbooks.put("/:id", async (c) => {
   const id = c.req.param("id");
-  const body = await c.req.json();
+  const body = await c.req.json().catch(() => null);
   const parsed = CreateRunbookSchema.partial().safeParse(body);
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
@@ -96,7 +134,7 @@ runbooks.post("/:id/simulate", async (c) => {
     return sendNotFound(c, "runbook", id);
   }
 
-  const body = await c.req.json();
+  const body = await c.req.json().catch(() => null);
   const parsed = SimulateBodySchema.safeParse(body);
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
@@ -108,25 +146,24 @@ runbooks.post("/:id/simulate", async (c) => {
 
 runbooks.post("/agents/:agentId/recover", async (c) => {
   const agentId = c.req.param("agentId");
-  const body = await c.req.json().catch(() => ({}));
+  const body = await c.req.json().catch(() => null);
   const parsed = TriggerRecoveryBodySchema.safeParse(body);
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
 
   const result = await triggerAgentRecovery(
-    {
-      agentId,
-      ...(parsed.data.telemetry ?? {}),
-    },
+    await collectAgentRecoveryTelemetry(agentId),
     {
       ...(parsed.data.runbookId !== undefined && {
         runbookId: parsed.data.runbookId,
       }),
-      ...(parsed.data.approved !== undefined && {
-        approved: parsed.data.approved,
+      ...(parsed.data.approvalId !== undefined && {
+        approvalId: parsed.data.approvalId,
       }),
       ...(parsed.data.reason !== undefined && { reason: parsed.data.reason }),
+      actorId: operatorIdentity(c.get("auth") as AuthContext | undefined),
+      source: "manual",
     },
   );
 
@@ -134,9 +171,25 @@ runbooks.post("/agents/:agentId/recover", async (c) => {
 });
 
 runbooks.get("/agents/:agentId/history", (c) => {
+  recoverInterruptedRunbookRecoveries();
   const agentId = c.req.param("agentId");
   const history = getAgentRecoveryHistory(agentId);
   return sendList(c, history, { total: history.length });
+});
+
+runbooks.post("/recoveries/:id/acknowledge", async (c) => {
+  const parsed = AcknowledgeBodySchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  recoverInterruptedRunbookRecoveries();
+  const result = acknowledgeInterruptedRecovery(
+    c.req.param("id"),
+    operatorIdentity(c.get("auth") as AuthContext | undefined),
+    parsed.data.reason,
+  );
+  return sendResource(c, "agent_recovery", result);
 });
 
 export { runbooks };

@@ -137,6 +137,10 @@ async function runLiveRecoveryScenario(scenario: string): Promise<void> {
         this.updateState(id, { activityState: "working" });
         this.updateState(id, { activityState: "idle" });
       }
+      stall(id) {
+        this.updateState(id, { activityState: "working" });
+        this.updateState(id, { activityState: "stalled" });
+      }
     }
     const driver = new RecoveryDriver();
     registry.register({
@@ -205,6 +209,24 @@ test("recovery closes admission before cancellation drains", async () => {
     await recovery;
     assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
     assert.equal((await getAgent("source")).state, "paused");
+  `);
+});
+
+test("interrupt clears a timeout stall while preserving an explicit pause", async () => {
+  await runLiveRecoveryScenario(`
+    driver.stall("source");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(getAgentState("source").currentState, "paused");
+    assert.equal((await getAgent("source")).state, "stalled");
+    await recoverAgent("source", "interrupt");
+    assert.equal(getAgentState("source").currentState, "ready");
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal((await db.select().from(agents))[0].status, "ready");
+    await recoverAgent("source", "pause");
+    await recoverAgent("source", "interrupt");
+    assert.equal(getAgentState("source").currentState, "paused");
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
   `);
 });
 

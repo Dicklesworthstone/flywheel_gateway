@@ -1554,9 +1554,9 @@ export async function recoverAgent(
   }
 
   const result: AgentRecoveryResult = { agentId };
-  const wasPaused =
-    pausedAgents.has(agentId) ||
-    getAgentState(agentId)?.currentState === LifecycleState.PAUSED;
+  // Monitor timeouts also use lifecycle PAUSED. Only an explicit admission
+  // pause should survive a successful interrupt of a stalled request.
+  const wasPaused = pausedAgents.has(agentId);
   activeRecoveries.add(agentId);
   let replacementId: string | undefined;
   try {

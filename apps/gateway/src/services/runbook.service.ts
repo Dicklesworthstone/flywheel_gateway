@@ -9,10 +9,15 @@
  * - SQLite persistence (`agent_runbooks`, `agent_recovery_history`)
  */
 
+import { createHash } from "node:crypto";
+import { hostname } from "node:os";
 import { ulid } from "ulid";
 import { z } from "zod";
 import { sqlite } from "../db";
+import { getCorrelationId } from "../middleware/correlation";
+import { LifecycleState } from "../models/agent-state";
 import { routeAlert } from "./alert-channel.service";
+import { createApprovalRequest, getApproval } from "./approval.service";
 import { logger } from "./logger";
 
 // ============================================================================
@@ -24,6 +29,7 @@ export const RunbookConditionSchema = z
     stuckDurationSeconds: z.number().int().min(10).max(86_400).optional(),
     maxHealthScore: z.number().min(0).max(100).optional(),
     minErrorRatePercent: z.number().min(0).max(100).optional(),
+    minErrorsPerMinute: z.number().min(0).max(1000).optional(),
     minContextUsagePercent: z.number().min(0).max(100).optional(),
     reservationConflictCount: z.number().int().min(1).max(1000).optional(),
   })
@@ -32,6 +38,7 @@ export const RunbookConditionSchema = z
       c.stuckDurationSeconds !== undefined ||
       c.maxHealthScore !== undefined ||
       c.minErrorRatePercent !== undefined ||
+      c.minErrorsPerMinute !== undefined ||
       c.minContextUsagePercent !== undefined ||
       c.reservationConflictCount !== undefined,
     {
@@ -104,6 +111,7 @@ export interface AgentRecoveryTelemetry {
   stuckDurationSeconds?: number | undefined;
   healthScore?: number | undefined;
   errorRatePercent?: number | undefined;
+  errorsPerMinute?: number | undefined;
   contextUsagePercent?: number | undefined;
   reservationConflictCount?: number | undefined;
   timestamp?: string | undefined;
@@ -112,7 +120,7 @@ export interface AgentRecoveryTelemetry {
 export interface CriterionEvaluation {
   criterion: string;
   passed: boolean;
-  actual: number;
+  actual: number | null;
   threshold: number;
 }
 
@@ -120,7 +128,9 @@ export type SafetyRailBlockReason =
   | "cooldown"
   | "agent_window_cap"
   | "global_window_cap"
-  | "approval_required";
+  | "approval_required"
+  | "recovery_in_progress"
+  | "recovery_unresolved";
 
 export interface RunbookEvaluationExplain {
   runbookId: string;
@@ -138,12 +148,51 @@ export interface RecoveryHistoryEntry {
   runbookId: string;
   runbookName: string;
   action: RunbookActionType;
-  status: "executed" | "blocked_safety_rail" | "pending_approval";
+  status:
+    | "running"
+    | "executed"
+    | "failed"
+    | "interrupted"
+    | "denied"
+    | "blocked_safety_rail"
+    | "pending_approval";
   blockReason?: SafetyRailBlockReason;
   reason: string;
   explain: RunbookEvaluationExplain;
   executedAt: string;
   executedAtMs: number;
+  workspaceId?: string;
+  subjectId?: string;
+  runbookFingerprint?: string;
+  approvalId?: string;
+  actorId?: string;
+  completedAt?: string;
+  error?: string;
+  result?: RecoveryActionResult;
+  resolution?: { resolvedAt: string; resolvedBy: string; reason: string };
+  executor?: { id: string; pid: number; hostname: string };
+}
+
+export interface RecoveryActionResult {
+  agentId: string;
+  replacementAgentId?: string;
+  checkpointId?: string;
+  deliveryIds?: string[];
+}
+
+export class RunbookRecoveryError extends Error {
+  constructor(
+    public readonly code:
+      | "RUNBOOK_NOT_FOUND"
+      | "RUNBOOK_NOT_APPLICABLE"
+      | "APPROVAL_INVALID"
+      | "RECOVERY_NOT_FOUND"
+      | "RECOVERY_NOT_INTERRUPTED",
+    message: string,
+  ) {
+    super(message);
+    this.name = "RunbookRecoveryError";
+  }
 }
 
 export interface SandboxSimulationResult {
@@ -162,15 +211,41 @@ export interface SandboxSimulationResult {
 // ============================================================================
 
 let tablesInitialized = false;
-const runbooksStore = new Map<string, Runbook>();
-const recoveryHistoryStore: RecoveryHistoryEntry[] = [];
+const recoveryExecutor = { id: ulid(), pid: process.pid, hostname: hostname() };
+const activeRecoveryIds = new Set<string>();
+
+interface RunbookRow {
+  id: string;
+  name: string;
+  workspace_id: string | null;
+  enabled: number;
+  condition_json: string;
+  action_json: string;
+  safety_rails_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RecoveryHistoryRow {
+  id: string;
+  agent_id: string;
+  runbook_id: string;
+  runbook_name: string;
+  action: RunbookActionType;
+  status: RecoveryHistoryEntry["status"];
+  block_reason: SafetyRailBlockReason | null;
+  reason: string;
+  explain_json: string;
+  executed_at: string;
+  executed_at_ms: number;
+  record_json: string | null;
+}
 
 function ensureRunbookTables(): void {
   if (tablesInitialized) return;
-  tablesInitialized = true;
-  if (!sqlite) return;
-  try {
-    sqlite.exec(`
+  // Persistence is an admission requirement. Never perform a recovery when
+  // its policy, attempt, or safety counters cannot be durably recorded.
+  sqlite.exec(`
       CREATE TABLE IF NOT EXISTS agent_runbooks (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -193,14 +268,120 @@ function ensureRunbookTables(): void {
         reason TEXT NOT NULL,
         explain_json TEXT NOT NULL,
         executed_at TEXT NOT NULL,
-        executed_at_ms INTEGER NOT NULL
+        executed_at_ms INTEGER NOT NULL,
+        record_json TEXT
+      );
+      CREATE TABLE IF NOT EXISTS agent_recovery_subjects (
+        agent_id TEXT PRIMARY KEY,
+        subject_id TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_recovery_history_agent_time
         ON agent_recovery_history(agent_id, executed_at_ms DESC);
     `);
-  } catch (err) {
-    logger.warn({ err }, "Failed to initialize runbook SQLite tables");
+  const columns = sqlite
+    .query("PRAGMA table_info(agent_recovery_history)")
+    .all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "record_json")) {
+    sqlite.exec(
+      "ALTER TABLE agent_recovery_history ADD COLUMN record_json TEXT",
+    );
   }
+  tablesInitialized = true;
+}
+
+function mapRunbook(row: RunbookRow): Runbook {
+  const parsed = CreateRunbookSchema.parse({
+    name: row.name,
+    ...(row.workspace_id !== null && { workspaceId: row.workspace_id }),
+    enabled: row.enabled === 1,
+    condition: JSON.parse(row.condition_json),
+    action: JSON.parse(row.action_json),
+    safetyRails: JSON.parse(row.safety_rails_json),
+  });
+  return {
+    id: row.id,
+    name: parsed.name,
+    ...(parsed.workspaceId !== undefined && {
+      workspaceId: parsed.workspaceId,
+    }),
+    enabled: parsed.enabled,
+    condition: parsed.condition,
+    action: parsed.action,
+    safetyRails: parsed.safetyRails,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRecovery(row: RecoveryHistoryRow): RecoveryHistoryEntry {
+  const saved = row.record_json
+    ? (JSON.parse(row.record_json) as RecoveryHistoryEntry)
+    : undefined;
+  return {
+    ...saved,
+    id: row.id,
+    agentId: row.agent_id,
+    runbookId: row.runbook_id,
+    runbookName: row.runbook_name,
+    action: row.action,
+    status: row.status,
+    ...(row.block_reason !== null && { blockReason: row.block_reason }),
+    reason: row.reason,
+    explain: JSON.parse(row.explain_json) as RunbookEvaluationExplain,
+    executedAt: row.executed_at,
+    executedAtMs: row.executed_at_ms,
+  };
+}
+
+function persistRecovery(entry: RecoveryHistoryEntry): void {
+  sqlite
+    .query(`INSERT INTO agent_recovery_history
+    (id, agent_id, runbook_id, runbook_name, action, status, block_reason, reason, explain_json, executed_at, executed_at_ms, record_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET status=excluded.status, block_reason=excluded.block_reason,
+      reason=excluded.reason, explain_json=excluded.explain_json,
+      executed_at=excluded.executed_at, executed_at_ms=excluded.executed_at_ms, record_json=excluded.record_json`)
+    .run(
+      entry.id,
+      entry.agentId,
+      entry.runbookId,
+      entry.runbookName,
+      entry.action,
+      entry.status,
+      entry.blockReason ?? null,
+      entry.reason,
+      JSON.stringify(entry.explain),
+      entry.executedAt,
+      entry.executedAtMs,
+      JSON.stringify(entry),
+    );
+}
+
+function readRecovery(id: string): RecoveryHistoryEntry | undefined {
+  const row = sqlite
+    .query("SELECT * FROM agent_recovery_history WHERE id = ?")
+    .get(id) as RecoveryHistoryRow | null;
+  return row ? mapRecovery(row) : undefined;
+}
+
+function runbookFingerprint(runbook: Runbook): string {
+  return createHash("sha256").update(JSON.stringify(runbook)).digest("hex");
+}
+
+function recoverySubject(agentId: string): string {
+  const row = sqlite
+    .query("SELECT subject_id FROM agent_recovery_subjects WHERE agent_id = ?")
+    .get(agentId) as { subject_id: string } | null;
+  return row?.subject_id ?? agentId;
+}
+
+function readAdmissionHistory(nowMs: number): RecoveryHistoryEntry[] {
+  const rows = sqlite
+    .query(`SELECT * FROM agent_recovery_history
+    WHERE executed_at_ms > ? OR status IN ('running', 'interrupted')
+    ORDER BY executed_at_ms DESC, id DESC`)
+    .all(nowMs - 86_400_000) as RecoveryHistoryRow[];
+  return rows.map(mapRecovery);
 }
 
 // ============================================================================
@@ -225,32 +406,23 @@ export function createRunbook(input: CreateRunbookInput): Runbook {
     updatedAt: nowIso,
   };
 
-  runbooksStore.set(runbook.id, runbook);
-
-  if (sqlite) {
-    try {
-      sqlite
-        .query(
-          `INSERT OR REPLACE INTO agent_runbooks
+  sqlite
+    .query(
+      `INSERT OR REPLACE INTO agent_runbooks
            (id, name, workspace_id, enabled, condition_json, action_json, safety_rails_json, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          runbook.id,
-          runbook.name,
-          runbook.workspaceId ?? null,
-          runbook.enabled ? 1 : 0,
-          JSON.stringify(runbook.condition),
-          JSON.stringify(runbook.action),
-          JSON.stringify(runbook.safetyRails),
-          runbook.createdAt,
-          runbook.updatedAt,
-        );
-    } catch (err) {
-      logger.warn({ err, runbookId: runbook.id }, "Failed to persist runbook");
-    }
-  }
-
+    )
+    .run(
+      runbook.id,
+      runbook.name,
+      runbook.workspaceId ?? null,
+      runbook.enabled ? 1 : 0,
+      JSON.stringify(runbook.condition),
+      JSON.stringify(runbook.action),
+      JSON.stringify(runbook.safetyRails),
+      runbook.createdAt,
+      runbook.updatedAt,
+    );
   return runbook;
 }
 
@@ -266,7 +438,7 @@ export function updateRunbook(
   },
 ): Runbook | undefined {
   ensureRunbookTables();
-  const existing = runbooksStore.get(id);
+  const existing = getRunbook(id);
   if (!existing) return undefined;
 
   const mergedInput: CreateRunbookInput = {
@@ -295,23 +467,44 @@ export function updateRunbook(
     updatedAt: new Date().toISOString(),
   };
 
-  runbooksStore.set(id, updated);
+  sqlite
+    .query(`UPDATE agent_runbooks SET name = ?, workspace_id = ?, enabled = ?,
+    condition_json = ?, action_json = ?, safety_rails_json = ?, updated_at = ? WHERE id = ?`)
+    .run(
+      updated.name,
+      updated.workspaceId ?? null,
+      updated.enabled ? 1 : 0,
+      JSON.stringify(updated.condition),
+      JSON.stringify(updated.action),
+      JSON.stringify(updated.safetyRails),
+      updated.updatedAt,
+      id,
+    );
   return updated;
 }
 
 export function listRunbooks(workspaceId?: string): Runbook[] {
   ensureRunbookTables();
-  const all = Array.from(runbooksStore.values());
-  if (!workspaceId) return all;
-  // Multi-tenant inheritance: include global runbooks (no workspaceId) + workspace-specific runbooks
-  return all.filter(
-    (rb) => rb.workspaceId === undefined || rb.workspaceId === workspaceId,
-  );
+  const rows = (
+    workspaceId === undefined
+      ? sqlite
+          .query("SELECT * FROM agent_runbooks ORDER BY created_at, id")
+          .all()
+      : sqlite
+          .query(
+            "SELECT * FROM agent_runbooks WHERE workspace_id IS NULL OR workspace_id = ? ORDER BY created_at, id",
+          )
+          .all(workspaceId)
+  ) as RunbookRow[];
+  return rows.map(mapRunbook);
 }
 
 export function getRunbook(id: string): Runbook | undefined {
   ensureRunbookTables();
-  return runbooksStore.get(id);
+  const row = sqlite
+    .query("SELECT * FROM agent_runbooks WHERE id = ?")
+    .get(id) as RunbookRow | null;
+  return row ? mapRunbook(row) : undefined;
 }
 
 // ============================================================================
@@ -324,56 +517,55 @@ export function evaluateRunbookCondition(
 ): RunbookEvaluationExplain {
   const criteria: CriterionEvaluation[] = [];
   const cond = runbook.condition;
-
-  if (cond.stuckDurationSeconds !== undefined) {
-    const actual = telemetry.stuckDurationSeconds ?? 0;
+  const addCriterion = (
+    criterion: string,
+    value: number | undefined,
+    threshold: number | undefined,
+    maximum = false,
+  ) => {
+    if (threshold === undefined) return;
+    const actual = value !== undefined && Number.isFinite(value) ? value : null;
     criteria.push({
-      criterion: "stuckDurationSeconds >=",
-      passed: actual >= cond.stuckDurationSeconds,
+      criterion,
+      passed:
+        actual !== null &&
+        (maximum ? actual <= threshold : actual >= threshold),
       actual,
-      threshold: cond.stuckDurationSeconds,
+      threshold,
     });
-  }
-
-  if (cond.maxHealthScore !== undefined) {
-    const actual = telemetry.healthScore ?? 100;
-    criteria.push({
-      criterion: "healthScore <=",
-      passed: actual <= cond.maxHealthScore,
-      actual,
-      threshold: cond.maxHealthScore,
-    });
-  }
-
-  if (cond.minErrorRatePercent !== undefined) {
-    const actual = telemetry.errorRatePercent ?? 0;
-    criteria.push({
-      criterion: "errorRatePercent >=",
-      passed: actual >= cond.minErrorRatePercent,
-      actual,
-      threshold: cond.minErrorRatePercent,
-    });
-  }
-
-  if (cond.minContextUsagePercent !== undefined) {
-    const actual = telemetry.contextUsagePercent ?? 0;
-    criteria.push({
-      criterion: "contextUsagePercent >=",
-      passed: actual >= cond.minContextUsagePercent,
-      actual,
-      threshold: cond.minContextUsagePercent,
-    });
-  }
-
-  if (cond.reservationConflictCount !== undefined) {
-    const actual = telemetry.reservationConflictCount ?? 0;
-    criteria.push({
-      criterion: "reservationConflictCount >=",
-      passed: actual >= cond.reservationConflictCount,
-      actual,
-      threshold: cond.reservationConflictCount,
-    });
-  }
+  };
+  // Missing telemetry is unknown, never an invented healthy or zero value.
+  addCriterion(
+    "stuckDurationSeconds >=",
+    telemetry.stuckDurationSeconds,
+    cond.stuckDurationSeconds,
+  );
+  addCriterion(
+    "healthScore <=",
+    telemetry.healthScore,
+    cond.maxHealthScore,
+    true,
+  );
+  addCriterion(
+    "errorRatePercent >=",
+    telemetry.errorRatePercent,
+    cond.minErrorRatePercent,
+  );
+  addCriterion(
+    "errorsPerMinute >=",
+    telemetry.errorsPerMinute,
+    cond.minErrorsPerMinute,
+  );
+  addCriterion(
+    "contextUsagePercent >=",
+    telemetry.contextUsagePercent,
+    cond.minContextUsagePercent,
+  );
+  addCriterion(
+    "reservationConflictCount >=",
+    telemetry.reservationConflictCount,
+    cond.reservationConflictCount,
+  );
 
   const matched =
     criteria.length > 0 && criteria.every((c) => c.passed === true);
@@ -394,17 +586,35 @@ function checkSafetyRails(
   history: RecoveryHistoryEntry[],
   nowMs: number,
   approved: boolean,
+  subjectId = agentId,
 ): SafetyRailBlockReason | undefined {
   const rails = runbook.safetyRails;
   const cooldownCutoff = nowMs - rails.cooldownSeconds * 1000;
   const windowCutoff = nowMs - rails.windowSeconds * 1000;
 
-  const executedHistory = history.filter((h) => h.status === "executed");
+  const sameSubject = (entry: RecoveryHistoryEntry) =>
+    (entry.subjectId ?? entry.agentId) === subjectId;
+  if (history.some((entry) => sameSubject(entry) && entry.status === "running"))
+    return "recovery_in_progress";
+  if (
+    history.some(
+      (entry) =>
+        sameSubject(entry) &&
+        entry.status === "interrupted" &&
+        !entry.resolution,
+    )
+  )
+    return "recovery_unresolved";
+  // Failed and interrupted attempts can already have changed an external
+  // process. Counting only successes would permit an unbounded retry loop.
+  const executedHistory = history.filter((entry) =>
+    ["running", "executed", "failed", "interrupted"].includes(entry.status),
+  );
 
   // 1. Per-agent cooldown check for this runbook
   const recentForAgentAndRunbook = executedHistory.find(
     (h) =>
-      h.agentId === agentId &&
+      sameSubject(h) &&
       h.runbookId === runbook.id &&
       h.executedAtMs > cooldownCutoff,
   );
@@ -414,7 +624,7 @@ function checkSafetyRails(
 
   // 2. Per-agent maxActionsPerWindow check (prevents restart thrash loops)
   const agentWindowActions = executedHistory.filter(
-    (h) => h.agentId === agentId && h.executedAtMs > windowCutoff,
+    (h) => sameSubject(h) && h.executedAtMs > windowCutoff,
   );
   if (agentWindowActions.length >= rails.maxActionsPerWindow) {
     return "agent_window_cap";
@@ -440,27 +650,327 @@ function checkSafetyRails(
 // Recovery Execution & History
 // ============================================================================
 
+type RecoveryOptions = {
+  runbookId?: string;
+  approvalId?: string;
+  actorId?: string;
+  nowMs?: number;
+  reason?: string;
+  source?: "manual" | "automatic";
+};
+
+interface RecoveryRuntime {
+  recoverAgent: (
+    agentId: string,
+    action: Exclude<RunbookActionType, "notify">,
+    options: { targetModel?: string },
+  ) => Promise<RecoveryActionResult>;
+  collectTelemetry: (agentId: string) => Promise<AgentRecoveryTelemetry>;
+}
+
+const productionRuntime: RecoveryRuntime = {
+  recoverAgent: async (agentId, action, options) =>
+    (await import("./agent")).recoverAgent(agentId, action, options),
+  collectTelemetry: async (agentId) => {
+    const [
+      { getManagedAgent, getAgent },
+      { getAgentHealthScoreService },
+      { getAgentState },
+      { getAgentErrorRatePerMinute },
+      { getContextHealth },
+    ] = await Promise.all([
+      import("./agent"),
+      import("./agent-health-score.service"),
+      import("./agent-state-machine"),
+      import("./agent-health-score.events"),
+      import("./context-rotation"),
+    ]);
+    const agent = await getManagedAgent(agentId);
+    const admission = await getAgent(agentId);
+    const state = getAgentState(agentId);
+    if (
+      admission.state === "paused" ||
+      (state &&
+        [LifecycleState.TERMINATED, LifecycleState.TERMINATING].includes(
+          state.currentState,
+        ))
+    ) {
+      throw new RunbookRecoveryError(
+        "RUNBOOK_NOT_APPLICABLE",
+        "Paused or terminating agents require an explicit lifecycle action, not automatic recovery",
+      );
+    }
+    const health = await getAgentHealthScoreService().getAgentScore(agentId, {
+      forceRefresh: true,
+    });
+    const context = getContextHealth(agent);
+    return {
+      agentId,
+      workspaceId: agent.config.workspaceId ?? agent.config.workingDirectory,
+      // An idle agent or a long-running tool is not evidence of a hang.
+      stuckDurationSeconds:
+        agent.activityState === "stalled"
+          ? Math.max(0, (Date.now() - agent.lastActivityAt.getTime()) / 1000)
+          : 0,
+      healthScore: health.score,
+      errorsPerMinute: getAgentErrorRatePerMinute(agentId),
+      // The runtime measures events/minute, not a percentage of requests.
+      // Percentage conditions remain available for explicit sandbox traces.
+      // Lifetime billing is not active context occupancy. An unsupported
+      // driver leaves this predicate unknown, rather than reporting zero.
+      ...(context.usagePercent !== null && {
+        contextUsagePercent: context.usagePercent,
+      }),
+      reservationConflictCount: health.components.reservationConflicts,
+      timestamp: new Date().toISOString(),
+    };
+  },
+};
+
+let recoveryRuntime = productionRuntime;
+
+/** Server-owned telemetry for live requests. Synthetic samples belong in the sandbox. */
+export async function collectAgentRecoveryTelemetry(
+  agentId: string,
+): Promise<AgentRecoveryTelemetry> {
+  return recoveryRuntime.collectTelemetry(agentId);
+}
+
+function makeRecoveryEntry(
+  runbook: Runbook,
+  telemetry: AgentRecoveryTelemetry,
+  explain: RunbookEvaluationExplain,
+  options: RecoveryOptions,
+): RecoveryHistoryEntry {
+  const nowMs = options.nowMs ?? Date.now();
+  return {
+    id: `rec_${ulid()}`,
+    agentId: telemetry.agentId,
+    subjectId: recoverySubject(telemetry.agentId),
+    runbookId: runbook.id,
+    runbookName: runbook.name,
+    runbookFingerprint: runbookFingerprint(runbook),
+    action: runbook.action.type,
+    status: "running",
+    executor: { ...recoveryExecutor },
+    reason:
+      options.reason ??
+      `Runbook '${runbook.name}' matched (${explain.criteria.map((c) => `${c.criterion} ${c.threshold}`).join(", ")})`,
+    explain,
+    executedAt: new Date(nowMs).toISOString(),
+    executedAtMs: nowMs,
+    ...(telemetry.workspaceId !== undefined && {
+      workspaceId: telemetry.workspaceId,
+    }),
+    ...(options.actorId !== undefined && { actorId: options.actorId }),
+  };
+}
+
+function findPendingApproval(
+  runbook: Runbook,
+  telemetry: AgentRecoveryTelemetry,
+  source: RecoveryOptions["source"],
+): RecoveryHistoryEntry | undefined {
+  const rows = sqlite
+    .query(`SELECT * FROM agent_recovery_history WHERE agent_id = ? AND runbook_id = ?
+    AND status IN ('pending_approval', 'denied') ORDER BY executed_at_ms DESC, id DESC LIMIT 50`)
+    .all(telemetry.agentId, runbook.id) as RecoveryHistoryRow[];
+  const fingerprint = runbookFingerprint(runbook);
+  return rows
+    .map(mapRecovery)
+    .find(
+      (entry) =>
+        entry.runbookFingerprint === fingerprint &&
+        (entry.status === "pending_approval" || source === "automatic"),
+    );
+}
+
+async function approvedRecovery(
+  runbook: Runbook,
+  telemetry: AgentRecoveryTelemetry,
+  options: RecoveryOptions,
+): Promise<{ entry?: RecoveryHistoryEntry; approved: boolean }> {
+  let pending = findPendingApproval(runbook, telemetry, options.source);
+  if (options.approvalId) {
+    const approval = await getApproval(options.approvalId);
+    const recoveryId = approval?.operation.details["recoveryId"];
+    pending =
+      typeof recoveryId === "string" ? readRecovery(recoveryId) : undefined;
+    if (!pending || pending.approvalId !== options.approvalId) {
+      throw new RunbookRecoveryError(
+        "APPROVAL_INVALID",
+        "Approval is not bound to a pending recovery",
+      );
+    }
+  }
+  if (!pending) return { approved: false };
+  if (pending.status === "denied" && !options.approvalId)
+    return { entry: pending, approved: false };
+  if (!pending.approvalId) return { entry: pending, approved: false };
+  const approval = await getApproval(pending.approvalId);
+  if (
+    !approval ||
+    pending.status !== "pending_approval" ||
+    pending.agentId !== telemetry.agentId ||
+    pending.runbookId !== runbook.id ||
+    pending.runbookFingerprint !== runbookFingerprint(runbook) ||
+    approval.agentId !== telemetry.agentId ||
+    approval.workspaceId !== (telemetry.workspaceId ?? "default") ||
+    approval.operation.details["recoveryId"] !== pending.id ||
+    approval.operation.details["runbookFingerprint"] !==
+      pending.runbookFingerprint
+  ) {
+    throw new RunbookRecoveryError(
+      "APPROVAL_INVALID",
+      "Approval is stale, already consumed, or belongs to another agent or runbook version",
+    );
+  }
+  if (
+    approval.status === "denied" ||
+    approval.status === "expired" ||
+    approval.status === "cancelled" ||
+    approval.expiresAt.getTime() <= Date.now()
+  ) {
+    pending.status = "denied";
+    pending.error = `Approval ${approval.expiresAt.getTime() <= Date.now() ? "expired" : approval.status}`;
+    pending.completedAt = new Date().toISOString();
+    persistRecovery(pending);
+    return { entry: pending, approved: false };
+  }
+  return { entry: pending, approved: approval.status === "approved" };
+}
+
+async function requestRecoveryApproval(
+  entry: RecoveryHistoryEntry,
+  runbook: Runbook,
+): Promise<void> {
+  try {
+    const approval = await createApprovalRequest({
+      agentId: entry.agentId,
+      sessionId: entry.agentId,
+      workspaceId: entry.workspaceId ?? "default",
+      operation: {
+        type: "execution",
+        description: `Runbook '${runbook.name}': ${runbook.action.type} agent ${entry.agentId}`,
+        details: {
+          recoveryId: entry.id,
+          runbookId: runbook.id,
+          runbookFingerprint: entry.runbookFingerprint,
+          action: runbook.action,
+        },
+      },
+      rule: {
+        id: `runbook:${runbook.id}`,
+        name: runbook.name,
+        description: "Explicit approval required before agent recovery",
+        category: "execution",
+        conditions: [],
+        conditionLogic: "and",
+        action: "approve",
+        severity: "high",
+        message: entry.reason,
+        enabled: true,
+      },
+      correlationId: getCorrelationId(),
+    });
+    entry.approvalId = approval.id;
+    persistRecovery(entry);
+  } catch (error) {
+    entry.status = "failed";
+    entry.error = `Could not create recovery approval: ${error instanceof Error ? error.message : String(error)}`;
+    entry.completedAt = new Date().toISOString();
+    persistRecovery(entry);
+  }
+}
+
+async function executeRecovery(
+  entry: RecoveryHistoryEntry,
+  runbook: Runbook,
+): Promise<RecoveryActionResult> {
+  if (runbook.action.type !== "notify") {
+    return recoveryRuntime.recoverAgent(entry.agentId, runbook.action.type, {
+      ...(runbook.action.targetModel !== undefined && {
+        targetModel: runbook.action.targetModel,
+      }),
+    });
+  }
+  const deliveries = await routeAlert({
+    id: entry.id,
+    type: "agent_auto_recovery",
+    title: `Agent requires attention: ${runbook.name}`,
+    body: entry.reason,
+    severity: runbook.action.notifySeverity ?? "warning",
+    category: "agent",
+    source: { type: "agent", id: entry.agentId },
+    metadata: {
+      agentId: entry.agentId,
+      runbookId: runbook.id,
+      action: runbook.action.type,
+    },
+    timestamp: entry.executedAt,
+  });
+  const delivered = deliveries.filter((delivery) => delivery.status === "sent");
+  if (delivered.length === 0) {
+    throw new Error(
+      "Recovery notification was not delivered; configure an available matching alert channel",
+    );
+  }
+  return {
+    agentId: entry.agentId,
+    deliveryIds: delivered.map((delivery) => delivery.id),
+  };
+}
+
 export async function triggerAgentRecovery(
   telemetry: AgentRecoveryTelemetry,
-  options?: {
-    runbookId?: string;
-    approved?: boolean;
-    nowMs?: number;
-    reason?: string;
-  },
+  options: RecoveryOptions = {},
 ): Promise<{
   triggered: boolean;
   entries: RecoveryHistoryEntry[];
 }> {
   ensureRunbookTables();
-  const nowMs = options?.nowMs ?? Date.now();
-  const approved = options?.approved ?? false;
-
-  const candidates = options?.runbookId
-    ? [runbooksStore.get(options.runbookId)].filter(
-        (r): r is Runbook => r !== undefined,
-      )
-    : listRunbooks(telemetry.workspaceId).filter((r) => r.enabled);
+  recoverInterruptedRunbookRecoveries();
+  const nowMs = options.nowMs ?? Date.now();
+  if (!Number.isFinite(nowMs))
+    throw new Error("Recovery timestamp must be finite");
+  let targetRunbookId = options.runbookId;
+  if (options.approvalId && !targetRunbookId) {
+    const approval = await getApproval(options.approvalId);
+    const id = approval?.operation.details["runbookId"];
+    if (typeof id !== "string")
+      throw new RunbookRecoveryError(
+        "APPROVAL_INVALID",
+        "Not a runbook recovery approval",
+      );
+    targetRunbookId = id;
+  }
+  const targetRunbook = targetRunbookId
+    ? getRunbook(targetRunbookId)
+    : undefined;
+  if (targetRunbookId && !targetRunbook)
+    throw new RunbookRecoveryError(
+      "RUNBOOK_NOT_FOUND",
+      `Runbook ${targetRunbookId} not found`,
+    );
+  if (
+    targetRunbook &&
+    (!targetRunbook.enabled ||
+      (targetRunbook.workspaceId !== undefined &&
+        targetRunbook.workspaceId !== telemetry.workspaceId))
+  ) {
+    throw new RunbookRecoveryError(
+      "RUNBOOK_NOT_APPLICABLE",
+      "Runbook is disabled or belongs to another workspace",
+    );
+  }
+  const candidates = targetRunbook
+    ? [targetRunbook]
+    : listRunbooks(telemetry.workspaceId).filter(
+        (r) =>
+          r.enabled &&
+          (r.workspaceId === undefined ||
+            r.workspaceId === telemetry.workspaceId),
+      );
 
   const entries: RecoveryHistoryEntry[] = [];
 
@@ -470,61 +980,142 @@ export async function triggerAgentRecovery(
       continue;
     }
 
-    const blockReason = checkSafetyRails(
-      runbook,
-      telemetry.agentId,
-      recoveryHistoryStore,
-      nowMs,
-      approved,
-    );
-
-    if (blockReason) {
-      explain.blockedBySafetyRail = blockReason;
+    const approval: { entry?: RecoveryHistoryEntry; approved: boolean } =
+      runbook.action.requireApproval || options.approvalId
+        ? await approvedRecovery(runbook, telemetry, options)
+        : { approved: true };
+    if (approval.entry && !approval.approved) {
+      entries.push(approval.entry);
+      break;
     }
-
-    const status: RecoveryHistoryEntry["status"] =
-      blockReason === "approval_required"
-        ? "pending_approval"
-        : blockReason
-          ? "blocked_safety_rail"
-          : "executed";
-
-    const entry: RecoveryHistoryEntry = {
-      id: `rec_${ulid()}`,
-      agentId: telemetry.agentId,
-      runbookId: runbook.id,
-      runbookName: runbook.name,
-      action: runbook.action.type,
-      status,
-      ...(blockReason !== undefined && { blockReason }),
-      reason:
-        options?.reason ??
-        `Runbook '${runbook.name}' matched (${explain.criteria.map((c) => `${c.criterion} ${c.threshold}`).join(", ")})`,
-      explain,
-      executedAt: new Date(nowMs).toISOString(),
-      executedAtMs: nowMs,
-    };
-
-    recoveryHistoryStore.push(entry);
+    let needsApproval = false;
+    const entry = sqlite
+      .transaction(() => {
+        const current = getRunbook(runbook.id);
+        if (
+          !current ||
+          runbookFingerprint(current) !== runbookFingerprint(runbook) ||
+          !current.enabled
+        ) {
+          throw new RunbookRecoveryError(
+            "RUNBOOK_NOT_APPLICABLE",
+            "Runbook changed while recovery was being admitted",
+          );
+        }
+        const prior = approval.entry
+          ? readRecovery(approval.entry.id)
+          : undefined;
+        if (approval.entry && (!prior || prior.status !== "pending_approval")) {
+          throw new RunbookRecoveryError(
+            "APPROVAL_INVALID",
+            "Recovery approval has already been consumed",
+          );
+        }
+        const subjectId = recoverySubject(telemetry.agentId);
+        const blockReason = checkSafetyRails(
+          runbook,
+          telemetry.agentId,
+          readAdmissionHistory(nowMs),
+          nowMs,
+          approval.approved,
+          subjectId,
+        );
+        if (blockReason === "approval_required") {
+          const pending = findPendingApproval(
+            runbook,
+            telemetry,
+            options.source,
+          );
+          if (pending) return pending;
+        }
+        // A temporarily blocked operation does not consume a valid approval.
+        const admitted =
+          prior && !blockReason
+            ? prior
+            : makeRecoveryEntry(runbook, telemetry, explain, {
+                ...options,
+                nowMs,
+              });
+        admitted.executedAt = new Date(nowMs).toISOString();
+        admitted.executedAtMs = nowMs;
+        admitted.subjectId = subjectId;
+        admitted.explain = explain;
+        if (blockReason) {
+          admitted.blockReason = blockReason;
+          admitted.explain.blockedBySafetyRail = blockReason;
+          admitted.status =
+            blockReason === "approval_required"
+              ? "pending_approval"
+              : "blocked_safety_rail";
+          needsApproval = blockReason === "approval_required";
+        } else {
+          admitted.status = "running";
+          admitted.executor = { ...recoveryExecutor };
+          delete admitted.blockReason;
+          delete admitted.explain.blockedBySafetyRail;
+        }
+        persistRecovery(admitted);
+        return admitted;
+      })
+      .immediate();
     entries.push(entry);
-
-    if (status === "executed") {
-      await routeAlert({
-        id: entry.id,
-        type: "agent_auto_recovery",
-        title: `Runbook Executed: ${runbook.name}`,
-        body: `Executed action '${runbook.action.type}' on agent ${telemetry.agentId}`,
-        severity: runbook.action.notifySeverity ?? "warning",
-        category: "agent",
-        source: { type: "agent", id: telemetry.agentId },
-        metadata: {
-          agentId: telemetry.agentId,
-          runbookId: runbook.id,
-          action: runbook.action.type,
-        },
-        timestamp: entry.executedAt,
-      }).catch(() => {});
+    if (needsApproval) {
+      activeRecoveryIds.add(entry.id);
+      try {
+        await requestRecoveryApproval(entry, runbook);
+      } finally {
+        activeRecoveryIds.delete(entry.id);
+      }
+      break;
     }
+    if (entry.status !== "running") continue;
+
+    let result: RecoveryActionResult;
+    activeRecoveryIds.add(entry.id);
+    try {
+      result = await executeRecovery(entry, runbook);
+    } catch (error) {
+      entry.status = "failed";
+      entry.error = error instanceof Error ? error.message : String(error);
+      entry.completedAt = new Date().toISOString();
+      if (error && typeof error === "object" && "recoveryResult" in error) {
+        entry.result = error.recoveryResult as RecoveryActionResult;
+        // A surviving replacement means the operation has partially applied.
+        // Keep both IDs visible and require reconciliation before another try.
+        if (entry.result?.replacementAgentId) entry.status = "interrupted";
+      }
+      persistOutcome(entry);
+      logger.error(
+        {
+          recoveryId: entry.id,
+          agentId: entry.agentId,
+          error: entry.error,
+          result: entry.result,
+        },
+        "Agent recovery failed",
+      );
+      break;
+    } finally {
+      activeRecoveryIds.delete(entry.id);
+    }
+    entry.status = "executed";
+    entry.result = result;
+    entry.completedAt = new Date().toISOString();
+    // A database failure leaves the attempt 'running'; callers cannot silently
+    // repeat an effect whose durable outcome is unknown.
+    persistOutcome(entry);
+    logger.info(
+      {
+        recoveryId: entry.id,
+        agentId: entry.agentId,
+        action: entry.action,
+        result,
+      },
+      "Agent recovery completed",
+    );
+    // A restart can replace the subject. Do not apply another action using the
+    // source agent's now-stale telemetry.
+    break;
   }
 
   return {
@@ -533,14 +1124,137 @@ export async function triggerAgentRecovery(
   };
 }
 
+function persistOutcome(entry: RecoveryHistoryEntry): void {
+  sqlite
+    .transaction(() => {
+      persistRecovery(entry);
+      if (entry.result?.replacementAgentId) {
+        sqlite
+          .query(
+            "INSERT OR REPLACE INTO agent_recovery_subjects (agent_id, subject_id) VALUES (?, ?)",
+          )
+          .run(
+            entry.result.replacementAgentId,
+            entry.subjectId ?? entry.agentId,
+          );
+      }
+    })
+    .immediate();
+}
+
 export function getAgentRecoveryHistory(
   agentId: string,
   limit: number = 50,
 ): RecoveryHistoryEntry[] {
-  return recoveryHistoryStore
-    .filter((h) => h.agentId === agentId)
-    .slice(-limit)
-    .reverse();
+  ensureRunbookTables();
+  const safeLimit = Number.isFinite(limit)
+    ? Math.max(1, Math.min(1000, Math.floor(limit)))
+    : 50;
+  const rows = sqlite
+    .query(
+      "SELECT * FROM agent_recovery_history WHERE agent_id = ? ORDER BY executed_at_ms DESC, id DESC LIMIT ?",
+    )
+    .all(agentId, safeLimit) as RecoveryHistoryRow[];
+  return rows.map(mapRecovery);
+}
+
+/**
+ * Reconcile attempts whose local execution process is demonstrably gone.
+ * Unknown or remote owners stay blocked. No mutation is replayed on startup.
+ */
+export function recoverInterruptedRunbookRecoveries(): number {
+  ensureRunbookTables();
+  let recovered = 0;
+  sqlite
+    .transaction(() => {
+      const rows = sqlite
+        .query(
+          "SELECT * FROM agent_recovery_history WHERE status IN ('running', 'pending_approval')",
+        )
+        .all() as RecoveryHistoryRow[];
+      for (const row of rows) {
+        const entry = mapRecovery(row);
+        if (activeRecoveryIds.has(entry.id)) continue;
+        // Linked approvals survive their creating process and remain usable.
+        if (entry.status === "pending_approval" && entry.approvalId) continue;
+        if (entry.executor) {
+          if (entry.executor.hostname !== recoveryExecutor.hostname) continue;
+          // A container restart can reuse our PID. A different process nonce
+          // at this exact PID cannot still own an in-flight operation.
+          if (entry.executor.pid === recoveryExecutor.pid) {
+            if (entry.executor.id === recoveryExecutor.id) continue;
+          } else {
+            try {
+              process.kill(entry.executor.pid, 0);
+              continue;
+            } catch (error) {
+              if (
+                !(
+                  error &&
+                  typeof error === "object" &&
+                  "code" in error &&
+                  error.code === "ESRCH"
+                )
+              )
+                continue;
+            }
+          }
+        }
+        if (entry.status === "pending_approval") {
+          // Recovery cannot execute before an approval is linked and consumed.
+          // Close an abandoned request so it cannot block new approvals forever.
+          entry.status = "failed";
+          entry.error =
+            "The approval creator exited before linking an approval. No recovery action was executed; request a fresh approval.";
+        } else {
+          entry.status = "interrupted";
+          entry.error =
+            "The recovery executor exited before recording an outcome. Inspect the agent and checkpoint before acknowledging this attempt; it will not be replayed automatically.";
+        }
+        entry.completedAt = new Date().toISOString();
+        persistRecovery(entry);
+        recovered++;
+      }
+    })
+    .immediate();
+  return recovered;
+}
+
+/** Acknowledge an uncertain outcome after an operator has inspected its effects. */
+export function acknowledgeInterruptedRecovery(
+  id: string,
+  actorId: string,
+  reason: string,
+): RecoveryHistoryEntry {
+  ensureRunbookTables();
+  if (!actorId.trim() || !reason.trim())
+    throw new Error(
+      "An operator identity and reconciliation reason are required",
+    );
+  return sqlite
+    .transaction(() => {
+      const entry = readRecovery(id);
+      if (!entry)
+        throw new RunbookRecoveryError(
+          "RECOVERY_NOT_FOUND",
+          `Recovery ${id} not found`,
+        );
+      if (entry.status !== "interrupted")
+        throw new RunbookRecoveryError(
+          "RECOVERY_NOT_INTERRUPTED",
+          "Only an interrupted recovery can be acknowledged",
+        );
+      if (!entry.resolution) {
+        entry.resolution = {
+          resolvedAt: new Date().toISOString(),
+          resolvedBy: actorId,
+          reason,
+        };
+        persistRecovery(entry);
+      }
+      return entry;
+    })
+    .immediate();
 }
 
 /**
@@ -626,7 +1340,42 @@ export function simulateRunbookSandbox(
   };
 }
 
+export function setRunbookRuntimeForTesting(
+  overrides?: Partial<RecoveryRuntime>,
+): void {
+  if (process.env["NODE_ENV"] !== "test" && process.env["BUN_TEST"] !== "1") {
+    throw new Error("Runbook runtime overrides are only available in tests");
+  }
+  recoveryRuntime = { ...productionRuntime, ...overrides };
+}
+
 export function clearRunbooksForTesting(): void {
-  runbooksStore.clear();
-  recoveryHistoryStore.length = 0;
+  if (process.env["NODE_ENV"] !== "test" && process.env["BUN_TEST"] !== "1") {
+    throw new Error("Runbook clearing is only available in tests");
+  }
+  if (activeRecoveryIds.size > 0)
+    throw new Error("Cannot clear runbooks while recovery is running");
+  ensureRunbookTables();
+  sqlite
+    .transaction(() => {
+      const rows = sqlite
+        .query("SELECT * FROM agent_recovery_history")
+        .all() as RecoveryHistoryRow[];
+      for (const row of rows) {
+        const approvalId = mapRecovery(row).approvalId;
+        if (approvalId)
+          sqlite
+            .query("DELETE FROM approval_requests WHERE id = ?")
+            .run(approvalId);
+      }
+      sqlite
+        .query("DELETE FROM agent_recovery_history WHERE id LIKE 'rec_%'")
+        .run();
+      sqlite.query("DELETE FROM agent_runbooks WHERE id LIKE 'rb_%'").run();
+      sqlite
+        .query("DELETE FROM agent_recovery_subjects WHERE agent_id IS NOT NULL")
+        .run();
+    })
+    .immediate();
+  recoveryRuntime = productionRuntime;
 }
