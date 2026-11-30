@@ -18,10 +18,71 @@ const scenarios = [
   "noisy-process",
   "dry-run",
   "auth",
+  "dcg-boundary",
 ] as const;
 type Scenario = (typeof scenarios)[number];
 
+async function exerciseDcgBoundary(): Promise<void> {
+  const integration = await import("../services/dcg-ru-integration.service");
+  const pending = await import("../services/dcg-pending.service");
+  const directory = mkdtempSync(join(tmpdir(), "flywheel-dcg-boundary-"));
+  const executable = join(directory, "dcg");
+  await Bun.write(
+    executable,
+    [
+      "#!" + process.execPath,
+      'import assert from "node:assert/strict";',
+      "const args = process.argv.slice(2);",
+      'assert.deepEqual(args.slice(0, 4), ["test", "--format", "json", "--"]);',
+      'const mode = process.env.FLYWHEEL_DCG_TEST_MODE;',
+      'if (mode === "invalid") { process.stdout.write("{"); process.exit(0); }',
+      'const decision = mode === "allow" ? "allow" : "deny";',
+      'console.log(JSON.stringify({ schema_version: 1, command: args[4], decision }));',
+      'process.exit(decision === "allow" ? 0 : 1);',
+    ].join("\n"),
+  );
+  chmodSync(executable, 0o755);
+  process.env["PATH"] = directory;
+
+  for (const mode of ["allow", "deny", "invalid"]) {
+    process.env["FLYWHEEL_DCG_TEST_MODE"] = mode;
+    const result = await integration.executeActionWithDCG(
+      "session", "plan", 0, { type: "shell", command: "echo guarded" },
+    );
+    assert.equal(result.success, false);
+    assert.equal(result.blockedByDCG, mode !== "allow");
+    if (mode === "allow") assert.match(result.error ?? "", /no command was executed/);
+  }
+
+  const exception = await pending.createPendingException({
+    command: "echo approved",
+    pack: "core.git",
+    ruleId: "core.git:example",
+    reason: "Reviewable test command",
+    severity: "high",
+  });
+  await pending.approvePendingException(exception.shortCode, "reviewer");
+  const approvedResult = await integration.executeActionWithDCG(
+    "session", "plan", 1, { type: "shell", command: "echo approved" },
+  );
+  assert.equal(approvedResult.success, false);
+  assert.equal(approvedResult.blockedByDCG, false);
+  const unchanged = await pending.getPendingException(exception.shortCode);
+  assert.equal(unchanged?.status, "approved");
+  assert.equal(unchanged?.executedAt, undefined);
+
+  process.env["PATH"] = mkdtempSync(join(tmpdir(), "flywheel-no-dcg-"));
+  const unavailable = await integration.executeActionWithDCG(
+    "session", "plan", 2, { type: "shell", command: "echo unchecked" },
+  );
+  assert.equal(unavailable.success, false);
+  assert.equal(unavailable.blockedByDCG, true);
+  assert.match(unavailable.blockDetails?.reason ?? "", /could not complete/);
+}
+
 async function exerciseSweep(scenario: Scenario): Promise<void> {
+  if (scenario === "dcg-boundary") return exerciseDcgBoundary();
+
   // Real migrations and service instances run in a separate process, isolated
   // from the module mocks used by the rest of the gateway test suite.
   const { db, fleetRepos } = await import("../db");

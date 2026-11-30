@@ -9,7 +9,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { spawn } from "bun";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import { agentSweepPlans } from "../db/schema";
@@ -19,11 +18,11 @@ import {
   getBlockEvents,
   ingestBlockEvent,
 } from "./dcg.service";
+import { type DCGTestResult, testCommand } from "./dcg-cli.service";
 import {
   createPendingException,
   type DCGPendingSeverity,
   listPendingExceptions,
-  markExceptionExecuted,
   validateExceptionForExecution,
 } from "./dcg-pending.service";
 import { logger } from "./logger";
@@ -90,16 +89,6 @@ interface SweepAction {
   push?: boolean;
   version?: string;
   destructive?: boolean;
-}
-
-interface DCGTestResult {
-  blocked: boolean;
-  matchedRule?: {
-    pack: string;
-    ruleId: string;
-    severity: DCGSeverity;
-    reason: string;
-  };
 }
 
 // ============================================================================
@@ -198,63 +187,36 @@ function determineRiskLevel(findings: DCGFinding[]): RiskLevel {
 }
 
 /**
- * Test a command against DCG.
+ * Use the same versioned CLI contract as agent pre-validation. A missing or
+ * failed evaluator is a blocking finding, never an implicit allow.
  */
-async function testCommand(command: string): Promise<DCGTestResult> {
+async function checkCommand(command: string): Promise<DCGTestResult> {
   try {
-    const proc = spawn(["dcg", "test", "--json", command], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-
-    const stdout = await new Response(proc.stdout).text();
-    const exitCode = await proc.exited;
-
-    if (exitCode === 0) {
-      return { blocked: false };
-    }
-
-    // Parse DCG output for block details
-    try {
-      const result = JSON.parse(stdout) as {
-        blocked?: boolean;
-        pack?: string;
-        ruleId?: string;
-        severity?: string;
-        reason?: string;
-      };
-      if (result.blocked) {
-        return {
-          blocked: true,
-          matchedRule: {
-            pack: result.pack || "unknown",
-            ruleId: result.ruleId || "unknown",
-            severity: (result.severity as DCGSeverity) || "high",
-            reason: result.reason || "Command blocked by DCG",
-          },
-        };
-      }
-    } catch {
-      // If parsing fails, assume blocked based on exit code
-      if (exitCode !== 0) {
-        return {
-          blocked: true,
-          matchedRule: {
-            pack: "unknown",
-            ruleId: "unknown",
-            severity: "high",
-            reason: stdout || "Command blocked by DCG",
-          },
-        };
-      }
-    }
-
-    return { blocked: false };
+    return await testCommand(command);
   } catch (error) {
-    // If DCG is not available, don't block
-    logger.warn({ error }, "DCG test failed, allowing command");
-    return { blocked: false };
+    logger.warn({ error }, "DCG evaluation failed; sweep command withheld");
+    return {
+      command,
+      blocked: true,
+      decision: "indeterminate",
+      allowlisted: false,
+      reason: "DCG could not complete safety validation; command must not execute",
+    };
   }
+}
+
+function blockingRule(result: DCGTestResult): {
+  pack: string;
+  ruleId: string;
+  severity: DCGSeverity;
+  reason: string;
+} {
+  return result.matchedRule ?? {
+    pack: "dcg",
+    ruleId: "dcg:unverified",
+    severity: "high",
+    reason: result.reason ?? "DCG withheld execution without a matched rule",
+  };
 }
 
 // ============================================================================
@@ -297,27 +259,22 @@ export async function validateSweepPlan(
     const commands = extractCommandsFromAction(action);
 
     for (const command of commands) {
-      const testResult = await testCommand(command);
-
-      if (testResult.blocked && testResult.matchedRule) {
+      const testResult = await checkCommand(command);
+      if (testResult.blocked || testResult.decision === "warn") {
+        const rule = blockingRule(testResult);
         findings.push({
           actionIndex: i,
           command,
-          ruleId: testResult.matchedRule.ruleId,
-          severity: testResult.matchedRule.severity,
-          reason: testResult.matchedRule.reason,
+          ruleId: rule.ruleId,
+          severity: rule.severity,
+          reason: rule.reason,
         });
-
-        if (
-          testResult.matchedRule.severity === "critical" ||
-          testResult.matchedRule.severity === "high"
-        ) {
-          blockedCommands++;
-        } else {
-          warnings++;
-        }
+        // A deny/ask/indeterminate decision blocks regardless of rule severity.
+        if (testResult.blocked) blockedCommands++;
+        else warnings++;
       }
     }
+
   }
 
   // Determine overall risk level
@@ -441,7 +398,10 @@ export async function createExceptionsForPlan(
   const exceptionCodes: string[] = [];
 
   for (const finding of findings) {
-    if (finding.severity === "critical" || finding.severity === "high") {
+    if (
+      !finding.ruleId.startsWith("dcg:") &&
+      (finding.severity === "critical" || finding.severity === "high")
+    ) {
       const exception = await createPendingException({
         command: finding.command,
         pack: finding.ruleId.split(":")[0] || finding.ruleId,
@@ -474,7 +434,8 @@ export async function createExceptionsForPlan(
 // ============================================================================
 
 /**
- * Execute a single action with DCG checks.
+ * Check an action's execution prerequisites. The actual RU apply path owns
+ * repository execution; this helper cannot claim success without an executor.
  */
 export async function executeActionWithDCG(
   sessionId: string,
@@ -484,88 +445,44 @@ export async function executeActionWithDCG(
 ): Promise<ActionExecutionResult> {
   const correlationId = getCorrelationId();
   const log = getLogger();
-  const startTime = Date.now();
-
-  log.info(
-    {
-      correlationId,
-      sessionId,
-      planId,
-      actionIndex,
-      actionType: action.type,
-    },
-    "Executing action with DCG checks",
-  );
-
   const commands = extractCommandsFromAction(action);
 
   for (const command of commands) {
-    // Check for approved pending exception
-    const commandHash = hashCommand(command);
-    const exception = await validateExceptionForExecution(commandHash);
+    const exception = await validateExceptionForExecution(hashCommand(command));
+    if (exception) continue;
 
-    if (!exception) {
-      // Test if command would be blocked
-      const testResult = await testCommand(command);
-
-      if (testResult.blocked && testResult.matchedRule) {
-        // Log the block event linked to sweep
-        await ingestBlockEvent({
-          timestamp: new Date(),
-          command,
-          pack: testResult.matchedRule.pack,
-          pattern: command.substring(0, 100),
-          ruleId: testResult.matchedRule.ruleId,
-          severity: testResult.matchedRule.severity,
-          reason: testResult.matchedRule.reason,
-          agentId: `sweep:${sessionId}`,
-          contextClassification: "executed",
-        });
-
-        log.warn(
-          {
-            correlationId,
-            sessionId,
-            planId,
-            actionIndex,
-            command: command.substring(0, 50),
-            ruleId: testResult.matchedRule.ruleId,
-          },
-          "Sweep action blocked by DCG",
-        );
-
-        return {
-          success: false,
-          blockedByDCG: true,
-          blockDetails: {
-            ruleId: testResult.matchedRule.ruleId,
-            reason: testResult.matchedRule.reason,
-          },
-        };
-      }
-    }
-
-    // Mark exception as executed if we have one
-    if (exception) {
-      await markExceptionExecuted(exception.id, "success");
+    const result = await checkCommand(command);
+    if (result.blocked) {
+      const rule = blockingRule(result);
+      await ingestBlockEvent({
+        timestamp: new Date(),
+        command,
+        pack: rule.pack,
+        pattern: command.substring(0, 100),
+        ruleId: rule.ruleId,
+        severity: rule.severity,
+        reason: rule.reason,
+        agentId: "sweep:" + sessionId,
+        contextClassification: "executed",
+      });
+      log.warn(
+        { correlationId, sessionId, planId, actionIndex, ruleId: rule.ruleId },
+        "Sweep action blocked by DCG",
+      );
+      return {
+        success: false,
+        blockedByDCG: true,
+        blockDetails: { ruleId: rule.ruleId, reason: rule.reason },
+      };
     }
   }
 
-  const duration = Date.now() - startTime;
-  log.info(
-    {
-      correlationId,
-      sessionId,
-      planId,
-      actionIndex,
-      duration_ms: duration,
-    },
-    "Action executed successfully",
-  );
-
+  // Do not consume allow-once exceptions or write a successful execution audit:
+  // no command has run here, and the caller has not supplied a repository executor.
   return {
-    success: true,
+    success: false,
     blockedByDCG: false,
+    error: "DCG preflight completed, but no action executor is configured; no command was executed",
   };
 }
 
