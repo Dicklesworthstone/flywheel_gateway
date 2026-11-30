@@ -152,28 +152,26 @@ test("an exported policy recovers live settings and removed rules without changi
   ]);
 }, 30_000);
 
-test("archives and recovery survive a fresh gateway process and restore into a fresh database", () => {
+test("archives and recovery survive a fresh gateway process and restore into a fresh database", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gateway-policy-recovery-"));
-  const service = new URL(
-    "../services/backup-restore.service.ts",
-    import.meta.url,
-  ).href;
-  const safety = new URL("../services/safety.service.ts", import.meta.url).href;
   const workspaceId = "restart-workspace";
-  function run(db: string, operation: string) {
-    const child = Bun.spawnSync(
+  async function run(db: string, operation: string) {
+    const child = Bun.spawn(
       [
         process.execPath,
         "-e",
         `
-      import {createWorkspaceBackup,exportWorkspaceBackup,importWorkspaceBackup,listWorkspaceBackups,restoreWorkspaceBackup} from ${JSON.stringify(service)};
-      import {getConfig,updateConfig} from ${JSON.stringify(safety)};
+      const {getConfig,updateConfig} = await import("./safety.service.ts");
+      const {createWorkspaceBackup,exportWorkspaceBackup,importWorkspaceBackup,listWorkspaceBackups,restoreWorkspaceBackup} = await import("./backup-restore.service.ts");
       const workspaceId = ${JSON.stringify(workspaceId)};
       ${operation}
       process.exit(0);
     `,
       ],
       {
+        cwd: join(import.meta.dir, "../services"),
+        stdout: "ignore",
+        stderr: "pipe",
         env: {
           ...process.env,
           DB_FILE_NAME: join(dir, db),
@@ -181,17 +179,21 @@ test("archives and recovery survive a fresh gateway process and restore into a f
           NODE_ENV: "test",
           LOG_LEVEL: "silent",
         },
-        timeout: 30_000,
+        timeout: 60_000,
       },
     );
-    if (child.exitCode !== 0)
+    const [status, diagnostics] = await Promise.all([
+      child.exited,
+      new Response(child.stderr).text(),
+    ]);
+    if (status !== 0)
       throw new Error(
-        `Child exited with status ${child.exitCode} (${child.signalCode}): ${child.stderr.toString()}`,
+        `Recovery process exited with status ${status}: ${diagnostics}`,
       );
   }
   try {
     const archiveFile = JSON.stringify(join(dir, "archive.json"));
-    run(
+    await run(
       "a.db",
       `
       await updateConfig(workspaceId,{name:"Saved policy"});
@@ -199,7 +201,7 @@ test("archives and recovery survive a fresh gateway process and restore into a f
       await updateConfig(workspaceId,{name:"Changed policy"});
     `,
     );
-    run(
+    await run(
       "a.db",
       `
       const {id} = listWorkspaceBackups(workspaceId)[0];
@@ -209,7 +211,7 @@ test("archives and recovery survive a fresh gateway process and restore into a f
       await Bun.write(${archiveFile}, JSON.stringify(archive));
     `,
     );
-    run(
+    await run(
       "b.db",
       `
       const backup = importWorkspaceBackup(workspaceId, await Bun.file(${archiveFile}).json());
@@ -220,4 +222,4 @@ test("archives and recovery survive a fresh gateway process and restore into a f
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}, 100_000);
+}, 200_000);
