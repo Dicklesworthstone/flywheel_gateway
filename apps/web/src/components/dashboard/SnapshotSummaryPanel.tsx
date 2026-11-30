@@ -35,7 +35,7 @@ import {
   getAgentStateInfo,
   getAgentTypeColor,
   getHealthTone,
-  useSnapshot,
+  type useSnapshot,
 } from "../../hooks/useSnapshot";
 import {
   fadeVariants,
@@ -385,10 +385,12 @@ function IssuesList({ issues }: IssuesListProps) {
 // Main Component
 // ============================================================================
 
-export function SnapshotSummaryPanel() {
-  const { data, isLoading, error, usingMockData, refetch } = useSnapshot({
-    pollingInterval: 30000, // Auto-refresh every 30 seconds
-  });
+export function SnapshotSummaryPanel({
+  snapshot,
+}: {
+  snapshot: ReturnType<typeof useSnapshot>;
+}) {
+  const { data, isLoading, error, usingMockData, refetch } = snapshot;
 
   if (isLoading && !data) {
     return (

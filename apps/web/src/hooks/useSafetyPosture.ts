@@ -5,7 +5,8 @@
  * installation status and ACFS checksum age for tool integrity verification.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { readHealthReport } from "../lib/health-report";
 import { useUiStore } from "../stores/ui";
 import { useAllowMockFallback } from "./useMockFallback";
 
@@ -141,22 +142,15 @@ const mockSafetyPosture: SafetyPostureResponse = {
 
 const API_BASE = "/api/safety";
 
-async function fetchAPI<T>(endpoint: string): Promise<T> {
+async function fetchAPI<T>(endpoint: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(`${API_BASE}${endpoint}`, {
+    signal,
     headers: {
       "Content-Type": "application/json",
     },
   });
 
-  if (!response.ok) {
-    const error = await response
-      .json()
-      .catch(() => ({ message: "Request failed" }));
-    throw new Error(error.message || `HTTP ${response.status}`);
-  }
-
-  const json = await response.json();
-  return json.data ?? json;
+  return readHealthReport<T>(response, "safety_posture");
 }
 
 // ============================================================================
@@ -182,33 +176,40 @@ export function useSafetyPosture(): UseQueryResult<SafetyPostureResponse> {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
 
+  const request = useRef<AbortController | null>(null);
+
   const fetch = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setIsLoading(true);
     setError(null);
 
     if (mockMode) {
-      // Simulate network delay
-      await new Promise((r) => setTimeout(r, 300));
       setData(mockSafetyPosture);
       setIsLoading(false);
       return;
     }
 
     try {
-      const result = await fetchAPI<SafetyPostureResponse>("/posture");
+      const result = await fetchAPI<SafetyPostureResponse>(
+        "/posture",
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
       setData(result);
     } catch (e) {
+      if (controller.signal.aborted) return;
       setError(e instanceof Error ? e : new Error("Unknown error"));
-      if (allowMockFallback) {
-        setData(mockSafetyPosture);
-      }
+      setData(allowMockFallback ? mockSafetyPosture : null);
     } finally {
-      setIsLoading(false);
+      if (!controller.signal.aborted) setIsLoading(false);
     }
   }, [mockMode, allowMockFallback]);
 
   useEffect(() => {
     fetch();
+    return () => request.current?.abort();
   }, [fetch]);
 
   return { data, isLoading, error, refetch: fetch };

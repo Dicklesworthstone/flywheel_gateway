@@ -11,6 +11,7 @@
 import type { SystemSnapshot } from "@flywheel/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "../components/ui/Toaster";
+import { readHealthReport } from "../lib/health-report";
 import { useUiStore } from "../stores/ui";
 import { useAllowMockFallback } from "./useMockFallback";
 
@@ -237,27 +238,24 @@ function refreshMockSnapshotTimestamps(
 
 const API_BASE = "/api/system";
 
-async function fetchAPI<T>(endpoint: string, bypassCache = false): Promise<T> {
+async function fetchAPI<T>(
+  endpoint: string,
+  bypassCache: boolean,
+  signal: AbortSignal,
+): Promise<T> {
   const url = new URL(`${API_BASE}${endpoint}`, window.location.origin);
   if (bypassCache) {
     url.searchParams.set("bypass_cache", "true");
   }
 
   const response = await fetch(url.toString(), {
+    signal,
     headers: {
       "Content-Type": "application/json",
     },
   });
 
-  if (!response.ok) {
-    const error = await response
-      .json()
-      .catch(() => ({ message: "Request failed" }));
-    throw new Error(error.message || `HTTP ${response.status}`);
-  }
-
-  const json = await response.json();
-  return json.data ?? json;
+  return readHealthReport<T>(response, "system_snapshot");
 }
 
 // ============================================================================
@@ -290,27 +288,37 @@ export function useSnapshot(options?: {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
   const [usingMockData, setUsingMockData] = useState(false);
+  const request = useRef<AbortController | null>(null);
 
   const fetchSnapshot = useCallback(
     async (bypassCache = false) => {
+      if (request.current && !bypassCache) return;
+      request.current?.abort();
+      const controller = new AbortController();
+      request.current = controller;
       setIsLoading(true);
       setError(null);
 
       if (mockMode) {
-        // Simulate network delay
-        await new Promise((r) => setTimeout(r, 300));
         setData(refreshMockSnapshotTimestamps(mockSnapshot));
         setUsingMockData(true);
         setIsLoading(false);
+        request.current = null;
         return;
       }
 
       try {
-        const result = await fetchAPI<SystemSnapshot>("/snapshot", bypassCache);
+        const result = await fetchAPI<SystemSnapshot>(
+          "/snapshot",
+          bypassCache,
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
         setData(result);
         setUsingMockData(false);
         toastStateRef.current = "none";
       } catch (e) {
+        if (controller.signal.aborted) return;
         const err = e instanceof Error ? e : new Error("Unknown error");
         setError(err);
 
@@ -332,7 +340,10 @@ export function useSnapshot(options?: {
           }
         }
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) {
+          request.current = null;
+          setIsLoading(false);
+        }
       }
     },
     [mockMode, allowMockFallback],
@@ -340,6 +351,10 @@ export function useSnapshot(options?: {
 
   useEffect(() => {
     fetchSnapshot();
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
   }, [fetchSnapshot]);
 
   // Optional polling
