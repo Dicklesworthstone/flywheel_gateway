@@ -107,6 +107,8 @@ export function canSubscribe(
       return { allowed: true };
     }
 
+    // System job results are also published to session:job. A session label
+    // on a job does not establish a recipient or workspace owner.
     // System channels: require admin access
     case "system:health":
     case "system:metrics":
@@ -116,6 +118,7 @@ export function canSubscribe(
     case "system:fleet":
     case "system:supervisor":
     case "system:jobs":
+    case "session:job":
     case "system:context":
     case "system:processes": {
       if (!auth.isAdmin) {
@@ -127,8 +130,7 @@ export function canSubscribe(
       return { allowed: true };
     }
 
-    // Session channels: just need authentication
-    case "session:job":
+    // Session health is available to authenticated subscribers.
     case "session:health": {
       return { allowed: true };
     }

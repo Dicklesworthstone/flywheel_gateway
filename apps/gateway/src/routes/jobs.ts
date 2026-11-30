@@ -11,6 +11,7 @@
 import { parseListQuery } from "@flywheel/shared/api/pagination";
 import { Hono } from "hono";
 import { z } from "zod";
+import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
   getJobService,
@@ -31,6 +32,9 @@ import {
 import { transformZodError } from "../utils/validation";
 
 const jobs = new Hono();
+// The queue executes system-wide handlers and retains their filesystem results.
+// Jobs (including older rows) have no enforced workspace ownership boundary.
+jobs.use("*", requireAdminMiddleware());
 
 // ============================================================================
 // Validation Schemas
