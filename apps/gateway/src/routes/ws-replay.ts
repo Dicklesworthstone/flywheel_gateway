@@ -10,19 +10,12 @@
  */
 
 import { Hono } from "hono";
-import { getCorrelationId, getLogger } from "../middleware/correlation";
-import {
-  getStats,
-  type ReplayRequest,
-  replayEvents,
-} from "../services/ws-event-log.service";
+import { requireAdminMiddleware } from "../middleware/auth";
+import { getStats } from "../services/ws-event-log.service";
 import { sendResource } from "../utils/response";
+import { replayChannel } from "./ws";
 
-const wsReplay = new Hono<{
-  Variables: {
-    userId?: string;
-  };
-}>();
+const wsReplay = new Hono();
 
 /**
  * GET /ws/replay - Replay WebSocket events from a cursor.
@@ -42,8 +35,6 @@ const wsReplay = new Hono<{
  * - cursorExpired: Whether the provided cursor was expired
  */
 wsReplay.get("/replay", async (c) => {
-  const log = getLogger();
-
   // Parse query parameters
   const channel = c.req.query("channel");
   if (!channel) {
@@ -62,51 +53,7 @@ wsReplay.get("/replay", async (c) => {
   const limitStr = c.req.query("limit");
   const limit = limitStr ? Math.min(parseInt(limitStr, 10) || 100, 1000) : 100;
 
-  // Get connection ID from header or generate one
-  const connectionId =
-    c.req.header("X-Connection-Id") || `http-${crypto.randomUUID()}`;
-
-  // Get user ID from auth context if available
-  const userId = c.get("userId");
-
-  // Build request object, omitting undefined properties for exactOptionalPropertyTypes
-  const request: ReplayRequest = {
-    connectionId,
-    channel,
-    ...(userId !== undefined && { userId }),
-    ...(cursor !== undefined && { fromCursor: cursor }),
-    ...(getCorrelationId() !== undefined && {
-      correlationId: getCorrelationId(),
-    }),
-  };
-
-  log.info(
-    { channel, cursor, limit, connectionId },
-    "WebSocket replay requested",
-  );
-
-  const result = await replayEvents(request, limit);
-
-  // Log replay statistics
-  log.info(
-    {
-      channel,
-      messagesReplayed: result.messages.length,
-      hasMore: result.hasMore,
-      cursorExpired: result.cursorExpired,
-    },
-    "WebSocket replay completed",
-  );
-
-  return sendResource(c, "ws_replay", {
-    channel,
-    messages: result.messages,
-    lastCursor: result.lastCursor,
-    hasMore: result.hasMore,
-    cursorExpired: result.cursorExpired,
-    usedSnapshot: result.usedSnapshot,
-    count: result.messages.length,
-  });
+  return replayChannel(c, channel, cursor, limit);
 });
 
 /**
@@ -118,7 +65,7 @@ wsReplay.get("/replay", async (c) => {
  * - oldestEventAge: Age of oldest event in milliseconds
  * - newestEventAge: Age of newest event in milliseconds
  */
-wsReplay.get("/stats", async (c) => {
+wsReplay.get("/stats", requireAdminMiddleware(), async (c) => {
   const stats = await getStats();
 
   return sendResource(c, "ws_event_log_stats", {

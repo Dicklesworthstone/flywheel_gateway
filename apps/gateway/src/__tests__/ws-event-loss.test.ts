@@ -116,6 +116,7 @@ describe("RingBuffer Drop Stats", () => {
 import type { ServerWebSocket } from "bun";
 import { Hono } from "hono";
 import { ws as wsRoutes } from "../routes/ws";
+import { wsReplay } from "../routes/ws-replay";
 import {
   type AuthContext,
   type ConnectionData,
@@ -310,5 +311,48 @@ describe("WebSocketHub Slow-Client Backpressure & Replay Stress Tests", () => {
     expect(body.data.hub.eventLoss.droppedEvents).toBe(0);
     expect(body.data.hub.eventLoss.slowClientDisconnects).toBe(0);
     expect(typeof body.data.eventLog.totalEvents).toBe("number");
+  });
+});
+
+describe("HTTP replay permissions", () => {
+  test("both routes honor the same workspace and administrative scopes", async () => {
+    const previousKey = process.env["GATEWAY_ADMIN_KEY"];
+    process.env["GATEWAY_ADMIN_KEY"] = "replay-test-only";
+    try {
+      for (const route of [wsRoutes, wsReplay]) {
+        const bare = new Hono().route("/events", route);
+        expect(
+          (await bare.request("/events/replay?channel=system:jobs")).status,
+        ).toBe(401);
+        const app = new Hono<{ Variables: { auth: AuthContext } }>();
+        app.use("*", async (c, next) => {
+          c.set("auth", {
+            userId: "alice",
+            workspaceIds: ["my-workspace"],
+            isAdmin: false,
+          });
+          await next();
+        });
+        app.route("/events", route);
+        const own = await app.request(
+          "/events/replay?channel=workspace:agents:my-workspace",
+        );
+        expect(own.status).toBe(200);
+        expect((await own.json()).data.channel).toBe(
+          "workspace:agents:my-workspace",
+        );
+        expect(
+          (
+            await app.request(
+              "/events/replay?channel=workspace:agents:other-workspace",
+            )
+          ).status,
+        ).toBe(403);
+        expect((await app.request("/events/stats")).status).toBe(403);
+      }
+    } finally {
+      if (previousKey === undefined) delete process.env["GATEWAY_ADMIN_KEY"];
+      else process.env["GATEWAY_ADMIN_KEY"] = previousKey;
+    }
   });
 });

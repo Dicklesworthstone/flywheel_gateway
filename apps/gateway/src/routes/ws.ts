@@ -1,5 +1,6 @@
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import { isAuthEnabled, requireAdminMiddleware } from "../middleware/auth";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import { audit } from "../services/audit";
 import {
@@ -37,13 +38,7 @@ function getClientIp(c: Context): string | undefined {
   return undefined;
 }
 
-function getAuthContext(c: Context): AuthContext {
-  return (
-    (c.get("auth") as AuthContext | undefined) ?? createInternalAuthContext()
-  );
-}
-
-ws.get("/stats", async (c) => {
+ws.get("/stats", requireAdminMiddleware(), async (c) => {
   const hubStats = getHub().getStats();
   const eventLogStats = await getEventLogStats();
   return sendResource(c, "ws_stats", {
@@ -53,7 +48,6 @@ ws.get("/stats", async (c) => {
 });
 
 ws.get("/replay", async (c) => {
-  const log = getLogger();
   const parsed = ReplayQuerySchema.safeParse({
     channel: c.req.query("channel"),
     cursor: c.req.query("cursor"),
@@ -64,13 +58,37 @@ ws.get("/replay", async (c) => {
     return sendValidationError(c, transformZodError(parsed.error));
   }
 
-  const channelStr = parsed.data.channel;
+  return replayChannel(
+    c,
+    parsed.data.channel,
+    parsed.data.cursor,
+    parsed.data.limit ?? 100,
+  );
+});
+
+/** Both HTTP replay surfaces share the live channel authorization policy. */
+export async function replayChannel(
+  c: Context,
+  channelStr: string,
+  fromCursor: string | undefined,
+  limit: number,
+) {
+  const log = getLogger();
   const channel = parseChannel(channelStr);
   if (!channel) {
     return sendError(c, "INVALID_REQUEST", "Invalid channel format", 400);
   }
 
-  const auth = getAuthContext(c);
+  const auth =
+    (c.get("auth") as AuthContext | undefined) ??
+    (isAuthEnabled() ? undefined : createInternalAuthContext());
+  if (!auth)
+    return sendError(
+      c,
+      "AUTH_TOKEN_INVALID",
+      "Authorization token required",
+      401,
+    );
   const authResult = canSubscribe(auth, channel);
   if (!authResult.allowed) {
     return sendError(
@@ -91,12 +109,12 @@ ws.get("/replay", async (c) => {
         connectionId,
         ...(auth.userId !== undefined && { userId: auth.userId }),
         channel: channelStr,
-        ...(parsed.data.cursor !== undefined && {
-          fromCursor: parsed.data.cursor,
+        ...(fromCursor !== undefined && {
+          fromCursor,
         }),
         ...(correlationId !== undefined && { correlationId }),
       },
-      parsed.data.limit ?? 100,
+      limit,
     );
 
     const ipAddress = getClientIp(c);
@@ -112,14 +130,18 @@ ws.get("/replay", async (c) => {
       ...(ipAddress !== undefined && { ipAddress }),
       ...(userAgent !== undefined && { userAgent }),
       metadata: {
-        cursor: parsed.data.cursor,
-        limit: parsed.data.limit,
+        cursor: fromCursor,
+        limit,
         cursorExpired: result.cursorExpired,
         messageCount: result.messages.length,
       },
     });
 
-    return sendResource(c, "ws_replay", { channel: channelStr, ...result });
+    return sendResource(c, "ws_replay", {
+      channel: channelStr,
+      ...result,
+      count: result.messages.length,
+    });
   } catch (error) {
     log.error({ error, channel: channelStr }, "WS replay failed");
 
@@ -136,12 +158,12 @@ ws.get("/replay", async (c) => {
       ...(ipAddress !== undefined && { ipAddress }),
       ...(userAgent !== undefined && { userAgent }),
       metadata: {
-        cursor: parsed.data.cursor,
-        limit: parsed.data.limit,
+        cursor: fromCursor,
+        limit,
       },
     });
     return sendError(c, "INTERNAL_ERROR", "Replay failed", 500);
   }
-});
+}
 
 export { ws };
