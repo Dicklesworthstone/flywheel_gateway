@@ -11,6 +11,7 @@ import {
   getIdempotencyStats,
   idempotencyMiddleware,
   pruneExpiredRecords,
+  pruneStalePendingRequests,
   setIdempotencyRecord,
 } from "../middleware/idempotency";
 
@@ -615,6 +616,108 @@ describe("Idempotency Middleware", () => {
       expect(res1.status).toBe(500);
       expect(res2.status).toBe(200);
       expect(callCount).toBe(2);
+    });
+
+    test("a burst of retries elects just one new owner after a transient failure", async () => {
+      const app = new Hono();
+      let calls = 0;
+      let running = 0;
+      let peak = 0;
+      app.use("*", idempotencyMiddleware());
+      app.post("/jobs", async (c) => {
+        const attempt = ++calls;
+        peak = Math.max(peak, ++running);
+        await Bun.sleep(20);
+        running--;
+        return c.json({ attempt }, attempt === 1 ? 503 : 201);
+      });
+      const request = {
+        method: "POST",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+      };
+      const responses = await Promise.all(
+        Array.from({ length: 8 }, () => app.request("/jobs", request)),
+      );
+      expect(responses.filter((res) => res.status === 503)).toHaveLength(1);
+      expect(responses.filter((res) => res.status === 201)).toHaveLength(7);
+      expect(calls).toBe(2);
+      expect(peak).toBe(1);
+      for (const res of responses.filter((r) => r.status === 201)) {
+        expect(await res.json()).toEqual({ attempt: 2 });
+      }
+    });
+
+    test("binds the query to the key even while its owner is still processing", async () => {
+      const app = new Hono();
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let calls = 0;
+      app.use("*", idempotencyMiddleware());
+      app.post("/items", async () => {
+        calls++;
+        started.resolve();
+        await release.promise;
+        return new Response(null, { status: 204 });
+      });
+      const request = {
+        method: "POST",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+      };
+      const first = app.request("/items?workspace=A", request);
+      await started.promise;
+      try {
+        const mismatch = await app.request("/items?workspace=B", request);
+        expect(mismatch.status).toBe(422);
+        expect((await mismatch.json()).error.code).toBe(
+          "IDEMPOTENCY_KEY_MISMATCH",
+        );
+        // Cleaning up old waiters must never hand their owner's key to another handler.
+        const clock = Date.now;
+        try {
+          Date.now = () => clock() + 6 * 60 * 1000;
+          expect(pruneStalePendingRequests()).toBe(1);
+        } finally {
+          Date.now = clock;
+        }
+        expect((await app.request("/items?workspace=A", request)).status).toBe(
+          409,
+        );
+      } finally {
+        release.resolve();
+      }
+      expect((await first).status).toBe(204);
+      const replay = await app.request("/items?workspace=A", request);
+      expect(replay.status).toBe(204);
+      expect(replay.body).toBeNull();
+      expect(calls).toBe(1);
+      expect((await app.request("/items?workspace=B", request)).status).toBe(
+        422,
+      );
+    });
+
+    test("replays the original bytes and resource location", async () => {
+      const app = new Hono();
+      const bytes = new Uint8Array([255, 0, 128, 12]);
+      app.use("*", idempotencyMiddleware());
+      app.post(
+        "/exports",
+        () =>
+          new Response(bytes, {
+            status: 201,
+            headers: {
+              Location: "/exports/one",
+              "Content-Type": "application/octet-stream",
+            },
+          }),
+      );
+      const request = {
+        method: "POST",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+      };
+      await app.request("/exports", request);
+      const replay = await app.request("/exports", request);
+      expect(replay.headers.get("Location")).toBe("/exports/one");
+      expect(new Uint8Array(await replay.arrayBuffer())).toEqual(bytes);
     });
 
     test("preserves content-type header", async () => {

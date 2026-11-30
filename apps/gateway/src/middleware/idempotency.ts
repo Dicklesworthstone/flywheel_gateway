@@ -8,6 +8,7 @@
  * 3. On concurrent duplicate: Block until first completes, return same result
  */
 
+import { createHash } from "node:crypto";
 import type { Context, Next } from "hono";
 import { getCorrelationId, getLogger } from "./correlation";
 
@@ -21,7 +22,7 @@ export interface IdempotencyRecord {
   path: string;
   status: number;
   headers: Record<string, string>;
-  body: string;
+  body: string | ArrayBuffer | null;
   createdAt: Date;
   expiresAt: Date;
   fingerprint: string;
@@ -40,12 +41,14 @@ export interface IdempotencyConfig {
   excludePaths?: string[];
 }
 
+type PendingOutcome = IdempotencyRecord | "retry" | "still_processing";
+
 type PendingRequest = {
-  promise: Promise<IdempotencyRecord>;
-  resolve: (record: IdempotencyRecord) => void;
-  reject: (error: Error) => void;
-  /** When the pending request was created (for stale cleanup) */
-  createdAt: Date;
+  fingerprint: string;
+  promise: Promise<PendingOutcome>;
+  settle: (outcome: PendingOutcome) => void;
+  createdAt: number;
+  waitExpired: boolean;
 };
 
 /** Maximum age for pending requests before they're considered stale (5 minutes) */
@@ -77,19 +80,11 @@ function getIdempotencyScopeKey(c: Context): string | null {
   // Stable ordering so the same context yields the same scope key
   workspaceIds.sort();
 
-  const parts: string[] = [];
-  if (isAdmin) parts.push("admin");
-  if (userId) parts.push(`user:${userId}`);
-  if (apiKeyId) parts.push(`apiKey:${apiKeyId}`);
-  if (workspaceIds.length > 0)
-    parts.push(`workspaces:${workspaceIds.join(",")}`);
-
-  return parts.length > 0 ? parts.join("|") : null;
+  return JSON.stringify([isAdmin, userId, apiKeyId, workspaceIds]);
 }
 
 function getScopedIdempotencyKey(c: Context, idempotencyKey: string): string {
-  const scopeKey = getIdempotencyScopeKey(c);
-  return scopeKey ? `${scopeKey}::${idempotencyKey}` : idempotencyKey;
+  return JSON.stringify([getIdempotencyScopeKey(c), idempotencyKey]);
 }
 
 // ============================================================================
@@ -150,16 +145,19 @@ export function pruneExpiredRecords(): number {
 }
 
 /**
- * Prune stale pending requests (safety net for requests that never complete).
- * Normally the finally block cleans these up, but this catches edge cases.
+ * Release waiters after the deadline. Only the owner can release the key:
+ * a slow handler can still commit a side effect after its waiters time out.
  */
 export function pruneStalePendingRequests(): number {
   const now = Date.now();
   let count = 0;
-  for (const [key, pending] of pendingRequests) {
-    if (now - pending.createdAt.getTime() > PENDING_REQUEST_MAX_AGE_MS) {
-      pending.reject(new Error("Pending request timed out (stale cleanup)"));
-      pendingRequests.delete(key);
+  for (const pending of pendingRequests.values()) {
+    if (
+      !pending.waitExpired &&
+      now - pending.createdAt > PENDING_REQUEST_MAX_AGE_MS
+    ) {
+      pending.waitExpired = true;
+      pending.settle("still_processing");
       count++;
     }
   }
@@ -243,34 +241,37 @@ export function getIdempotencyStats(): {
 /**
  * Generate a fingerprint for a request to detect mismatched replay attempts.
  */
-async function generateFingerprint(
-  method: string,
-  path: string,
-  body: ArrayBuffer | null,
-): Promise<string> {
-  const meta = `${method}:${path}:`;
-  const encoder = new TextEncoder();
-  const metaBuffer = encoder.encode(meta);
+async function generateFingerprint(request: Request): Promise<string> {
+  const url = new URL(request.url);
+  const meta = [
+    request.method,
+    url.pathname + url.search,
+    request.headers.get("content-type"),
+  ];
+  return createHash("sha256")
+    .update(JSON.stringify(meta))
+    .update(new Uint8Array(await request.clone().arrayBuffer()))
+    .digest("hex");
+}
 
-  let dataBuffer: Uint8Array;
-  if (body) {
-    const bodyArray = new Uint8Array(body);
-    dataBuffer = new Uint8Array(metaBuffer.length + bodyArray.length);
-    dataBuffer.set(metaBuffer);
-    dataBuffer.set(bodyArray, metaBuffer.length);
-  } else {
-    dataBuffer = metaBuffer;
-  }
+function replayResponse(record: IdempotencyRecord): Response {
+  const headers = new Headers(record.headers);
+  headers.set("X-Idempotent-Replayed", "true");
+  return new Response(record.body, { status: record.status, headers });
+}
 
-  // Create a fresh ArrayBuffer from the Uint8Array to satisfy TypeScript's strict typing
-  const digestInput = new ArrayBuffer(dataBuffer.byteLength);
-  new Uint8Array(digestInput).set(dataBuffer);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", digestInput);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray
-    .slice(0, 8)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+function mismatchResponse(c: Context) {
+  return c.json(
+    {
+      error: {
+        code: "IDEMPOTENCY_KEY_MISMATCH",
+        message: "Idempotency key was used with a different request",
+        correlationId: getCorrelationId(),
+        timestamp: new Date().toISOString(),
+      },
+    },
+    422,
+  );
 }
 
 // ============================================================================
@@ -352,207 +353,90 @@ export function idempotencyMiddleware(config: IdempotencyConfig = {}) {
       );
     }
 
-    // Get request body for fingerprinting
-    let bodyBuffer: ArrayBuffer | null = null;
-    try {
-      bodyBuffer = await c.req.arrayBuffer();
-      // Re-create the request with the body so downstream handlers can read it
-      const originalRequest = c.req.raw;
-
-      // Prepare headers for the new request:
-      // 1. Clone original headers
-      // 2. Remove Content-Encoding (body is already decoded)
-      // 3. Remove Transfer-Encoding (body is fixed, not chunked)
-      // 4. Update Content-Length to match the byte length
-      const newHeaders = new Headers(originalRequest.headers);
-      newHeaders.delete("content-encoding");
-      newHeaders.delete("transfer-encoding");
-      if (bodyBuffer) {
-        newHeaders.set("content-length", String(bodyBuffer.byteLength));
+    const fingerprint = await generateFingerprint(c.req.raw);
+    // Acquire synchronously after fingerprinting. When an owner fails, all
+    // waiters re-enter this loop so only one can become the next owner.
+    while (true) {
+      const cached = getIdempotencyRecord(scopedKey);
+      if (cached) {
+        return cached.fingerprint === fingerprint
+          ? replayResponse(cached)
+          : mismatchResponse(c);
       }
+      const pending = pendingRequests.get(scopedKey);
+      if (!pending) break;
+      if (pending.fingerprint !== fingerprint) return mismatchResponse(c);
 
-      const newRequest = new Request(originalRequest.url, {
-        method: originalRequest.method,
-        headers: newHeaders,
-        body: bodyBuffer,
-      });
-      // Note: Mutating c.req.raw to allow body re-reading downstream
-      (c.req as { raw: Request }).raw = newRequest;
-    } catch {
-      // No body or already consumed
-    }
-
-    const fingerprint = await generateFingerprint(method, path, bodyBuffer);
-
-    // Check for existing record
-    const existingRecord = getIdempotencyRecord(scopedKey);
-    if (existingRecord) {
-      // Verify the request matches
-      if (existingRecord.fingerprint !== fingerprint) {
-        log.warn(
-          {
-            idempotencyKey,
-            expectedFingerprint: existingRecord.fingerprint,
-            actualFingerprint: fingerprint,
-          },
-          "Idempotency key reused with different request",
-        );
+      const outcome = await pending.promise;
+      if (outcome === "still_processing") {
         return c.json(
           {
             error: {
-              code: "IDEMPOTENCY_KEY_MISMATCH",
-              message: "Idempotency key was used with a different request",
+              code: "IDEMPOTENCY_IN_PROGRESS",
+              message:
+                "The original request is still processing. Retry with the same key.",
               correlationId: getCorrelationId(),
               timestamp: new Date().toISOString(),
             },
           },
-          422,
+          409,
         );
       }
-
-      // Return cached response
-      log.debug({ idempotencyKey }, "Returning cached idempotent response");
-
-      // Build headers for the cached response
-      const responseHeaders = new Headers();
-      responseHeaders.set("X-Idempotent-Replayed", "true");
-      for (const [key, value] of Object.entries(existingRecord.headers)) {
-        if (!key.toLowerCase().startsWith("x-idempotent")) {
-          responseHeaders.set(key, value);
-        }
-      }
-
-      return new Response(existingRecord.body, {
-        status: existingRecord.status,
-        headers: responseHeaders,
-      });
+      if (outcome !== "retry") return replayResponse(outcome);
     }
 
-    // Check for pending request with same key
-    const pending = pendingRequests.get(scopedKey);
-    if (pending) {
-      log.debug(
-        { idempotencyKey },
-        "Waiting for concurrent request to complete",
-      );
-      try {
-        const record = await pending.promise;
-
-        // Verify the request fingerprint matches (same check as for cached records)
-        if (record.fingerprint !== fingerprint) {
-          log.warn(
-            {
-              idempotencyKey,
-              expectedFingerprint: record.fingerprint,
-              actualFingerprint: fingerprint,
-            },
-            "Idempotency key reused with different request (concurrent)",
-          );
-          return c.json(
-            {
-              error: {
-                code: "IDEMPOTENCY_KEY_MISMATCH",
-                message: "Idempotency key was used with a different request",
-                correlationId: getCorrelationId(),
-                timestamp: new Date().toISOString(),
-              },
-            },
-            422,
-          );
-        }
-
-        // Build headers for the pending response
-        const pendingHeaders = new Headers();
-        pendingHeaders.set("X-Idempotent-Replayed", "true");
-        for (const [key, value] of Object.entries(record.headers)) {
-          if (!key.toLowerCase().startsWith("x-idempotent")) {
-            pendingHeaders.set(key, value);
-          }
-        }
-
-        return new Response(record.body, {
-          status: record.status,
-          headers: pendingHeaders,
-        });
-      } catch (_error) {
-        // Original request failed, let this one try
-        log.debug(
-          { idempotencyKey },
-          "Concurrent request failed, proceeding with new attempt",
-        );
-      }
-    }
-
-    // Create pending request tracker
-    let resolvePromise: (record: IdempotencyRecord) => void;
-    let rejectPromise: (error: Error) => void;
-    const promise = new Promise<IdempotencyRecord>((resolve, reject) => {
-      resolvePromise = resolve;
-      rejectPromise = reject;
-    });
-    // Prevent unhandled rejection noise when we reject to unblock duplicates but have no waiters.
-    void promise.catch(() => {});
-    pendingRequests.set(scopedKey, {
+    const { promise, resolve: settle } =
+      Promise.withResolvers<PendingOutcome>();
+    const owner = {
+      fingerprint,
       promise,
-      resolve: resolvePromise!,
-      reject: rejectPromise!,
-      createdAt: new Date(),
-    });
-
+      settle,
+      createdAt: Date.now(),
+      waitExpired: false,
+    };
+    pendingRequests.set(scopedKey, owner);
+    let outcome: PendingOutcome = "retry";
     try {
-      // Execute the actual request
       await next();
 
-      // Capture the response
       const response = c.res;
-      const status = response.status;
-      const responseBody = await response.clone().text();
-
-      // Capture relevant headers
-      const headers: Record<string, string> = {};
-      response.headers.forEach((value, key) => {
-        // Only cache content-related headers
-        if (
-          key.toLowerCase() === "content-type" ||
-          key.toLowerCase().startsWith("x-")
-        ) {
-          headers[key] = value;
-        }
-      });
-
-      // Only cache successful responses (2xx and 4xx client errors that should be stable)
-      const shouldCache =
-        (status >= 200 && status < 300) || (status >= 400 && status < 500);
-      if (shouldCache) {
+      const { status } = response;
+      const cacheable =
+        (status >= 200 && status < 300) ||
+        (status >= 400 && status < 500 && ![408, 425, 429].includes(status));
+      if (cacheable) {
+        const headers: Record<string, string> = {};
+        response.headers.forEach((value, key) => {
+          if (
+            key === "content-type" ||
+            key === "location" ||
+            key.startsWith("x-")
+          ) {
+            headers[key] = value;
+          }
+        });
         const record: IdempotencyRecord = {
           key: scopedKey,
           method,
           path,
           status,
           headers,
-          body: responseBody,
+          body:
+            response.body === null
+              ? null
+              : await response.clone().arrayBuffer(),
           createdAt: new Date(),
           expiresAt: new Date(Date.now() + settings.ttlMs),
           fingerprint,
         };
-
         setIdempotencyRecord(record);
-        pendingRequests.get(scopedKey)?.resolve(record);
-        log.debug({ idempotencyKey, status }, "Cached idempotent response");
-      } else {
-        // Ensure concurrent duplicates don't hang waiting on an unresolved promise.
-        // If we didn't cache, downstream duplicates should proceed with a new attempt.
-        pendingRequests
-          .get(scopedKey)
-          ?.reject(
-            new Error(`Idempotency response not cached (status ${status})`),
-          );
+        outcome = record;
+        log.debug({ status }, "Cached idempotent response");
       }
-    } catch (error) {
-      pendingRequests.get(scopedKey)?.reject(error as Error);
-      throw error;
     } finally {
-      pendingRequests.delete(scopedKey);
+      if (pendingRequests.get(scopedKey) === owner)
+        pendingRequests.delete(scopedKey);
+      settle(outcome);
     }
   };
 }
