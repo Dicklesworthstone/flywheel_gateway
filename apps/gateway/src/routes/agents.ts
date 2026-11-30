@@ -12,10 +12,13 @@ import { getLogger } from "../middleware/correlation";
 import { isAlive } from "../models/agent-state";
 import {
   AgentError,
+  AgentRecoveryError,
   getAgent,
   getAgentOutput,
   interruptAgent,
   listAgents,
+  recoverAgent,
+  resumeAgent,
   sendMessage,
   spawnAgent,
   terminateAgent,
@@ -104,11 +107,26 @@ function handleAgentError(error: unknown, c: Context) {
     } catch {
       // Unknown error code, use 500
     }
+    if (
+      [
+        "AGENT_PAUSED",
+        "AGENT_RECOVERY_BUSY",
+        "AGENT_RECOVERY_CONFLICT",
+        "AGENT_RECOVERY_UNSUPPORTED",
+        "AGENT_RECOVERY_FAILED",
+      ].includes(error.code)
+    ) {
+      httpStatus = 409;
+    }
     log.warn(
       { error: error.code, message: error.message },
       "Agent operation failed",
     );
-    return sendError(c, error.code, error.message, httpStatus);
+    return sendError(c, error.code, error.message, httpStatus, {
+      ...(error instanceof AgentRecoveryError && {
+        details: { ...error.recoveryResult },
+      }),
+    });
   }
 
   if (error instanceof z.ZodError) {
@@ -455,6 +473,26 @@ agents.post("/:agentId/interrupt", async (c) => {
 
     const result = await interruptAgent(agentId, signal);
     return sendResource(c, "interrupt_sent", result, 202);
+  } catch (error) {
+    return handleAgentError(error, c);
+  }
+});
+
+/** Pause new prompts and interrupt the owning backend's current operation. */
+agents.post("/:agentId/pause", async (c) => {
+  try {
+    const result = await recoverAgent(c.req.param("agentId"), "pause");
+    return sendResource(c, "agent_pause", { ...result, state: "paused" });
+  } catch (error) {
+    return handleAgentError(error, c);
+  }
+});
+
+/** Resume prompt admission without automatically replaying interrupted work. */
+agents.post("/:agentId/resume", async (c) => {
+  try {
+    const result = await resumeAgent(c.req.param("agentId"));
+    return sendResource(c, "agent_resume", result);
   } catch (error) {
     return handleAgentError(error, c);
   }

@@ -59,6 +59,269 @@ async function runRecoveryScenario(scenario: string): Promise<void> {
   expect(stdout).toBe("recovered\n");
 }
 
+async function runLiveRecoveryScenario(scenario: string): Promise<void> {
+  const agentModuleUrl = new URL("../services/agent.ts", import.meta.url).href;
+  await runRecoveryScenario(`
+    const { BaseDriver, createDriverOptions } = await import("@flywheel/agent-drivers");
+    const { recoverAgent, resumeAgent, sendMessage, getAgentDriver } =
+      await import(${JSON.stringify(agentModuleUrl)});
+    class RecoveryDriver extends BaseDriver {
+      calls = [];
+      histories = new Map();
+      tools = new Map();
+      failImport = false;
+      failStop = false;
+      failReplacementStop = false;
+      changeSourceDuringImport = false;
+      changeHistoryDuringImport = false;
+      interruptGate;
+      constructor() {
+        super({ ...createDriverOptions("sdk", { driverId: "recovery-owner" }), stallThresholdMs: 0 });
+      }
+      async doHealthCheck() { return true; }
+      async doSpawn(config) {
+        this.calls.push("spawn:" + config.id);
+        this.histories.set(config.id, []);
+        this.tools.set(config.id, {});
+        const now = new Date();
+        return {
+          id: config.id, config, driverId: this.driverId, driverType: this.driverType,
+          activityState: "idle", startedAt: now, lastActivityAt: now,
+          tokenUsage: { promptTokens: 12, completionTokens: 3, totalTokens: 15 },
+          contextHealth: "healthy",
+        };
+      }
+      async doSend(id, content) {
+        this.calls.push("send:" + id);
+        this.histories.get(id).push({ role: "user", content });
+        return { messageId: crypto.randomUUID(), queued: false };
+      }
+      async doInterrupt(id) {
+        this.calls.push("interrupt:" + id);
+        await this.interruptGate;
+      }
+      async doTerminate(id) {
+        this.calls.push("terminate:" + id);
+        if (this.failStop && id === "source") throw new Error("source has not stopped");
+        if (this.failReplacementStop && id !== "source") throw new Error("replacement has not stopped");
+      }
+      async createCheckpoint(id) {
+        const state = await this.getState(id);
+        return {
+          id: "driver-" + id, agentId: id, createdAt: new Date(),
+          tokenUsage: structuredClone(state.tokenUsage), description: undefined, tags: undefined,
+        };
+      }
+      async getCheckpoint(id) {
+        return {
+          ...await this.createCheckpoint(id),
+          conversationHistory: structuredClone(this.histories.get(id)),
+          toolState: structuredClone(this.tools.get(id)),
+        };
+      }
+      async applyCheckpoint(id, checkpoint) {
+        this.calls.push("import:" + id);
+        if (this.failImport) throw new Error("snapshot import refused");
+        this.histories.set(id, structuredClone(checkpoint.conversationHistory));
+        this.tools.set(id, structuredClone(checkpoint.toolState));
+        this.setTokenUsage(id, checkpoint.tokenUsage);
+        if (this.changeSourceDuringImport) {
+          this.agents.get("source").lastActivityAt = new Date(Date.now() + 1000);
+        }
+        if (this.changeHistoryDuringImport) {
+          this.histories.get("source").push({ role: "user", content: "concurrent checkpoint restoration" });
+        }
+        return await this.getState(id);
+      }
+      lateIdle(id) {
+        this.updateState(id, { activityState: "working" });
+        this.updateState(id, { activityState: "idle" });
+      }
+    }
+    const driver = new RecoveryDriver();
+    registry.register({
+      type: "sdk", description: "Recovery test owner", supportedProviders: ["claude"],
+      defaultCapabilities: driver.getCapabilities(), factory: async () => driver,
+    });
+    await registry.getDriver("sdk", { driverId: driver.driverId });
+    const sourceConfig = {
+      id: "source", provider: "claude", model: "large-model", workingDirectory: "/work/repo",
+      workspaceId: "workspace", systemPrompt: "Preserve project instructions", maxTokens: 64000,
+      temperature: 0.3, accountId: "saved-account",
+    };
+    await driver.spawn(sourceConfig);
+    driver.histories.set("source", [
+      { role: "user", content: "Keep my unfinished task" },
+      { role: "assistant", content: "I have inspected the first file" },
+    ]);
+    driver.tools.set("source", { inspectedFiles: ["src/main.ts"] });
+    await save("source");
+    await initializeAgentService();
+    ${scenario}
+  `);
+}
+
+test("pause survives idle events and service reload until an explicit resume", async () => {
+  await runLiveRecoveryScenario(`
+    const result = await recoverAgent("source", "pause");
+    assert.deepEqual(result, { agentId: "source" });
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal(getAgentState("source").currentState, "paused");
+    await assert.rejects(sendMessage("source", "user", "must not run"),
+      error => error.code === "AGENT_PAUSED");
+    driver.lateIdle("source");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(getAgentState("source").currentState, "paused");
+    assert.equal((await db.select().from(agents))[0].status, "paused");
+    _clearAgentsForTest();
+    await initializeAgentService();
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal(getAgentState("source").currentState, "paused");
+    await assert.rejects(sendMessage("source", "user", "still blocked"),
+      error => error.code === "AGENT_PAUSED");
+    await resumeAgent("source");
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal(getAgentState("source").currentState, "ready");
+    assert.equal((await db.select().from(agents))[0].status, "ready");
+    assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
+    await sendMessage("source", "user", "new explicit instruction");
+    assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 1);
+    assert.equal(driver.histories.get("source").at(-1).content, "new explicit instruction");
+  `);
+});
+
+test("recovery closes admission before cancellation drains", async () => {
+  await runLiveRecoveryScenario(`
+    let release;
+    driver.interruptGate = new Promise(resolve => { release = resolve; });
+    const recovery = recoverAgent("source", "pause");
+    await assert.rejects(sendMessage("source", "user", "racing instruction"),
+      error => error.code === "AGENT_RECOVERY_BUSY");
+    await assert.rejects(recoverAgent("source", "interrupt"),
+      error => error.code === "AGENT_RECOVERY_BUSY");
+    await assert.rejects(resumeAgent("source"),
+      error => error.code === "AGENT_RECOVERY_BUSY");
+    release();
+    await recovery;
+    assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
+    assert.equal((await getAgent("source")).state, "paused");
+  `);
+});
+
+for (const action of ["restart", "downgrade_model"] as const) {
+  test(`${action} restores on the owning driver before retiring the source`, async () => {
+    await runLiveRecoveryScenario(`
+      const result = await recoverAgent("source", ${JSON.stringify(action)}, { targetModel: "small-model" });
+      assert.ok(result.checkpointId);
+      assert.ok(result.replacementAgentId);
+      const replacement = await getManagedAgent(result.replacementAgentId);
+      assert.equal(getAgentDriver(replacement.id), driver);
+      assert.equal(replacement.config.provider, "claude");
+      assert.equal(replacement.config.model, ${JSON.stringify(action === "restart" ? "large-model" : "small-model")});
+      assert.equal(replacement.config.workingDirectory, sourceConfig.workingDirectory);
+      assert.equal(replacement.config.workspaceId, sourceConfig.workspaceId);
+      assert.equal(replacement.config.systemPrompt, sourceConfig.systemPrompt);
+      assert.equal(replacement.config.maxTokens, sourceConfig.maxTokens);
+      assert.equal(replacement.config.temperature, sourceConfig.temperature);
+      assert.equal(replacement.config.accountId, sourceConfig.accountId);
+      assert.deepEqual(replacement.tokenUsage, { promptTokens: 12, completionTokens: 3, totalTokens: 15 });
+      assert.deepEqual(driver.histories.get(replacement.id), driver.histories.get("source"));
+      assert.deepEqual(driver.tools.get(replacement.id), {
+        inspectedFiles: ["src/main.ts"], toolCalls: 0,
+        driverType: "sdk", provider: "claude", model: "large-model",
+      });
+      assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
+      assert.ok(driver.calls.indexOf("import:" + replacement.id) < driver.calls.indexOf("terminate:source"));
+      assert.equal(getAgentState("source").currentState, "terminated");
+      assert.equal(getAgentState(replacement.id).currentState, "ready");
+      const byId = new Map((await db.select().from(agents)).map(row => [row.id, row]));
+      assert.equal(byId.get("source").status, "terminated");
+      assert.equal(byId.get(replacement.id).status, "ready");
+      assert.equal((await db.select().from(checkpoints))[0].id, result.checkpointId);
+    `);
+  });
+}
+
+test("failed checkpoint import preserves the source and durable checkpoint", async () => {
+  await runLiveRecoveryScenario(`
+    driver.failImport = true;
+    let failure;
+    try { await recoverAgent("source", "restart"); } catch (error) { failure = error; }
+    assert.match(failure.message, /snapshot import refused/);
+    assert.ok(failure.recoveryResult.checkpointId);
+    assert.equal(failure.recoveryResult.replacementAgentId, undefined);
+    assert.equal(driver.calls.includes("terminate:source"), false);
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await db.select().from(checkpoints))[0].id, failure.recoveryResult.checkpointId);
+    await assert.rejects(sendMessage("source", "user", "unsafe retry"),
+      error => error.code === "AGENT_PAUSED");
+  `);
+});
+
+for (const failureMode of [
+  "changeSourceDuringImport",
+  "changeHistoryDuringImport",
+  "failStop",
+] as const) {
+  test(`${failureMode} preserves both sessions and reports recovery artifacts`, async () => {
+    await runLiveRecoveryScenario(`
+      driver[${JSON.stringify(failureMode)}] = true;
+      let failure;
+      try { await recoverAgent("source", "restart"); } catch (error) { failure = error; }
+      assert.ok(failure);
+      assert.ok(failure.recoveryResult.checkpointId);
+      const replacementId = failure.recoveryResult.replacementAgentId;
+      assert.ok(replacementId);
+      assert.equal((await getAgent("source")).state, "paused");
+      assert.equal((await getAgent(replacementId)).state, "paused");
+      await assert.rejects(sendMessage(replacementId, "user", "unsafe continuation"),
+        error => error.code === "AGENT_PAUSED");
+      assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
+      if (${JSON.stringify(failureMode)} !== "failStop") {
+        assert.equal(failure.code, "AGENT_RECOVERY_CONFLICT");
+        assert.equal(driver.calls.includes("terminate:source"), false);
+      }
+    `);
+  });
+}
+
+test("invalid targets and unsupported restoration fail before interrupting work", async () => {
+  await runLiveRecoveryScenario(`
+    await assert.rejects(recoverAgent("source", "downgrade_model"),
+      error => error.code === "INVALID_REQUEST");
+    await assert.rejects(recoverAgent("source", "downgrade_model", { targetModel: "large-model" }),
+      error => error.code === "INVALID_REQUEST");
+    driver.applyCheckpoint = undefined;
+    await assert.rejects(recoverAgent("source", "restart"),
+      error => error.code === "AGENT_RECOVERY_UNSUPPORTED");
+    assert.equal(driver.calls.includes("interrupt:source"), false);
+    assert.equal((await getAgent("source")).state, "idle");
+  `);
+});
+
+test("a replacement that cannot stop after failed import remains owned and closed", async () => {
+  await runLiveRecoveryScenario(`
+    driver.failImport = true;
+    driver.failReplacementStop = true;
+    let failure;
+    try { await recoverAgent("source", "restart"); } catch (error) { failure = error; }
+    const replacementId = failure.recoveryResult.replacementAgentId;
+    assert.ok(replacementId);
+    assert.ok(failure.recoveryResult.checkpointId);
+    assert.equal(getAgentDriver(replacementId), driver);
+    assert.equal((await getAgent(replacementId)).state, "paused");
+    assert.equal(getAgentState(replacementId).currentState, "terminating");
+    assert.equal(driver.calls.includes("terminate:source"), false);
+    await assert.rejects(sendMessage(replacementId, "user", "unsafe continuation"),
+      error => error.code === "AGENT_PAUSED");
+    await assert.rejects(resumeAgent(replacementId), error => error.code === "AGENT_ERROR_STATE");
+    _clearAgentsForTest();
+    await initializeAgentService();
+    assert.equal(getAgentState(replacementId).currentState, "terminating");
+    await assert.rejects(resumeAgent(replacementId), error => error.code === "AGENT_ERROR_STATE");
+  `);
+});
+
 test("initializes an empty agent database without selecting a backend", async () => {
   // A separate process keeps the real empty database and driver registry
   // isolated from the agent sessions used by other gateway tests.

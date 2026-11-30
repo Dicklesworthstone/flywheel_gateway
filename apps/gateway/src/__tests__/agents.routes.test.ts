@@ -296,6 +296,53 @@ describe("Agent Routes", () => {
     });
   });
 
+  describe("POST /agents/:id/pause and resume", () => {
+    test("blocks prompts with a conflict until resumed without replay", async () => {
+      const driver = registerSessionDriver("sdk");
+      const { agentId } = await spawnAgent({ workingDirectory: "/tmp" });
+      const pause = await app.request(`/agents/${agentId}/pause`, {
+        method: "POST",
+      });
+      expect(pause.status).toBe(200);
+      expect((await pause.json()).data.state).toBe("paused");
+      const blocked = await app.request(`/agents/${agentId}/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "user", content: "must wait" }),
+      });
+      expect(blocked.status).toBe(409);
+      expect((await blocked.json()).error.code).toBe("AGENT_PAUSED");
+      const resume = await app.request(`/agents/${agentId}/resume`, {
+        method: "POST",
+      });
+      expect(resume.status).toBe(200);
+      expect((await resume.json()).data.state).toBe("ready");
+      expect(driver.calls.filter((call) => call.startsWith("send:"))).toEqual(
+        [],
+      );
+      const sent = await app.request(`/agents/${agentId}/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "user", content: "new instruction" }),
+      });
+      expect(sent.status).toBe(202);
+      expect(driver.calls.filter((call) => call.startsWith("send:"))).toEqual([
+        `send:${agentId}`,
+      ]);
+      await terminateAgent(agentId);
+    });
+
+    test("returns not-found errors for an unknown session", async () => {
+      for (const action of ["pause", "resume"]) {
+        const response = await app.request(`/agents/missing/${action}`, {
+          method: "POST",
+        });
+        expect(response.status).toBe(404);
+        expect((await response.json()).error.code).toBe("AGENT_NOT_FOUND");
+      }
+    });
+  });
+
   describe("DELETE /agents/:id", () => {
     test("returns 404 for non-existent agent", async () => {
       const res = await app.request("/agents/nonexistent-agent", {

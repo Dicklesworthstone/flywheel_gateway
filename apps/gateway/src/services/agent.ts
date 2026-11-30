@@ -58,7 +58,11 @@ import {
   getAutoCheckpointService,
   removeAutoCheckpointService,
 } from "./auto-checkpoint.service";
-import { createErrorCheckpoint } from "./checkpoint";
+import {
+  createCheckpoint,
+  createErrorCheckpoint,
+  restoreCheckpoint,
+} from "./checkpoint";
 import { getConfig } from "./config.service";
 import {
   cleanupOutputBuffer,
@@ -77,6 +81,11 @@ const usageObservers = new Map<string, () => void>();
 // Keep the exact owner of each session. Driver selection is only for spawning;
 // selecting again for an existing session can route it to a different backend.
 const agentDrivers = new Map<string, AgentDriver>();
+
+// Pausing is an admission decision, independent of a driver's transient idle
+// notifications. The database's paused status restores this gate on reload.
+const pausedAgents = new Set<string>();
+const activeRecoveries = new Set<string>();
 
 interface AgentRecord {
   agent: Agent;
@@ -202,6 +211,11 @@ async function handleAgentEvents(
         if (!agents.has(agentId)) continue; // Race condition: Agent deleted
 
         const { newState } = event;
+        if (pausedAgents.has(agentId) && newState !== "error") {
+          // A late completion from an interrupted request must not resume a
+          // paused agent or admit a new prompt during recovery.
+          continue;
+        }
         // Map ActivityState to LifecycleState actions
         if (["working", "thinking", "tool_calling"].includes(newState)) {
           try {
@@ -275,6 +289,7 @@ async function handleAgentEvents(
         stopUsageObserver(agentId);
         agents.delete(agentId);
         agentDrivers.delete(agentId);
+        pausedAgents.delete(agentId);
 
         await db
           .update(agentsTable)
@@ -574,6 +589,12 @@ export async function spawnAgent(config: {
   toolState?: Record<string, unknown>;
   /** Internal recovery path: import before publishing a ready session. */
   initialCheckpoint?: Checkpoint;
+  /** Internal recovery must stay on the source session's owning backend. */
+  recoveryDriver?: AgentDriver;
+  /** Preserve effective runtime settings without persisting credentials. */
+  recoverySource?: AgentConfig;
+  /** Keep a recovery replacement closed until its source has retired. */
+  startPaused?: boolean;
 }): Promise<{
   agentId: string;
   state: "spawning" | "ready";
@@ -599,6 +620,7 @@ export async function spawnAgent(config: {
 
   let drv: AgentDriver | undefined;
   let spawned = false;
+  let spawnedAgent: Agent | undefined;
 
   const defaultModelsByProvider: Record<ModelProvider, string> = {
     claude: "sonnet-4",
@@ -637,6 +659,7 @@ export async function spawnAgent(config: {
   initializeAgentState(agentId);
 
   const agentConfig: AgentConfig = {
+    ...config.recoverySource,
     id: agentId,
     name: `Agent ${agentId}`,
     provider,
@@ -646,13 +669,14 @@ export async function spawnAgent(config: {
     ...(config.systemPrompt && { systemPrompt: config.systemPrompt }),
     ...(config.maxTokens && { maxTokens: config.maxTokens }),
     providerOptions: {
+      ...config.recoverySource?.providerOptions,
       conversationHistory: config.conversationHistory,
       toolState: config.toolState,
     },
   };
 
   try {
-    drv = await getDriver(config.driver, provider);
+    drv = config.recoveryDriver ?? (await getDriver(config.driver, provider));
     requireUsageAccounting(drv, requiresUsageAccounting);
     if (config.initialCheckpoint && !drv.applyCheckpoint) {
       throw new Error(
@@ -684,6 +708,7 @@ export async function spawnAgent(config: {
 
     const result = await drv.spawn(agentConfig);
     spawned = true;
+    spawnedAgent = result.agent;
     let agent = result.agent;
     if (config.initialCheckpoint) {
       if (!drv.applyCheckpoint)
@@ -715,9 +740,16 @@ export async function spawnAgent(config: {
 
     // Transition to READY state
     markAgentReady(agentId);
+    if (config.startPaused) {
+      pausedAgents.add(agentId);
+      markAgentPaused(agentId);
+    }
     await db
       .update(agentsTable)
-      .set({ status: "ready", updatedAt: new Date() })
+      .set({
+        status: config.startPaused ? "paused" : "ready",
+        updatedAt: new Date(),
+      })
       .where(eq(agentsTable.id, agentId));
 
     log.info(
@@ -757,6 +789,7 @@ export async function spawnAgent(config: {
       model: agent.config.model,
     };
   } catch (error) {
+    let retainedSession = false;
     if (spawned) {
       // Stop monitoring
       activeMonitors.get(agentId)?.abort();
@@ -766,29 +799,71 @@ export async function spawnAgent(config: {
       clearAgentErrorEvents(agentId);
       try {
         await drv?.terminate(agentId, true);
-      } catch {
-        // Best-effort cleanup; proceed with error handling
+      } catch (cleanupError) {
+        // A failed import followed by a failed stop is still a live session.
+        // Keep it owned and closed so recovery can report and reconcile it.
+        if (drv && spawnedAgent) {
+          retainedSession = true;
+          let survivor = spawnedAgent;
+          try {
+            survivor = {
+              ...(await drv.getState(agentId)),
+              driverId: drv.driverId,
+              driverType: drv.driverType,
+            };
+          } catch {
+            // Preserve the last known state when the backend cannot be read.
+          }
+          agents.set(agentId, {
+            agent: survivor,
+            createdAt: survivor.startedAt,
+            timeout: config.timeout ?? 3600000,
+            messagesReceived: 0,
+            messagesSent: 0,
+            toolCalls: 0,
+          });
+          pausedAgents.add(agentId);
+          const lifecycle = getAgentState(agentId)?.currentState;
+          if (
+            lifecycle &&
+            !isTerminalState(lifecycle) &&
+            lifecycle !== LifecycleState.TERMINATING
+          ) {
+            markAgentTerminating(agentId);
+          }
+          startAgentMonitor(agentId, drv);
+          log.error(
+            { agentId, cleanupError },
+            "Failed spawn cleanup retained the session with prompt admission closed",
+          );
+        }
       }
-      agents.delete(agentId);
+      if (!retainedSession) {
+        agents.delete(agentId);
+        pausedAgents.delete(agentId);
+      }
     }
-    stopUsageObserver(agentId);
-    agentDrivers.delete(agentId);
-    // Mark agent as failed in lifecycle state, then clean up state.
-    // Use try-finally to ensure removeAgentState is always called even if markAgentFailed throws.
-    try {
-      markAgentFailed(agentId, "error", {
-        code: "SPAWN_FAILED",
-        message: String(error),
-      });
-    } finally {
-      removeAgentState(agentId);
+    if (!retainedSession) {
+      stopUsageObserver(agentId);
+      agentDrivers.delete(agentId);
+      try {
+        markAgentFailed(agentId, "error", {
+          code: "SPAWN_FAILED",
+          message: String(error),
+        });
+      } finally {
+        removeAgentState(agentId);
+      }
     }
 
     // Update DB status to failed (record guaranteed to exist now)
     try {
       await db
         .update(agentsTable)
-        .set({ status: "failed", updatedAt: new Date() })
+        .set({
+          status: retainedSession ? "terminating" : "failed",
+          updatedAt: new Date(),
+        })
         .where(eq(agentsTable.id, agentId));
     } catch (dbError) {
       log.error({ dbError }, "Failed to update agent status to failed");
@@ -844,7 +919,9 @@ export async function listAgents(options: {
   // Filter by state
   if (options.state?.length) {
     agentList = agentList.filter((r) =>
-      options.state?.includes(r.agent.activityState),
+      options.state?.includes(
+        pausedAgents.has(r.agent.id) ? "paused" : r.agent.activityState,
+      ),
     );
   }
 
@@ -923,7 +1000,7 @@ export async function listAgents(options: {
   return {
     agents: pageAgents.map((r) => ({
       agentId: r.agent.id,
-      state: r.agent.activityState,
+      state: pausedAgents.has(r.agent.id) ? "paused" : r.agent.activityState,
       driver: r.agent.driverType,
       createdAt: r.createdAt.toISOString(),
       lastActivityAt: r.agent.lastActivityAt.toISOString(),
@@ -976,7 +1053,7 @@ export async function getAgent(agentId: string): Promise<{
 
   return {
     agentId: agent.id,
-    state: agent.activityState,
+    state: pausedAgents.has(agent.id) ? "paused" : agent.activityState,
     driver: agent.driverType,
     createdAt: record.createdAt.toISOString(),
     lastActivityAt: agent.lastActivityAt.toISOString(),
@@ -1110,6 +1187,7 @@ export async function terminateAgent(
     if (terminated) {
       agents.delete(agentId);
       agentDrivers.delete(agentId);
+      pausedAgents.delete(agentId);
 
       // Stop event monitoring
       const monitor = activeMonitors.get(agentId);
@@ -1156,6 +1234,31 @@ export async function terminateAgent(
   }
 }
 
+function assertAgentAcceptsMessages(agentId: string): void {
+  if (activeRecoveries.has(agentId)) {
+    throw new AgentError(
+      "AGENT_RECOVERY_BUSY",
+      `Agent ${agentId} has a recovery operation in progress`,
+    );
+  }
+  const lifecycle = getAgentState(agentId)?.currentState;
+  if (pausedAgents.has(agentId) || lifecycle === LifecycleState.PAUSED) {
+    throw new AgentError(
+      "AGENT_PAUSED",
+      `Agent ${agentId} is paused; resume it before sending another prompt`,
+    );
+  }
+  if (
+    lifecycle === LifecycleState.TERMINATING ||
+    (lifecycle && isTerminalState(lifecycle))
+  ) {
+    throw new AgentError(
+      "AGENT_ERROR_STATE",
+      `Agent ${agentId} cannot accept prompts in lifecycle state ${lifecycle}`,
+    );
+  }
+}
+
 /**
  * Send a message to an agent.
  */
@@ -1175,6 +1278,8 @@ export async function sendMessage(
     throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
   }
 
+  assertAgentAcceptsMessages(agentId);
+
   if (record.agent.activityState === "error") {
     throw new AgentError(
       "AGENT_ERROR_STATE",
@@ -1191,6 +1296,8 @@ export async function sendMessage(
       `Agent ${agentId} ended during cost admission`,
     );
   }
+  // Admission can yield while a recovery or pause claims this session.
+  assertAgentAcceptsMessages(agentId);
 
   // Transition to EXECUTING state when processing a message
   try {
@@ -1236,10 +1343,12 @@ export async function sendMessage(
       errorMessage: String(error),
     });
 
-    try {
-      markAgentIdle(agentId);
-    } catch {
-      // Ignore invalid transitions on failure recovery.
+    if (!pausedAgents.has(agentId)) {
+      try {
+        markAgentIdle(agentId);
+      } catch {
+        // Ignore invalid transitions on failure recovery.
+      }
     }
     log.error({ error, agentId }, "Failed to send message");
     throw new AgentError(
@@ -1305,6 +1414,264 @@ export async function getAgentOutput(
   };
 }
 
+export type AgentRecoveryAction =
+  | "interrupt"
+  | "pause"
+  | "restart"
+  | "downgrade_model";
+
+export interface AgentRecoveryResult {
+  agentId: string;
+  replacementAgentId?: string;
+  checkpointId?: string;
+}
+
+async function persistAgentPause(agentId: string): Promise<void> {
+  // Close admission before yielding to SQLite or an interrupt operation. If
+  // persistence fails, keep admission closed and report that failure.
+  pausedAgents.add(agentId);
+  const lifecycle = getAgentState(agentId)?.currentState;
+  const saved = await db
+    .update(agentsTable)
+    .set({
+      status:
+        lifecycle === LifecycleState.TERMINATING ? "terminating" : "paused",
+      updatedAt: new Date(),
+    })
+    .where(eq(agentsTable.id, agentId))
+    .returning({ id: agentsTable.id });
+  if (saved.length !== 1) {
+    throw new AgentError(
+      "AGENT_NOT_FOUND",
+      `Agent ${agentId} has no durable session record`,
+    );
+  }
+  if (
+    lifecycle === LifecycleState.READY ||
+    lifecycle === LifecycleState.EXECUTING
+  ) {
+    markAgentPaused(agentId);
+  }
+}
+
+async function releaseAgentPause(agentId: string): Promise<void> {
+  const lifecycle = getAgentState(agentId)?.currentState;
+  if (
+    lifecycle &&
+    lifecycle !== LifecycleState.READY &&
+    lifecycle !== LifecycleState.PAUSED
+  ) {
+    throw new AgentError(
+      "AGENT_ERROR_STATE",
+      `Agent ${agentId} requires a checkpoint recovery before it can resume`,
+    );
+  }
+  const saved = await db
+    .update(agentsTable)
+    .set({ status: "ready", updatedAt: new Date() })
+    .where(eq(agentsTable.id, agentId))
+    .returning({ id: agentsTable.id });
+  if (saved.length !== 1 || !agents.has(agentId)) {
+    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  }
+  pausedAgents.delete(agentId);
+  if (getAgentState(agentId)?.currentState === LifecycleState.PAUSED) {
+    markAgentIdle(agentId);
+  }
+}
+
+/** Re-open prompt admission without replaying the interrupted prompt. */
+export async function resumeAgent(
+  agentId: string,
+): Promise<{ agentId: string; state: "ready" }> {
+  if (activeRecoveries.has(agentId)) {
+    throw new AgentError(
+      "AGENT_RECOVERY_BUSY",
+      `Agent ${agentId} has a recovery operation in progress`,
+    );
+  }
+  activeRecoveries.add(agentId);
+  try {
+    const current = await getManagedAgent(agentId);
+    if (!["idle", "waiting_input"].includes(current.activityState)) {
+      throw new AgentError(
+        "AGENT_RECOVERY_CONFLICT",
+        "The owning driver must be idle before this agent can resume",
+      );
+    }
+    await releaseAgentPause(agentId);
+    return { agentId, state: "ready" };
+  } finally {
+    activeRecoveries.delete(agentId);
+  }
+}
+
+/**
+ * Apply a recovery to a real owned session. Restarts import a verified durable
+ * checkpoint before the source is retired; no operation replays a prompt.
+ * Failed or uncertain recovery leaves every still-live session paused.
+ */
+export async function recoverAgent(
+  agentId: string,
+  action: AgentRecoveryAction,
+  options: { targetModel?: string } = {},
+): Promise<AgentRecoveryResult> {
+  if (activeRecoveries.has(agentId)) {
+    throw new AgentError(
+      "AGENT_RECOVERY_BUSY",
+      `Agent ${agentId} has a recovery operation in progress`,
+    );
+  }
+  const record = agents.get(agentId);
+  if (!record) {
+    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  }
+  const driver = getAgentDriver(agentId);
+  if (!["interrupt", "pause", "restart", "downgrade_model"].includes(action)) {
+    throw new AgentError("INVALID_REQUEST", "Unknown agent recovery action");
+  }
+  const replacesSession = action === "restart" || action === "downgrade_model";
+  if (
+    replacesSession &&
+    (!driver.createCheckpoint ||
+      !driver.getCheckpoint ||
+      !driver.applyCheckpoint)
+  ) {
+    throw new AgentError(
+      "AGENT_RECOVERY_UNSUPPORTED",
+      `Driver ${driver.driverType} cannot restore a checkpoint into a replacement session`,
+    );
+  }
+  const targetModel = options.targetModel?.trim();
+  if (
+    action === "downgrade_model" &&
+    (!targetModel || targetModel === record.agent.config.model)
+  ) {
+    throw new AgentError(
+      "INVALID_REQUEST",
+      "A model downgrade requires a distinct, configured targetModel",
+    );
+  }
+
+  const result: AgentRecoveryResult = { agentId };
+  const wasPaused =
+    pausedAgents.has(agentId) ||
+    getAgentState(agentId)?.currentState === LifecycleState.PAUSED;
+  activeRecoveries.add(agentId);
+  let replacementId: string | undefined;
+  try {
+    await persistAgentPause(agentId);
+    // The driver's interrupt contract must settle active work before returning.
+    // In particular the SDK drains cancellation and its final usage receipts.
+    await driver.interrupt(agentId);
+    const source = await getManagedAgent(agentId);
+    if (!["idle", "waiting_input"].includes(source.activityState)) {
+      throw new AgentError(
+        "AGENT_RECOVERY_CONFLICT",
+        "The source agent did not become idle after interruption",
+      );
+    }
+
+    if (!replacesSession) {
+      if (action === "interrupt" && !wasPaused) {
+        await releaseAgentPause(agentId);
+      }
+      return result;
+    }
+
+    const captured = await captureAgentCheckpointState(agentId, {
+      requireDriverCheckpoint: true,
+    });
+    const checkpoint = await createCheckpoint(agentId, captured, {
+      description: `Before ${action} recovery`,
+      tags: ["recovery", action],
+    });
+    result.checkpointId = checkpoint.id;
+    const restored = await restoreCheckpoint(checkpoint.id, { verify: true });
+
+    replacementId = generateAgentId();
+    activeRecoveries.add(replacementId);
+    const replacement = await spawnAgent({
+      agentId: replacementId,
+      workingDirectory: source.config.workingDirectory,
+      ...(source.config.workspaceId !== undefined && {
+        workspaceId: source.config.workspaceId,
+      }),
+      provider: source.config.provider,
+      model: action === "downgrade_model" ? targetModel! : source.config.model,
+      driver: source.driverType,
+      ...(source.config.systemPrompt !== undefined && {
+        systemPrompt: source.config.systemPrompt,
+      }),
+      ...(source.config.maxTokens !== undefined && {
+        maxTokens: source.config.maxTokens,
+      }),
+      timeout: record.timeout,
+      initialCheckpoint: restored,
+      recoveryDriver: driver,
+      recoverySource: source.config,
+      startPaused: true,
+    });
+    result.replacementAgentId = replacement.agentId;
+    const ready = await getManagedAgent(replacement.agentId);
+    const expectedModel =
+      action === "downgrade_model" ? targetModel : source.config.model;
+    if (
+      getAgentDriver(ready.id) !== driver ||
+      ready.config.provider !== source.config.provider ||
+      ready.config.model !== expectedModel ||
+      !["idle", "waiting_input"].includes(ready.activityState)
+    ) {
+      throw new AgentError(
+        "AGENT_RECOVERY_CONFLICT",
+        "Replacement did not restore on the requested backend and model",
+      );
+    }
+
+    const current = await getManagedAgent(agentId);
+    const finalCapture = await captureAgentCheckpointState(agentId, {
+      requireDriverCheckpoint: true,
+    });
+    if (
+      agents.get(agentId) !== record ||
+      getAgentDriver(agentId) !== driver ||
+      !["idle", "waiting_input"].includes(current.activityState) ||
+      current.lastActivityAt.getTime() !== source.lastActivityAt.getTime() ||
+      JSON.stringify(finalCapture) !== JSON.stringify(captured)
+    ) {
+      throw new AgentError(
+        "AGENT_RECOVERY_CONFLICT",
+        "Source activity changed while preparing recovery; both sessions were preserved",
+      );
+    }
+    await terminateAgent(agentId);
+    await releaseAgentPause(replacement.agentId);
+    return result;
+  } catch (error) {
+    if (replacementId && agents.has(replacementId)) {
+      result.replacementAgentId = replacementId;
+    }
+    if (result.replacementAgentId && agents.has(result.replacementAgentId)) {
+      try {
+        await persistAgentPause(result.replacementAgentId);
+      } catch (pauseError) {
+        getLogger().error(
+          { agentId: result.replacementAgentId, error: pauseError },
+          "Replacement admission is closed but durable pause could not be saved",
+        );
+      }
+    }
+    throw new AgentRecoveryError(
+      error instanceof AgentError ? error.code : "AGENT_RECOVERY_FAILED",
+      `Recovery ${action} failed: ${error instanceof Error ? error.message : String(error)}`,
+      result,
+    );
+  } finally {
+    activeRecoveries.delete(agentId);
+    if (replacementId) activeRecoveries.delete(replacementId);
+  }
+}
+
 /**
  * Interrupt an agent.
  */
@@ -1325,10 +1692,12 @@ export async function interruptAgent(
   }
 
   const previousState = record.agent.activityState;
-  const drv = getAgentDriver(agentId);
-
   try {
-    await drv.interrupt(agentId);
+    if (signal === "SIGCONT") {
+      await resumeAgent(agentId);
+    } else {
+      await recoverAgent(agentId, signal === "SIGTSTP" ? "pause" : "interrupt");
+    }
 
     log.info({ agentId, signal }, "Agent interrupted");
 
@@ -1340,6 +1709,7 @@ export async function interruptAgent(
     };
   } catch (error) {
     log.error({ error, agentId }, "Failed to interrupt agent");
+    if (error instanceof AgentError) throw error;
     throw new AgentError(
       "DRIVER_COMMUNICATION_ERROR",
       `Failed to interrupt: ${error}`,
@@ -1357,6 +1727,17 @@ export class AgentError extends Error {
   ) {
     super(message);
     this.name = "AgentError";
+  }
+}
+
+export class AgentRecoveryError extends AgentError {
+  constructor(
+    code: string,
+    message: string,
+    public readonly recoveryResult: AgentRecoveryResult,
+  ) {
+    super(code, message);
+    this.name = "AgentRecoveryError";
   }
 }
 
@@ -1493,6 +1874,7 @@ export async function initializeAgentService(): Promise<void> {
 
       agents.set(row.id, record);
       agentDrivers.set(row.id, drv);
+      if (row.status === "paused") pausedAgents.add(row.id);
 
       // Subscribe BEFORE hydrating state to prevent TOCTOU race.
       // Once hydrated to READY, a concurrent terminateAgent could remove
@@ -1500,13 +1882,17 @@ export async function initializeAgentService(): Promise<void> {
       startAgentMonitor(row.id, drv);
 
       let lifecycleState = LifecycleState.READY;
-      if (
+      if (row.status === "paused") {
+        lifecycleState = LifecycleState.PAUSED;
+      } else if (row.status === "terminating") {
+        lifecycleState = LifecycleState.TERMINATING;
+      } else if (
         ["working", "thinking", "tool_calling"].includes(state.activityState)
       ) {
         lifecycleState = LifecycleState.EXECUTING;
       } else if (state.activityState === "error") {
         lifecycleState = LifecycleState.FAILED;
-      } else if (state.activityState === "stalled" || row.status === "paused") {
+      } else if (state.activityState === "stalled") {
         lifecycleState = LifecycleState.PAUSED;
       }
 
@@ -1532,6 +1918,7 @@ export async function initializeAgentService(): Promise<void> {
       removeAutoCheckpointService(row.id);
       agents.delete(row.id);
       agentDrivers.delete(row.id);
+      pausedAgents.delete(row.id);
       await db
         .update(agentsTable)
         .set({ status: "failed", updatedAt: new Date() })
@@ -1562,6 +1949,8 @@ export function _clearAgentsForTest(): void {
   }
   agents.clear();
   agentDrivers.clear();
+  pausedAgents.clear();
+  activeRecoveries.clear();
 }
 
 export function _registerAgentForTest(input: {
