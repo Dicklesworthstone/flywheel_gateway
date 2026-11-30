@@ -23,6 +23,7 @@ import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db } from "../db";
 import { getLogger } from "../middleware/correlation";
 import { isTerminalState, LifecycleState } from "../models/agent-state";
+import { getHub } from "../ws/hub";
 import {
   authorizeAgentCost,
   CostControlError,
@@ -65,6 +66,10 @@ import {
 } from "./checkpoint";
 import { getConfig } from "./config.service";
 import {
+  type ManagedContextCompactionOptions,
+  planContextCompaction,
+} from "./context-health.service";
+import {
   cleanupOutputBuffer,
   getOutput as getOutputFromBuffer,
   pushOutput,
@@ -86,6 +91,7 @@ const agentDrivers = new Map<string, AgentDriver>();
 // notifications. The database's paused status restores this gate on reload.
 const pausedAgents = new Set<string>();
 const activeRecoveries = new Set<string>();
+const activeContextCompactions = new Set<string>();
 
 interface AgentRecord {
   agent: Agent;
@@ -498,13 +504,44 @@ export async function captureAgentCheckpointState(
       }
       const meta = await d.createCheckpoint(agentId, "gateway-state-capture");
       const driverCheckpoint = await d.getCheckpoint(agentId, meta.id);
-      if (
-        options.requireDriverCheckpoint &&
-        !Array.isArray(driverCheckpoint.conversationHistory)
-      ) {
-        throw new Error(
-          "Driver checkpoint has no restorable conversation history",
-        );
+      if (options.requireDriverCheckpoint) {
+        if (!Array.isArray(driverCheckpoint.conversationHistory)) {
+          throw new Error(
+            "Driver checkpoint has no restorable conversation history",
+          );
+        }
+        const toolState = driverCheckpoint.toolState;
+        if (
+          !toolState ||
+          typeof toolState !== "object" ||
+          Array.isArray(toolState) ||
+          (Object.getPrototypeOf(toolState) !== Object.prototype &&
+            Object.getPrototypeOf(toolState) !== null)
+        ) {
+          throw new Error("Driver checkpoint has no restorable tool state");
+        }
+        const tokenUsage = driverCheckpoint.tokenUsage;
+        if (
+          !tokenUsage ||
+          ![
+            tokenUsage.promptTokens,
+            tokenUsage.completionTokens,
+            tokenUsage.totalTokens,
+          ].every((value) => Number.isSafeInteger(value) && value >= 0)
+        ) {
+          throw new Error("Driver checkpoint has no restorable token usage");
+        }
+        // Compare-and-swap imports need the driver's exact state. Gateway
+        // diagnostics belong in agentConfig or non-restorable fallback output,
+        // not in the raw tool state used to detect concurrent mutations.
+        return {
+          conversationHistory: structuredClone(
+            driverCheckpoint.conversationHistory,
+          ),
+          toolState: structuredClone(toolState),
+          tokenUsage: structuredClone(tokenUsage),
+          ...(agentConfig && { agentConfig }),
+        };
       }
       return {
         conversationHistory: Array.isArray(driverCheckpoint.conversationHistory)
@@ -555,6 +592,152 @@ export async function captureAgentCheckpointState(
       tokenUsage: fallbackTokenUsage,
       ...(agentConfig && { agentConfig }),
     };
+  }
+}
+
+/**
+ * Reduce the actual next-request context of an idle, managed agent.
+ * The full original state is durable before a compare-and-swap driver import.
+ * Lifetime token usage is preserved; compaction does not create billable work.
+ */
+export async function compactAgentContext(
+  agentId: string,
+  options: ManagedContextCompactionOptions = {},
+) {
+  const ownedRecord = agents.get(agentId);
+  if (!ownedRecord) {
+    throw new AgentError("AGENT_NOT_FOUND", "Agent " + agentId + " not found");
+  }
+  if (activeContextCompactions.has(agentId)) {
+    throw new AgentError(
+      "CONTEXT_COMPACTION_BUSY",
+      "A context compaction is already in progress for this agent",
+    );
+  }
+  if (activeRecoveries.has(agentId)) {
+    throw new AgentError(
+      "AGENT_RECOVERY_BUSY",
+      "This agent has a recovery operation in progress",
+    );
+  }
+  activeContextCompactions.add(agentId);
+  let safetyCheckpointId: string | undefined;
+
+  try {
+    const source = await getManagedAgent(agentId);
+    if (!["idle", "waiting_input"].includes(source.activityState)) {
+      throw new AgentError(
+        "AGENT_BUSY",
+        "The agent must be idle before compacting its context",
+      );
+    }
+    const driver = getAgentDriver(agentId);
+    if (!driver.applyCheckpoint) {
+      throw new AgentError(
+        "CONTEXT_COMPACTION_UNSUPPORTED",
+        "This driver cannot atomically replace its live conversation history",
+      );
+    }
+    const before = await captureAgentCheckpointState(agentId, {
+      requireDriverCheckpoint: true,
+    });
+    const { conversationHistory, ...plan } = planContextCompaction(
+      agentId,
+      {
+        conversationHistory: before.conversationHistory,
+        ...(source.config.systemPrompt !== undefined && {
+          systemPrompt: source.config.systemPrompt,
+        }),
+      },
+      options,
+    );
+
+    if (!plan.compacted) {
+      return { ...plan, safetyCheckpointId: undefined, appliedAt: new Date() };
+    }
+
+    const safety = await createCheckpoint(agentId, before, {
+      description: "Before manual context compaction",
+      tags: ["pre_compact"],
+      compress: true,
+    });
+    safetyCheckpointId = safety.id;
+    const saved = await restoreCheckpoint(safety.id, { verify: true });
+    if (agents.get(agentId) !== ownedRecord || getAgentDriver(agentId) !== driver) {
+      throw new AgentError(
+        "AGENT_NOT_FOUND",
+        "The source agent ended while preparing context compaction",
+      );
+    }
+    // Derive an in-memory import from the verified safety snapshot. Never save
+    // a proposed compacted state as the latest recovery checkpoint before the
+    // live driver accepts it.
+    const restored = await driver.applyCheckpoint(
+      agentId,
+      { ...saved, conversationHistory },
+      { expectedState: before },
+    );
+    const record = agents.get(agentId);
+    if (record === ownedRecord) {
+      record.agent = {
+        ...restored,
+        driverId: driver.driverId,
+        driverType: driver.driverType,
+      };
+    }
+
+    const result = { ...plan, safetyCheckpointId, appliedAt: new Date() };
+    // Observability must not turn an already applied mutation into a reported
+    // failure. Neither observer is permitted to start another provider request.
+    try {
+      audit({
+        action: "session.restore",
+        resource: agentId,
+        resourceType: "session",
+        outcome: "success",
+        metadata: {
+          operation: "context.compact",
+          safetyCheckpointId,
+          method: result.method,
+          beforeTokens: result.beforeTokens,
+          afterTokens: result.afterTokens,
+          tokenEstimate: true,
+        },
+      });
+      const payload = {
+        sessionId: agentId,
+        safetyCheckpointId,
+        beforeTokens: result.beforeTokens,
+        afterTokens: result.afterTokens,
+        reduction: result.reduction,
+        reductionPercent: result.reductionPercent,
+        tokenEstimate: true,
+        method: result.method,
+        timestamp: result.appliedAt.toISOString(),
+      };
+      getHub().publish({ type: "system:context" }, "context.compacted", payload);
+      getHub().publish(
+        { type: "session:health", id: agentId },
+        "context.compacted",
+        payload,
+      );
+    } catch (error) {
+      getLogger().warn({ error, agentId }, "Could not publish context compaction");
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof AgentError) throw error;
+    const recovery = safetyCheckpointId
+      ? " Original state is saved in checkpoint " + safetyCheckpointId + "."
+      : "";
+    throw new AgentError(
+      "CONTEXT_COMPACTION_FAILED",
+      "Context compaction failed: " +
+        (error instanceof Error ? error.message : String(error)) +
+        recovery,
+    );
+  } finally {
+    activeContextCompactions.delete(agentId);
   }
 }
 
@@ -1031,6 +1214,7 @@ export async function getAgent(agentId: string): Promise<{
     maxTokens: number;
     pty: boolean;
   };
+  contextUsage?: { tokens: number; estimated: boolean };
   stats: {
     messagesReceived: number;
     messagesSent: number;
@@ -1066,6 +1250,7 @@ export async function getAgent(agentId: string): Promise<{
       maxTokens: agent.config.maxTokens ?? 100000,
       pty: false,
     },
+    ...(agent.contextUsage && { contextUsage: { ...agent.contextUsage } }),
     stats: {
       messagesReceived: record.messagesReceived,
       messagesSent: record.messagesSent,
@@ -1235,6 +1420,12 @@ export async function terminateAgent(
 }
 
 function assertAgentAcceptsMessages(agentId: string): void {
+  if (activeContextCompactions.has(agentId)) {
+    throw new AgentError(
+      "CONTEXT_COMPACTION_BUSY",
+      "Context compaction is in progress for this agent",
+    );
+  }
   if (activeRecoveries.has(agentId)) {
     throw new AgentError(
       "AGENT_RECOVERY_BUSY",
@@ -1484,6 +1675,12 @@ async function releaseAgentPause(agentId: string): Promise<void> {
 export async function resumeAgent(
   agentId: string,
 ): Promise<{ agentId: string; state: "ready" }> {
+  if (activeContextCompactions.has(agentId)) {
+    throw new AgentError(
+      "CONTEXT_COMPACTION_BUSY",
+      "Context compaction is in progress for this agent",
+    );
+  }
   if (activeRecoveries.has(agentId)) {
     throw new AgentError(
       "AGENT_RECOVERY_BUSY",
@@ -1516,6 +1713,12 @@ export async function recoverAgent(
   action: AgentRecoveryAction,
   options: { targetModel?: string } = {},
 ): Promise<AgentRecoveryResult> {
+  if (activeContextCompactions.has(agentId)) {
+    throw new AgentError(
+      "CONTEXT_COMPACTION_BUSY",
+      "Context compaction is in progress for this agent",
+    );
+  }
   if (activeRecoveries.has(agentId)) {
     throw new AgentError(
       "AGENT_RECOVERY_BUSY",
@@ -1951,6 +2154,7 @@ export function _clearAgentsForTest(): void {
   agentDrivers.clear();
   pausedAgents.clear();
   activeRecoveries.clear();
+  activeContextCompactions.clear();
 }
 
 export function _registerAgentForTest(input: {

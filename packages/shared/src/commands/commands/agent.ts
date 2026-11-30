@@ -73,6 +73,12 @@ const ListAgentsResponseSchema = z.object({
 /** Schema for agent detail response */
 const AgentDetailSchema = z.object({
   agentId: z.string(),
+  contextUsage: z
+    .object({
+      tokens: z.number().int().nonnegative(),
+      estimated: z.boolean(),
+    })
+    .optional(),
   state: z.enum([
     "idle",
     "thinking",

@@ -601,6 +601,9 @@ export abstract class BaseDriver implements AgentDriver {
       ...(usage.cacheCreation1hTokens !== undefined && {
         cacheCreation1hTokens: usage.cacheCreation1hTokens,
       }),
+      ...(usage.estimatedCost !== undefined && {
+        estimatedCost: usage.estimatedCost,
+      }),
     };
   }
 

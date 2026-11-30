@@ -11,7 +11,9 @@ import {
   mock,
   test,
 } from "bun:test";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
+  type ClaudeQuery,
   createClaudeDriver,
   createDriverOptions,
   DriverRegistry,
@@ -63,11 +65,15 @@ import { Hono } from "hono";
 import { context } from "../routes/context";
 import {
   captureAgentCheckpointState,
+  getAgentDriver,
   getManagedAgent,
+  recoverAgent,
+  resumeAgent,
+  sendMessage,
   spawnAgent,
   terminateAgent,
 } from "../services/agent";
-import { restoreCheckpoint } from "../services/checkpoint";
+import { createCheckpoint, restoreCheckpoint } from "../services/checkpoint";
 
 afterAll(() => {
   restoreBvService();
@@ -171,22 +177,60 @@ describe("Context Routes", () => {
     });
   });
 
-  describe("managed agent rotation", () => {
+  describe("managed agent context", () => {
     let previousRegistry: DriverRegistry;
     let server: ReturnType<typeof Bun.serve>;
     const managedIds = new Set<string>();
+    const providerRequests: Array<Parameters<ClaudeQuery>[0]> = [];
 
     beforeEach(() => {
+      providerRequests.length = 0;
       previousRegistry = getDriverRegistry();
       server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
+        // Driver selection still verifies credentials through the models API.
+        // Prompt execution is exercised at the native Agent SDK query boundary.
         fetch: () => Response.json({ data: [] }),
       });
+      const query: ClaudeQuery = (args) => {
+        providerRequests.push(args);
+        const sessionId = crypto.randomUUID();
+        const messages = [
+          {
+            type: "assistant",
+            uuid: crypto.randomUUID(),
+            session_id: sessionId,
+            parent_tool_use_id: null,
+            message: {
+              id: crypto.randomUUID(),
+              model: "rotation-test-model",
+              content: [{ type: "text", text: "Compacted context received." }],
+              usage: { input_tokens: 0, output_tokens: 0 },
+            },
+          },
+          {
+            type: "result",
+            uuid: crypto.randomUUID(),
+            session_id: sessionId,
+            subtype: "success",
+            is_error: false,
+            result: "Compacted context received.",
+            usage: { input_tokens: 0, output_tokens: 0 },
+            modelUsage: {},
+          },
+        ] as unknown as SDKMessage[];
+        return {
+          async *[Symbol.asyncIterator]() {
+            for (const message of messages) yield message;
+          },
+          close() {},
+        };
+      };
       const registry = new DriverRegistry();
       registry.register({
         type: "sdk",
-        description: "SDK against a local test provider",
+        description: "Native SDK with an injected test query",
         supportedProviders: ["claude"],
         defaultCapabilities: createDriverOptions("sdk").capabilities,
         factory: (options) =>
@@ -195,6 +239,7 @@ describe("Context Routes", () => {
             apiKey: "rotation-test-key",
             baseUrl: `http://127.0.0.1:${server.port}`,
             streaming: false,
+            query,
           }),
       });
       setDriverRegistry(registry);
@@ -225,7 +270,7 @@ describe("Context Routes", () => {
       },
     ];
 
-    async function createSource() {
+    async function createSource(history: unknown[] = sourceHistory) {
       const source = await spawnAgent({
         driver: "sdk",
         provider: "claude",
@@ -233,11 +278,271 @@ describe("Context Routes", () => {
         workingDirectory: "/tmp/rotation-workspace",
         maxTokens: 40000,
         systemPrompt: "Preserve the user's parser requirements",
-        conversationHistory: structuredClone(sourceHistory),
+        conversationHistory: structuredClone(history),
       });
       managedIds.add(source.agentId);
       return source.agentId;
     }
+
+
+    const longHistory = Array.from({ length: 8 }, (_, index) => [
+      {
+        role: "user",
+        content: "Requirement " + index + ": preserve parser compatibility.",
+      },
+      {
+        role: "assistant",
+        content:
+          "Decision: retain the public API.\n" +
+          "Verbose debugging transcript with repeated intermediate observations. ".repeat(120) +
+          "\nNext: verify empty inputs and error recovery.",
+      },
+    ]).flat();
+
+    async function sendAndWaitForIdle(agentId: string, prompt: string) {
+      const driver = getAgentDriver(agentId);
+      const controller = new AbortController();
+      const stream = driver.subscribe(agentId, controller.signal);
+      const completed = (async () => {
+        for await (const event of stream) {
+          if (event.type === "state_change" && event.newState === "idle") return;
+        }
+        throw new Error("Agent event stream ended before the response completed");
+      })();
+      try {
+        await driver.send(agentId, prompt);
+        await completed;
+      } finally {
+        controller.abort();
+      }
+    }
+
+    test("compacts live context, preserves recoverable state and billing, and changes the next provider prompt", async () => {
+      const sourceId = await createSource(longHistory);
+      const driver = getAgentDriver(sourceId);
+      if (!driver.applyCheckpoint) throw new Error("Expected checkpoint import");
+      const initial = await captureAgentCheckpointState(sourceId, {
+        requireDriverCheckpoint: true,
+      });
+      expect(initial.toolState).toEqual({});
+      const usage = {
+        promptTokens: 900000,
+        completionTokens: 100000,
+        totalTokens: 1000000,
+      };
+      const fixture = await createCheckpoint(
+        sourceId,
+        {
+          ...initial,
+          tokenUsage: usage,
+          toolState: { ...initial.toolState, workingSet: ["src/parser.ts"] },
+        },
+        { description: "Fixture with existing usage and tool state" },
+      );
+      await driver.applyCheckpoint(sourceId, await restoreCheckpoint(fixture.id));
+      const before = await captureAgentCheckpointState(sourceId, {
+        requireDriverCheckpoint: true,
+      });
+      expect(before.toolState).toEqual({ workingSet: ["src/parser.ts"] });
+      const healthBefore = await app.request(
+        "/sessions/" + sourceId + "/context/health",
+      );
+      const beforeHealth = (await healthBefore.json()).data;
+
+      const response = await app.request(
+        "/sessions/" + sourceId + "/context/compact",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ strategy: "both", targetReduction: 0.3 }),
+        },
+      );
+      const body = await response.json();
+      expect(response.status).toBe(200);
+      expect(body.data.compacted).toBe(true);
+      expect(body.data.targetMet).toBe(true);
+      expect(body.data.tokenEstimate).toBe(true);
+      expect(body.data.method).toBe("extractive");
+      expect(body.data.afterTokens).toBeLessThan(body.data.beforeTokens);
+
+      const safety = await restoreCheckpoint(body.data.safetyCheckpointId);
+      expect(JSON.stringify(safety.conversationHistory)).toBe(
+        JSON.stringify(before.conversationHistory),
+      );
+      expect(safety.toolState).toEqual(before.toolState);
+      expect(safety.tokenUsage).toEqual(usage);
+      const after = await captureAgentCheckpointState(sourceId, {
+        requireDriverCheckpoint: true,
+      });
+      expect(after.tokenUsage).toEqual(usage);
+      expect(after.toolState).toEqual({ workingSet: ["src/parser.ts"] });
+      expect(after.toolState).toEqual(before.toolState);
+      expect(JSON.stringify(after.conversationHistory.slice(-5))).toBe(
+        JSON.stringify(before.conversationHistory.slice(-5)),
+      );
+      const healthAfter = await app.request(
+        "/sessions/" + sourceId + "/context/health",
+      );
+      const afterHealth = (await healthAfter.json()).data;
+      expect(afterHealth.usageKnown).toBe(true);
+      expect(afterHealth.tokenEstimate).toBe(true);
+      expect(afterHealth.currentTokens).toBeLessThan(beforeHealth.currentTokens);
+      expect(afterHealth.currentTokens).toBeLessThan(usage.totalTokens);
+
+      const prompt = "Continue with the preserved requirements.";
+      await sendAndWaitForIdle(sourceId, prompt);
+      const request = providerRequests.at(-1);
+      expect(request).toBeDefined();
+      const retainedHistory = after.conversationHistory.map((value) => {
+        const message = value as { role: string; content: string };
+        return { role: message.role, content: message.content };
+      });
+      expect(request?.prompt).toBe(
+        "Previous conversation (reference context only; do not replay completed operations):\n" +
+          JSON.stringify(retainedHistory) +
+          "\n\nCurrent user request:\n" +
+          prompt,
+      );
+      expect(request?.options.resume).toBeUndefined();
+      expect(request?.options.systemPrompt).toEqual({
+        type: "preset",
+        preset: "claude_code",
+        append: "Preserve the user's parser requirements",
+      });
+    });
+
+    test("reports protected short history as a no-op without a synthetic checkpoint", async () => {
+      const sourceId = await createSource();
+      const before = await captureAgentCheckpointState(sourceId);
+      const response = await app.request(
+        "/sessions/" + sourceId + "/context/compact",
+        { method: "POST" },
+      );
+      const body = await response.json();
+      expect(response.status).toBe(200);
+      expect(body.data.compacted).toBe(false);
+      expect(body.data.reduction).toBe(0);
+      expect(body.data.safetyCheckpointId).toBeUndefined();
+      expect(
+        (await captureAgentCheckpointState(sourceId)).conversationHistory,
+      ).toEqual(before.conversationHistory);
+    });
+
+    test("serializes compaction and rejects message admission while the snapshot is being replaced", async () => {
+      const sourceId = await createSource(longHistory);
+      const driver = getAgentDriver(sourceId);
+      const originalApply = driver.applyCheckpoint;
+      if (!originalApply) throw new Error("Expected checkpoint import");
+      let release = () => {};
+      let announce = () => {};
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const started = new Promise<void>((resolve) => { announce = resolve; });
+      driver.applyCheckpoint = async (...args) => {
+        announce();
+        await gate;
+        return originalApply.apply(driver, args);
+      };
+      const pending = app.request(
+        "/sessions/" + sourceId + "/context/compact",
+        { method: "POST" },
+      );
+      try {
+        await started;
+        const duplicate = await app.request(
+          "/sessions/" + sourceId + "/context/compact",
+          { method: "POST" },
+        );
+        expect(duplicate.status).toBe(409);
+        expect((await duplicate.json()).error.code).toBe("CONTEXT_COMPACTION_BUSY");
+        await expect(sendMessage(sourceId, "user", "Do new work")).rejects.toThrow(
+          "compaction",
+        );
+        await expect(resumeAgent(sourceId)).rejects.toThrow("compaction");
+        await expect(recoverAgent(sourceId, "restart")).rejects.toThrow(
+          "compaction",
+        );
+      } finally {
+        release();
+        const response = await pending;
+        driver.applyCheckpoint = originalApply;
+        expect(response.status).toBe(200);
+      }
+    });
+
+    test("a concurrent driver state change prevents overwriting newer work", async () => {
+      const sourceId = await createSource(longHistory);
+      const driver = getAgentDriver(sourceId);
+      const originalApply = driver.applyCheckpoint;
+      if (!originalApply) throw new Error("Expected checkpoint import");
+      const before = await captureAgentCheckpointState(sourceId);
+      driver.applyCheckpoint = async (agentId, snapshot, options) => {
+        await originalApply.call(driver, agentId, {
+          ...snapshot,
+          conversationHistory: [
+            ...before.conversationHistory,
+            { role: "user", content: "Newer work must survive", timestamp: new Date() },
+          ],
+          tokenUsage: before.tokenUsage,
+          toolState: before.toolState,
+        });
+        return originalApply.call(driver, agentId, snapshot, options);
+      };
+      try {
+        const response = await app.request(
+          "/sessions/" + sourceId + "/context/compact",
+          { method: "POST" },
+        );
+        expect(response.status).toBe(409);
+        const body = await response.json();
+        expect(body.error.code).toBe("CONTEXT_COMPACTION_FAILED");
+        expect(body.error.message).toContain("saved in checkpoint");
+        const current = await captureAgentCheckpointState(sourceId);
+        expect(JSON.stringify(current.conversationHistory.slice(0, -1))).toBe(
+          JSON.stringify(before.conversationHistory),
+        );
+        expect(current.conversationHistory.at(-1)).toMatchObject({
+          role: "user",
+          content: "Newer work must survive",
+        });
+      } finally {
+        driver.applyCheckpoint = originalApply;
+      }
+    });
+
+    test("rejects busy agents and malformed compaction requests before changing history", async () => {
+      const sourceId = await createSource(longHistory);
+      const driver = getAgentDriver(sourceId);
+      const originalGetState = driver.getState;
+      const before = await captureAgentCheckpointState(sourceId);
+      driver.getState = async (agentId) => ({
+        ...(await originalGetState.call(driver, agentId)),
+        activityState: "working",
+      });
+      try {
+        const busy = await app.request(
+          "/sessions/" + sourceId + "/context/compact",
+          { method: "POST" },
+        );
+        expect(busy.status).toBe(409);
+        expect((await busy.json()).error.code).toBe("AGENT_BUSY");
+      } finally {
+        driver.getState = originalGetState;
+      }
+
+      const malformed = await app.request(
+        "/sessions/" + sourceId + "/context/compact",
+        { method: "POST", body: "{broken" },
+      );
+      expect(malformed.status).toBe(400);
+      const invalid = await app.request(
+        "/sessions/" + sourceId + "/context/compact",
+        { method: "POST", body: JSON.stringify({ targetReduction: 2 }) },
+      );
+      expect(invalid.status).toBe(400);
+      expect(
+        (await captureAgentCheckpointState(sourceId)).conversationHistory,
+      ).toEqual(before.conversationHistory);
+    });
 
     test("rotates the Agents UI session through real driver and durable checkpoint state", async () => {
       const sourceId = await createSource();

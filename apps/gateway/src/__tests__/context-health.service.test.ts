@@ -10,6 +10,7 @@ import {
   ContextHealthError,
   type ContextHealthService,
   initializeContextHealthService,
+  planContextCompaction,
   RotationError,
   SummarizationError,
 } from "../services/context-health.service";
@@ -546,5 +547,127 @@ describe("ContextHealthService", () => {
       service.stop();
       service.stop(); // Should be idempotent
     });
+  });
+});
+
+
+describe("live context compaction planning", () => {
+  const history = Array.from({ length: 8 }, (_, index) => [
+    {
+      role: "user",
+      content: "Requirement " + index + ": keep the public parser API unchanged.",
+    },
+    {
+      role: "assistant",
+      content:
+        "Decision: preserve parser compatibility for task " + index + ".\n" +
+        "Repeated exploration details and transient debugging output. ".repeat(120) +
+        "\nNext: validate empty and malformed inputs.",
+    },
+  ]).flat();
+
+  test("reduces older assistant text and preserves every user instruction and recent turn", () => {
+    const original = structuredClone(history);
+    const plan = planContextCompaction(
+      "live-session",
+      { conversationHistory: history, systemPrompt: "Never discard requirements." },
+      { strategy: "summarize", targetReduction: 0.3 },
+    );
+
+    expect(plan.compacted).toBe(true);
+    expect(plan.afterTokens).toBeLessThan(plan.beforeTokens);
+    expect(plan.targetMet).toBe(true);
+    expect(plan.method).toBe("extractive");
+    expect(plan.tokenEstimate).toBe(true);
+    expect(
+      plan.conversationHistory.filter((message) => message.role === "user"),
+    ).toEqual(history.filter((message) => message.role === "user"));
+    expect(plan.conversationHistory.slice(-5)).toEqual(history.slice(-5));
+    expect(plan.summaries[0]?.summary).toContain("Decision: preserve parser");
+    expect(plan.summaries[0]?.summary).toContain("Next: validate empty");
+    expect(history).toEqual(original);
+  });
+
+  test("pruning removes only older assistant messages and keeps preserved messages verbatim", () => {
+    const plan = planContextCompaction(
+      "live-session",
+      { conversationHistory: history },
+      { strategy: "prune", targetReduction: 1 },
+    );
+
+    expect(plan.compacted).toBe(true);
+    expect(plan.targetMet).toBe(false);
+    expect(plan.method).toBe("prune");
+    expect(plan.summaries).toEqual([]);
+    expect(plan.conversationHistory.slice(-5)).toEqual(history.slice(-5));
+    expect(
+      plan.conversationHistory.filter((message) => message.role === "user"),
+    ).toEqual(history.filter((message) => message.role === "user"));
+    expect(
+      plan.conversationHistory.filter((message) => message.role === "assistant"),
+    ).toEqual(history.slice(-5).filter((message) => message.role === "assistant"));
+  });
+
+  test("reports a no-op when history is protected or no reduction was requested", () => {
+    const recent = history.slice(-4);
+    const protectedPlan = planContextCompaction("live-session", {
+      conversationHistory: recent,
+    });
+    expect(protectedPlan.compacted).toBe(false);
+    expect(protectedPlan.targetMet).toBe(false);
+    expect(protectedPlan.reduction).toBe(0);
+    expect(protectedPlan.conversationHistory).toEqual(recent);
+
+    const zeroTarget = planContextCompaction(
+      "live-session",
+      { conversationHistory: history },
+      { targetReduction: 0 },
+    );
+    expect(zeroTarget.compacted).toBe(false);
+    expect(zeroTarget.targetMet).toBe(true);
+    expect(zeroTarget.conversationHistory).toEqual(history);
+
+    const empty = planContextCompaction("live-session", {
+      conversationHistory: [],
+    });
+    expect(empty.compacted).toBe(false);
+    expect(empty.reductionPercent).toBe(0);
+    expect(empty.targetMet).toBe(true);
+  });
+
+  test("uses the requested reduction as a stopping target", () => {
+    const small = planContextCompaction(
+      "live-session",
+      { conversationHistory: history },
+      { targetReduction: 0.05 },
+    );
+    const large = planContextCompaction(
+      "live-session",
+      { conversationHistory: history },
+      { targetReduction: 0.9 },
+    );
+    expect(small.targetMet).toBe(true);
+    expect(small.afterTokens).toBeGreaterThan(large.afterTokens);
+    expect(large.targetMet).toBe(false);
+  });
+
+  test("rejects structured or unsupported history without altering the snapshot", () => {
+    const structured = [{ role: "assistant", content: [{ type: "tool_use" }] }];
+    expect(() =>
+      planContextCompaction("live-session", { conversationHistory: structured }),
+    ).toThrow("plain user/assistant text");
+    expect(structured[0]?.content).toEqual([{ type: "tool_use" }]);
+  });
+
+  test("rejects invalid direct-service reduction values", () => {
+    for (const targetReduction of [-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        planContextCompaction(
+          "live-session",
+          { conversationHistory: history },
+          { targetReduction },
+        ),
+      ).toThrow("Invalid compaction options");
+    }
   });
 });

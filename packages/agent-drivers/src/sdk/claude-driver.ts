@@ -1,4 +1,5 @@
 /** Claude Code execution through the official Agent SDK. */
+import { isDeepStrictEqual } from "node:util";
 import type {
   SDKMessage,
   Options as SDKOptions,
@@ -378,7 +379,8 @@ export class ClaudeSDKDriver extends BaseDriver {
     agentId: string,
     checkpoint: Checkpoint,
     options: {
-      expectedState?: Pick<Checkpoint, "conversationHistory" | "tokenUsage">;
+      expectedState?: Pick<Checkpoint, "conversationHistory" | "tokenUsage"> &
+        Partial<Pick<Checkpoint, "toolState">>;
     } = {},
   ): Promise<Agent> {
     const session = this.requireSession(agentId);
@@ -419,13 +421,11 @@ export class ClaudeSDKDriver extends BaseDriver {
       const expectedHistory = this.readConversationHistory(
         options.expectedState.conversationHistory,
       );
-      const expectedUsage = options.expectedState.tokenUsage;
       if (
-        JSON.stringify(session.conversationHistory) !==
-          JSON.stringify(expectedHistory) ||
-        state.tokenUsage.promptTokens !== expectedUsage.promptTokens ||
-        state.tokenUsage.completionTokens !== expectedUsage.completionTokens ||
-        state.tokenUsage.totalTokens !== expectedUsage.totalTokens
+        !isDeepStrictEqual(session.conversationHistory, expectedHistory) ||
+        !isDeepStrictEqual(state.tokenUsage, options.expectedState.tokenUsage) ||
+        (options.expectedState.toolState !== undefined &&
+          !isDeepStrictEqual(session.toolState, options.expectedState.toolState))
       ) {
         throw new Error("Agent changed while preparing checkpoint restoration");
       }

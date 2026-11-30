@@ -195,15 +195,17 @@ export interface AgentDriver {
    * Implementations must validate the complete snapshot before changing state
    * and reject busy agents. Restoring history is not newly billable usage.
    *
-   * expectedState guards against messages arriving while the gateway persists
-   * a safety checkpoint. A mismatch must leave the agent untouched. A snapshot
-   * may belong to another agent when making a copy; the gateway checks access.
+   * expectedState guards history, billing, and supplied tool state while the
+   * gateway persists a safety checkpoint. A mismatch must leave the agent
+   * untouched. A snapshot may belong to another agent when making a copy;
+   * the gateway checks access.
    */
   applyCheckpoint?(
     agentId: string,
     checkpoint: Checkpoint,
     options?: {
-      expectedState?: Pick<Checkpoint, "conversationHistory" | "tokenUsage">;
+      expectedState?: Pick<Checkpoint, "conversationHistory" | "tokenUsage"> &
+        Partial<Pick<Checkpoint, "toolState">>;
     },
   ): Promise<AgentState>;
 }

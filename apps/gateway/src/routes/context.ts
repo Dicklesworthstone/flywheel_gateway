@@ -9,6 +9,7 @@ import { getLogger } from "../middleware/correlation";
 import {
   AgentError,
   captureAgentCheckpointState,
+  compactAgentContext,
   getManagedAgent,
   spawnAgent,
   terminateAgent,
@@ -21,7 +22,6 @@ import {
 import {
   ContextHealthError,
   getContextHealthService,
-  SummarizationError,
 } from "../services/context-health.service";
 import {
   executeRotation,
@@ -264,10 +264,12 @@ context.post("/:sessionId/context/render", async (c) => {
 // Health Monitoring Routes
 // ============================================================================
 
-const CompactRequestSchema = z.object({
-  strategy: z.enum(["summarize", "prune", "both"]).optional(),
-  targetReduction: z.number().min(0).max(1).optional(),
-});
+const CompactRequestSchema = z
+  .object({
+    strategy: z.enum(["summarize", "prune", "both"]).optional(),
+    targetReduction: z.number().min(0).max(1).optional(),
+  })
+  .strict();
 
 const RotateRequestSchema = z
   .object({
@@ -386,11 +388,12 @@ context.get("/:sessionId/context/health", async (c) => {
 context.post("/:sessionId/context/compact", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const body = await c.req.json().catch(() => ({}));
-    const validated = CompactRequestSchema.parse(body);
+    const text = await c.req.text();
+    const validated = CompactRequestSchema.parse(
+      text.trim() ? JSON.parse(text) : {},
+    );
 
-    const healthService = getContextHealthService();
-    const result = await healthService.compact(sessionId, {
+    const result = await compactAgentContext(sessionId, {
       ...(validated.strategy && { strategy: validated.strategy }),
       ...(validated.targetReduction !== undefined && {
         targetReduction: validated.targetReduction,
@@ -399,6 +402,11 @@ context.post("/:sessionId/context/compact", async (c) => {
 
     return sendResource(c, "compaction_result", {
       sessionId,
+      compacted: result.compacted,
+      targetMet: result.targetMet,
+      tokenEstimate: result.tokenEstimate,
+      method: result.method,
+      safetyCheckpointId: result.safetyCheckpointId,
       beforeTokens: result.beforeTokens,
       afterTokens: result.afterTokens,
       reduction: result.reduction,
@@ -408,9 +416,6 @@ context.post("/:sessionId/context/compact", async (c) => {
       appliedAt: result.appliedAt.toISOString(),
     });
   } catch (error) {
-    if (error instanceof SummarizationError) {
-      return sendNotFound(c, "session", c.req.param("sessionId"));
-    }
     return handleContextError(error, c);
   }
 });

@@ -293,6 +293,8 @@ describe("ClaudeSDKDriver", () => {
     await waitFor(driver, "idle");
     const metadata = await driver.createCheckpoint(config.id);
     const saved = await driver.getCheckpoint(config.id, metadata.id);
+    const expected = structuredClone(saved);
+    saved.tokenUsage.estimatedCost = 1.25;
     const restored = await driver.applyCheckpoint(
       config.id,
       {
@@ -305,7 +307,7 @@ describe("ClaudeSDKDriver", () => {
           },
         ],
       },
-      { expectedState: saved },
+      { expectedState: expected },
     );
     expect(restored.tokenUsage).toEqual(saved.tokenUsage);
     expect(restored.tokenUsage.totalTokens).toBe(1000);
@@ -315,6 +317,54 @@ describe("ClaudeSDKDriver", () => {
     expect(
       (await watched.finish()).filter((item) => item.type === "usage"),
     ).toHaveLength(1);
+  });
+
+  it("rejects a stale checkpoint when only the receiver tool state changed", async () => {
+    await driver.spawn(config);
+    const metadata = await driver.createCheckpoint(config.id);
+    const before = await driver.getCheckpoint(config.id, metadata.id);
+    const newerTools = { workingSet: ["src/newer.ts"], revision: 2 };
+    await driver.applyCheckpoint(config.id, {
+      ...before,
+      toolState: newerTools,
+    });
+
+    await expect(
+      driver.applyCheckpoint(
+        config.id,
+        {
+          ...before,
+          conversationHistory: [
+            { role: "user", content: "Stale handoff", timestamp: new Date() },
+          ],
+        },
+        { expectedState: before },
+      ),
+    ).rejects.toThrow("Agent changed while preparing checkpoint restoration");
+
+    const current = await driver.createCheckpoint(config.id);
+    const after = await driver.getCheckpoint(config.id, current.id);
+    expect(after.toolState).toEqual(newerTools);
+    expect(after.conversationHistory).toEqual(before.conversationHistory);
+    expect(after.tokenUsage).toEqual(before.tokenUsage);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("rejects stale billing metadata even when the three token totals match", async () => {
+    await driver.spawn(config);
+    const metadata = await driver.createCheckpoint(config.id);
+    const before = await driver.getCheckpoint(config.id, metadata.id);
+    const newerUsage = { ...before.tokenUsage, estimatedCost: 1.25 };
+    await driver.applyCheckpoint(config.id, {
+      ...before,
+      tokenUsage: newerUsage,
+    });
+
+    await expect(
+      driver.applyCheckpoint(config.id, before, { expectedState: before }),
+    ).rejects.toThrow("Agent changed while preparing checkpoint restoration");
+    expect((await driver.getState(config.id)).tokenUsage).toEqual(newerUsage);
+    expect(calls).toHaveLength(0);
   });
 
   it("estimates restored history and system instructions before the first request", async () => {

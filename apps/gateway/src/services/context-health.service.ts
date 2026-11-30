@@ -27,7 +27,7 @@ import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
 import { logger as baseLogger, createChildLogger } from "./logger";
 import { getDefaultRules } from "./safety-rules.engine";
-import { countTokens } from "./tokenizer.service";
+import { countTokens, truncateToTokens } from "./tokenizer.service";
 
 // ============================================================================
 // Error Classes
@@ -1068,6 +1068,167 @@ export class ContextHealthService {
   getSessionState(sessionId: string): SessionState | null {
     return this.sessionStates.get(sessionId) ?? null;
   }
+}
+
+/**
+ * Plan a bounded, extractive reduction of a live driver's text history.
+ * User instructions, the system prompt, and the last five messages are kept
+ * verbatim. Only older assistant responses are eligible for reduction.
+ *
+ * This does not mutate the source snapshot or claim to be an LLM summary.
+ * The caller must persist a safety checkpoint and atomically apply the plan.
+ */
+export interface ManagedContextCompactionOptions {
+  strategy?: "summarize" | "prune" | "both";
+  targetReduction?: number;
+}
+
+interface CompactableMessage {
+  role: "user" | "assistant";
+  content: string;
+  [key: string]: unknown;
+}
+
+export function planContextCompaction(
+  sessionId: string,
+  snapshot: { conversationHistory: unknown[]; systemPrompt?: string },
+  options: ManagedContextCompactionOptions = {},
+) {
+  const strategy = options.strategy ?? "both";
+  const targetReduction = options.targetReduction ?? 0.3;
+  if (
+    !["summarize", "prune", "both"].includes(strategy) ||
+    !Number.isFinite(targetReduction) ||
+    targetReduction < 0 ||
+    targetReduction > 1
+  ) {
+    throw new SummarizationError(sessionId, "Invalid compaction options");
+  }
+
+  const messages = snapshot.conversationHistory.map((message, index) => {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      throw new SummarizationError(
+        sessionId,
+        "Unsupported conversation message at index " + index,
+      );
+    }
+    const value = message as Record<string, unknown>;
+    if (
+      (value["role"] !== "user" && value["role"] !== "assistant") ||
+      typeof value["content"] !== "string"
+    ) {
+      throw new SummarizationError(
+        sessionId,
+        "Compaction requires plain user/assistant text history",
+      );
+    }
+    return structuredClone(value) as CompactableMessage;
+  });
+  const messageTokens = (message: CompactableMessage) =>
+    countTokens(message.content) + 4;
+  const fixedTokens = countTokens(snapshot.systemPrompt ?? "");
+  const beforeTokens =
+    fixedTokens +
+    messages.reduce((sum, message) => sum + messageTokens(message), 0);
+  const targetTokens = Math.floor(beforeTokens * (1 - targetReduction));
+  const preservedFrom = Math.max(0, messages.length - 5);
+  const conversationHistory: CompactableMessage[] = [];
+  const summaries: SummaryContent[] = [];
+  let afterTokens = beforeTokens;
+  let changedMessages = 0;
+
+  for (const [index, message] of messages.entries()) {
+    if (
+      index >= preservedFrom ||
+      message.role === "user" ||
+      afterTokens <= targetTokens
+    ) {
+      conversationHistory.push(message);
+      continue;
+    }
+
+    const originalTokens = messageTokens(message);
+    if (strategy === "prune") {
+      afterTokens -= originalTokens;
+      changedMessages++;
+      continue;
+    }
+
+    // Prefer decisions, errors, and follow-up work, with the opening and final
+    // lines retained when they fit. The excerpt label makes omissions explicit.
+    const scanText =
+      message.content.length > 32768
+        ? message.content.slice(0, 16384) + "\n" + message.content.slice(-16384)
+        : message.content;
+    const lines = scanText.split(/\r?\n/).map((line) => line.trim());
+    const nonEmpty = lines.filter((line) => line.length > 0);
+    const important = nonEmpty.filter((line) =>
+      /\b(decision|todo|fixme|error|failed|failure|test|next|remaining|must|never|requirement|constraint)\b/i.test(
+        line,
+      ),
+    );
+    const candidates = [
+      ...important,
+      nonEmpty[0],
+      nonEmpty[nonEmpty.length - 1],
+    ].filter((line): line is string => line !== undefined);
+    const prefix =
+      "[Condensed excerpts from an earlier assistant response; full text is in the safety checkpoint.]";
+    const budget = Math.max(
+      64,
+      Math.min(256, originalTokens - (afterTokens - targetTokens)),
+    );
+    const excerpts: string[] = [];
+    const seen = new Set<string>();
+    for (const line of candidates) {
+      if (seen.has(line)) continue;
+      seen.add(line);
+      const remaining =
+        budget - countTokens(prefix + "\n" + excerpts.join("\n")) - 4;
+      if (remaining <= 0) break;
+      const excerpt = truncateToTokens(line, Math.min(remaining, 96));
+      if (excerpt) excerpts.push(excerpt);
+      if (excerpts.length >= 8) break;
+    }
+    const summary = prefix + "\n" + excerpts.join("\n");
+    const summaryTokens = countTokens(summary);
+    if (excerpts.length === 0 || summaryTokens + 4 >= originalTokens) {
+      conversationHistory.push(message);
+      continue;
+    }
+
+    conversationHistory.push({ ...message, content: summary });
+    afterTokens -= originalTokens - summaryTokens - 4;
+    changedMessages++;
+    summaries.push({
+      section: "conversation_history",
+      originalTokens: originalTokens - 4,
+      summaryTokens,
+      summary,
+      keyPoints: excerpts,
+    });
+  }
+
+  const reduction = beforeTokens - afterTokens;
+  return {
+    conversationHistory,
+    compacted: changedMessages > 0,
+    targetMet: afterTokens <= targetTokens,
+    tokenEstimate: true as const,
+    method: strategy === "prune" ? ("prune" as const) : ("extractive" as const),
+    beforeTokens,
+    afterTokens,
+    reduction,
+    reductionPercent: beforeTokens > 0 ? (reduction / beforeTokens) * 100 : 0,
+    summarizedSections: summaries.length > 0 ? ["conversation_history"] : [],
+    preservedSections: [
+      "system_prompt",
+      "user_messages",
+      "recent_messages",
+      "tool_state",
+    ],
+    summaries,
+  };
 }
 
 // ============================================================================
