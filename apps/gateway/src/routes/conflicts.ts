@@ -13,6 +13,7 @@ import type { ResourceIdentifier } from "@flywheel/shared/types";
 import { Hono } from "hono";
 import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
+import { globalErrorHandler } from "../middleware/error-handler";
 import {
   type ConflictSeverity,
   type ConflictType,
@@ -41,10 +42,12 @@ import {
 import {
   assignBranch,
   coordinateSync,
+  GitAnalysisError,
   getAssignment,
   getBranchAssignments,
   getGitGraph,
   getGitStats,
+  getMergeBase,
   getOverlappingFiles,
   predictConflicts,
   releaseBranch,
@@ -81,6 +84,13 @@ import {
 import { transformZodError } from "../utils/validation";
 
 const conflicts = new Hono();
+
+conflicts.onError((error, c) => {
+  if (error instanceof GitAnalysisError) {
+    return sendError(c, error.code, error.message, error.status);
+  }
+  return globalErrorHandler(error, c);
+});
 
 // ============================================================================
 // Validation Schemas
@@ -662,10 +672,15 @@ conflicts.post("/git/predict", async (c) => {
  */
 conflicts.get("/git/graph/:repositoryId", async (c) => {
   const repositoryId = c.req.param("repositoryId");
-  const maxCommitsParam = c.req.query("maxCommits");
-  const maxCommits = maxCommitsParam ? parseInt(maxCommitsParam, 10) : 50;
+  const maxCommits = z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(1000)
+    .default(50)
+    .parse(c.req.query("maxCommits"));
   const graph = await getGitGraph(repositoryId, {
-    maxCommits: Number.isNaN(maxCommits) ? 50 : maxCommits,
+    maxCommits,
   });
   return sendResource(c, "git_graph", {
     ...graph,
@@ -673,6 +688,21 @@ conflicts.get("/git/graph/:repositoryId", async (c) => {
       ...n,
       date: n.date.toISOString(),
     })),
+  });
+});
+
+/** GET /conflicts/git/merge-base/:repositoryId - Inspect branch divergence. */
+conflicts.get("/git/merge-base/:repositoryId", async (c) => {
+  const { branch, target } = z
+    .object({
+      branch: z.string().min(1),
+      target: z.string().min(1).default("main"),
+    })
+    .parse(c.req.query());
+  const info = await getMergeBase(c.req.param("repositoryId"), branch, target);
+  return sendResource(c, "git_merge_base", {
+    ...info,
+    lastChecked: info.lastChecked.toISOString(),
   });
 });
 

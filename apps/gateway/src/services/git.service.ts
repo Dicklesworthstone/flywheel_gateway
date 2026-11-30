@@ -12,12 +12,14 @@
  * - Real-time status updates via WebSocket
  */
 
+import { realpath } from "node:fs/promises";
 import { sqlite } from "../db";
 import { getCorrelationId } from "../middleware/correlation";
 import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
 import type { MessageType } from "../ws/messages";
 import { logger } from "./logger";
+import { getFleetRepo } from "./ru-fleet.service";
 
 // ============================================================================
 // Constants
@@ -70,6 +72,8 @@ export interface ConflictPrediction {
   predictedAt: Date;
   details: {
     commonAncestor?: string;
+    branchACommit?: string;
+    branchBCommit?: string;
     changesInA: number;
     changesInB: number;
     overlappingFiles: string[];
@@ -84,6 +88,8 @@ export interface MergeBaseInfo {
   behindBy: number;
   diverged: boolean;
   lastChecked: Date;
+  branchCommit?: string;
+  targetCommit?: string;
 }
 
 export interface SyncOperation {
@@ -495,8 +501,8 @@ function predictionCacheKey(
   branchA: string,
   branchB: string,
 ): string {
-  const sorted = [branchA, branchB].sort();
-  return `${repositoryId}:${sorted[0]}:${sorted[1]}`;
+  // Keep direction: the change counts and branch names belong to each side.
+  return JSON.stringify([repositoryId, branchA, branchB]);
 }
 
 /**
@@ -507,7 +513,267 @@ function mergeBaseCacheKey(
   branch: string,
   target: string,
 ): string {
-  return `${repositoryId}:${branch}:${target}`;
+  return JSON.stringify([repositoryId, branch, target]);
+}
+
+/** An inspection failure must never be reported as a clean merge. */
+export class GitAnalysisError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly status: 400 | 404 | 409 | 503,
+  ) {
+    super(message);
+    this.name = "GitAnalysisError";
+  }
+}
+
+const GIT_TIMEOUT_MS = 30_000;
+const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+/** Run bounded Git plumbing against an explicitly registered checkout. */
+async function inspectGit(
+  path: string,
+  args: string[],
+  allowedExitCodes: number[] = [0],
+): Promise<{ stdout: string; exitCode: number }> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  // A gateway's own Git environment must not redirect another repository.
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_")) delete env[key];
+  }
+  env["GIT_TERMINAL_PROMPT"] = "0";
+  env["GIT_OPTIONAL_LOCKS"] = "0";
+  env["LC_ALL"] = "C";
+
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(
+      ["git", "--no-pager", "-c", "core.fsmonitor=false", "-C", path, ...args],
+      {
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: process.platform !== "win32",
+      },
+    );
+  } catch {
+    throw new GitAnalysisError(
+      "GIT_UNAVAILABLE",
+      "Git could not be started for the registered repository",
+      503,
+    );
+  }
+
+  const abort = new AbortController();
+  const stop = () => {
+    // Merge drivers may spawn children that inherit Git's output pipes.
+    // This process group belongs to this inspection, never the gateway.
+    if (process.platform !== "win32") {
+      try {
+        process.kill(-proc.pid, "SIGKILL");
+      } catch {
+        // The group may already have exited.
+      }
+    }
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // The direct process may already have exited.
+    }
+    abort.abort();
+  };
+  const readOutput = async (stream: ReadableStream<Uint8Array>) => {
+    const reader = stream.getReader();
+    const cancel = () => {
+      void reader.cancel().catch(() => {});
+    };
+    abort.signal.addEventListener("abort", cancel, { once: true });
+    if (abort.signal.aborted) cancel();
+    const decoder = new TextDecoder();
+    let size = 0;
+    let output = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_GIT_OUTPUT_BYTES) {
+          throw new GitAnalysisError(
+            "GIT_OUTPUT_LIMIT",
+            "Git analysis exceeded its output limit; narrow the requested history",
+            503,
+          );
+        }
+        output += decoder.decode(value, { stream: true });
+      }
+      return output + decoder.decode();
+    } finally {
+      abort.signal.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    }
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      // Reject independently of process exit or output-pipe EOF.
+      reject(
+        new GitAnalysisError("GIT_TIMEOUT", "Git analysis timed out", 503),
+      );
+      stop();
+    }, GIT_TIMEOUT_MS);
+  });
+
+  try {
+    const [stdout, stderr, exitCode] = await Promise.race([
+      Promise.all([
+        readOutput(proc.stdout as ReadableStream<Uint8Array>),
+        readOutput(proc.stderr as ReadableStream<Uint8Array>),
+        proc.exited,
+      ]),
+      deadline,
+    ]);
+    if (!allowedExitCodes.includes(exitCode)) {
+      logger.warn(
+        { operation: args[0], exitCode, stderr },
+        "Git analysis failed",
+      );
+      throw new GitAnalysisError(
+        "GIT_ANALYSIS_FAILED",
+        `Git ${args[0]} failed; verify the checkout and Git installation`,
+        503,
+      );
+    }
+    return { stdout, exitCode };
+  } catch (error) {
+    stop();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getAnalysisRepository(repositoryId: string) {
+  const repo = await getFleetRepo(repositoryId);
+  if (!repo) {
+    throw new GitAnalysisError(
+      "REPOSITORY_NOT_FOUND",
+      "Fleet repository not found",
+      404,
+    );
+  }
+  if (!repo.localPath || !repo.isCloned) {
+    throw new GitAnalysisError(
+      "REPOSITORY_NOT_READY",
+      "Clone the fleet repository before requesting Git analysis",
+      409,
+    );
+  }
+  let path: string;
+  try {
+    path = await realpath(repo.localPath);
+  } catch {
+    throw new GitAnalysisError(
+      "REPOSITORY_NOT_READY",
+      "The registered checkout is unavailable",
+      409,
+    );
+  }
+  const root = await inspectGit(
+    path,
+    ["rev-parse", "--show-toplevel"],
+    [0, 128],
+  );
+  if (root.exitCode !== 0 || (await realpath(root.stdout.trimEnd())) !== path) {
+    throw new GitAnalysisError(
+      "REPOSITORY_NOT_READY",
+      "The registered path must be the root of a Git working tree",
+      409,
+    );
+  }
+  return { path, defaultBranch: repo.defaultBranch ?? "main" };
+}
+
+async function resolveGitBranch(path: string, branch: string): Promise<string> {
+  if (!branch || branch.startsWith("-") || branch.includes("\0")) {
+    throw new GitAnalysisError(
+      "INVALID_BRANCH",
+      "Invalid Git branch name",
+      400,
+    );
+  }
+  // Never let a same-named tag or an arbitrary revision shadow a branch.
+  const qualified = branch.startsWith("refs/");
+  if (
+    qualified &&
+    !branch.startsWith("refs/heads/") &&
+    !branch.startsWith("refs/remotes/")
+  ) {
+    throw new GitAnalysisError(
+      "INVALID_BRANCH",
+      "Only local branches and explicitly qualified remote branches are supported",
+      400,
+    );
+  }
+  const branchRef = qualified ? branch : `refs/heads/${branch}`;
+  const valid = await inspectGit(path, ["check-ref-format", branchRef], [0, 1]);
+  if (valid.exitCode !== 0) {
+    throw new GitAnalysisError(
+      "INVALID_BRANCH",
+      "Invalid Git branch name",
+      400,
+    );
+  }
+  const ref = await inspectGit(
+    path,
+    ["rev-parse", "--verify", "--end-of-options", `${branchRef}^{commit}`],
+    [0, 128],
+  );
+  if (ref.exitCode !== 0) {
+    throw new GitAnalysisError(
+      "BRANCH_NOT_FOUND",
+      `Git branch not found: ${branch}`,
+      404,
+    );
+  }
+  return ref.stdout.trim();
+}
+
+async function findMergeBase(
+  path: string,
+  a: string,
+  b: string,
+): Promise<string> {
+  const base = await inspectGit(path, ["merge-base", a, b], [0, 1]);
+  if (base.exitCode !== 0 || !base.stdout.trim()) {
+    throw new GitAnalysisError(
+      "UNRELATED_HISTORIES",
+      "The branches have no common ancestor; a clean merge cannot be assumed",
+      409,
+    );
+  }
+  return base.stdout.trim();
+}
+
+async function getChangedPaths(
+  path: string,
+  base: string,
+  head: string,
+): Promise<string[]> {
+  const diff = await inspectGit(path, [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--name-only",
+    "-z",
+    base,
+    head,
+    "--",
+  ]);
+  return diff.stdout.split("\0").filter(Boolean);
 }
 
 /**
@@ -863,8 +1129,8 @@ export async function updateAssignmentStatus(
 /**
  * Predict conflicts between two branches.
  *
- * This is a simulated prediction - in production, this would call
- * git diff-tree or similar to analyze actual file changes.
+ * Analyze committed changes using Git's merge engine without checking out,
+ * staging, or modifying any working-tree files.
  */
 export async function predictConflicts(
   params: PredictConflictsParams,
@@ -878,7 +1144,11 @@ export async function predictConflicts(
     branchB: params.branchB,
   });
 
-  // Check cache first
+  const repo = await getAnalysisRepository(params.repositoryId);
+  const [commitA, commitB] = await Promise.all([
+    resolveGitBranch(repo.path, params.branchA),
+    resolveGitBranch(repo.path, params.branchB),
+  ]);
   const cacheKey = predictionCacheKey(
     params.repositoryId,
     params.branchA,
@@ -886,81 +1156,73 @@ export async function predictConflicts(
   );
   const cached = predictionCache.get(cacheKey);
 
-  // Cache valid for 5 minutes
-  if (cached && Date.now() - cached.predictedAt.getTime() < 5 * 60 * 1000) {
+  // Re-resolve both refs on every request: an external agent may have committed
+  // since the last prediction. Legacy/persisted entries without revisions are
+  // recomputed rather than trusting a stale clean-merge result after restart.
+  if (
+    cached &&
+    cached.details.branchACommit === commitA &&
+    cached.details.branchBCommit === commitB &&
+    Date.now() - cached.predictedAt.getTime() < 5 * 60 * 1000
+  ) {
     log.debug("Returning cached conflict prediction");
     return cached;
   }
 
-  // Simulate conflict analysis
-  // In production, this would:
-  // 1. Get merge-base between branches
-  // 2. Get file diffs from merge-base to each branch
-  // 3. Find overlapping files
-  // 4. Analyze semantic conflicts
-
+  const commonAncestor = await findMergeBase(repo.path, commitA, commitB);
+  const [changesA, changesB, merge] = await Promise.all([
+    getChangedPaths(repo.path, commonAncestor, commitA),
+    getChangedPaths(repo.path, commonAncestor, commitB),
+    inspectGit(
+      repo.path,
+      [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        commitA,
+        commitB,
+      ],
+      [0, 1],
+    ),
+  ]);
+  const changedInB = new Set(changesB);
+  const overlappingFiles = changesA.filter((file) => changedInB.has(file));
+  // The first NUL-delimited field is the result tree OID, followed by paths.
+  // Exit status is authoritative: directory conflicts can have no file stages.
+  const conflictingFiles = [
+    ...new Set(merge.stdout.split("\0").slice(1).filter(Boolean)),
+  ];
+  const hasConflicts = merge.exitCode === 1;
   const now = new Date();
   const prediction: ConflictPrediction = {
     id: generatePredictionId(),
     repositoryId: params.repositoryId,
     branchA: params.branchA,
     branchB: params.branchB,
-    hasConflicts: false,
-    conflictingFiles: [],
-    severity: "none",
-    recommendation: "Branches can be merged cleanly",
+    hasConflicts,
+    conflictingFiles,
+    severity: hasConflicts
+      ? conflictingFiles.length > 5
+        ? "high"
+        : "medium"
+      : "none",
+    recommendation: hasConflicts
+      ? "Git detected merge conflicts. Coordinate with the other agent and resolve them before merging."
+      : overlappingFiles.length > 0
+        ? "Git can merge these commits automatically, but both branches change shared files. Review the combined behavior."
+        : "Git can merge these commits cleanly. Uncommitted working-tree changes are not included.",
     predictedAt: now,
     details: {
-      changesInA: 0,
-      changesInB: 0,
-      overlappingFiles: [],
+      commonAncestor,
+      branchACommit: commitA,
+      branchBCommit: commitB,
+      changesInA: changesA.length,
+      changesInB: changesB.length,
+      overlappingFiles,
     },
   };
-
-  // Check if branches have overlapping file reservations
-  const assignmentA = Array.from(assignmentStore.values()).find(
-    (a) =>
-      a.repositoryId === params.repositoryId &&
-      a.branchName === params.branchA &&
-      a.status === "active",
-  );
-
-  const assignmentB = Array.from(assignmentStore.values()).find(
-    (a) =>
-      a.repositoryId === params.repositoryId &&
-      a.branchName === params.branchB &&
-      a.status === "active",
-  );
-
-  if (
-    assignmentA?.metadata.reservedPatterns &&
-    assignmentB?.metadata.reservedPatterns
-  ) {
-    // Simple overlap check - in production would use glob matching
-    const patternsA = new Set(assignmentA.metadata.reservedPatterns);
-    const patternsB = new Set(assignmentB.metadata.reservedPatterns);
-    const overlapping = [...patternsA].filter((p) => patternsB.has(p));
-
-    if (overlapping.length > 0) {
-      prediction.hasConflicts = true;
-      prediction.conflictingFiles = overlapping;
-      prediction.details.overlappingFiles = overlapping;
-
-      if (overlapping.length > 5) {
-        prediction.severity = "high";
-        prediction.recommendation =
-          "Significant overlap detected. Coordinate with other agent before merging.";
-      } else if (overlapping.length > 2) {
-        prediction.severity = "medium";
-        prediction.recommendation =
-          "Some overlap detected. Review changes carefully before merging.";
-      } else {
-        prediction.severity = "low";
-        prediction.recommendation =
-          "Minor overlap detected. Should merge cleanly with careful review.";
-      }
-    }
-  }
 
   // Update cache and persist to SQLite
   predictionCache.set(cacheKey, prediction);
@@ -992,49 +1254,58 @@ export async function getOverlappingFiles(
     branchCount: params.branches.length,
   });
 
-  const branchPatterns: Map<string, Set<string>> = new Map();
-
-  // Collect reserved patterns for each branch
-  for (const branch of params.branches) {
-    const assignment = Array.from(assignmentStore.values()).find(
-      (a) =>
-        a.repositoryId === params.repositoryId &&
-        a.branchName === branch &&
-        a.status === "active",
+  const repo = await getAnalysisRepository(params.repositoryId);
+  const branches = [...new Set(params.branches)];
+  if (branches.length > 20) {
+    throw new GitAnalysisError(
+      "INVALID_BRANCHES",
+      "Compare at most 20 branches at a time",
+      400,
     );
-
-    if (assignment?.metadata.reservedPatterns) {
-      branchPatterns.set(branch, new Set(assignment.metadata.reservedPatterns));
-    }
   }
-
-  // Find overlapping patterns
-  const patternBranches: Map<string, string[]> = new Map();
-
-  for (const [branch, patterns] of branchPatterns) {
-    for (const pattern of patterns) {
-      const existing = patternBranches.get(pattern) ?? [];
-      existing.push(branch);
-      patternBranches.set(pattern, existing);
+  const commits = new Map<string, string>();
+  for (const branch of branches) {
+    commits.set(branch, await resolveGitBranch(repo.path, branch));
+  }
+  const pathBranches = new Map<string, Set<string>>();
+  // Each pair uses its own merge base. A single octopus base would incorrectly
+  // mark shared, already-merged work as concurrent edits on unrelated branches.
+  for (let i = 0; i < branches.length; i++) {
+    for (let j = i + 1; j < branches.length; j++) {
+      const a = branches[i]!;
+      const b = branches[j]!;
+      const commitA = commits.get(a)!;
+      const commitB = commits.get(b)!;
+      const base = await findMergeBase(repo.path, commitA, commitB);
+      const [changesA, changesB] = await Promise.all([
+        getChangedPaths(repo.path, base, commitA),
+        getChangedPaths(repo.path, base, commitB),
+      ]);
+      const changedInB = new Set(changesB);
+      for (const path of changesA) {
+        if (!changedInB.has(path)) continue;
+        const owners = pathBranches.get(path) ?? new Set<string>();
+        owners.add(a);
+        owners.add(b);
+        pathBranches.set(path, owners);
+      }
     }
   }
 
   // Build overlap report
   const overlappingFiles: FileOverlapReport["overlappingFiles"] = [];
 
-  for (const [pattern, branches] of patternBranches) {
-    if (branches.length > 1) {
-      overlappingFiles.push({
-        path: pattern,
-        modifiedIn: branches,
-        risk: branches.length > 2 ? "high" : "medium",
-      });
-    }
+  for (const [path, owners] of pathBranches) {
+    overlappingFiles.push({
+      path,
+      modifiedIn: [...owners],
+      risk: owners.size > 2 ? "high" : "medium",
+    });
   }
 
   const report: FileOverlapReport = {
     repositoryId: params.repositoryId,
-    branches: params.branches,
+    branches,
     overlappingFiles,
     generatedAt: new Date(),
   };
@@ -1055,24 +1326,47 @@ export async function getMergeBase(
   branch: string,
   target: string,
 ): Promise<MergeBaseInfo> {
+  const repo = await getAnalysisRepository(repositoryId);
+  const [branchCommit, targetCommit] = await Promise.all([
+    resolveGitBranch(repo.path, branch),
+    resolveGitBranch(repo.path, target),
+  ]);
   const cacheKey = mergeBaseCacheKey(repositoryId, branch, target);
   const cached = mergeBaseCache.get(cacheKey);
 
   // Cache valid for 1 minute
-  if (cached && Date.now() - cached.lastChecked.getTime() < 60 * 1000) {
+  if (
+    cached &&
+    cached.branchCommit === branchCommit &&
+    cached.targetCommit === targetCommit &&
+    Date.now() - cached.lastChecked.getTime() < 60 * 1000
+  ) {
     return cached;
   }
 
-  // Simulated merge base info
-  // In production, would run: git merge-base <branch> <target>
+  const [mergeBase, counts] = await Promise.all([
+    findMergeBase(repo.path, branchCommit, targetCommit),
+    inspectGit(repo.path, [
+      "rev-list",
+      "--left-right",
+      "--count",
+      `${branchCommit}...${targetCommit}`,
+    ]),
+  ]);
+  const [aheadBy = 0, behindBy = 0] = counts.stdout
+    .trim()
+    .split(/\s+/)
+    .map(Number);
   const info: MergeBaseInfo = {
     branch,
     target,
-    mergeBase: "simulated-merge-base-sha",
-    aheadBy: 0,
-    behindBy: 0,
-    diverged: false,
+    mergeBase,
+    aheadBy,
+    behindBy,
+    diverged: aheadBy > 0 && behindBy > 0,
     lastChecked: new Date(),
+    branchCommit,
+    targetCommit,
   };
 
   mergeBaseCache.set(cacheKey, info);
@@ -1086,7 +1380,7 @@ export async function getMergeBase(
 /**
  * Get git graph data for visualization.
  *
- * In production, this would parse actual git log output.
+ * Return real local branches, commits and parent edges with assignment metadata.
  */
 export async function getGitGraph(
   repositoryId: string,
@@ -1095,10 +1389,16 @@ export async function getGitGraph(
     branches?: string[];
   },
 ): Promise<GitGraphData> {
-  const _maxCommits = options?.maxCommits ?? 50;
+  const maxCommits = options?.maxCommits ?? 50;
+  if (!Number.isInteger(maxCommits) || maxCommits < 1 || maxCommits > 1000) {
+    throw new GitAnalysisError(
+      "INVALID_LIMIT",
+      "maxCommits must be an integer between 1 and 1000",
+      400,
+    );
+  }
   const filterBranches = options?.branches;
-
-  // Get active branch assignments
+  const repo = await getAnalysisRepository(repositoryId);
   const assignments = await getBranchAssignments(repositoryId);
 
   // Build branch info
@@ -1109,25 +1409,22 @@ export async function getGitGraph(
     assignedBranches.set(assignment.branchName, assignment.agentId);
   }
 
-  // Add default branch
-  const mainAssignedTo = assignedBranches.get("main");
-  branches.push({
-    name: "main",
-    sha: "simulated-main-sha",
-    isDefault: true,
-    ...(mainAssignedTo && { assignedTo: mainAssignedTo }),
-  });
-
-  // Add assigned branches
-  for (const assignment of assignments) {
-    if (assignment.branchName !== "main") {
-      branches.push({
-        name: assignment.branchName,
-        sha: `simulated-${assignment.branchName}-sha`,
-        isDefault: false,
-        assignedTo: assignment.agentId,
-      });
-    }
+  const refs = await inspectGit(repo.path, [
+    "for-each-ref",
+    "--format=%(refname:lstrip=2)%00%(objectname)",
+    "refs/heads/",
+  ]);
+  for (const line of refs.stdout.trimEnd().split("\n")) {
+    if (!line) continue;
+    const [name, sha] = line.split("\0");
+    if (!name || !sha) continue;
+    const assignedTo = assignedBranches.get(name);
+    branches.push({
+      name,
+      sha,
+      isDefault: name === repo.defaultBranch,
+      ...(assignedTo && { assignedTo }),
+    });
   }
 
   // Filter if specific branches requested
@@ -1135,26 +1432,59 @@ export async function getGitGraph(
     ? branches.filter((b) => filterBranches.includes(b.name))
     : branches;
 
-  // Simulated graph data
-  // In production, would parse: git log --graph --all --oneline
-  const graphData: GitGraphData = {
-    nodes: [
-      {
-        sha: "simulated-head-sha",
-        message: "Latest commit",
-        author: "agent",
-        date: new Date(),
-        parents: ["simulated-parent-sha"],
-        branches: ["main"],
-        isHead: true,
-        isMerge: false,
-      },
-    ],
-    edges: [],
-    branches: filteredBranches,
-  };
-
-  return graphData;
+  for (const branch of filterBranches ?? []) {
+    if (!branches.some((item) => item.name === branch)) {
+      throw new GitAnalysisError(
+        "BRANCH_NOT_FOUND",
+        `Git branch not found: ${branch}`,
+        404,
+      );
+    }
+  }
+  const head = await inspectGit(
+    repo.path,
+    ["rev-parse", "--verify", "HEAD"],
+    [0, 128],
+  );
+  const headSha = head.exitCode === 0 ? head.stdout.trim() : undefined;
+  const tips = new Set(filteredBranches.map((branch) => branch.sha));
+  if (!filterBranches && headSha) tips.add(headSha); // Include detached HEAD.
+  if (tips.size === 0)
+    return { nodes: [], edges: [], branches: filteredBranches };
+  const history = await inspectGit(repo.path, [
+    "log",
+    "--topo-order",
+    `--max-count=${maxCommits}`,
+    "-z",
+    "--format=%H%x00%P%x00%an%x00%aI%x00%s",
+    ...tips,
+    "--",
+  ]);
+  const fields = history.stdout.split("\0");
+  const nodes: GitGraphNode[] = [];
+  for (let i = 0; i + 4 < fields.length; i += 5) {
+    const sha = fields[i]!;
+    const parents = fields[i + 1]!.split(" ").filter(Boolean);
+    nodes.push({
+      sha,
+      parents,
+      author: fields[i + 2]!,
+      date: new Date(fields[i + 3]!),
+      message: fields[i + 4]!,
+      branches: filteredBranches
+        .filter((branch) => branch.sha === sha)
+        .map((branch) => branch.name),
+      isHead: sha === headSha,
+      isMerge: parents.length > 1,
+    });
+  }
+  const visible = new Set(nodes.map((node) => node.sha));
+  const edges = nodes.flatMap((node) =>
+    node.parents
+      .filter((parent) => visible.has(parent))
+      .map((parent) => ({ from: node.sha, to: parent })),
+  );
+  return { nodes, edges, branches: filteredBranches };
 }
 
 // ============================================================================
@@ -1338,21 +1668,20 @@ export async function recordSyncResult(
   // Clear related caches
   if (result.success && result.operation.type === "push") {
     const branch = result.operation.branch;
-    // Use delimiter-aware matching to avoid "main" matching "maintain-feature"
-    const branchPattern = new RegExp(
-      `(^|:)${branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(:|$)`,
-    );
-
     // Invalidate conflict predictions involving this branch
-    for (const key of predictionCache.keys()) {
-      if (branchPattern.test(key)) {
+    for (const [key, prediction] of predictionCache) {
+      if (
+        prediction.repositoryId === repositoryId &&
+        (prediction.branchA === branch || prediction.branchB === branch)
+      ) {
         predictionCache.delete(key);
       }
     }
 
     // Invalidate merge base cache
     for (const key of mergeBaseCache.keys()) {
-      if (branchPattern.test(key)) {
+      const [repo, source, target] = JSON.parse(key) as string[];
+      if (repo === repositoryId && (source === branch || target === branch)) {
         mergeBaseCache.delete(key);
       }
     }
@@ -1515,9 +1844,7 @@ export function getGitStats(): {
 // Testing Utilities
 // ============================================================================
 
-/**
- * Clear all git coordination data. Only for testing.
- */
+/** Clear all git coordination data. Only for testing. */
 export function _clearAllGitData(): void {
   assignmentStore.clear();
   predictionCache.clear();
@@ -1533,9 +1860,7 @@ export function _clearAllGitData(): void {
   }
 }
 
-/**
- * Evict only in-memory git cache to test SQLite hydration on restart.
- */
+/** Evict only in-memory git cache to test SQLite hydration on restart. */
 export function _evictGitCacheForTesting(): void {
   assignmentStore.clear();
   predictionCache.clear();
@@ -1544,9 +1869,7 @@ export function _evictGitCacheForTesting(): void {
   gitHydrated = false;
 }
 
-/**
- * Get the raw assignment store. Only for testing.
- */
+/** Get the raw assignment store. Only for testing. */
 export function _getAssignmentStore(): Map<string, BranchAssignment> {
   return assignmentStore;
 }

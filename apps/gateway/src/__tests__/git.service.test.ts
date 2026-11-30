@@ -1,4 +1,16 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { sqlite } from "../db";
+import { conflicts as conflictsRoutes } from "../routes/conflicts";
 import {
   _clearAllGitData,
   _evictGitCacheForTesting,
@@ -18,7 +30,104 @@ import {
   updateAssignmentStatus,
 } from "../services/git.service";
 
+let repositoryPath: string;
+let rootCommit: string;
+let indexSequence = 0;
+const sharedPath = "shared.txt";
+const unusualPath = "path with spaces\nand newline.txt";
+const baseLines = `${Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n")}\n`;
+
+function git(
+  args: string[],
+  options: { input?: string; index?: string; cwd?: string } = {},
+): string {
+  const result = Bun.spawnSync(["git", ...args], {
+    cwd: options.cwd ?? repositoryPath,
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: "Gateway Tests",
+      GIT_AUTHOR_EMAIL: "gateway@example.invalid",
+      GIT_COMMITTER_NAME: "Gateway Tests",
+      GIT_COMMITTER_EMAIL: "gateway@example.invalid",
+      ...(options.index && { GIT_INDEX_FILE: options.index }),
+    },
+    stdin: options.input === undefined ? "ignore" : Buffer.from(options.input),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (result.exitCode !== 0)
+    throw new Error(new TextDecoder().decode(result.stderr));
+  return new TextDecoder().decode(result.stdout).trimEnd();
+}
+
+/** Build fixture commits through a private index, leaving the worktree alone. */
+function commitFiles(
+  branch: string,
+  parent: string,
+  files: Record<string, string | null>,
+): string {
+  const index = join(repositoryPath, ".git", `test-index-${indexSequence++}`);
+  git(["read-tree", parent], { index });
+  for (const [path, content] of Object.entries(files)) {
+    if (content === null) {
+      git(["update-index", "--force-remove", "--", path], { index });
+    } else {
+      const blob = git(["hash-object", "-w", "--stdin"], { input: content });
+      git(["update-index", "--add", "--cacheinfo", "100644", blob, path], {
+        index,
+      });
+    }
+  }
+  const tree = git(["write-tree"], { index });
+  const commit = git([
+    "commit-tree",
+    tree,
+    "-p",
+    parent,
+    "-m",
+    `Changes on ${branch}`,
+  ]);
+  git(["update-ref", `refs/heads/${branch}`, commit]);
+  return commit;
+}
+
+function registerCheckout(id: string, path = repositoryPath): void {
+  sqlite
+    .query(`INSERT OR REPLACE INTO fleet_repos
+    (id, owner, name, full_name, url, local_path, is_cloned, default_branch, added_at)
+    VALUES (?, 'tests', ?, ?, 'https://example.invalid/repository', ?, 1, 'main', ?)`)
+    .run(id, id, `tests/${id}`, path, Date.now());
+}
+
 describe("Git Coordination Service", () => {
+  beforeAll(() => {
+    repositoryPath = mkdtempSync(join(tmpdir(), "flywheel-git-analysis-"));
+    git(["init", "--initial-branch=main"]);
+    writeFileSync(join(repositoryPath, sharedPath), baseLines);
+    writeFileSync(join(repositoryPath, unusualPath), "base\n");
+    writeFileSync(join(repositoryPath, "delete-me.txt"), "base\n");
+    writeFileSync(join(repositoryPath, "binary.dat"), "\0base\0");
+    git(["add", "."]);
+    git(["commit", "-m", "Initial fixture"]);
+    rootCommit = git(["rev-parse", "HEAD"]);
+    for (const branch of ["a", "b", "c"]) {
+      commitFiles(`feature/${branch}`, rootCommit, {
+        [sharedPath]: baseLines.replace(
+          "line 1\n",
+          `${branch} changed line 1\n`,
+        ),
+        [`${branch}.txt`]: `${branch}\n`,
+      });
+    }
+    git(["branch", "feature/test", rootCommit]);
+    git(["branch", "feature/alpha", "feature/a"]);
+    git(["branch", "feature/beta", "feature/b"]);
+    registerCheckout("repo-1");
+    registerCheckout("repo-persist");
+  });
+
   beforeEach(() => {
     _clearAllGitData();
   });
@@ -349,7 +458,7 @@ describe("Git Coordination Service", () => {
   });
 
   describe("predictConflicts", () => {
-    test("returns no conflicts for branches without overlapping patterns", async () => {
+    test("returns no conflicts for a branch and its ancestor regardless of reservations", async () => {
       await assignBranch({
         repositoryId: "repo-1",
         agentId: "agent-1",
@@ -367,14 +476,14 @@ describe("Git Coordination Service", () => {
       const prediction = await predictConflicts({
         repositoryId: "repo-1",
         branchA: "feature/a",
-        branchB: "feature/b",
+        branchB: "main",
       });
 
       expect(prediction.hasConflicts).toBe(false);
       expect(prediction.severity).toBe("none");
     });
 
-    test("detects conflicts for overlapping patterns", async () => {
+    test("detects committed content conflicts independently of reserved patterns", async () => {
       await assignBranch({
         repositoryId: "repo-1",
         agentId: "agent-1",
@@ -396,7 +505,10 @@ describe("Git Coordination Service", () => {
       });
 
       expect(prediction.hasConflicts).toBe(true);
-      expect(prediction.conflictingFiles).toContain("src/shared/**");
+      expect(prediction.conflictingFiles).toEqual([sharedPath]);
+      expect(prediction.details.commonAncestor).toBe(rootCommit);
+      expect(prediction.details.changesInA).toBe(2);
+      expect(prediction.details.changesInB).toBe(2);
     });
 
     test("caches predictions for 5 minutes", async () => {
@@ -432,7 +544,7 @@ describe("Git Coordination Service", () => {
   });
 
   describe("getOverlappingFiles", () => {
-    test("finds overlapping reserved patterns", async () => {
+    test("finds actual overlapping files across branches", async () => {
       await assignBranch({
         repositoryId: "repo-1",
         agentId: "agent-1",
@@ -461,10 +573,310 @@ describe("Git Coordination Service", () => {
 
       expect(report.overlappingFiles.length).toBeGreaterThan(0);
       const sharedFile = report.overlappingFiles.find(
-        (f) => f.path === "src/shared/**",
+        (f) => f.path === sharedPath,
       );
       expect(sharedFile?.modifiedIn.length).toBe(3);
       expect(sharedFile?.risk).toBe("high");
+    });
+  });
+
+  describe("real repository analysis", () => {
+    test("distinguishes same-file overlap from an actual merge conflict", async () => {
+      commitFiles("clean/first", rootCommit, {
+        [sharedPath]: baseLines.replace("line 1\n", "first change\n"),
+      });
+      commitFiles("clean/last", rootCommit, {
+        [sharedPath]: baseLines.replace("line 40\n", "last change\n"),
+      });
+      const result = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "clean/first",
+        branchB: "clean/last",
+      });
+      expect(result.hasConflicts).toBe(false);
+      expect(result.conflictingFiles).toEqual([]);
+      expect(result.details.overlappingFiles).toEqual([sharedPath]);
+      expect(result.recommendation).toContain("Review");
+    });
+
+    test("detects delete/modify and binary conflicts with no reservations", async () => {
+      commitFiles("conflict/delete", rootCommit, {
+        "delete-me.txt": null,
+        "binary.dat": "\0left\0",
+      });
+      commitFiles("conflict/modify", rootCommit, {
+        "delete-me.txt": "changed\n",
+        "binary.dat": "\0right\0",
+      });
+      const result = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "conflict/delete",
+        branchB: "conflict/modify",
+      });
+      expect(result.hasConflicts).toBe(true);
+      expect(result.conflictingFiles.sort()).toEqual([
+        "binary.dat",
+        "delete-me.txt",
+      ]);
+    });
+
+    test("detects rename/modify conflicts using Git's merge engine", async () => {
+      commitFiles("rename/left", rootCommit, {
+        [sharedPath]: null,
+        "renamed.txt": baseLines.replace("line 1\n", "left change\n"),
+      });
+      commitFiles("rename/right", rootCommit, {
+        [sharedPath]: baseLines.replace("line 1\n", "right change\n"),
+      });
+      const result = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "rename/left",
+        branchB: "rename/right",
+      });
+      expect(result.hasConflicts).toBe(true);
+      expect(result.conflictingFiles).toContain("renamed.txt");
+    });
+
+    test("preserves paths containing whitespace and newlines", async () => {
+      commitFiles("odd/left", rootCommit, { [unusualPath]: "left\n" });
+      commitFiles("odd/right", rootCommit, { [unusualPath]: "right\n" });
+      const result = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "odd/left",
+        branchB: "odd/right",
+      });
+      expect(result.conflictingFiles).toEqual([unusualPath]);
+      expect(result.details.overlappingFiles).toEqual([unusualPath]);
+    });
+
+    test("resolves branches explicitly when tags share their names", async () => {
+      git(["branch", "shadow/a", "refs/heads/feature/a"]);
+      git(["tag", "shadow/a", rootCommit]);
+      git(["tag", "main", rootCommit]);
+      await assignBranch({
+        repositoryId: "repo-1",
+        agentId: "shadow-agent",
+        branchName: "shadow/a",
+      });
+      const prediction = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "shadow/a",
+        branchB: "feature/b",
+      });
+      expect(prediction.hasConflicts).toBe(true);
+      expect(prediction.details.branchACommit).toBe(
+        git(["rev-parse", "refs/heads/shadow/a"]),
+      );
+      expect((await getMergeBase("repo-1", "shadow/a", "main")).aheadBy).toBe(
+        1,
+      );
+      const graph = await getGitGraph("repo-1", {
+        branches: ["shadow/a", "main"],
+      });
+      expect(
+        graph.branches.find((branch) => branch.name === "shadow/a"),
+      ).toMatchObject({
+        assignedTo: "shadow-agent",
+      });
+      expect(
+        graph.branches.find((branch) => branch.name === "main")?.isDefault,
+      ).toBe(true);
+      await expect(
+        getMergeBase("repo-1", "refs/tags/shadow/a", "main"),
+      ).rejects.toMatchObject({ code: "INVALID_BRANCH" });
+      expect(
+        (await getMergeBase("repo-1", "refs/heads/shadow/a", "main")).aheadBy,
+      ).toBe(1);
+    });
+
+    test("rechecks branch tips before reusing a prediction or divergence cache", async () => {
+      git(["branch", "mutable", "feature/a"]);
+      const before = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "mutable",
+        branchB: "feature/b",
+      });
+      const divergence = await getMergeBase("repo-1", "mutable", "main");
+      expect(before.hasConflicts).toBe(true);
+      expect(divergence.aheadBy).toBe(1);
+      git(["update-ref", "refs/heads/mutable", rootCommit]);
+      const after = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "mutable",
+        branchB: "feature/b",
+      });
+      expect(after.id).not.toBe(before.id);
+      expect(after.hasConflicts).toBe(false);
+      expect(after.details.changesInA).toBe(0);
+      expect((await getMergeBase("repo-1", "mutable", "main")).aheadBy).toBe(0);
+    });
+
+    test("keeps directional details when the branch order is reversed", async () => {
+      const forward = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "main",
+        branchB: "feature/a",
+      });
+      const reverse = await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "feature/a",
+        branchB: "main",
+      });
+      expect(forward.details.changesInA).toBe(0);
+      expect(reverse.branchA).toBe("feature/a");
+      expect(reverse.details.changesInA).toBe(2);
+      expect(reverse.details.changesInB).toBe(0);
+    });
+
+    test("reports real ahead/behind counts for diverged branches", async () => {
+      const result = await getMergeBase("repo-1", "feature/a", "feature/b");
+      expect(result.mergeBase).toBe(rootCommit);
+      expect(result.aheadBy).toBe(1);
+      expect(result.behindBy).toBe(1);
+      expect(result.diverged).toBe(true);
+    });
+
+    test("leaves dirty files, index, branch refs, and HEAD untouched", async () => {
+      writeFileSync(
+        join(repositoryPath, "untracked.txt"),
+        "uncommitted data\n",
+      );
+      writeFileSync(join(repositoryPath, sharedPath), "staged changes\n");
+      git(["add", "--", sharedPath]);
+      writeFileSync(join(repositoryPath, sharedPath), "unstaged changes\n");
+      const before = {
+        status: git(["status", "--porcelain=v1", "-z"]),
+        index: git(["ls-files", "--stage", "-z"]),
+        refs: git(["show-ref"]),
+        head: git(["rev-parse", "HEAD"]),
+      };
+      await predictConflicts({
+        repositoryId: "repo-1",
+        branchA: "feature/a",
+        branchB: "feature/b",
+      });
+      expect(git(["status", "--porcelain=v1", "-z"])).toBe(before.status);
+      expect(git(["ls-files", "--stage", "-z"])).toBe(before.index);
+      expect(git(["show-ref"])).toBe(before.refs);
+      expect(git(["rev-parse", "HEAD"])).toBe(before.head);
+      expect(await Bun.file(join(repositoryPath, "untracked.txt")).text()).toBe(
+        "uncommitted data\n",
+      );
+      expect(await Bun.file(join(repositoryPath, sharedPath)).text()).toBe(
+        "unstaged changes\n",
+      );
+    });
+
+    test("fails explicitly for missing repos, branches, invalid names, and unrelated histories", async () => {
+      await expect(getGitGraph("missing-repo")).rejects.toMatchObject({
+        code: "REPOSITORY_NOT_FOUND",
+        status: 404,
+      });
+      await expect(
+        getMergeBase("repo-1", "missing-branch", "main"),
+      ).rejects.toMatchObject({ code: "BRANCH_NOT_FOUND" });
+      await expect(
+        getMergeBase("repo-1", "--all", "main"),
+      ).rejects.toMatchObject({ code: "INVALID_BRANCH" });
+      await expect(
+        getMergeBase("repo-1", "main~1", "main"),
+      ).rejects.toMatchObject({ code: "INVALID_BRANCH" });
+      const unrelated = git([
+        "commit-tree",
+        git(["rev-parse", "main^{tree}"]),
+        "-m",
+        "Unrelated root",
+      ]);
+      git(["update-ref", "refs/heads/unrelated", unrelated]);
+      await expect(
+        predictConflicts({
+          repositoryId: "repo-1",
+          branchA: "main",
+          branchB: "unrelated",
+        }),
+      ).rejects.toMatchObject({ code: "UNRELATED_HISTORIES", status: 409 });
+    });
+
+    test("deduplicates branches in overlap reports", async () => {
+      const report = await getOverlappingFiles({
+        repositoryId: "repo-1",
+        branches: ["feature/a", "feature/a", "feature/b"],
+      });
+      expect(report.branches).toEqual(["feature/a", "feature/b"]);
+      expect(report.overlappingFiles).toEqual([
+        {
+          path: sharedPath,
+          modifiedIn: ["feature/a", "feature/b"],
+          risk: "medium",
+        },
+      ]);
+    });
+
+    test("returns actual commit graph nodes and bounded parent edges", async () => {
+      const graph = await getGitGraph("repo-1", {
+        branches: ["feature/a"],
+        maxCommits: 2,
+      });
+      const tip = git(["rev-parse", "feature/a"]);
+      expect(graph.nodes.map((node) => node.sha)).toEqual([tip, rootCommit]);
+      expect(graph.nodes[0]?.message).toBe("Changes on feature/a");
+      expect(graph.nodes[0]?.author).toBe("Gateway Tests");
+      expect(graph.nodes[0]?.date.getTime()).toBeGreaterThan(0);
+      expect(graph.nodes[1]?.isHead).toBe(true);
+      expect(graph.edges).toEqual([{ from: tip, to: rootCommit }]);
+      expect(graph.branches.map((branch) => branch.name)).toEqual([
+        "feature/a",
+      ]);
+      const bounded = await getGitGraph("repo-1", {
+        branches: ["feature/a"],
+        maxCommits: 1,
+      });
+      expect(bounded.nodes).toHaveLength(1);
+      expect(bounded.edges).toEqual([]);
+      await expect(
+        getGitGraph("repo-1", { maxCommits: -1 }),
+      ).rejects.toMatchObject({ code: "INVALID_LIMIT" });
+    });
+
+    test("returns an empty graph for an unborn repository", async () => {
+      const emptyPath = mkdtempSync(join(tmpdir(), "flywheel-git-empty-"));
+      git(["init", "--initial-branch=main"], { cwd: emptyPath });
+      registerCheckout("repo-empty", emptyPath);
+      expect(await getGitGraph("repo-empty")).toEqual({
+        nodes: [],
+        edges: [],
+        branches: [],
+      });
+    });
+
+    test("exposes real analysis and actionable errors through REST", async () => {
+      const prediction = await conflictsRoutes.request("/git/predict", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repositoryId: "repo-1",
+          branchA: "feature/a",
+          branchB: "feature/b",
+        }),
+      });
+      expect(prediction.status).toBe(200);
+      expect((await prediction.json()).data.hasConflicts).toBe(true);
+      const divergence = await conflictsRoutes.request(
+        "/git/merge-base/repo-1?branch=feature%2Fa&target=main",
+      );
+      expect(divergence.status).toBe(200);
+      expect((await divergence.json()).data.aheadBy).toBe(1);
+      expect(
+        (await conflictsRoutes.request("/git/graph/repo-1?maxCommits=50oops"))
+          .status,
+      ).toBe(400);
+      expect(
+        (await conflictsRoutes.request("/git/graph/missing-repo")).status,
+      ).toBe(404);
+      expect(
+        (await conflictsRoutes.request("/git/merge-base/repo-1?branch=missing"))
+          .status,
+      ).toBe(404);
     });
   });
 
@@ -475,6 +887,9 @@ describe("Git Coordination Service", () => {
       expect(info.branch).toBe("feature/test");
       expect(info.target).toBe("main");
       expect(info.mergeBase).toBeDefined();
+      expect(info.mergeBase).toBe(rootCommit);
+      expect(info.aheadBy).toBe(0);
+      expect(info.behindBy).toBe(0);
     });
 
     test("caches merge base for 1 minute", async () => {
@@ -664,7 +1079,9 @@ describe("Git Coordination Service", () => {
         branchA: "feature/alpha",
         branchB: "feature/beta",
       });
-      expect(cachedPrediction.id).toBe(prediction.id);
+      // A restarted gateway rechecks branch tips instead of trusting a
+      // persisted prediction that lacks the analyzed revision identifiers.
+      expect(cachedPrediction.id).not.toBe(prediction.id);
       expect(cachedPrediction.hasConflicts).toBe(true);
     });
   });
