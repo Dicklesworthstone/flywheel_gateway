@@ -1711,7 +1711,7 @@ export async function resumeAgent(
 export async function recoverAgent(
   agentId: string,
   action: AgentRecoveryAction,
-  options: { targetModel?: string } = {},
+  options: { targetModel?: string; respectPause?: boolean } = {},
 ): Promise<AgentRecoveryResult> {
   if (activeContextCompactions.has(agentId)) {
     throw new AgentError(
@@ -1728,6 +1728,14 @@ export async function recoverAgent(
   const record = agents.get(agentId);
   if (!record) {
     throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  }
+  // Automatic recovery may have awaited telemetry or an approval while the
+  // operator paused this session. Check admission atomically with claiming it.
+  if (options.respectPause && pausedAgents.has(agentId)) {
+    throw new AgentError(
+      "AGENT_PAUSED",
+      `Agent ${agentId} was paused before automatic recovery could begin`,
+    );
   }
   const driver = getAgentDriver(agentId);
   if (!["interrupt", "pause", "restart", "downgrade_model"].includes(action)) {

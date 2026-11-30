@@ -38,7 +38,7 @@ const { Hono } = gatewayRequire("hono") as {
 };
 const app = new Hono();
 app.use("*", async (context, next) => {
-  context.set("auth", { userId: actor, isAdmin: false });
+  context.set("auth", { userId: actor, isAdmin: false, workspaceIds: [] });
   await next();
 });
 app.route("/api/pipelines", pipelines);

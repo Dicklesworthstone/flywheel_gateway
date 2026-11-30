@@ -9,6 +9,7 @@ import {
 } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
 import { sqlite } from "../db/connection";
+import type { AuthContext } from "../middleware/auth";
 import { agents as agentRoutes } from "../routes/agents";
 import {
   _clearAgentsForTest,
@@ -296,7 +297,7 @@ describe("AgentHealthScoreService - composite scoring & endpoints (bd-1x215)", (
       createdAt: new Date(),
     });
 
-    const app = new Hono();
+    const app = new Hono<{ Variables: { auth?: AuthContext } }>();
     app.use("*", async (c, next) => {
       c.set("auth", {
         isAdmin: true,

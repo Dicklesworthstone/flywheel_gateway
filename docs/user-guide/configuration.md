@@ -45,6 +45,23 @@ AGENT_MAX_SESSIONS=10          # Max concurrent sessions per agent
 AGENT_MEMORY_LIMIT=2147483648  # Memory limit per agent (bytes)
 ```
 
+### Automatic Runbook Recovery
+
+Automatic recovery is disabled by default. To evaluate enabled runbooks against
+live managed agents, explicitly set `RUNBOOK_AUTO_RECOVERY_ENABLED=true`:
+
+```bash
+RUNBOOK_AUTO_RECOVERY_ENABLED=false # Change to true to enable automatic recovery
+RUNBOOK_POLL_INTERVAL_MS=10000      # Delay between passes (1000–300000 ms)
+```
+
+The equivalent `flywheel.config.ts` settings are
+`runbooks.autoRecoveryEnabled` and `runbooks.pollIntervalMs`. The scheduler uses
+server telemetry, honors runbook approval requirements and cooldowns, and skips
+explicitly paused agents. Maintenance and shutdown stop new recovery work;
+an action already admitted can finish within the gateway's shutdown deadline.
+Manual recovery remains available when automatic evaluation is disabled.
+
 ### DCG (Destructive Command Guard)
 
 ```bash

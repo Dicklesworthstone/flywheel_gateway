@@ -663,7 +663,7 @@ interface RecoveryRuntime {
   recoverAgent: (
     agentId: string,
     action: Exclude<RunbookActionType, "notify">,
-    options: { targetModel?: string },
+    options: { targetModel?: string; respectPause?: boolean },
   ) => Promise<RecoveryActionResult>;
   collectTelemetry: (agentId: string) => Promise<AgentRecoveryTelemetry>;
 }
@@ -886,12 +886,14 @@ async function requestRecoveryApproval(
 async function executeRecovery(
   entry: RecoveryHistoryEntry,
   runbook: Runbook,
+  source: RecoveryOptions["source"],
 ): Promise<RecoveryActionResult> {
   if (runbook.action.type !== "notify") {
     return recoveryRuntime.recoverAgent(entry.agentId, runbook.action.type, {
       ...(runbook.action.targetModel !== undefined && {
         targetModel: runbook.action.targetModel,
       }),
+      ...(source === "automatic" && { respectPause: true }),
     });
   }
   const deliveries = await routeAlert({
@@ -1073,7 +1075,7 @@ export async function triggerAgentRecovery(
     let result: RecoveryActionResult;
     activeRecoveryIds.add(entry.id);
     try {
-      result = await executeRecovery(entry, runbook);
+      result = await executeRecovery(entry, runbook, options.source);
     } catch (error) {
       entry.status = "failed";
       entry.error = error instanceof Error ? error.message : String(error);

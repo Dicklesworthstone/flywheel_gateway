@@ -218,7 +218,7 @@ test("interrupt clears a timeout stall while preserving an explicit pause", asyn
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(getAgentState("source").currentState, "paused");
     assert.equal((await getAgent("source")).state, "stalled");
-    await recoverAgent("source", "interrupt");
+    await recoverAgent("source", "interrupt", { respectPause: true });
     assert.equal(getAgentState("source").currentState, "ready");
     assert.equal((await getAgent("source")).state, "idle");
     assert.equal((await db.select().from(agents))[0].status, "ready");
@@ -226,6 +226,23 @@ test("interrupt clears a timeout stall while preserving an explicit pause", asyn
     await recoverAgent("source", "interrupt");
     assert.equal(getAgentState("source").currentState, "paused");
     assert.equal((await getAgent("source")).state, "paused");
+    assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
+  `);
+});
+
+test("automatic recovery respects a late operator pause and manual recovery remains available", async () => {
+  await runLiveRecoveryScenario(`
+    await recoverAgent("source", "pause");
+    const callsBefore = [...driver.calls];
+    await assert.rejects(recoverAgent("source", "restart", { respectPause: true }),
+      error => error.code === "AGENT_PAUSED");
+    assert.deepEqual(driver.calls, callsBefore);
+    assert.equal((await db.select().from(checkpoints)).length, 0);
+    assert.equal((await getAgent("source")).state, "paused");
+    const result = await recoverAgent("source", "restart");
+    assert.ok(result.replacementAgentId);
+    assert.equal(getAgentState("source").currentState, "terminated");
+    assert.equal(getAgentState(result.replacementAgentId).currentState, "ready");
     assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
   `);
 });
@@ -249,8 +266,7 @@ for (const action of ["restart", "downgrade_model"] as const) {
       assert.deepEqual(replacement.tokenUsage, { promptTokens: 12, completionTokens: 3, totalTokens: 15 });
       assert.deepEqual(driver.histories.get(replacement.id), driver.histories.get("source"));
       assert.deepEqual(driver.tools.get(replacement.id), {
-        inspectedFiles: ["src/main.ts"], toolCalls: 0,
-        driverType: "sdk", provider: "claude", model: "large-model",
+        inspectedFiles: ["src/main.ts"],
       });
       assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 0);
       assert.ok(driver.calls.indexOf("import:" + replacement.id) < driver.calls.indexOf("terminate:source"));

@@ -14,6 +14,7 @@ import {
 } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
 import { agents, db, sqlite } from "../db";
+import type { AuthContext } from "../middleware/auth";
 import { runbooks } from "../routes/runbooks";
 import {
   _clearAgentsForTest,
@@ -45,7 +46,7 @@ import {
   updateRunbook,
 } from "../services/runbook.service";
 
-const app = new Hono();
+const app = new Hono<{ Variables: { auth?: AuthContext } }>();
 app.use("*", async (c, next) => {
   c.set("auth", {
     isAdmin: true,
@@ -60,6 +61,7 @@ let appliedActions: Array<{
   agentId: string;
   action: string;
   targetModel?: string;
+  respectPause?: boolean;
 }> = [];
 
 class TelemetryDriver extends BaseDriver {
@@ -107,7 +109,7 @@ class TelemetryDriver extends BaseDriver {
     return true;
   }
 
-  setContextUsage(agentId: string, usage?: ContextUsage): void {
+  override setContextUsage(agentId: string, usage?: ContextUsage): void {
     const agent = this.agents.get(agentId)!;
     if (usage) agent.contextUsage = usage;
     else delete agent.contextUsage;
@@ -246,6 +248,26 @@ describe("Agent Auto-Recovery & Runbooks (bd-hrs1t, bd-1f4kb, bd-3gbt7)", () => 
     expect(history.length).toBe(4);
     expect(history[0]?.runbookId).toBe(rb.id);
     expect(appliedActions).toHaveLength(2);
+  });
+
+  test("automatic effects request an atomic pause check while manual effects retain explicit control", async () => {
+    createRunbook({
+      name: "Respect operator pause",
+      condition: { maxHealthScore: 40 },
+      action: { type: "restart" },
+    });
+    await triggerAgentRecovery(
+      { agentId: "automatic-agent", healthScore: 20 },
+      { source: "automatic" },
+    );
+    await triggerAgentRecovery(
+      { agentId: "manual-agent", healthScore: 20 },
+      { source: "manual" },
+    );
+    expect(appliedActions).toEqual([
+      { agentId: "automatic-agent", action: "restart", respectPause: true },
+      { agentId: "manual-agent", action: "restart" },
+    ]);
   });
 
   test("enforces globalMaxActionsPerWindow across multiple agents and approval gates for high-risk actions", async () => {

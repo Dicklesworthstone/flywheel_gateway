@@ -52,6 +52,12 @@ const agentConfigSchema = z.object({
   checkpointEnabled: z.boolean().default(true),
 });
 
+/** Automatic lifecycle recovery is disabled until an operator opts in. */
+const runbookConfigSchema = z.object({
+  autoRecoveryEnabled: z.boolean().default(false),
+  pollIntervalMs: z.number().int().min(1000).max(300_000).default(10_000),
+});
+
 /**
  * Security configuration schema.
  */
@@ -164,6 +170,9 @@ export const flywheelConfigSchema = z.object({
   agent: agentConfigSchema
     .optional()
     .transform((v) => agentConfigSchema.parse(v ?? {})),
+  runbooks: runbookConfigSchema
+    .optional()
+    .transform((v) => runbookConfigSchema.parse(v ?? {})),
   security: securityConfigSchema
     .optional()
     .transform((v) => securityConfigSchema.parse(v ?? {})),
@@ -185,6 +194,7 @@ export type FlywheelConfig = z.infer<typeof flywheelConfigSchema>;
 export type ServerConfig = z.infer<typeof serverConfigSchema>;
 export type DatabaseConfig = z.infer<typeof databaseConfigSchema>;
 export type AgentConfig = z.infer<typeof agentConfigSchema>;
+export type RunbookConfig = z.infer<typeof runbookConfigSchema>;
 export type SecurityConfig = z.infer<typeof securityConfigSchema>;
 export type WebsocketConfig = z.infer<typeof websocketConfigSchema>;
 export type AnalyticsConfig = z.infer<typeof analyticsConfigSchema>;
@@ -366,6 +376,22 @@ function applyEnvOverrides(
     result.agent = {
       ...result.agent,
       timeoutMs: Number(process.env["AGENT_TIMEOUT_MS"]),
+    };
+  }
+
+  // Opt-in runbook evaluation. Existing enabled runbooks remain dormant until
+  // this explicit switch is true; manual recovery remains available.
+  if (process.env["RUNBOOK_AUTO_RECOVERY_ENABLED"] !== undefined) {
+    result.runbooks = {
+      ...result.runbooks,
+      autoRecoveryEnabled:
+        process.env["RUNBOOK_AUTO_RECOVERY_ENABLED"] === "true",
+    };
+  }
+  if (process.env["RUNBOOK_POLL_INTERVAL_MS"]) {
+    result.runbooks = {
+      ...result.runbooks,
+      pollIntervalMs: Number(process.env["RUNBOOK_POLL_INTERVAL_MS"]),
     };
   }
 

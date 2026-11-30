@@ -51,7 +51,7 @@ import {
 import { transformZodError } from "../utils/validation";
 import type { AuthContext } from "../ws/hub";
 
-const pipelines = new Hono();
+const pipelines = new Hono<{ Variables: { auth?: AuthContext } }>();
 
 // ============================================================================
 // Validation Schemas

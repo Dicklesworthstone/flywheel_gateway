@@ -69,6 +69,10 @@ import {
   stopCleanupJob as stopReservationCleanupJob,
 } from "./services/reservation.service";
 import {
+  startRunbookScheduler,
+  stopRunbookScheduler,
+} from "./services/runbook-scheduler.service";
+import {
   startCleanupJob as startSafetyCleanupJob,
   stopCleanupJob as stopSafetyCleanupJob,
 } from "./services/safety.service";
@@ -153,6 +157,7 @@ export async function startGateway() {
   registerJobHandlers(jobService);
   jobService.start();
   startAgentHealthScoreBroadcaster();
+  startRunbookScheduler();
 
   // Initialize CASS service
   initCassService({ cwd: process.cwd() });
@@ -365,6 +370,7 @@ export async function startGateway() {
 
     // Enter drain mode first: closes active WebSockets and returns 503 for mutating routes.
     startDraining({ deadlineSeconds, reason: `shutdown:${signal}` });
+    const runbookStopped = stopRunbookScheduler();
 
     let wsActiveConnections = 0;
     try {
@@ -404,9 +410,9 @@ export async function startGateway() {
     stopNtmWsBridge();
     stopNtmIngest();
 
-    // Stop job worker, bounded by the overall shutdown deadline.
+    // Let already admitted work finish within the overall shutdown deadline.
     await Promise.race([
-      getJobService().stop(),
+      Promise.all([getJobService().stop(), runbookStopped]),
       Bun.sleep(Math.max(0, shutdownDeadlineAt - Date.now())),
     ]);
 

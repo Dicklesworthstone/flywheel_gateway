@@ -68,7 +68,7 @@ const AcknowledgeBodySchema = z
   })
   .strict();
 
-const runbooks = new Hono();
+const runbooks = new Hono<{ Variables: { auth?: AuthContext } }>();
 runbooks.use("*", requireAdminMiddleware());
 
 runbooks.onError((error, c) => {
