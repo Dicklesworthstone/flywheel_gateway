@@ -1,16 +1,7 @@
 /**
- * Model Routing and Failover Policy Routes (bd-3gwij)
- *
- * Endpoints:
- * - GET /routing/policies - List routing policies ordered by priority
- * - POST /routing/policies - Create a routing policy
- * - PUT /routing/policies/:id - Update a routing policy (creates new version)
- * - POST /routing/policies/:id/disable - Disable a routing policy
- * - POST /routing/policies/:id/revert - Revert a routing policy to a previous version
- * - POST /routing/policies/lint - Lint a candidate routing policy
- * - POST /routing/simulate - What-if traffic simulation for a candidate policy
- * - POST /routing/evaluate - Evaluate routing decision for a request
- * - GET /routing/decisions - List recent routing decisions with explainable traces
+ * Durable routing policies, version history, and decision traces (bd-3gwij).
+ * /evaluate and /simulate are previews; execution selection is only performed
+ * by explicitly opted-in new agent creation.
  */
 
 import { Hono } from "hono";
@@ -21,13 +12,16 @@ import {
   createRoutingPolicy,
   disableRoutingPolicy,
   evaluateModelRouting,
-  FailoverErrorTypeSchema,
+  getRoutingPolicy,
   lintRoutingPolicy,
   listRoutingDecisions,
   listRoutingPolicies,
-  ModelProviderSchema,
+  listRoutingPolicyVersions,
+  PreviewRoutingRequestSchema,
   revertRoutingPolicy,
+  RoutingSelectionError,
   simulateRoutingPolicyWhatIf,
+  UpdateRoutingPolicySchema,
   updateRoutingPolicy,
 } from "../services/model-router.service";
 import {
@@ -43,28 +37,9 @@ import { transformZodError } from "../utils/validation";
 const routing = new Hono();
 routing.use("*", requireAdminMiddleware());
 
-const RoutingRequestInputSchema = z.object({
-  agentId: z.string().optional(),
-  workspaceId: z.string().optional(),
-  agentTags: z.record(z.string(), z.string()).optional(),
-  taskType: z.string().optional(),
-  contextHeadroomPercent: z.number().min(0).max(100).optional(),
-  defaultProvider: ModelProviderSchema.optional(),
-  defaultModel: z.string().optional(),
-  simulatedErrors: z
-    .array(
-      z.object({
-        provider: ModelProviderSchema,
-        model: z.string(),
-        errorType: FailoverErrorTypeSchema,
-      }),
-    )
-    .optional(),
-});
-
 const SimulateRequestSchema = z.object({
   policy: CreateRoutingPolicySchema,
-  samples: z.array(RoutingRequestInputSchema).min(1),
+  samples: z.array(PreviewRoutingRequestSchema).min(1).max(1000),
 });
 
 const RevertPolicySchema = z.object({
@@ -76,14 +51,19 @@ routing.get("/policies", (c) => {
   return sendList(c, policies, { total: policies.length });
 });
 
+routing.get("/policies/:id/versions", (c) => {
+  const id = c.req.param("id");
+  if (!getRoutingPolicy(id)) return sendNotFound(c, "routing_policy", id);
+  const versions = listRoutingPolicyVersions(id);
+  return sendList(c, versions, { total: versions.length });
+});
+
 routing.post("/policies/lint", async (c) => {
   const body = await c.req.json().catch(() => null);
   if (!body || typeof body !== "object") {
     return sendError(c, "INVALID_REQUEST", "Request body is required", 400);
   }
-
-  const result = lintRoutingPolicy(body);
-  return sendResource(c, "routing_policy_lint", result);
+  return sendResource(c, "routing_policy_lint", lintRoutingPolicy(body));
 });
 
 routing.post("/policies", async (c) => {
@@ -92,46 +72,40 @@ routing.post("/policies", async (c) => {
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-
   const lint = lintRoutingPolicy(parsed.data);
   if (!lint.valid) {
     return sendError(
-      c,
-      "INVALID_REQUEST",
-      lint.warnings.map((w) => w.message).join("; "),
-      400,
+      c, "INVALID_REQUEST", lint.warnings.map((warning) => warning.message).join("; "), 400,
     );
   }
-
   const policy = createRoutingPolicy(parsed.data);
-  return sendCreated(
-    c,
-    "routing_policy",
-    policy,
-    `/routing/policies/${policy.id}`,
-  );
+  return sendCreated(c, "routing_policy", policy, "/routing/policies/" + policy.id);
 });
 
 routing.put("/policies/:id", async (c) => {
   const id = c.req.param("id");
   const body = await c.req.json().catch(() => null);
-  if (!body || typeof body !== "object") {
-    return sendError(c, "INVALID_REQUEST", "Request body is required", 400);
+  const parsed = UpdateRoutingPolicySchema.safeParse(body);
+  if (!parsed.success) {
+    return sendValidationError(c, transformZodError(parsed.error));
   }
-
-  const updated = updateRoutingPolicy(id, body);
-  if (!updated) {
-    return sendNotFound(c, "routing_policy", id);
+  const existing = getRoutingPolicy(id);
+  if (!existing) return sendNotFound(c, "routing_policy", id);
+  const lint = lintRoutingPolicy({ ...existing, ...parsed.data });
+  if (!lint.valid) {
+    return sendError(
+      c, "INVALID_REQUEST", lint.warnings.map((warning) => warning.message).join("; "), 400,
+    );
   }
+  const updated = updateRoutingPolicy(id, parsed.data);
+  if (!updated) return sendNotFound(c, "routing_policy", id);
   return sendResource(c, "routing_policy", updated);
 });
 
 routing.post("/policies/:id/disable", (c) => {
   const id = c.req.param("id");
   const updated = disableRoutingPolicy(id);
-  if (!updated) {
-    return sendNotFound(c, "routing_policy", id);
-  }
+  if (!updated) return sendNotFound(c, "routing_policy", id);
   return sendResource(c, "routing_policy", updated);
 });
 
@@ -142,14 +116,9 @@ routing.post("/policies/:id/revert", async (c) => {
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-
   const reverted = revertRoutingPolicy(id, parsed.data.targetVersion);
   if (!reverted) {
-    return sendNotFound(
-      c,
-      "routing_policy_version",
-      `${id}@v${parsed.data.targetVersion}`,
-    );
+    return sendNotFound(c, "routing_policy_version", id + "@v" + parsed.data.targetVersion);
   }
   return sendResource(c, "routing_policy", reverted);
 });
@@ -160,34 +129,43 @@ routing.post("/simulate", async (c) => {
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-
-  const simulation = simulateRoutingPolicyWhatIf(
-    parsed.data.policy,
-    parsed.data.samples,
+  return sendResource(
+    c, "routing_simulation",
+    simulateRoutingPolicyWhatIf(parsed.data.policy, parsed.data.samples),
   );
-  return sendResource(c, "routing_simulation", simulation);
 });
 
 routing.post("/evaluate", async (c) => {
   const body = await c.req.json().catch(() => null);
-  const parsed = RoutingRequestInputSchema.safeParse(body ?? {});
+  const parsed = PreviewRoutingRequestSchema.safeParse(body ?? {});
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-
-  const decision = await evaluateModelRouting(parsed.data);
-  return sendResource(c, "routing_decision", decision);
+  try {
+    const decision = await evaluateModelRouting(parsed.data);
+    return sendResource(c, "routing_decision", decision);
+  } catch (error) {
+    if (error instanceof RoutingSelectionError) {
+      return sendError(
+        c, error.code, error.message + " (decision " + error.decision.id + ")", 409,
+      );
+    }
+    throw error;
+  }
 });
 
 routing.get("/decisions", (c) => {
   const agentId = c.req.query("agentId");
   const policyId = c.req.query("policyId");
+  const purpose = c.req.query("purpose");
+  if (purpose !== undefined && purpose !== "preview" && purpose !== "execution")
+    return sendError(c, "INVALID_REQUEST", "purpose must be preview or execution", 400);
   const limitParam = c.req.query("limit");
   const limit = limitParam ? Number.parseInt(limitParam, 10) : 50;
-
   const decisions = listRoutingDecisions({
     ...(agentId !== undefined && { agentId }),
     ...(policyId !== undefined && { policyId }),
+    ...(purpose !== undefined && { purpose }),
     ...(Number.isFinite(limit) && limit > 0 && { limit }),
   });
   return sendList(c, decisions, { total: decisions.length });

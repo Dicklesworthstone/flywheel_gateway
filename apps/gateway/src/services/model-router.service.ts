@@ -1,21 +1,12 @@
 /**
- * Model Routing and Failover Policies Service (bd-3gwij)
- *
- * Policy-driven model router that selects the optimal provider/model per request
- * based on workspace, tags, task type, cost/latency constraints, and model health,
- * with automatic failover, cooldown circuit breakers, version history + rollback,
- * policy linting, and what-if traffic simulation.
+ * Durable model routing policies and new-session selection (bd-3gwij).
+ * Selection happens before execution. Previews never mutate live cooldowns;
+ * an execution error never causes prompt replay or session migration.
  */
 
 import { ulid } from "ulid";
 import { z } from "zod";
 import { sqlite } from "../db";
-import { routeAlert } from "./alert-channel.service";
-import { logger } from "./logger";
-
-// ============================================================================
-// Schemas & Types
-// ============================================================================
 
 export const ModelProviderSchema = z.enum(["openai", "anthropic", "google"]);
 export const FailoverErrorTypeSchema = z.enum([
@@ -27,7 +18,7 @@ export const FailoverErrorTypeSchema = z.enum([
 
 export const PreferredModelSchema = z.object({
   provider: ModelProviderSchema,
-  model: z.string().min(1),
+  model: z.string().min(1).max(200),
   weight: z.number().min(0).max(100).default(1),
   estimatedCostPer1kTokens: z.number().min(0).optional(),
   estimatedP95LatencyMs: z.number().min(0).optional(),
@@ -42,7 +33,7 @@ export const RoutingPolicyMatchSchema = z.object({
 });
 
 export const RoutingPolicyRouteSchema = z.object({
-  preferred: z.array(PreferredModelSchema).min(1),
+  preferred: z.array(PreferredModelSchema).min(1).max(25),
   maxCostPer1kTokens: z.number().min(0).optional(),
   maxP95LatencyMs: z.number().min(0).optional(),
 });
@@ -60,54 +51,80 @@ export const CreateRoutingPolicySchema = z.object({
   name: z.string().min(1).max(120),
   priority: z.number().int().min(0).max(10_000).default(100),
   enabled: z.boolean().default(true),
-  match: RoutingPolicyMatchSchema.optional().transform((v) => v ?? {}),
+  match: RoutingPolicyMatchSchema.optional().transform((value) => value ?? {}),
   route: RoutingPolicyRouteSchema,
-  failover: RoutingPolicyFailoverSchema.optional().transform((v) =>
-    RoutingPolicyFailoverSchema.parse(v ?? {}),
+  failover: RoutingPolicyFailoverSchema.optional().transform((value) =>
+    RoutingPolicyFailoverSchema.parse(value ?? {}),
   ),
 });
+
+export const UpdateRoutingPolicySchema = z
+  .object({
+    name: z.string().min(1).max(120).optional(),
+    priority: z.number().int().min(0).max(10_000).optional(),
+    enabled: z.boolean().optional(),
+    match: RoutingPolicyMatchSchema.optional(),
+    route: RoutingPolicyRouteSchema.optional(),
+    failover: RoutingPolicyFailoverSchema.optional(),
+  })
+  .strict();
+
+const StoredPolicySchema = CreateRoutingPolicySchema.extend({
+  id: z.string().min(1),
+  version: z.number().int().min(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const RoutingRequestSchema = z.object({
+  agentId: z.string().min(1).optional(),
+  workspaceId: z.string().min(1).optional(),
+  agentTags: z.record(z.string(), z.string()).optional(),
+  taskType: z.string().min(1).optional(),
+  contextHeadroomPercent: z.number().min(0).max(100).optional(),
+  defaultProvider: ModelProviderSchema.optional(),
+  defaultModel: z.string().min(1).max(200).optional(),
+});
+
+export const PreviewRoutingRequestSchema = RoutingRequestSchema.extend({
+  simulatedErrors: z
+    .array(
+      z.object({
+        provider: ModelProviderSchema,
+        model: z.string().min(1),
+        errorType: FailoverErrorTypeSchema,
+      }),
+    )
+    .max(25)
+    .optional(),
+}).strict();
+
+const RoutingPinsSchema = z.object({
+  provider: ModelProviderSchema.optional(),
+  model: z.string().min(1).max(200).optional(),
+  driver: z.string().min(1).optional(),
+});
+
+const ProductionRoutingRequestSchema = RoutingRequestSchema.extend({
+  agentId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  defaultProvider: ModelProviderSchema,
+  defaultModel: z.string().min(1).max(200),
+  pins: RoutingPinsSchema.optional(),
+}).strict();
 
 export type ModelProvider = z.infer<typeof ModelProviderSchema>;
 export type FailoverErrorType = z.infer<typeof FailoverErrorTypeSchema>;
 export type PreferredModel = z.infer<typeof PreferredModelSchema>;
-export type CreateRoutingPolicyInput = z.input<
-  typeof CreateRoutingPolicySchema
->;
-
-export interface RoutingPolicy {
-  id: string;
-  name: string;
-  priority: number;
-  enabled: boolean;
-  version: number;
-  match: z.infer<typeof RoutingPolicyMatchSchema>;
-  route: z.infer<typeof RoutingPolicyRouteSchema>;
-  failover: z.infer<typeof RoutingPolicyFailoverSchema>;
-  createdAt: string;
-  updatedAt: string;
-}
+export type CreateRoutingPolicyInput = z.input<typeof CreateRoutingPolicySchema>;
+export type RoutingPolicy = z.infer<typeof StoredPolicySchema>;
+export type RoutingRequestInput = z.input<typeof PreviewRoutingRequestSchema>;
+export type ProductionRoutingRequest = z.input<typeof ProductionRoutingRequestSchema>;
 
 export interface PolicyLintWarning {
   code: string;
   severity: "warning" | "error";
   message: string;
-}
-
-export interface RoutingRequestInput {
-  agentId?: string | undefined;
-  workspaceId?: string | undefined;
-  agentTags?: Record<string, string> | undefined;
-  taskType?: string | undefined;
-  contextHeadroomPercent?: number | undefined;
-  defaultProvider?: ModelProvider | undefined;
-  defaultModel?: string | undefined;
-  simulatedErrors?:
-    | Array<{
-        provider: ModelProvider;
-        model: string;
-        errorType: FailoverErrorType;
-      }>
-    | undefined;
 }
 
 export interface RoutingDecisionStep {
@@ -116,6 +133,8 @@ export interface RoutingDecisionStep {
     | "selected"
     | "skipped_cooldown"
     | "skipped_constraint"
+    | "skipped_pin"
+    | "skipped_unavailable"
     | "failed_over";
   reason: string;
 }
@@ -126,69 +145,117 @@ export interface RoutingDecision {
   workspaceId?: string;
   policyId: string | null;
   policyName: string | null;
-  provider: ModelProvider;
-  model: string;
+  policyVersion: number | null;
+  /** Recommendation; null means no candidate was selected. */
+  provider: ModelProvider | null;
+  model: string | null;
   failoverCount: number;
   steps: RoutingDecisionStep[];
   createdAt: string;
+  updatedAt: string;
+  purpose: "preview" | "execution";
+  status:
+    | "preview"
+    | "selected"
+    | "admitted"
+    | "spawned"
+    | "failed"
+    | "no_eligible_model";
+  request: z.infer<typeof RoutingRequestSchema>;
+  pins?: z.infer<typeof RoutingPinsSchema>;
+  /** Actual cost-approved configuration, separate from the recommendation. */
+  effective?: { provider: ModelProvider; model: string; driver: string };
+  error?: string;
+  agentRetained?: boolean;
 }
+
+export type SelectedRoutingDecision = RoutingDecision & {
+  provider: ModelProvider;
+  model: string;
+};
+
+export class RoutingSelectionError extends Error {
+  readonly code = "MODEL_ROUTING_UNAVAILABLE";
+
+  constructor(readonly decision: RoutingDecision) {
+    super(decision.error ?? "No eligible model satisfies the routing policy");
+    this.name = "RoutingSelectionError";
+  }
+}
+
+export type RoutingCandidateEligibility = (
+  candidate: Pick<PreferredModel, "provider" | "model">,
+) => Promise<{ available: boolean; reason?: string }>;
 
 export interface WhatIfSimulationResult {
   totalRequests: number;
   matchedRequests: number;
+  unroutableRequests: number;
   estimatedAvgCostPer1kTokens: number;
   estimatedAvgLatencyMs: number;
   modelDistribution: Record<string, number>;
 }
 
-// ============================================================================
-// Storage & State
-// ============================================================================
-
 let tablesInitialized = false;
-const policiesStore = new Map<string, RoutingPolicy>();
-const policyHistoryStore = new Map<string, RoutingPolicy[]>();
-const decisionsStore: RoutingDecision[] = [];
-const modelCooldownUntilMs = new Map<string, number>();
 
 function ensureRoutingTables(): void {
   if (tablesInitialized) return;
+  // Initialization and writes fail closed. A missing database must not silently
+  // replace an operator's routing policies with process-local defaults.
+  sqlite.exec(
+    "CREATE TABLE IF NOT EXISTS model_routing_policies (" +
+      "id TEXT PRIMARY KEY, name TEXT NOT NULL, priority INTEGER NOT NULL, " +
+      "enabled INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1, " +
+      "policy_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS model_routing_decisions (" +
+      "id TEXT PRIMARY KEY, agent_id TEXT, policy_id TEXT, provider TEXT NOT NULL, " +
+      "model TEXT NOT NULL, decision_trace TEXT NOT NULL, created_at TEXT NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS model_routing_policy_versions (" +
+      "policy_id TEXT NOT NULL, version INTEGER NOT NULL, policy_json TEXT NOT NULL, " +
+      "PRIMARY KEY (policy_id, version));" +
+      "CREATE TABLE IF NOT EXISTS model_routing_cooldowns (" +
+      "provider TEXT NOT NULL, model TEXT NOT NULL, until_ms INTEGER NOT NULL, " +
+      "PRIMARY KEY (provider, model));" +
+      "CREATE INDEX IF NOT EXISTS model_routing_decisions_agent " +
+      "ON model_routing_decisions (agent_id, created_at);",
+  );
+  // Earlier versions were never persisted; preserve the latest known version
+  // without inventing history for policies created by older gateways.
+  sqlite.exec(
+    "INSERT OR IGNORE INTO model_routing_policy_versions " +
+      "(policy_id, version, policy_json) " +
+      "SELECT id, version, policy_json FROM model_routing_policies;",
+  );
   tablesInitialized = true;
-  if (!sqlite) return;
-  try {
-    sqlite.exec(`
-      CREATE TABLE IF NOT EXISTS model_routing_policies (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        priority INTEGER NOT NULL,
-        enabled INTEGER NOT NULL,
-        version INTEGER NOT NULL DEFAULT 1,
-        policy_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS model_routing_decisions (
-        id TEXT PRIMARY KEY,
-        agent_id TEXT,
-        policy_id TEXT,
-        provider TEXT NOT NULL,
-        model TEXT NOT NULL,
-        decision_trace TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-    `);
-  } catch (err) {
-    logger.warn({ err }, "Failed to initialize model routing SQLite tables");
-  }
 }
 
 function modelKey(provider: ModelProvider, model: string): string {
-  return `${provider}:${model}`;
+  return provider + ":" + model;
 }
 
-// ============================================================================
-// Policy Linting (bd-3gwij)
-// ============================================================================
+function readPolicy(json: string): RoutingPolicy {
+  return StoredPolicySchema.parse(JSON.parse(json));
+}
+
+function constraintFailure(
+  candidate: PreferredModel,
+  route: RoutingPolicy["route"],
+): string | undefined {
+  if (candidate.weight === 0) return "Candidate has zero routing weight";
+  if (route.maxCostPer1kTokens !== undefined) {
+    if (candidate.estimatedCostPer1kTokens === undefined)
+      return "Cost is unknown for a policy with a cost limit";
+    if (candidate.estimatedCostPer1kTokens > route.maxCostPer1kTokens)
+      return "Estimated cost exceeds the policy limit";
+  }
+  if (route.maxP95LatencyMs !== undefined) {
+    if (candidate.estimatedP95LatencyMs === undefined)
+      return "Latency is unknown for a policy with a latency limit";
+    if (candidate.estimatedP95LatencyMs > route.maxP95LatencyMs)
+      return "Estimated latency exceeds the policy limit";
+  }
+  return undefined;
+}
 
 export function lintRoutingPolicy(input: CreateRoutingPolicyInput): {
   valid: boolean;
@@ -198,102 +265,95 @@ export function lintRoutingPolicy(input: CreateRoutingPolicyInput): {
   if (!parsed.success) {
     return {
       valid: false,
-      warnings: parsed.error.issues.map((i) => ({
+      warnings: parsed.error.issues.map((issue) => ({
         code: "SCHEMA_INVALID",
         severity: "error",
-        message: `${i.path.join(".")}: ${i.message}`,
+        message: issue.path.join(".") + ": " + issue.message,
       })),
     };
   }
-
   const policy = parsed.data;
   const warnings: PolicyLintWarning[] = [];
-
-  // Check duplicate models
   const seen = new Set<string>();
-  for (const pref of policy.route.preferred) {
-    const k = modelKey(pref.provider, pref.model);
-    if (seen.has(k)) {
+  for (const preferred of policy.route.preferred) {
+    const key = modelKey(preferred.provider, preferred.model);
+    if (seen.has(key)) {
       warnings.push({
         code: "DUPLICATE_MODEL",
         severity: "warning",
-        message: `Duplicate preferred model entry: ${k}`,
+        message: "Duplicate preferred model entry: " + key,
       });
     }
-    seen.add(k);
+    seen.add(key);
   }
-
-  // Check if all preferred models violate maxCostPer1kTokens or maxP95LatencyMs
-  const eligibleModels = policy.route.preferred.filter((pref) => {
-    if (
-      policy.route.maxCostPer1kTokens !== undefined &&
-      pref.estimatedCostPer1kTokens !== undefined &&
-      pref.estimatedCostPer1kTokens > policy.route.maxCostPer1kTokens
-    ) {
-      return false;
-    }
-    if (
-      policy.route.maxP95LatencyMs !== undefined &&
-      pref.estimatedP95LatencyMs !== undefined &&
-      pref.estimatedP95LatencyMs > policy.route.maxP95LatencyMs
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  if (eligibleModels.length === 0) {
+  if (!policy.route.preferred.some((candidate) => !constraintFailure(candidate, policy.route))) {
     warnings.push({
       code: "IMPOSSIBLE_CONSTRAINTS",
       severity: "error",
       message:
-        "All preferred models exceed maxCostPer1kTokens or maxP95LatencyMs constraints",
+        "No preferred model has a positive weight and known values within all configured constraints",
     });
   }
-
   if (policy.route.preferred.length === 1 && policy.failover.maxAttempts > 1) {
     warnings.push({
       code: "SINGLE_MODEL_FAILOVER",
       severity: "warning",
-      message:
-        "Failover maxAttempts > 1 configured with only 1 preferred model",
+      message: "Failover maxAttempts > 1 configured with only one preferred model",
     });
   }
-
-  return {
-    valid: !warnings.some((w) => w.severity === "error"),
-    warnings,
-  };
+  return { valid: !warnings.some((warning) => warning.severity === "error"), warnings };
 }
 
-// ============================================================================
-// Policy CRUD & Rollback
-// ============================================================================
+function persistPolicy(policy: RoutingPolicy): void {
+  sqlite.query(
+    "INSERT INTO model_routing_policies " +
+      "(id, name, priority, enabled, version, policy_json, created_at, updated_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(id) DO UPDATE SET name = excluded.name, priority = excluded.priority, " +
+      "enabled = excluded.enabled, version = excluded.version, " +
+      "policy_json = excluded.policy_json, updated_at = excluded.updated_at",
+  ).run(
+    policy.id, policy.name, policy.priority, policy.enabled ? 1 : 0,
+    policy.version, JSON.stringify(policy), policy.createdAt, policy.updatedAt,
+  );
+  sqlite.query(
+    "INSERT INTO model_routing_policy_versions (policy_id, version, policy_json) VALUES (?, ?, ?)",
+  ).run(policy.id, policy.version, JSON.stringify(policy));
+}
 
-export function createRoutingPolicy(
-  input: CreateRoutingPolicyInput,
-): RoutingPolicy {
+export function createRoutingPolicy(input: CreateRoutingPolicyInput): RoutingPolicy {
   ensureRoutingTables();
   const parsed = CreateRoutingPolicySchema.parse(input);
-  const nowIso = new Date().toISOString();
-
+  const now = new Date().toISOString();
   const policy: RoutingPolicy = {
-    id: ` mrp_${ulid()}`.trim(),
-    name: parsed.name,
-    priority: parsed.priority,
-    enabled: parsed.enabled,
-    version: 1,
-    match: parsed.match,
-    route: parsed.route,
-    failover: parsed.failover,
-    createdAt: nowIso,
-    updatedAt: nowIso,
+    ...parsed, id: "mrp_" + ulid(), version: 1, createdAt: now, updatedAt: now,
   };
-
-  policiesStore.set(policy.id, policy);
-  policyHistoryStore.set(policy.id, [structuredClone(policy)]);
-  persistPolicy(policy);
+  sqlite.transaction(() => persistPolicy(policy)).immediate();
   return policy;
+}
+
+export function getRoutingPolicy(id: string): RoutingPolicy | undefined {
+  ensureRoutingTables();
+  const row = sqlite.query(
+    "SELECT policy_json FROM model_routing_policies WHERE id = ?",
+  ).get(id) as { policy_json: string } | null;
+  return row ? readPolicy(row.policy_json) : undefined;
+}
+
+export function listRoutingPolicies(): RoutingPolicy[] {
+  ensureRoutingTables();
+  const rows = sqlite.query(
+    "SELECT policy_json FROM model_routing_policies ORDER BY priority ASC, id ASC",
+  ).all() as Array<{ policy_json: string }>;
+  return rows.map((row) => readPolicy(row.policy_json));
+}
+
+export function listRoutingPolicyVersions(id: string): RoutingPolicy[] {
+  ensureRoutingTables();
+  const rows = sqlite.query(
+    "SELECT policy_json FROM model_routing_policy_versions WHERE policy_id = ? ORDER BY version ASC",
+  ).all(id) as Array<{ policy_json: string }>;
+  return rows.map((row) => readPolicy(row.policy_json));
 }
 
 export function updateRoutingPolicy(
@@ -301,37 +361,25 @@ export function updateRoutingPolicy(
   input: Partial<CreateRoutingPolicyInput>,
 ): RoutingPolicy | undefined {
   ensureRoutingTables();
-  const existing = policiesStore.get(id);
-  if (!existing) return undefined;
-
-  const mergedInput: CreateRoutingPolicyInput = {
-    name: input.name ?? existing.name,
-    priority: input.priority ?? existing.priority,
-    enabled: input.enabled ?? existing.enabled,
-    match: input.match ?? existing.match,
-    route: input.route ?? existing.route,
-    failover: input.failover ?? existing.failover,
-  };
-
-  const parsed = CreateRoutingPolicySchema.parse(mergedInput);
-  const updated: RoutingPolicy = {
-    ...existing,
-    name: parsed.name,
-    priority: parsed.priority,
-    enabled: parsed.enabled,
-    version: existing.version + 1,
-    match: parsed.match,
-    route: parsed.route,
-    failover: parsed.failover,
-    updatedAt: new Date().toISOString(),
-  };
-
-  policiesStore.set(id, updated);
-  const history = policyHistoryStore.get(id) ?? [];
-  history.push(structuredClone(updated));
-  policyHistoryStore.set(id, history);
-  persistPolicy(updated);
-  return updated;
+  const update = UpdateRoutingPolicySchema.parse(input);
+  return sqlite.transaction(() => {
+    const existing = getRoutingPolicy(id);
+    if (!existing) return undefined;
+    const parsed = CreateRoutingPolicySchema.parse({
+      name: update.name ?? existing.name,
+      priority: update.priority ?? existing.priority,
+      enabled: update.enabled ?? existing.enabled,
+      match: update.match ?? existing.match,
+      route: update.route ?? existing.route,
+      failover: update.failover ?? existing.failover,
+    });
+    const policy: RoutingPolicy = {
+      ...existing, ...parsed, version: existing.version + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    persistPolicy(policy);
+    return policy;
+  }).immediate();
 }
 
 export function disableRoutingPolicy(id: string): RoutingPolicy | undefined {
@@ -342,58 +390,13 @@ export function revertRoutingPolicy(
   id: string,
   targetVersion: number,
 ): RoutingPolicy | undefined {
-  const history = policyHistoryStore.get(id);
-  if (!history) return undefined;
-  const target = history.find((v) => v.version === targetVersion);
+  const target = listRoutingPolicyVersions(id).find((policy) => policy.version === targetVersion);
   if (!target) return undefined;
-
   return updateRoutingPolicy(id, {
-    name: target.name,
-    priority: target.priority,
-    enabled: target.enabled,
-    match: target.match,
-    route: target.route,
-    failover: target.failover,
+    name: target.name, priority: target.priority, enabled: target.enabled,
+    match: target.match, route: target.route, failover: target.failover,
   });
 }
-
-export function listRoutingPolicies(): RoutingPolicy[] {
-  ensureRoutingTables();
-  return Array.from(policiesStore.values()).sort(
-    (a, b) => a.priority - b.priority,
-  );
-}
-
-function persistPolicy(policy: RoutingPolicy): void {
-  if (!sqlite) return;
-  try {
-    sqlite
-      .query(
-        `INSERT OR REPLACE INTO model_routing_policies
-         (id, name, priority, enabled, version, policy_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        policy.id,
-        policy.name,
-        policy.priority,
-        policy.enabled ? 1 : 0,
-        policy.version,
-        JSON.stringify(policy),
-        policy.createdAt,
-        policy.updatedAt,
-      );
-  } catch (err) {
-    logger.warn(
-      { err, policyId: policy.id },
-      "Failed to persist routing policy",
-    );
-  }
-}
-
-// ============================================================================
-// Cooldown & Policy Evaluation
-// ============================================================================
 
 export function recordModelCooldown(
   provider: ModelProvider,
@@ -401,8 +404,13 @@ export function recordModelCooldown(
   cooldownMinutes: number,
   nowMs: number = Date.now(),
 ): void {
-  const key = modelKey(provider, model);
-  modelCooldownUntilMs.set(key, nowMs + cooldownMinutes * 60_000);
+  ensureRoutingTables();
+  if (!Number.isFinite(cooldownMinutes) || cooldownMinutes <= 0 || !Number.isFinite(nowMs))
+    throw new Error("Cooldown duration and timestamp must be finite and the duration positive");
+  sqlite.query(
+    "INSERT INTO model_routing_cooldowns (provider, model, until_ms) VALUES (?, ?, ?) " +
+      "ON CONFLICT(provider, model) DO UPDATE SET until_ms = MAX(until_ms, excluded.until_ms)",
+  ).run(provider, model, nowMs + cooldownMinutes * 60_000);
 }
 
 export function isModelInCooldown(
@@ -410,255 +418,308 @@ export function isModelInCooldown(
   model: string,
   nowMs: number = Date.now(),
 ): boolean {
-  const until = modelCooldownUntilMs.get(modelKey(provider, model));
-  if (until === undefined) return false;
-  if (until <= nowMs) {
-    modelCooldownUntilMs.delete(modelKey(provider, model));
-    return false;
-  }
-  return true;
+  ensureRoutingTables();
+  const row = sqlite.query(
+    "SELECT until_ms FROM model_routing_cooldowns WHERE provider = ? AND model = ?",
+  ).get(provider, model) as { until_ms: number } | null;
+  return row !== null && row.until_ms > nowMs;
 }
 
-function doesPolicyMatch(
-  policy: RoutingPolicy,
-  req: RoutingRequestInput,
-): boolean {
+function doesPolicyMatch(policy: RoutingPolicy, request: RoutingRequestInput): boolean {
   if (!policy.enabled) return false;
-
-  // Explicit agent bypass list
-  if (req.agentId && policy.match.bypassAgentIds?.includes(req.agentId)) {
-    return false;
-  }
-
-  if (
-    policy.match.workspaceId &&
-    policy.match.workspaceId !== req.workspaceId
-  ) {
-    return false;
-  }
-
-  if (policy.match.taskType && policy.match.taskType !== req.taskType) {
-    return false;
-  }
-
+  if (request.agentId && policy.match.bypassAgentIds?.includes(request.agentId)) return false;
+  if (policy.match.workspaceId && policy.match.workspaceId !== request.workspaceId) return false;
+  if (policy.match.taskType && policy.match.taskType !== request.taskType) return false;
   if (
     policy.match.minContextHeadroom !== undefined &&
-    (req.contextHeadroomPercent ?? 100) < policy.match.minContextHeadroom
-  ) {
-    return false;
-  }
-
-  if (policy.match.agentTags) {
-    for (const [tagKey, tagVal] of Object.entries(policy.match.agentTags)) {
-      if (req.agentTags?.[tagKey] !== tagVal) {
-        return false;
-      }
-    }
-  }
-
-  return true;
+    (request.contextHeadroomPercent === undefined ||
+      request.contextHeadroomPercent < policy.match.minContextHeadroom)
+  ) return false;
+  return Object.entries(policy.match.agentTags ?? {}).every(
+    ([key, value]) => request.agentTags?.[key] === value,
+  );
 }
 
+function persistDecision(decision: RoutingDecision): void {
+  sqlite.query(
+    "INSERT INTO model_routing_decisions " +
+      "(id, agent_id, policy_id, provider, model, decision_trace, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(id) DO UPDATE SET decision_trace = excluded.decision_trace",
+  ).run(
+    decision.id, decision.agentId ?? null, decision.policyId,
+    decision.provider ?? "", decision.model ?? "", JSON.stringify(decision), decision.createdAt,
+  );
+}
+
+/** Explain a choice without modifying live provider health or executing work. */
 export async function evaluateModelRouting(
-  req: RoutingRequestInput,
+  request: RoutingRequestInput,
   nowMs: number = Date.now(),
-): Promise<RoutingDecision> {
+): Promise<SelectedRoutingDecision> {
+  return evaluateRouting(PreviewRoutingRequestSchema.parse(request), "preview", nowMs);
+}
+
+/** Availability checks may inspect backends, but must not spawn or send prompts. */
+export async function selectModelForNewAgent(
+  request: ProductionRoutingRequest,
+  checkAvailability: RoutingCandidateEligibility,
+  nowMs: number = Date.now(),
+): Promise<SelectedRoutingDecision> {
+  const parsed = ProductionRoutingRequestSchema.parse(request);
+  return evaluateRouting(parsed, "execution", nowMs, checkAvailability, parsed.pins);
+}
+
+async function evaluateRouting(
+  request: RoutingRequestInput,
+  purpose: RoutingDecision["purpose"],
+  nowMs: number,
+  checkAvailability?: RoutingCandidateEligibility,
+  pins?: z.infer<typeof RoutingPinsSchema>,
+): Promise<SelectedRoutingDecision> {
   ensureRoutingTables();
-  const steps: RoutingDecisionStep[] = [];
-  const sortedPolicies = listRoutingPolicies();
-  const matchedPolicy = sortedPolicies.find((p) => doesPolicyMatch(p, req));
-
-  let selectedProvider: ModelProvider = req.defaultProvider ?? "anthropic";
-  let selectedModel = req.defaultModel ?? "claude-sonnet-4-20250514";
-  let failoverCount = 0;
-
-  if (matchedPolicy) {
-    let attempts = 0;
-    for (const pref of matchedPolicy.route.preferred) {
-      const candidateId = modelKey(pref.provider, pref.model);
-
-      // Check cooldown
-      if (isModelInCooldown(pref.provider, pref.model, nowMs)) {
-        steps.push({
-          candidate: candidateId,
-          outcome: "skipped_cooldown",
-          reason: `Model ${candidateId} is in cooldown`,
-        });
-        continue;
-      }
-
-      // Check cost constraint
-      if (
-        matchedPolicy.route.maxCostPer1kTokens !== undefined &&
-        pref.estimatedCostPer1kTokens !== undefined &&
-        pref.estimatedCostPer1kTokens > matchedPolicy.route.maxCostPer1kTokens
-      ) {
-        steps.push({
-          candidate: candidateId,
-          outcome: "skipped_constraint",
-          reason: `Cost ${pref.estimatedCostPer1kTokens} > maxCostPer1kTokens ${matchedPolicy.route.maxCostPer1kTokens}`,
-        });
-        continue;
-      }
-
-      // Check latency constraint
-      if (
-        matchedPolicy.route.maxP95LatencyMs !== undefined &&
-        pref.estimatedP95LatencyMs !== undefined &&
-        pref.estimatedP95LatencyMs > matchedPolicy.route.maxP95LatencyMs
-      ) {
-        steps.push({
-          candidate: candidateId,
-          outcome: "skipped_constraint",
-          reason: `Latency ${pref.estimatedP95LatencyMs}ms > maxP95LatencyMs ${matchedPolicy.route.maxP95LatencyMs}ms`,
-        });
-        continue;
-      }
-
-      attempts++;
-      const simError = req.simulatedErrors?.find(
-        (e) => e.provider === pref.provider && e.model === pref.model,
-      );
-      if (
-        simError &&
-        matchedPolicy.failover.onErrors.includes(simError.errorType) &&
-        attempts <= matchedPolicy.failover.maxAttempts
-      ) {
-        failoverCount++;
-        recordModelCooldown(
-          pref.provider,
-          pref.model,
-          matchedPolicy.failover.cooldownMinutes,
-          nowMs,
-        );
-        steps.push({
-          candidate: candidateId,
-          outcome: "failed_over",
-          reason: `Failover triggered on ${simError.errorType}; placed in cooldown for ${matchedPolicy.failover.cooldownMinutes}m`,
-        });
-        continue;
-      }
-
-      selectedProvider = pref.provider;
-      selectedModel = pref.model;
-      steps.push({
-        candidate: candidateId,
-        outcome: "selected",
-        reason: `Selected via policy '${matchedPolicy.name}' (priority ${matchedPolicy.priority})`,
-      });
-      break;
-    }
-  } else {
-    steps.push({
-      candidate: modelKey(selectedProvider, selectedModel),
-      outcome: "selected",
-      reason: "No matching routing policy; using default model",
-    });
-  }
-
-  const decision: RoutingDecision = {
-    id: `mrd_${ulid()}`,
-    ...(req.agentId !== undefined && { agentId: req.agentId }),
-    ...(req.workspaceId !== undefined && { workspaceId: req.workspaceId }),
-    policyId: matchedPolicy?.id ?? null,
-    policyName: matchedPolicy?.name ?? null,
-    provider: selectedProvider,
-    model: selectedModel,
-    failoverCount,
-    steps,
-    createdAt: new Date(nowMs).toISOString(),
+  const policy = listRoutingPolicies().find((candidate) => doesPolicyMatch(candidate, request));
+  const defaults: PreferredModel = {
+    provider: request.defaultProvider ?? "anthropic",
+    model: request.defaultModel ?? "claude-sonnet-4-20250514",
+    weight: 1,
   };
-
-  decisionsStore.push(decision);
-
-  if (failoverCount > 0) {
-    await routeAlert({
-      id: decision.id,
-      type: "model_routing_failover",
-      title: `Model Failover Triggered (${selectedProvider}:${selectedModel})`,
-      body: `Policy '${matchedPolicy?.name}' failed over ${failoverCount} time(s) to ${selectedProvider}:${selectedModel}`,
-      severity: "warning",
-      category: "routing",
-      source: req.agentId
-        ? { type: "agent", id: req.agentId }
-        : { type: "service", name: "model-router" },
-      timestamp: decision.createdAt,
-    }).catch(() => {});
+  const steps: RoutingDecisionStep[] = [];
+  let selected: PreferredModel | undefined;
+  let failoverCount = 0;
+  for (const candidate of policy?.route.preferred ?? [defaults]) {
+    const key = modelKey(candidate.provider, candidate.model);
+    if (
+      (pins?.provider !== undefined && pins.provider !== candidate.provider) ||
+      (pins?.model !== undefined && pins.model !== candidate.model)
+    ) {
+      steps.push({
+        candidate: key, outcome: "skipped_pin",
+        reason: "Candidate conflicts with an explicitly requested provider or model",
+      });
+      continue;
+    }
+    if (isModelInCooldown(candidate.provider, candidate.model, nowMs)) {
+      steps.push({ candidate: key, outcome: "skipped_cooldown", reason: "Model is in cooldown" });
+      continue;
+    }
+    const constraint = policy && constraintFailure(candidate, policy.route);
+    if (constraint) {
+      steps.push({ candidate: key, outcome: "skipped_constraint", reason: constraint });
+      continue;
+    }
+    const simulated = purpose === "preview" && request.simulatedErrors?.find(
+      (error) => error.provider === candidate.provider && error.model === candidate.model,
+    );
+    if (simulated) {
+      steps.push({
+        candidate: key, outcome: "failed_over",
+        reason: "Simulated " + simulated.errorType + "; live cooldowns are unchanged",
+      });
+      failoverCount++;
+      if (!policy?.failover.onErrors.includes(simulated.errorType) ||
+        failoverCount >= policy.failover.maxAttempts) break;
+      continue;
+    }
+    if (checkAvailability) {
+      let availability: Awaited<ReturnType<RoutingCandidateEligibility>>;
+      try {
+        availability = await checkAvailability({
+          provider: candidate.provider, model: candidate.model,
+        });
+      } catch (error) {
+        availability = {
+          available: false,
+          reason: "Backend availability could not be verified: " +
+            (error instanceof Error ? error.message : String(error)),
+        };
+      }
+      if (!availability.available) {
+        steps.push({
+          candidate: key, outcome: "skipped_unavailable",
+          reason: availability.reason ?? "No compatible healthy backend is available",
+        });
+        continue;
+      }
+    }
+    selected = candidate;
+    steps.push({
+      candidate: key, outcome: "selected",
+      reason: policy
+        ? "Selected via policy '" + policy.name + "' (version " + policy.version + ")"
+        : "No matching policy; using the requested default model",
+    });
+    break;
   }
+  const timestamp = new Date(nowMs).toISOString();
+  const decision: RoutingDecision = {
+    id: "mrd_" + ulid(),
+    ...(request.agentId !== undefined && { agentId: request.agentId }),
+    ...(request.workspaceId !== undefined && { workspaceId: request.workspaceId }),
+    policyId: policy?.id ?? null,
+    policyName: policy?.name ?? null,
+    policyVersion: policy?.version ?? null,
+    provider: selected?.provider ?? null,
+    model: selected?.model ?? null,
+    failoverCount, steps, createdAt: timestamp, updatedAt: timestamp, purpose,
+    status: selected ? purpose === "preview" ? "preview" : "selected" : "no_eligible_model",
+    request: RoutingRequestSchema.parse(request),
+    ...(pins && { pins }),
+    ...(!selected && {
+      error: policy
+        ? "No eligible model satisfies routing policy '" + policy.name + "' and the requested pins"
+        : "The requested default model has no compatible available backend",
+    }),
+  };
+  persistDecision(decision);
+  if (!selected) throw new RoutingSelectionError(decision);
+  return { ...decision, provider: selected.provider, model: selected.model };
+}
 
-  return decision;
+function validateEffectiveSelection(
+  decision: RoutingDecision,
+  effective: NonNullable<RoutingDecision["effective"]>,
+): void {
+  // Availability and cost admission can yield while policies are changed.
+  // Recheck the authoritative winner inside the same transaction that admits
+  // the session, including newly matching policies after a no-policy choice.
+  const currentPolicy = listRoutingPolicies().find(
+    (policy) => doesPolicyMatch(policy, decision.request),
+  );
+  if (
+    (currentPolicy?.id ?? null) !== decision.policyId ||
+    (currentPolicy?.version ?? null) !== decision.policyVersion
+  ) throw new Error("Routing policy changed during admission; retry new-session creation");
+  const pins = decision.pins;
+  if (
+    (pins?.provider !== undefined && pins.provider !== effective.provider) ||
+    (pins?.model !== undefined && pins.model !== effective.model) ||
+    (pins?.driver !== undefined && pins.driver !== effective.driver)
+  ) throw new Error("Cost-approved selection conflicts with an explicit routing pin");
+  if (isModelInCooldown(effective.provider, effective.model))
+    throw new Error("Cost-approved model is in cooldown");
+  if (decision.policyId === null) return;
+  const policy = listRoutingPolicyVersions(decision.policyId).find(
+    (version) => version.version === decision.policyVersion,
+  );
+  if (!policy) throw new Error("The selected routing policy version is unavailable");
+  const candidate = policy.route.preferred.find(
+    (preferred) => preferred.provider === effective.provider && preferred.model === effective.model,
+  );
+  if (!candidate || constraintFailure(candidate, policy.route))
+    throw new Error("Cost-approved model does not satisfy the selected routing policy");
+}
+
+export function recordRoutingOutcome(
+  decisionId: string,
+  outcome: {
+    status: "admitted" | "spawned" | "failed";
+    effective?: NonNullable<RoutingDecision["effective"]>;
+    error?: string;
+    agentRetained?: boolean;
+  },
+): RoutingDecision {
+  ensureRoutingTables();
+  return sqlite.transaction(() => {
+    const row = sqlite.query(
+      "SELECT decision_trace FROM model_routing_decisions WHERE id = ?",
+    ).get(decisionId) as { decision_trace: string } | null;
+    if (!row) throw new Error("Routing decision does not exist: " + decisionId);
+    const decision = JSON.parse(row.decision_trace) as RoutingDecision;
+    if (decision.purpose !== "execution" || !["selected", "admitted"].includes(decision.status))
+      throw new Error("Routing decision is already terminal or only a preview");
+    if (outcome.status === "admitted") {
+      if (decision.status !== "selected" || !outcome.effective)
+        throw new Error("Admission requires a selected decision and effective configuration");
+      validateEffectiveSelection(decision, outcome.effective);
+    }
+    if (outcome.status === "spawned" && decision.status !== "admitted")
+      throw new Error("Routing admission must be durable before spawning");
+    if (decision.status === "admitted" && outcome.effective &&
+      JSON.stringify(decision.effective) !== JSON.stringify(outcome.effective))
+      throw new Error("An admitted routing configuration cannot change");
+    const updated: RoutingDecision = {
+      ...decision, ...outcome, updatedAt: new Date().toISOString(),
+    };
+    persistDecision(updated);
+    return updated;
+  }).immediate();
 }
 
 export function listRoutingDecisions(filter?: {
   agentId?: string;
   policyId?: string;
+  purpose?: RoutingDecision["purpose"];
   limit?: number;
 }): RoutingDecision[] {
-  const limit = filter?.limit ?? 50;
-  return decisionsStore
-    .filter((d) => {
-      if (filter?.agentId && d.agentId !== filter.agentId) return false;
-      if (filter?.policyId && d.policyId !== filter.policyId) return false;
-      return true;
-    })
-    .slice(-limit)
-    .reverse();
+  ensureRoutingTables();
+  const requestedLimit = filter?.limit ?? 50;
+  const limit = Number.isFinite(requestedLimit)
+    ? Math.min(1000, Math.max(1, Math.floor(requestedLimit)))
+    : 50;
+  const rows = sqlite.query(
+    "SELECT decision_trace FROM model_routing_decisions " +
+      "WHERE (? IS NULL OR agent_id = ?) AND (? IS NULL OR policy_id = ?) " +
+      "AND (? IS NULL OR json_extract(decision_trace, '$.purpose') = ?) " +
+      "ORDER BY created_at DESC, id DESC LIMIT ?",
+  ).all(
+    filter?.agentId ?? null, filter?.agentId ?? null,
+    filter?.policyId ?? null, filter?.policyId ?? null,
+    filter?.purpose ?? null, filter?.purpose ?? null, limit,
+  ) as Array<{ decision_trace: string }>;
+  return rows.map((row) => JSON.parse(row.decision_trace) as RoutingDecision);
 }
 
-/**
- * What-if traffic simulation for a candidate routing policy.
- */
+/** Static estimates for a candidate policy; no execution or cooldown changes. */
 export function simulateRoutingPolicyWhatIf(
   policyInput: CreateRoutingPolicyInput,
   samples: RoutingRequestInput[],
 ): WhatIfSimulationResult {
   const parsed = CreateRoutingPolicySchema.parse(policyInput);
-  const tempPolicy: RoutingPolicy = {
-    id: "sim_policy",
-    name: parsed.name,
-    priority: parsed.priority,
-    enabled: true,
-    version: 1,
-    match: parsed.match,
-    route: parsed.route,
-    failover: parsed.failover,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+  const policy: RoutingPolicy = {
+    ...parsed, id: "simulation", version: 1,
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   };
-
   let matchedRequests = 0;
+  let unroutableRequests = 0;
   let totalCost = 0;
   let totalLatency = 0;
   const modelDistribution: Record<string, number> = {};
-
   for (const sample of samples) {
-    if (!doesPolicyMatch(tempPolicy, sample)) {
+    if (!doesPolicyMatch(policy, sample)) continue;
+    matchedRequests++;
+    const preferred = policy.route.preferred.find(
+      (candidate) => !constraintFailure(candidate, policy.route),
+    );
+    if (!preferred) {
+      unroutableRequests++;
       continue;
     }
-    matchedRequests++;
-    const primary = tempPolicy.route.preferred[0]!;
-    const key = modelKey(primary.provider, primary.model);
+    const key = modelKey(preferred.provider, preferred.model);
     modelDistribution[key] = (modelDistribution[key] ?? 0) + 1;
-    totalCost += primary.estimatedCostPer1kTokens ?? 0.003;
-    totalLatency += primary.estimatedP95LatencyMs ?? 500;
+    totalCost += preferred.estimatedCostPer1kTokens ?? 0.003;
+    totalLatency += preferred.estimatedP95LatencyMs ?? 500;
   }
-
+  const routedRequests = matchedRequests - unroutableRequests;
   return {
-    totalRequests: samples.length,
-    matchedRequests,
-    estimatedAvgCostPer1kTokens:
-      matchedRequests > 0
-        ? Number((totalCost / matchedRequests).toFixed(5))
-        : 0,
-    estimatedAvgLatencyMs:
-      matchedRequests > 0 ? Math.round(totalLatency / matchedRequests) : 0,
+    totalRequests: samples.length, matchedRequests, unroutableRequests,
+    estimatedAvgCostPer1kTokens: routedRequests > 0
+      ? Number((totalCost / routedRequests).toFixed(5)) : 0,
+    estimatedAvgLatencyMs: routedRequests > 0 ? Math.round(totalLatency / routedRequests) : 0,
     modelDistribution,
   };
 }
 
 export function clearModelRouterForTesting(): void {
-  policiesStore.clear();
-  policyHistoryStore.clear();
-  decisionsStore.length = 0;
-  modelCooldownUntilMs.clear();
+  if (process.env["NODE_ENV"] !== "test" && process.env["BUN_TEST"] !== "1")
+    throw new Error("Model routing can only be cleared by tests");
+  ensureRoutingTables();
+  sqlite.transaction(() => {
+    sqlite.query("DELETE FROM model_routing_policy_versions WHERE policy_id LIKE 'mrp_%'").run();
+    sqlite.query("DELETE FROM model_routing_policies WHERE id LIKE 'mrp_%'").run();
+    sqlite.query("DELETE FROM model_routing_decisions WHERE id LIKE 'mrd_%'").run();
+    sqlite.query(
+      "DELETE FROM model_routing_cooldowns WHERE provider IN ('anthropic', 'openai', 'google')",
+    ).run();
+  }).immediate();
 }
