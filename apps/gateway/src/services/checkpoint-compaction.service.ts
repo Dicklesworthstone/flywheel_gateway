@@ -13,16 +13,12 @@
  * 3. Delete checkpoints older than deleteAfterDays (keeping minimumRetained)
  */
 
-import { and, desc, eq, sql } from "drizzle-orm";
-import { checkpoints as checkpointsTable, db } from "../db";
+import { desc, eq, sql } from "drizzle-orm";
+import { checkpoints as checkpointsTable, db, sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
 import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
-import {
-  type DeltaCheckpoint,
-  getAgentCheckpoints,
-  getCheckpoint,
-} from "./checkpoint";
+import { compactCheckpoint } from "./checkpoint";
 
 // ============================================================================
 // Types
@@ -242,92 +238,144 @@ export class CheckpointCompactionService {
       durationMs: 0,
     };
 
-    try {
-      // Phase 1: Delete expired checkpoints
-      const deleted = await this.deleteExpiredCheckpoints(agentId);
-      result.deleted = deleted.count;
-      result.deletedCheckpoints = deleted.ids;
-      result.freedBytes += deleted.estimatedBytes;
+    const deleteBefore = startTime - this.policy.deleteAfterDays * 86_400_000;
+    const compactBefore = startTime - this.policy.compactAfterHours * 3_600_000;
+    sqlite
+      .transaction(() => {
+        const rows = db
+          .select({
+            id: checkpointsTable.id,
+            createdAt: checkpointsTable.createdAt,
+            bytes: sql<number>`length(cast(${checkpointsTable.state} as blob))`,
+            parent: sql<
+              string | null
+            >`json_extract(${checkpointsTable.state}, '$.parentCheckpointId')`,
+            delta: sql<number>`json_extract(${checkpointsTable.state}, '$.isDelta')`,
+          })
+          .from(checkpointsTable)
+          .where(eq(checkpointsTable.agentId, agentId))
+          .orderBy(desc(checkpointsTable.createdAt), desc(sql`rowid`))
+          .all();
 
-      // Phase 2: Compact old delta chains
-      const compacted = await this.compactDeltaChains(agentId);
-      result.compacted = compacted.count;
-      result.mergedCheckpoints = compacted.mergedIds;
-      result.freedBytes += compacted.estimatedBytes;
+        // Retain the latest checkpoints and an independent set of full recovery points.
+        let fullCount = 0;
+        const expiring = new Set<string>();
+        for (const [index, row] of rows.entries()) {
+          const keepFull =
+            !row.delta && ++fullCount <= this.policy.retainFullCheckpoints;
+          if (
+            index >= this.policy.minimumRetained &&
+            !keepFull &&
+            row.createdAt.getTime() < deleteBefore
+          ) {
+            expiring.add(row.id);
+          }
+        }
+        const references = new Map<string, number>();
+        for (const row of rows) {
+          if (row.parent)
+            references.set(row.parent, (references.get(row.parent) ?? 0) + 1);
+        }
+        // Historical transfers could leave a full snapshot labeled as dependent
+        // on a different agent. Read external references once per retention pass.
+        if (expiring.size) {
+          const external = db
+            .select({
+              parent: sql<string>`json_extract(${checkpointsTable.state}, '$.parentCheckpointId')`,
+              count: sql<number>`count(*)`,
+            })
+            .from(checkpointsTable)
+            .where(sql`${checkpointsTable.agentId} <> ${agentId}
+          AND json_extract(${checkpointsTable.state}, '$.parentCheckpointId') IN
+          (SELECT id FROM checkpoints WHERE agent_id = ${agentId})`)
+            .groupBy(
+              sql`json_extract(${checkpointsTable.state}, '$.parentCheckpointId')`,
+            )
+            .all();
+          for (const row of external)
+            references.set(
+              row.parent,
+              (references.get(row.parent) ?? 0) + row.count,
+            );
+        }
+        let byteSavings = 0;
+        for (const row of rows) {
+          if (
+            expiring.has(row.id) ||
+            !row.parent ||
+            row.createdAt.getTime() >= compactBefore
+          )
+            continue;
+          const savings = compactCheckpoint(
+            row.id,
+            this.policy.compressOnCompact,
+            row.bytes,
+            expiring.has(row.parent),
+          );
+          if (savings === undefined) continue;
+          result.mergedCheckpoints.push(row.id);
+          byteSavings += savings;
+          references.set(row.parent, (references.get(row.parent) ?? 1) - 1);
+        }
 
-      result.durationMs = Date.now() - startTime;
-
-      if (result.deleted > 0 || result.compacted > 0) {
-        log.info(
-          {
-            agentId,
-            deleted: result.deleted,
-            compacted: result.compacted,
-            freedBytes: result.freedBytes,
-            durationMs: result.durationMs,
-          },
-          `[COMPACTION] Agent ${agentId}: ${result.deleted} deleted, ${result.compacted} compacted`,
-        );
-      }
-
-      return result;
-    } catch (error) {
-      log.error({ error, agentId }, "[COMPACTION] Error compacting agent");
-      result.durationMs = Date.now() - startTime;
-      return result;
+        // Under the same write lock, release each leaf before its parent.
+        for (const row of rows) {
+          if (!expiring.has(row.id) || references.get(row.id)) continue;
+          db.delete(checkpointsTable)
+            .where(eq(checkpointsTable.id, row.id))
+            .run();
+          result.deletedCheckpoints.push(row.id);
+          byteSavings += row.bytes;
+          if (row.parent)
+            references.set(row.parent, (references.get(row.parent) ?? 1) - 1);
+        }
+        result.freedBytes = Math.max(0, byteSavings);
+      })
+      .immediate();
+    result.compacted = result.mergedCheckpoints.length;
+    result.deleted = result.deletedCheckpoints.length;
+    result.durationMs = Date.now() - startTime;
+    if (result.deleted || result.compacted) {
+      log.info(
+        {
+          agentId,
+          compacted: result.compacted,
+          deleted: result.deleted,
+          freedBytes: result.freedBytes,
+        },
+        "[COMPACTION] Checkpoint maintenance complete",
+      );
     }
+    return result;
   }
 
   /**
    * Get storage statistics for an agent.
    */
   async getStorageStats(agentId: string): Promise<CheckpointStorageStats> {
-    const checkpoints = await getAgentCheckpoints(agentId);
-
-    let fullCount = 0;
-    let deltaCount = 0;
-    let compressedCount = 0;
-    let totalSize = 0;
-    let oldest: Date | null = null;
-    let newest: Date | null = null;
-
-    for (const chk of checkpoints) {
-      const fullCheckpoint = await getCheckpoint(chk.id);
-      if (!fullCheckpoint) continue;
-
-      const delta = fullCheckpoint as DeltaCheckpoint;
-
-      if (delta.isDelta) {
-        deltaCount++;
-      } else {
-        fullCount++;
-      }
-
-      if (delta.compression?.enabled) {
-        compressedCount++;
-        totalSize += delta.compression.compressedSize;
-      } else {
-        // Estimate size from token count (rough approximation)
-        totalSize += chk.tokenUsage.totalTokens * 4 + 1000;
-      }
-
-      if (!oldest || chk.createdAt < oldest) {
-        oldest = chk.createdAt;
-      }
-      if (!newest || chk.createdAt > newest) {
-        newest = chk.createdAt;
-      }
-    }
-
+    const counts = db
+      .select({
+        total: sql<number>`count(*)`,
+        deltas: sql<number>`count(*) filter (where json_extract(${checkpointsTable.state}, '$.isDelta') = 1)`,
+        compressed: sql<number>`count(*) filter (where json_extract(${checkpointsTable.state}, '$.compression.enabled') = 1)`,
+        bytes: sql<number>`coalesce(sum(length(cast(${checkpointsTable.state} as blob))), 0)`,
+        oldest: sql<number | null>`min(${checkpointsTable.createdAt})`,
+        newest: sql<number | null>`max(${checkpointsTable.createdAt})`,
+      })
+      .from(checkpointsTable)
+      .where(eq(checkpointsTable.agentId, agentId))
+      .get()!;
     return {
       agentId,
-      totalCheckpoints: checkpoints.length,
-      fullCheckpoints: fullCount,
-      deltaCheckpoints: deltaCount,
-      compressedCheckpoints: compressedCount,
-      totalSizeEstimate: totalSize,
-      oldestCheckpoint: oldest,
-      newestCheckpoint: newest,
+      totalCheckpoints: counts.total,
+      fullCheckpoints: counts.total - counts.deltas,
+      deltaCheckpoints: counts.deltas,
+      compressedCheckpoints: counts.compressed,
+      totalSizeEstimate: counts.bytes,
+      oldestCheckpoint:
+        counts.oldest === null ? null : new Date(counts.oldest * 1000),
+      newestCheckpoint:
+        counts.newest === null ? null : new Date(counts.newest * 1000),
     };
   }
 
@@ -358,155 +406,6 @@ export class CheckpointCompactionService {
       .from(checkpointsTable);
 
     return results.map((r) => r.agentId);
-  }
-
-  /**
-   * Delete checkpoints older than retention policy allows.
-   * Respects delta chain dependencies - checkpoints that are parents of other
-   * checkpoints will not be deleted to avoid corrupting delta chains.
-   */
-  private async deleteExpiredCheckpoints(
-    agentId: string,
-  ): Promise<{ count: number; ids: string[]; estimatedBytes: number }> {
-    const log = getLogger();
-    const cutoffDate = new Date();
-    cutoffDate.setDate(cutoffDate.getDate() - this.policy.deleteAfterDays);
-
-    // Get all checkpoints sorted by date (newest first)
-    const allCheckpoints = await db
-      .select({
-        id: checkpointsTable.id,
-        createdAt: checkpointsTable.createdAt,
-      })
-      .from(checkpointsTable)
-      .where(eq(checkpointsTable.agentId, agentId))
-      .orderBy(desc(checkpointsTable.createdAt));
-
-    // Keep minimum required
-    if (allCheckpoints.length <= this.policy.minimumRetained) {
-      return { count: 0, ids: [], estimatedBytes: 0 };
-    }
-
-    // Find checkpoints to delete (old ones, beyond minimum retained)
-    const candidateIds: string[] = [];
-    for (let i = this.policy.minimumRetained; i < allCheckpoints.length; i++) {
-      const chk = allCheckpoints[i];
-      if (chk && chk.createdAt < cutoffDate) {
-        candidateIds.push(chk.id);
-      }
-    }
-
-    if (candidateIds.length === 0) {
-      return { count: 0, ids: [], estimatedBytes: 0 };
-    }
-
-    // Find checkpoints that are referenced as parents by other checkpoints.
-    // These cannot be safely deleted without corrupting delta chains.
-    const referencedParents = await db
-      .select({
-        parentId: sql<
-          string | null
-        >`json_extract(${checkpointsTable.state}, '$.parentCheckpointId')`,
-      })
-      .from(checkpointsTable)
-      .where(eq(checkpointsTable.agentId, agentId));
-
-    const parentIds = new Set(
-      referencedParents
-        .map((r) => r.parentId)
-        .filter((id): id is string => id !== null && id !== undefined),
-    );
-
-    // Filter out candidates that are parents of other checkpoints
-    const safeToDelete = candidateIds.filter((id) => !parentIds.has(id));
-
-    if (safeToDelete.length === 0) {
-      log.debug(
-        {
-          agentId,
-          candidates: candidateIds.length,
-          skipped: candidateIds.length,
-        },
-        "[COMPACTION] All delete candidates are delta chain parents, skipping",
-      );
-      return { count: 0, ids: [], estimatedBytes: 0 };
-    }
-
-    // Delete in batches
-    const BATCH_SIZE = 100;
-    for (let i = 0; i < safeToDelete.length; i += BATCH_SIZE) {
-      const batch = safeToDelete.slice(i, i + BATCH_SIZE);
-      await db.delete(checkpointsTable).where(
-        and(
-          eq(checkpointsTable.agentId, agentId),
-          sql`${checkpointsTable.id} IN (${sql.join(
-            batch.map((id) => sql`${id}`),
-            sql`, `,
-          )})`,
-        ),
-      );
-    }
-
-    log.debug(
-      {
-        agentId,
-        deletedCount: safeToDelete.length,
-        skippedDeltaParents: candidateIds.length - safeToDelete.length,
-      },
-      "[COMPACTION] Deleted expired checkpoints",
-    );
-
-    // Rough estimate: 5KB per checkpoint average
-    return {
-      count: safeToDelete.length,
-      ids: safeToDelete,
-      estimatedBytes: safeToDelete.length * 5000,
-    };
-  }
-
-  /**
-   * Compact old delta chains by merging them into full checkpoints.
-   */
-  private async compactDeltaChains(
-    agentId: string,
-  ): Promise<{ count: number; mergedIds: string[]; estimatedBytes: number }> {
-    const log = getLogger();
-    const cutoffDate = new Date();
-    cutoffDate.setHours(cutoffDate.getHours() - this.policy.compactAfterHours);
-
-    // Get all delta checkpoints older than cutoff
-    const checkpoints = await getAgentCheckpoints(agentId);
-    const oldDeltas: string[] = [];
-
-    for (const meta of checkpoints) {
-      if (meta.createdAt < cutoffDate) {
-        const full = (await getCheckpoint(meta.id)) as
-          | DeltaCheckpoint
-          | undefined;
-        if (full?.isDelta && full.parentCheckpointId) {
-          oldDeltas.push(meta.id);
-        }
-      }
-    }
-
-    if (oldDeltas.length === 0) {
-      return { count: 0, mergedIds: [], estimatedBytes: 0 };
-    }
-
-    // For simplicity, we just delete old deltas after ensuring their parent chains are complete
-    // A more sophisticated implementation would merge delta chains into new full checkpoints
-    // For now, we rely on the existing prune mechanism
-
-    log.debug(
-      { agentId, deltaCount: oldDeltas.length },
-      "[COMPACTION] Found old delta checkpoints to compact",
-    );
-
-    return {
-      count: 0, // No actual merging in this simplified version
-      mergedIds: [],
-      estimatedBytes: 0,
-    };
   }
 
   /**

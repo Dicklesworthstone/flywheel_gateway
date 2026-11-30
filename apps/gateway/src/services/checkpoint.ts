@@ -743,6 +743,30 @@ function standalone(checkpoint: DeltaCheckpoint): DeltaCheckpoint {
 }
 
 /**
+ * Detach a retained delta during compaction. Without expiring parents, only
+ * replace it if a standalone snapshot costs no more than the current row.
+ * Caller holds the write transaction used for retention decisions.
+ */
+export function compactCheckpoint(
+  id: string,
+  compress: boolean,
+  storedBytes: number,
+  expiresParent: boolean,
+): number | undefined {
+  const stored = readStoredCheckpoint(id);
+  if (!stored?.isDelta) return undefined;
+  const full = standalone(materialize(stored));
+  if (compress) compressCheckpoint(full);
+  const bytes = Buffer.byteLength(JSON.stringify(full));
+  if (!expiresParent && bytes > storedBytes) return undefined;
+  db.update(checkpointsTable)
+    .set({ state: full })
+    .where(eq(checkpointsTable.id, id))
+    .run();
+  return storedBytes - bytes;
+}
+
+/**
  * Restore an agent from a checkpoint.
  *
  * @param checkpointId - The checkpoint to restore from

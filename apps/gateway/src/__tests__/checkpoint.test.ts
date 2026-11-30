@@ -26,6 +26,8 @@ import {
   withErrorCheckpoint,
 } from "../services/checkpoint";
 
+import { CheckpointCompactionService } from "../services/checkpoint-compaction.service";
+
 async function ensureAgent(agentId: string) {
   try {
     await db.insert(agents).values({
@@ -243,6 +245,90 @@ describe("Checkpoint Service", () => {
         .run(next.id, next.id);
       expect((await verifyCheckpoint(next.id)).valid).toBe(false);
       await expect(restoreCheckpoint(next.id)).rejects.toThrow(CheckpointError);
+    });
+  });
+
+  describe("compaction", () => {
+    test("retains required recovery points, folds an expiring chain and measures actual bytes", async () => {
+      const agentId = uniqueId();
+      const large = "retained history".repeat(4096);
+      const state = {
+        conversationHistory: [large],
+        toolState: {},
+        tokenUsage: testTokenUsage,
+      };
+      const oldFull = await createCheckpoint(agentId, state);
+      const parent = await createCheckpoint(agentId, state, { delta: true });
+      const retained = await createCheckpoint(
+        agentId,
+        { ...state, conversationHistory: [large, "restored"] },
+        { delta: true, compress: true },
+      );
+      sqlite
+        .query("UPDATE checkpoints SET created_at = 1 WHERE agent_id = ?")
+        .run(agentId);
+      const compactor = new CheckpointCompactionService({
+        minimumRetained: 1,
+        retainFullCheckpoints: 1,
+        deleteAfterDays: 1,
+        compactAfterHours: 1,
+        compressOnCompact: true,
+      });
+      const before = await compactor.getStorageStats(agentId);
+      expect(before.deltaCheckpoints).toBe(2);
+      expect(before.compressedCheckpoints).toBe(1);
+      const result = await compactor.compactAgent(agentId);
+      expect(result.mergedCheckpoints).toEqual([retained.id]);
+      expect(result.deletedCheckpoints).toEqual([parent.id]);
+      const after = await compactor.getStorageStats(agentId);
+      expect(after.fullCheckpoints).toBe(2);
+      expect(after.deltaCheckpoints).toBe(0);
+      expect(after.compressedCheckpoints).toBe(1);
+      expect(result.freedBytes).toBe(
+        Math.max(0, before.totalSizeEstimate - after.totalSizeEstimate),
+      );
+      expect(await getCheckpoint(oldFull.id)).toBeDefined();
+      expect(
+        (await restoreCheckpoint(retained.id)).conversationHistory,
+      ).toEqual([large, "restored"]);
+      const again = await compactor.compactAgent(agentId);
+      expect(again.compacted).toBe(0);
+      // The preceding pass created a newer independent full checkpoint; once
+      // that exists the original full checkpoint can expire safely.
+      expect(again.deletedCheckpoints).toEqual([oldFull.id]);
+      expect((await compactor.compactAgent(agentId)).deleted).toBe(0);
+    });
+
+    test("rolls back maintenance if a required retained checkpoint is corrupt", async () => {
+      const agentId = uniqueId();
+      const state = {
+        conversationHistory: ["initial"],
+        toolState: {},
+        tokenUsage: testTokenUsage,
+      };
+      const parent = await createCheckpoint(agentId, state);
+      const retained = await createCheckpoint(agentId, state, { delta: true });
+      sqlite
+        .query("UPDATE checkpoints SET created_at = 1 WHERE agent_id = ?")
+        .run(agentId);
+      sqlite
+        .query(
+          "UPDATE checkpoints SET state=json_set(state,'$.patch.historyPrefix',9999) WHERE id=?",
+        )
+        .run(retained.id);
+      const compactor = new CheckpointCompactionService({
+        minimumRetained: 1,
+        retainFullCheckpoints: 0,
+        deleteAfterDays: 1,
+        compactAfterHours: 1,
+      });
+      await expect(compactor.compactAgent(agentId)).rejects.toThrow(
+        CheckpointError,
+      );
+      expect(await getCheckpoint(parent.id)).toBeDefined();
+      expect((await compactor.getStorageStats(agentId)).totalCheckpoints).toBe(
+        2,
+      );
     });
   });
 
