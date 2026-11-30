@@ -5,7 +5,7 @@
  * pipeline operations like create, run, pause, resume, and cancel.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useUiStore } from "../stores/ui";
 import { useAllowMockFallback } from "./useMockFallback";
 
@@ -43,12 +43,49 @@ export type StepType =
 
 export type TriggerType = "manual" | "schedule" | "webhook" | "bead_event";
 
+export interface AgentTaskConfig {
+  prompt: string;
+  workingDirectory?: string;
+  provider?: "claude" | "codex" | "gemini";
+  driver?: "sdk" | "acp" | "tmux" | "ntm" | "mock";
+  model?: string;
+  systemPrompt?: string;
+  timeout?: number;
+  maxTokens?: number;
+  waitForCompletion?: boolean;
+}
+
+export type PipelineStepConfig =
+  | { type: "agent_task"; config: AgentTaskConfig }
+  | {
+      type: "approval";
+      config: {
+        approvers: string[];
+        message: string;
+        minApprovals?: number;
+        timeout?: number;
+        onTimeout?: "approve" | "reject" | "fail";
+      };
+    }
+  | {
+      type: Exclude<StepType, "agent_task" | "approval">;
+      config: Record<string, unknown>;
+    };
+
 export interface PipelineStep {
   id: string;
   name: string;
   description?: string;
   type: StepType;
   status: StepStatus;
+  config?: PipelineStepConfig;
+  approvals?: Array<{
+    userId: string;
+    decision: "approved" | "rejected";
+    comment?: string;
+    timestamp: string;
+  }>;
+  webhookWait?: { id: string; expiresAt: string; callbackPath: string };
   startedAt?: string;
   completedAt?: string;
   result?: {
@@ -62,6 +99,7 @@ export interface PipelineStep {
 export interface PipelineTrigger {
   type: TriggerType;
   enabled: boolean;
+  config?: { type: TriggerType; config: Record<string, unknown> };
   lastTriggeredAt?: string;
   nextTriggerAt?: string;
 }
@@ -89,7 +127,9 @@ export interface Pipeline {
 export interface PipelineRun {
   id: string;
   pipelineId: string;
+  pipelineVersion: number;
   status: PipelineStatus;
+  steps: PipelineStep[];
   currentStepIndex: number;
   executedStepIds: string[];
   triggeredBy: {
@@ -104,6 +144,37 @@ export interface PipelineRun {
     message: string;
     stepId?: string;
   };
+}
+
+export interface CreatePipelineInput {
+  name: string;
+  description?: string;
+  trigger: {
+    type: TriggerType;
+    config: { type: TriggerType; config: Record<string, unknown> };
+    enabled?: boolean;
+  };
+  steps: Array<{
+    id: string;
+    name: string;
+    type: StepType;
+    config: PipelineStepConfig;
+    dependsOn?: string[];
+  }>;
+  contextDefaults?: Record<string, unknown>;
+  tags?: string[];
+}
+
+export type UpdatePipelineInput = Partial<CreatePipelineInput> & {
+  enabled?: boolean;
+};
+
+export interface ApprovalResult {
+  runId: string;
+  stepId: string;
+  decision: "approved" | "rejected";
+  submittedBy: string;
+  submittedAt: string;
 }
 
 // ============================================================================
@@ -295,6 +366,8 @@ const mockRuns: PipelineRun[] = [
   {
     id: "run-001",
     pipelineId: "pipe-001",
+    pipelineVersion: 3,
+    steps: mockPipelines[0]!.steps,
     status: "completed",
     currentStepIndex: 2,
     executedStepIds: ["step-1", "step-2", "step-3"],
@@ -306,6 +379,8 @@ const mockRuns: PipelineRun[] = [
   {
     id: "run-002",
     pipelineId: "pipe-002",
+    pipelineVersion: 12,
+    steps: mockPipelines[1]!.steps,
     status: "running",
     currentStepIndex: 2,
     executedStepIds: ["step-1", "step-2"],
@@ -315,6 +390,8 @@ const mockRuns: PipelineRun[] = [
   {
     id: "run-003",
     pipelineId: "pipe-004",
+    pipelineVersion: 2,
+    steps: mockPipelines[3]!.steps,
     status: "failed",
     currentStepIndex: 2,
     executedStepIds: ["step-1", "step-2", "step-3"],
@@ -352,9 +429,12 @@ async function fetchAPI<T>(
     const error = await response
       .json()
       .catch(() => ({ message: "Request failed" }));
-    throw new Error(error.message || `HTTP ${response.status}`);
+    throw new Error(
+      error.error?.message || error.message || `HTTP ${response.status}`,
+    );
   }
 
+  if (response.status === 204) return undefined as T;
   const json = await response.json();
   return json.data ?? json;
 }
@@ -367,55 +447,112 @@ interface UseQueryResult<T> {
   data: T | null;
   isLoading: boolean;
   error: Error | null;
-  refetch: () => void;
+  usingMockData: boolean;
+  refetch: () => Promise<void>;
 }
 
 function useQuery<T>(
   endpoint: string,
   mockData: T,
-  deps: unknown[] = [],
+  options: { pollIntervalMs?: number; refreshKey?: number } = {},
 ): UseQueryResult<T> {
+  "use no memo";
+
   const mockMode = useUiStore((state) => state.mockMode);
   const allowMockFallback = useAllowMockFallback();
-  const [data, setData] = useState<T | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<Error | null>(null);
-
-  // Store mockData in a ref to avoid dependency issues while keeping current value
-  const mockDataRef = { current: mockData };
+  const queryKey = `${mockMode}:${endpoint}:${options.refreshKey ?? 0}`;
+  const [state, setState] = useState<{
+    queryKey: string;
+    data: T | null;
+    isLoading: boolean;
+    error: Error | null;
+    usingMockData: boolean;
+  }>({
+    queryKey,
+    data: null,
+    isLoading: true,
+    error: null,
+    usingMockData: false,
+  });
+  const mockDataRef = useRef(mockData);
   mockDataRef.current = mockData;
+  const requestRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const activeRef = useRef(false);
+  const currentKeyRef = useRef(queryKey);
+  currentKeyRef.current = queryKey;
 
-  const fetch = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
-
-    if (mockMode) {
-      await new Promise((r) => setTimeout(r, 300));
-      setData(mockDataRef.current);
-      setIsLoading(false);
-      return;
-    }
+  const refetch = useCallback(async () => {
+    if (!activeRef.current || currentKeyRef.current !== queryKey) return;
+    const requestId = ++requestRef.current;
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    inFlightRef.current = true;
+    setState((previous) => ({
+      queryKey,
+      data: previous.queryKey === queryKey ? previous.data : null,
+      isLoading: previous.queryKey !== queryKey || previous.data === null,
+      error: null,
+      usingMockData: previous.queryKey === queryKey && previous.usingMockData,
+    }));
 
     try {
-      const result = await fetchAPI<T>(endpoint);
-      setData(result);
+      const data = mockMode
+        ? mockDataRef.current
+        : await fetchAPI<T>(endpoint, { signal: controller.signal });
+      if (controller.signal.aborted || requestId !== requestRef.current) return;
+      setState({
+        queryKey,
+        data,
+        isLoading: false,
+        error: null,
+        usingMockData: mockMode,
+      });
     } catch (e) {
-      setError(e instanceof Error ? e : new Error("Unknown error"));
-      if (allowMockFallback) {
-        setData(mockDataRef.current);
-      }
+      if (controller.signal.aborted || requestId !== requestRef.current) return;
+      setState({
+        queryKey,
+        data: allowMockFallback ? mockDataRef.current : null,
+        isLoading: false,
+        error: e instanceof Error ? e : new Error("Unknown error"),
+        usingMockData: allowMockFallback,
+      });
     } finally {
-      setIsLoading(false);
+      if (requestId === requestRef.current) inFlightRef.current = false;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [endpoint, mockMode, allowMockFallback, mockDataRef.current]);
+  }, [endpoint, queryKey, mockMode, allowMockFallback]);
 
   useEffect(() => {
-    fetch();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fetch, ...deps]);
+    activeRef.current = true;
+    void refetch();
+    // The engine does not publish pipeline events. Poll at a bounded rate,
+    // without overlapping requests or blanking an already loaded run list.
+    const timer =
+      !mockMode && options.pollIntervalMs
+        ? setInterval(() => {
+            if (!inFlightRef.current) void refetch();
+          }, options.pollIntervalMs)
+        : undefined;
+    return () => {
+      activeRef.current = false;
+      requestRef.current++;
+      controllerRef.current?.abort();
+      inFlightRef.current = false;
+      if (timer !== undefined) clearInterval(timer);
+    };
+  }, [refetch, mockMode, options.pollIntervalMs]);
 
-  return { data, isLoading, error, refetch: fetch };
+  return state.queryKey === queryKey
+    ? { ...state, refetch }
+    : {
+        data: null,
+        isLoading: true,
+        error: null,
+        usingMockData: false,
+        refetch,
+      };
 }
 
 /**
@@ -451,11 +588,7 @@ export function usePipelines(options?: {
     );
   }
 
-  return useQuery(`${query}`, filtered, [
-    options?.enabled,
-    options?.tags?.join(","),
-    options?.search,
-  ]);
+  return useQuery(query, filtered, { pollIntervalMs: 10_000 });
 }
 
 /**
@@ -464,7 +597,7 @@ export function usePipelines(options?: {
 export function usePipeline(pipelineId: string): UseQueryResult<Pipeline> {
   const found = mockPipelines.find((p) => p.id === pipelineId);
   const mock = found ?? mockPipelines[0]!;
-  return useQuery(`/${pipelineId}`, mock, [pipelineId]);
+  return useQuery(`/${encodeURIComponent(pipelineId)}`, mock);
 }
 
 /**
@@ -475,6 +608,7 @@ export function usePipelineRuns(
   options?: {
     status?: PipelineStatus[];
     limit?: number;
+    refreshKey?: number;
   },
 ): UseQueryResult<PipelineRun[]> {
   const params = new URLSearchParams();
@@ -488,11 +622,12 @@ export function usePipelineRuns(
     return true;
   });
 
-  return useQuery(`/${pipelineId}/runs${query}`, filtered, [
-    pipelineId,
-    options?.status?.join(","),
-    options?.limit,
-  ]);
+  return useQuery(`/${encodeURIComponent(pipelineId)}/runs${query}`, filtered, {
+    pollIntervalMs: 2_000,
+    ...(options?.refreshKey !== undefined && {
+      refreshKey: options.refreshKey,
+    }),
+  });
 }
 
 /**
@@ -504,7 +639,11 @@ export function usePipelineRun(
 ): UseQueryResult<PipelineRun> {
   const found = mockRuns.find((r) => r.id === runId);
   const mock = found ?? mockRuns[0]!;
-  return useQuery(`/${pipelineId}/runs/${runId}`, mock, [pipelineId, runId]);
+  return useQuery(
+    `/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}`,
+    mock,
+    { pollIntervalMs: 2_000 },
+  );
 }
 
 // ============================================================================
@@ -522,14 +661,14 @@ interface MutationResult<T, A extends unknown[]> {
  */
 export function useCreatePipeline(): MutationResult<
   Pipeline,
-  [Partial<Pipeline>]
+  [CreatePipelineInput]
 > {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const mockMode = useUiStore((state) => state.mockMode);
 
   const mutate = useCallback(
-    async (input: Partial<Pipeline>): Promise<Pipeline> => {
+    async (input: CreatePipelineInput): Promise<Pipeline> => {
       setIsLoading(true);
       setError(null);
 
@@ -537,12 +676,12 @@ export function useCreatePipeline(): MutationResult<
         await new Promise((r) => setTimeout(r, 500));
         setIsLoading(false);
         return {
+          ...input,
           id: `pipe-${Date.now()}`,
-          name: input.name ?? "New Pipeline",
           version: 1,
           enabled: true,
-          trigger: input.trigger ?? { type: "manual", enabled: true },
-          steps: input.steps ?? [],
+          trigger: { ...input.trigger, enabled: input.trigger.enabled ?? true },
+          steps: input.steps.map((step) => ({ ...step, status: "pending" })),
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
           stats: {
@@ -551,8 +690,7 @@ export function useCreatePipeline(): MutationResult<
             failedRuns: 0,
             averageDurationMs: 0,
           },
-          ...input,
-        } as Pipeline;
+        };
       }
 
       try {
@@ -580,14 +718,17 @@ export function useCreatePipeline(): MutationResult<
  */
 export function useUpdatePipeline(): MutationResult<
   Pipeline,
-  [string, Partial<Pipeline>]
+  [string, UpdatePipelineInput]
 > {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const mockMode = useUiStore((state) => state.mockMode);
 
   const mutate = useCallback(
-    async (pipelineId: string, input: Partial<Pipeline>): Promise<Pipeline> => {
+    async (
+      pipelineId: string,
+      input: UpdatePipelineInput,
+    ): Promise<Pipeline> => {
       setIsLoading(true);
       setError(null);
 
@@ -604,10 +745,13 @@ export function useUpdatePipeline(): MutationResult<
       }
 
       try {
-        const result = await fetchAPI<Pipeline>(`/${pipelineId}`, {
-          method: "PUT",
-          body: JSON.stringify(input),
-        });
+        const result = await fetchAPI<Pipeline>(
+          `/${encodeURIComponent(pipelineId)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify(input),
+          },
+        );
         return result;
       } catch (e) {
         const err = e instanceof Error ? e : new Error("Unknown error");
@@ -643,7 +787,7 @@ export function useDeletePipeline(): MutationResult<void, [string]> {
       }
 
       try {
-        await fetchAPI<void>(`/${pipelineId}`, {
+        await fetchAPI<void>(`/${encodeURIComponent(pipelineId)}`, {
           method: "DELETE",
         });
       } catch (e) {
@@ -685,6 +829,11 @@ export function useRunPipeline(): MutationResult<
         return {
           id: `run-${Date.now()}`,
           pipelineId,
+          pipelineVersion:
+            mockPipelines.find((p) => p.id === pipelineId)?.version ?? 1,
+          steps: (
+            mockPipelines.find((p) => p.id === pipelineId)?.steps ?? []
+          ).map((step) => ({ ...step, status: "pending" })),
           status: "running",
           currentStepIndex: 0,
           executedStepIds: [],
@@ -694,10 +843,13 @@ export function useRunPipeline(): MutationResult<
       }
 
       try {
-        const result = await fetchAPI<PipelineRun>(`/${pipelineId}/run`, {
-          method: "POST",
-          ...(params && { body: JSON.stringify(params) }),
-        });
+        const result = await fetchAPI<PipelineRun>(
+          `/${encodeURIComponent(pipelineId)}/run`,
+          {
+            method: "POST",
+            ...(params && { body: JSON.stringify({ params }) }),
+          },
+        );
         return result;
       } catch (e) {
         const err = e instanceof Error ? e : new Error("Unknown error");
@@ -739,7 +891,7 @@ export function usePausePipeline(): MutationResult<
 
       try {
         const result = await fetchAPI<PipelineRun>(
-          `/${pipelineId}/runs/${runId}/pause`,
+          `/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}/pause`,
           {
             method: "POST",
           },
@@ -785,7 +937,7 @@ export function useResumePipeline(): MutationResult<
 
       try {
         const result = await fetchAPI<PipelineRun>(
-          `/${pipelineId}/runs/${runId}/resume`,
+          `/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}/resume`,
           {
             method: "POST",
           },
@@ -831,7 +983,7 @@ export function useCancelPipeline(): MutationResult<
 
       try {
         const result = await fetchAPI<PipelineRun>(
-          `/${pipelineId}/runs/${runId}/cancel`,
+          `/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}/cancel`,
           {
             method: "POST",
           },
@@ -852,11 +1004,11 @@ export function useCancelPipeline(): MutationResult<
 }
 
 /**
- * Hook to approve an approval step.
+ * Submit a decision using the authenticated gateway identity.
  */
-export function useApproveStep(): MutationResult<
-  void,
-  [string, string, string, string?]
+export function useSubmitApproval(): MutationResult<
+  ApprovalResult,
+  [string, string, string, "approved" | "rejected", string?]
 > {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -867,23 +1019,30 @@ export function useApproveStep(): MutationResult<
       pipelineId: string,
       runId: string,
       stepId: string,
+      decision: "approved" | "rejected",
       comment?: string,
-    ): Promise<void> => {
+    ): Promise<ApprovalResult> => {
       setIsLoading(true);
       setError(null);
 
       if (mockMode) {
         await new Promise((r) => setTimeout(r, 300));
         setIsLoading(false);
-        return;
+        return {
+          runId,
+          stepId,
+          decision,
+          submittedBy: "demo-user",
+          submittedAt: new Date().toISOString(),
+        };
       }
 
       try {
-        await fetchAPI<void>(
-          `/${pipelineId}/runs/${runId}/approve?step_id=${encodeURIComponent(stepId)}&user_id=default`,
+        return await fetchAPI<ApprovalResult>(
+          `/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}/approve?step_id=${encodeURIComponent(stepId)}`,
           {
             method: "POST",
-            body: JSON.stringify({ stepId, decision: "approved", comment }),
+            body: JSON.stringify({ decision, comment }),
           },
         );
       } catch (e) {
@@ -925,10 +1084,13 @@ export function useTogglePipeline(): MutationResult<
       }
 
       try {
-        const result = await fetchAPI<Pipeline>(`/${pipelineId}`, {
-          method: "PUT",
-          body: JSON.stringify({ enabled }),
-        });
+        const result = await fetchAPI<Pipeline>(
+          `/${encodeURIComponent(pipelineId)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ enabled }),
+          },
+        );
         return result;
       } catch (e) {
         const err = e instanceof Error ? e : new Error("Unknown error");

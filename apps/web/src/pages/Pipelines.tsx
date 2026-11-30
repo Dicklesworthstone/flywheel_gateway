@@ -29,14 +29,15 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
+import { MockDataBanner } from "../components/ui/MockDataBanner";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
+  type AgentTaskConfig,
   type Pipeline,
   type PipelineRun,
   type PipelineStatus,
   type StepStatus,
   type TriggerType,
-  useApproveStep,
   useCancelPipeline,
   useCreatePipeline,
   useDeletePipeline,
@@ -45,9 +46,10 @@ import {
   usePipelines,
   useResumePipeline,
   useRunPipeline,
+  useSubmitApproval,
   useTogglePipeline,
-  useUpdatePipeline,
 } from "../hooks/usePipelines";
+import { useUiStore } from "../stores/ui";
 
 // ============================================================================
 // Helpers
@@ -123,6 +125,7 @@ interface PipelineCardProps {
   isRunning: boolean;
   isToggling: boolean;
   isDeleting: boolean;
+  readOnly: boolean;
 }
 
 function PipelineCard({
@@ -135,6 +138,7 @@ function PipelineCard({
   isRunning,
   isToggling,
   isDeleting,
+  readOnly,
 }: PipelineCardProps) {
   const TriggerIcon = triggerIcons[pipeline.trigger.type];
   const successRate = getSuccessRate(pipeline.stats);
@@ -324,7 +328,7 @@ function PipelineCard({
                   e.stopPropagation();
                   onDelete();
                 }}
-                disabled={isDeleting}
+                disabled={isDeleting || readOnly}
                 title="Delete pipeline"
               >
                 {isDeleting ? (
@@ -341,7 +345,7 @@ function PipelineCard({
                   e.stopPropagation();
                   onToggleEnabled();
                 }}
-                disabled={isToggling}
+                disabled={isToggling || readOnly}
               >
                 {isToggling ? (
                   <Loader2 size={14} className="spin" />
@@ -357,7 +361,7 @@ function PipelineCard({
                   e.stopPropagation();
                   onRun();
                 }}
-                disabled={!pipeline.enabled || isRunning}
+                disabled={!pipeline.enabled || isRunning || readOnly}
               >
                 {isRunning ? (
                   <Loader2 size={14} className="spin" />
@@ -379,7 +383,7 @@ interface RunRowProps {
   onPause: () => void;
   onResume: () => void;
   onCancel: () => void;
-  onApprove: () => void;
+  onDecision: (stepId: string, decision: "approved" | "rejected") => void;
   isLoading: boolean;
 }
 
@@ -388,9 +392,15 @@ function RunRow({
   onPause,
   onResume,
   onCancel,
-  onApprove,
+  onDecision,
   isLoading,
 }: RunRowProps) {
+  const [expanded, setExpanded] = useState(false);
+  const awaitingApproval =
+    run.status === "running" &&
+    run.steps.some(
+      (step) => step.type === "approval" && step.status === "running",
+    );
   const StatusIcon = {
     idle: Clock,
     running: Loader2,
@@ -401,101 +411,224 @@ function RunRow({
   }[run.status];
 
   return (
-    <div className="table__row">
-      <span className="mono">{run.id}</span>
-      <span style={{ display: "flex", alignItems: "center", gap: "0.25rem" }}>
-        <StatusIcon
-          size={14}
-          className={run.status === "running" ? "spin" : ""}
-        />
-        <StatusPill tone={statusTone[run.status]}>{run.status}</StatusPill>
-      </span>
-      <span>{formatRelativeTime(run.startedAt)}</span>
-      <span>{run.durationMs ? formatDuration(run.durationMs) : "—"}</span>
-      <span>{run.triggeredBy.type}</span>
-      <span style={{ display: "flex", gap: "0.25rem" }}>
-        {run.status === "running" && (
-          <>
+    <div>
+      <div
+        className="table__row"
+        style={{ gridTemplateColumns: "2fr 1fr 1fr 1fr 1fr 1fr" }}
+      >
+        <button
+          type="button"
+          className="btn btn--ghost btn--sm mono"
+          onClick={() => setExpanded((value) => !value)}
+          aria-expanded={expanded || awaitingApproval}
+          aria-label={`View run ${run.id}`}
+        >
+          {expanded || awaitingApproval ? (
+            <ChevronDown size={14} />
+          ) : (
+            <ChevronRight size={14} />
+          )}
+          {run.id}
+        </button>
+        <span style={{ display: "flex", alignItems: "center", gap: "0.25rem" }}>
+          <StatusIcon
+            size={14}
+            className={run.status === "running" ? "spin" : ""}
+          />
+          <StatusPill tone={statusTone[run.status]}>
+            {awaitingApproval ? "awaiting approval" : run.status}
+          </StatusPill>
+        </span>
+        <span>{formatRelativeTime(run.startedAt)}</span>
+        <span>
+          {run.durationMs !== undefined ? formatDuration(run.durationMs) : "—"}
+        </span>
+        <span>{run.triggeredBy.type}</span>
+        <span style={{ display: "flex", gap: "0.25rem" }}>
+          {run.status === "running" && (
             <button
               type="button"
               className="btn btn--ghost btn--xs"
               onClick={onPause}
               disabled={isLoading}
+              aria-label={`Pause run ${run.id}`}
             >
               <Pause size={12} />
             </button>
-            <button
-              type="button"
-              className="btn btn--ghost btn--xs"
-              onClick={onCancel}
-              disabled={isLoading}
-            >
-              <Square size={12} />
-            </button>
-          </>
-        )}
-        {run.status === "paused" && (
-          <>
-            <button
-              type="button"
-              className="btn btn--ghost btn--xs"
-              onClick={onApprove}
-              disabled={isLoading}
-              title="Approve pending step"
-            >
-              <CheckCircle2 size={12} />
-            </button>
+          )}
+          {run.status === "paused" && (
             <button
               type="button"
               className="btn btn--ghost btn--xs"
               onClick={onResume}
               disabled={isLoading}
+              aria-label={`Resume run ${run.id}`}
             >
               <Play size={12} />
             </button>
+          )}
+          {(run.status === "running" || run.status === "paused") && (
             <button
               type="button"
               className="btn btn--ghost btn--xs"
               onClick={onCancel}
               disabled={isLoading}
+              aria-label={`Cancel run ${run.id}`}
             >
               <Square size={12} />
             </button>
-          </>
-        )}
-        {run.error && (
-          <span
-            title={run.error.message}
-            style={{ color: "var(--color-danger)" }}
-          >
-            <AlertCircle size={14} />
-          </span>
-        )}
-      </span>
+          )}
+        </span>
+      </div>
+      {run.error && (
+        <p className="error-text" role="alert">
+          {run.error.message}
+        </p>
+      )}
+      {(expanded || awaitingApproval) && (
+        <div
+          style={{
+            padding: "0.75rem",
+            background: "var(--color-surface-elevated)",
+            borderRadius: "var(--radius-sm)",
+          }}
+        >
+          <p className="muted">
+            Run uses pipeline version {run.pipelineVersion}.{" "}
+            {run.executedStepIds.length}/{run.steps.length} steps finished.
+          </p>
+          {run.steps.map((step) => {
+            const approval =
+              step.config?.type === "approval" ? step.config.config : undefined;
+            const canDecide =
+              run.status === "running" &&
+              step.status === "running" &&
+              approval !== undefined;
+            return (
+              <div key={step.id} style={{ marginTop: "0.75rem" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "0.5rem",
+                  }}
+                >
+                  <strong>{step.name}</strong>
+                  <StatusPill tone={statusTone[step.status]}>
+                    {step.status}
+                  </StatusPill>
+                </div>
+                {step.result?.error && (
+                  <p className="error-text">{step.result.error.message}</p>
+                )}
+                {approval && (
+                  <>
+                    <p>{approval.message}</p>
+                    <p className="muted">
+                      Approvers: {approval.approvers.join(", ")}.{" "}
+                      {step.approvals?.filter(
+                        (record) => record.decision === "approved",
+                      ).length ?? 0}
+                      /{approval.minApprovals ?? 1} approvals received.
+                    </p>
+                    {step.approvals?.map((record) => (
+                      <p key={record.userId}>
+                        {record.userId}: {record.decision}
+                        {record.comment ? ` — ${record.comment}` : ""}
+                      </p>
+                    ))}
+                    {canDecide && (
+                      <div style={{ display: "flex", gap: "0.5rem" }}>
+                        <button
+                          type="button"
+                          className="btn btn--primary btn--sm"
+                          disabled={isLoading}
+                          onClick={() => onDecision(step.id, "approved")}
+                          aria-label={`Approve ${step.name}`}
+                        >
+                          <CheckCircle2 size={14} />
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          disabled={isLoading}
+                          onClick={() => onDecision(step.id, "rejected")}
+                          aria-label={`Reject ${step.name}`}
+                        >
+                          <XCircle size={14} />
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                    {run.status === "paused" && step.status !== "completed" && (
+                      <p className="muted">
+                        Resume this run before submitting an approval.
+                      </p>
+                    )}
+                  </>
+                )}
+                {step.webhookWait && run.status === "running" && (
+                  <p className="muted">
+                    Waiting for an external callback until{" "}
+                    {new Date(step.webhookWait.expiresAt).toLocaleString()}.
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
 
 interface PipelineRunsProps {
   pipelineId: string;
+  refreshKey: number;
 }
 
-function PipelineRuns({ pipelineId }: PipelineRunsProps) {
+function PipelineRuns({ pipelineId, refreshKey }: PipelineRunsProps) {
   const {
     data: runs,
     isLoading,
+    error,
+    usingMockData,
     refetch,
-  } = usePipelineRuns(pipelineId, { limit: 10 });
+  } = usePipelineRuns(pipelineId, { limit: 10, refreshKey });
   const { mutate: pause, isLoading: isPausing } = usePausePipeline();
   const { mutate: resume, isLoading: isResuming } = useResumePipeline();
   const { mutate: cancel, isLoading: isCancelling } = useCancelPipeline();
-  const { mutate: approveStep, isLoading: isApproving } = useApproveStep();
+  const { mutate: submitApproval, isLoading: isDeciding } = useSubmitApproval();
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [decisionNotice, setDecisionNotice] = useState<string | null>(null);
+
+  const performAction = async (action: () => Promise<unknown>) => {
+    setActionError(null);
+    setDecisionNotice(null);
+    try {
+      await action();
+      await refetch();
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : "The run could not be updated",
+      );
+    }
+  };
 
   if (isLoading) {
     return (
       <div style={{ padding: "1rem", textAlign: "center" }}>
         <Loader2 size={24} className="spin" />
       </div>
+    );
+  }
+
+  if (error && !usingMockData) {
+    return (
+      <p className="error-text" role="alert">
+        {error.message}
+      </p>
     );
   }
 
@@ -508,11 +641,23 @@ function PipelineRuns({ pipelineId }: PipelineRunsProps) {
   }
 
   const isActionLoading =
-    isPausing || isResuming || isCancelling || isApproving;
+    isPausing || isResuming || isCancelling || isDeciding || usingMockData;
 
   return (
     <div className="table" style={{ marginTop: "0.5rem" }}>
-      <div className="table__row table__row--header">
+      {usingMockData && (
+        <MockDataBanner message="Showing example runs. Run controls are disabled." />
+      )}
+      {actionError && (
+        <p className="error-text" role="alert">
+          {actionError}
+        </p>
+      )}
+      {decisionNotice && <output>{decisionNotice}</output>}
+      <div
+        className="table__row table__row--header"
+        style={{ gridTemplateColumns: "2fr 1fr 1fr 1fr 1fr 1fr" }}
+      >
         <span>Run ID</span>
         <span>Status</span>
         <span>Started</span>
@@ -524,16 +669,21 @@ function PipelineRuns({ pipelineId }: PipelineRunsProps) {
         <RunRow
           key={run.id}
           run={run}
-          onPause={() => pause(pipelineId, run.id).then(refetch)}
-          onResume={() => resume(pipelineId, run.id).then(refetch)}
-          onCancel={() => cancel(pipelineId, run.id).then(refetch)}
-          onApprove={() =>
-            approveStep(
-              pipelineId,
-              run.id,
-              `step-${run.currentStepIndex + 1}`,
-              "Approved via Pipelines UI",
-            ).then(refetch)
+          onPause={() => void performAction(() => pause(pipelineId, run.id))}
+          onResume={() => void performAction(() => resume(pipelineId, run.id))}
+          onCancel={() => void performAction(() => cancel(pipelineId, run.id))}
+          onDecision={(stepId, decision) =>
+            void performAction(async () => {
+              const result = await submitApproval(
+                pipelineId,
+                run.id,
+                stepId,
+                decision,
+              );
+              setDecisionNotice(
+                `Decision ${result.decision} recorded for ${result.stepId} by ${result.submittedBy}.`,
+              );
+            })
           }
           isLoading={isActionLoading}
         />
@@ -547,6 +697,7 @@ function PipelineRuns({ pipelineId }: PipelineRunsProps) {
 // ============================================================================
 
 export function PipelinesPage() {
+  const mockMode = useUiStore((state) => state.mockMode);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showRuns, setShowRuns] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "enabled" | "disabled">("all");
@@ -556,11 +707,19 @@ export function PipelinesPage() {
   const [newStepPrompt, setNewStepPrompt] = useState(
     "Run verification suite and summarize results",
   );
+  const [workingDirectory, setWorkingDirectory] = useState("");
+  const [provider, setProvider] =
+    useState<NonNullable<AgentTaskConfig["provider"]>>("claude");
+  const [driver, setDriver] = useState<"" | "sdk" | "acp" | "tmux" | "ntm">("");
+  const [model, setModel] = useState("");
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [runRefreshKey, setRunRefreshKey] = useState(0);
 
   const {
     data: pipelines,
     isLoading,
     error,
+    usingMockData,
     refetch,
   } = usePipelines(
     filter === "all" ? undefined : { enabled: filter === "enabled" },
@@ -568,55 +727,89 @@ export function PipelinesPage() {
 
   const { mutate: runPipeline, isLoading: isRunning } = useRunPipeline();
   const { mutate: togglePipeline, isLoading: isToggling } = useTogglePipeline();
-  const { mutate: updatePipeline } = useUpdatePipeline();
   const { mutate: createPipeline, isLoading: isCreating } = useCreatePipeline();
   const { mutate: deletePipeline, isLoading: isDeleting } = useDeletePipeline();
+  const readOnly = mockMode || usingMockData;
+
+  const performAction = async (action: () => Promise<void>) => {
+    setActionError(null);
+    try {
+      await action();
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "The pipeline could not be updated",
+      );
+    }
+  };
 
   const handleRun = async (pipelineId: string) => {
-    await runPipeline(pipelineId);
-    refetch();
+    await performAction(async () => {
+      await runPipeline(pipelineId);
+      setExpandedId(pipelineId);
+      setShowRuns(pipelineId);
+      setRunRefreshKey((value) => value + 1);
+      await refetch();
+    });
   };
 
   const handleToggle = async (pipeline: Pipeline) => {
-    await togglePipeline(pipeline.id, !pipeline.enabled);
-    await updatePipeline(pipeline.id, { enabled: !pipeline.enabled });
-    refetch();
+    await performAction(async () => {
+      await togglePipeline(pipeline.id, !pipeline.enabled);
+      await refetch();
+    });
   };
 
   const handleDelete = async (pipelineId: string) => {
-    await deletePipeline(pipelineId);
-    refetch();
+    await performAction(async () => {
+      await deletePipeline(pipelineId);
+      await refetch();
+    });
   };
 
   const handleCreate = async () => {
-    if (!newPipelineName.trim()) return;
-    await createPipeline({
-      name: newPipelineName.trim(),
-      description: newPipelineDesc.trim() || "Created from Pipelines UI",
-      trigger: {
-        type: "manual",
-        enabled: true,
-        config: { type: "manual" },
-      },
-      steps: [
-        {
-          id: "step-1",
-          name: "Agent Execution Step",
-          type: "agent_task",
-          status: "pending",
-          config: {
+    if (
+      !newPipelineName.trim() ||
+      !newStepPrompt.trim() ||
+      !workingDirectory.trim() ||
+      readOnly
+    )
+      return;
+    await performAction(async () => {
+      const created = await createPipeline({
+        name: newPipelineName.trim(),
+        description: newPipelineDesc.trim() || "Created from Pipelines UI",
+        trigger: {
+          type: "manual",
+          enabled: true,
+          config: { type: "manual", config: {} },
+        },
+        steps: [
+          {
+            id: "step-1",
+            name: "Agent Execution Step",
             type: "agent_task",
             config: {
-              prompt: newStepPrompt.trim() || "Execute workflow task",
+              type: "agent_task",
+              config: {
+                prompt: newStepPrompt.trim(),
+                workingDirectory: workingDirectory.trim(),
+                provider,
+                ...(driver && { driver }),
+                ...(model.trim() && { model: model.trim() }),
+              },
             },
           },
-        },
-      ],
-    } as unknown as Partial<Pipeline>);
-    setNewPipelineName("");
-    setNewPipelineDesc("");
-    setShowCreateForm(false);
-    refetch();
+        ],
+      });
+      setNewPipelineName("");
+      setNewPipelineDesc("");
+      setShowCreateForm(false);
+      setExpandedId(created.id);
+      setShowRuns(created.id);
+      await refetch();
+    });
   };
 
   return (
@@ -640,18 +833,32 @@ export function PipelinesPage() {
             <button
               type="button"
               className="btn btn--primary"
-              onClick={() => setShowCreateForm((v) => !v)}
+              onClick={() => setShowCreateForm((value) => !value)}
+              disabled={readOnly}
             >
               <Plus size={16} />
               New Pipeline
             </button>
-            <button type="button" className="btn btn--ghost" onClick={refetch}>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => void refetch()}
+            >
               <RefreshCw size={16} />
               Refresh
             </button>
           </div>
         </div>
       </header>
+
+      {usingMockData && (
+        <MockDataBanner message="Showing example pipelines. Changes and executions are disabled." />
+      )}
+      {actionError && (
+        <p className="error-text" role="alert">
+          {actionError}
+        </p>
+      )}
 
       {showCreateForm && (
         <div className="card" style={{ marginBottom: "1rem" }}>
@@ -665,29 +872,86 @@ export function PipelinesPage() {
             <input
               type="text"
               value={newPipelineName}
-              onChange={(e) => setNewPipelineName(e.target.value)}
-              placeholder="Pipeline name (e.g. CI Verification Workflow)"
+              onChange={(event) => setNewPipelineName(event.target.value)}
+              placeholder="Pipeline name (e.g. Verification Workflow)"
               aria-label="New pipeline name"
             />
             <input
               type="text"
               value={newPipelineDesc}
-              onChange={(e) => setNewPipelineDesc(e.target.value)}
+              onChange={(event) => setNewPipelineDesc(event.target.value)}
               placeholder="Description (optional)"
               aria-label="New pipeline description"
             />
             <input
               type="text"
               value={newStepPrompt}
-              onChange={(e) => setNewStepPrompt(e.target.value)}
+              onChange={(event) => setNewStepPrompt(event.target.value)}
               placeholder="Initial agent step prompt..."
               aria-label="Initial step prompt"
             />
+            <label>
+              Working directory
+              <input
+                type="text"
+                value={workingDirectory}
+                onChange={(event) => setWorkingDirectory(event.target.value)}
+                placeholder="/path/to/repository"
+                required
+              />
+            </label>
+            <label>
+              Agent provider
+              <select
+                value={provider}
+                onChange={(event) =>
+                  setProvider(
+                    event.target.value as NonNullable<
+                      AgentTaskConfig["provider"]
+                    >,
+                  )
+                }
+              >
+                <option value="claude">Claude</option>
+                <option value="codex">Codex</option>
+                <option value="gemini">Gemini</option>
+              </select>
+            </label>
+            <label>
+              Execution driver
+              <select
+                value={driver}
+                onChange={(event) =>
+                  setDriver(event.target.value as typeof driver)
+                }
+              >
+                <option value="">Gateway default</option>
+                <option value="sdk">SDK</option>
+                <option value="acp">ACP</option>
+                <option value="tmux">Tmux</option>
+                <option value="ntm">NTM</option>
+              </select>
+            </label>
+            <label>
+              Model (optional)
+              <input
+                type="text"
+                value={model}
+                onChange={(event) => setModel(event.target.value)}
+                placeholder="Use the gateway's default model"
+              />
+            </label>
             <div style={{ display: "flex", gap: "0.5rem" }}>
               <button
                 type="button"
                 className="btn btn--primary btn--sm"
-                disabled={!newPipelineName.trim() || isCreating}
+                disabled={
+                  !newPipelineName.trim() ||
+                  !newStepPrompt.trim() ||
+                  !workingDirectory.trim() ||
+                  isCreating ||
+                  readOnly
+                }
                 onClick={() => void handleCreate()}
               >
                 {isCreating ? "Creating..." : "Create Pipeline"}
@@ -742,11 +1006,13 @@ export function PipelinesPage() {
             <span>Error loading pipelines</span>
           </div>
           <div className="card__body">
-            <p className="muted">{error.message}</p>
+            <p className="muted" role="alert">
+              {error.message}
+            </p>
             <button
               type="button"
               className="btn btn--primary btn--sm"
-              onClick={refetch}
+              onClick={() => void refetch()}
             >
               Retry
             </button>
@@ -782,16 +1048,15 @@ export function PipelinesPage() {
                   setExpandedId(
                     expandedId === pipeline.id ? null : pipeline.id,
                   );
-                  if (expandedId !== pipeline.id) {
-                    setShowRuns(pipeline.id);
-                  }
+                  if (expandedId !== pipeline.id) setShowRuns(pipeline.id);
                 }}
-                onRun={() => handleRun(pipeline.id)}
-                onToggleEnabled={() => handleToggle(pipeline)}
-                onDelete={() => handleDelete(pipeline.id)}
+                onRun={() => void handleRun(pipeline.id)}
+                onToggleEnabled={() => void handleToggle(pipeline)}
+                onDelete={() => void handleDelete(pipeline.id)}
                 isRunning={isRunning}
                 isToggling={isToggling}
                 isDeleting={isDeleting}
+                readOnly={readOnly}
               />
               {showRuns === pipeline.id && expandedId === pipeline.id && (
                 <div style={{ marginLeft: "1.5rem", marginTop: "0.5rem" }}>
@@ -799,7 +1064,10 @@ export function PipelinesPage() {
                     <div className="card__header">
                       <h4 style={{ margin: 0 }}>Recent Runs</h4>
                     </div>
-                    <PipelineRuns pipelineId={pipeline.id} />
+                    <PipelineRuns
+                      pipelineId={pipeline.id}
+                      refreshKey={runRefreshKey}
+                    />
                   </div>
                 </div>
               )}
