@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { AgentOutputSearch } from "../components/AgentOutputSearch";
+import { SessionCheckpointExport } from "../components/SessionCheckpointExport";
 import {
   buildNewSessionConfig,
   createNewSessionOptions,
@@ -1048,6 +1049,7 @@ export function AgentsPage() {
             </button>
           </div>
           {inspectorStatus && <p className="mono">{inspectorStatus}</p>}
+          <SessionCheckpointExport agentId={activeAgentId} disabled={mockMode} />
           {!mockMode && (
             <AgentOutputSearch key={activeAgentId} agentId={activeAgentId} />
           )}

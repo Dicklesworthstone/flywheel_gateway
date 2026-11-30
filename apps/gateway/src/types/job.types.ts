@@ -295,6 +295,8 @@ export interface JobCompletedEvent extends JobEvent {
   data: {
     durationMs: number;
     output?: Record<string, unknown>;
+    /** Authorized result endpoint for large or sensitive output. */
+    outputUrl?: string;
   };
 }
 
