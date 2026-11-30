@@ -59,7 +59,12 @@ describe("BR client", () => {
     expect(await createBrClient({ runner }).blocked({ limit: 1 })).toEqual(
       page,
     );
-    expect(runner.calls[0]?.args).toEqual(["blocked", "--json", "--limit", "1"]);
+    expect(runner.calls[0]?.args).toEqual([
+      "blocked",
+      "--json",
+      "--limit",
+      "1",
+    ]);
   });
   describe("ready command", () => {
     test("parses ready output as issue list", async () => {

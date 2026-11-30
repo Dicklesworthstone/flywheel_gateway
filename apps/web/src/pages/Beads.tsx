@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
+import { BeadDependencies } from "../components/BeadDependencies";
 import { BottomSheet } from "../components/ui/BottomSheet";
 import { Modal } from "../components/ui/Modal";
 import { StatusPill } from "../components/ui/StatusPill";
@@ -45,8 +46,7 @@ async function fetchBeads(
   view: WorkView,
   signal: AbortSignal,
 ): Promise<Bead[]> {
-  const path =
-    view === "all" ? "?all=true&limit=0" : `/list/${view}?limit=0`;
+  const path = view === "all" ? "?all=true&limit=0" : `/list/${view}?limit=0`;
   const res = await fetch(`${API_BASE}/beads${path}`, { signal });
   if (!res.ok) {
     throw new Error(`Failed to fetch beads: ${res.statusText}`);
@@ -454,9 +454,11 @@ export function BeadsPage() {
               onClick={() => setView(option)}
             >
               {
-                { all: "All beads", ready: "Ready work", blocked: "Blocked work" }[
-                  option
-                ]
+                {
+                  all: "All beads",
+                  ready: "Ready work",
+                  blocked: "Blocked work",
+                }[option]
               }
             </button>
           ))}
@@ -648,6 +650,12 @@ export function BeadsPage() {
                 {inspectTarget.issue_type ?? "—"}
               </span>
             </div>
+            {!mockMode && (
+              <BeadDependencies
+                key={inspectTarget.id}
+                beadId={inspectTarget.id}
+              />
+            )}
           </div>
         )}
       </BottomSheet>
