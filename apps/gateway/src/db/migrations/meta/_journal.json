@@ -85,6 +85,13 @@
       "when": 1769974237610,
       "tag": "0011_durable_ws_replay",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1795996800000,
+      "tag": "0012_cache_write_pricing",
+      "breakpoints": true
     }
   ]
 }

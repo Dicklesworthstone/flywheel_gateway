@@ -68,23 +68,36 @@ const costAnalytics = new Hono();
 // Validation Schemas
 // ============================================================================
 
-const CostRecordInputSchema = z.object({
-  organizationId: z.string().optional(),
-  projectId: z.string().optional(),
-  agentId: z.string().optional(),
-  taskId: z.string().optional(),
-  sessionId: z.string().optional(),
-  model: z.string(),
-  provider: z.enum(["anthropic", "openai", "google", "local"]),
-  promptTokens: z.number().int().min(0),
-  completionTokens: z.number().int().min(0),
-  cachedTokens: z.number().int().min(0).optional(),
-  taskType: z.string().optional(),
-  complexityTier: z.enum(["simple", "moderate", "complex"]).optional(),
-  success: z.boolean(),
-  requestDurationMs: z.number().int().min(0).optional(),
-  correlationId: z.string().optional(),
-});
+const CostRecordInputSchema = z
+  .object({
+    organizationId: z.string().optional(),
+    projectId: z.string().optional(),
+    agentId: z.string().optional(),
+    taskId: z.string().optional(),
+    sessionId: z.string().optional(),
+    model: z.string(),
+    provider: z.enum(["anthropic", "openai", "google", "local"]),
+    promptTokens: z.number().int().min(0),
+    completionTokens: z.number().int().min(0),
+    cachedTokens: z.number().int().min(0).optional(),
+    cacheCreationTokens: z.number().int().min(0).optional(),
+    cacheCreation1hTokens: z.number().int().min(0).optional(),
+    taskType: z.string().optional(),
+    complexityTier: z.enum(["simple", "moderate", "complex"]).optional(),
+    success: z.boolean(),
+    requestDurationMs: z.number().int().min(0).optional(),
+    correlationId: z.string().optional(),
+  })
+  .refine(
+    (value) =>
+      (value.cachedTokens ?? 0) + (value.cacheCreationTokens ?? 0) <=
+        value.promptTokens &&
+      (value.cacheCreation1hTokens ?? 0) <= (value.cacheCreationTokens ?? 0),
+    {
+      message:
+        "Cache reads and writes must be disjoint prompt-token subsets, with 1-hour writes included in all cache writes",
+    },
+  );
 
 const BudgetInputSchema = z.object({
   name: z.string().min(1).max(100),
@@ -129,6 +142,8 @@ const RateCardSchema = z.object({
   promptCostPer1kTokens: z.number().int().min(0),
   completionCostPer1kTokens: z.number().int().min(0),
   cachedPromptCostPer1kTokens: z.number().int().min(0).optional(),
+  cacheCreationCostPer1kTokens: z.number().int().min(0).optional(),
+  cacheCreation1hCostPer1kTokens: z.number().int().min(0).optional(),
   effectiveDate: z.string().datetime().optional(),
   expiresAt: z.string().datetime().optional(),
 });
@@ -172,6 +187,9 @@ costAnalytics.post("/records", async (c) => {
         id: record.id,
         timestamp: record.timestamp.toISOString(),
         model: record.model,
+        cacheCreationTokens: record.cacheCreationTokens,
+        cacheCreation1hTokens: record.cacheCreation1hTokens,
+        cacheCreationCostUnits: record.cacheCreationCostUnits,
         totalCostUnits: record.totalCostUnits,
         formattedCost: formatCostUnits(record.totalCostUnits),
       },
@@ -221,6 +239,13 @@ costAnalytics.get("/records", async (c) => {
       provider: r.provider,
       promptTokens: r.promptTokens,
       completionTokens: r.completionTokens,
+      cachedTokens: r.cachedTokens,
+      cacheCreationTokens: r.cacheCreationTokens,
+      cacheCreation1hTokens: r.cacheCreation1hTokens,
+      promptCostUnits: r.promptCostUnits,
+      completionCostUnits: r.completionCostUnits,
+      cachedCostUnits: r.cachedCostUnits,
+      cacheCreationCostUnits: r.cacheCreationCostUnits,
       totalCostUnits: r.totalCostUnits,
       formattedCost: formatCostUnits(r.totalCostUnits),
       success: r.success,
@@ -1074,6 +1099,8 @@ costAnalytics.get("/rate-cards", async (c) => {
       promptCostPer1kTokens: rc.promptCostPer1kTokens,
       completionCostPer1kTokens: rc.completionCostPer1kTokens,
       cachedPromptCostPer1kTokens: rc.cachedPromptCostPer1kTokens,
+      cacheCreationCostPer1kTokens: rc.cacheCreationCostPer1kTokens,
+      cacheCreation1hCostPer1kTokens: rc.cacheCreation1hCostPer1kTokens,
       effectiveDate: rc.effectiveDate.toISOString(),
       expiresAt: rc.expiresAt?.toISOString(),
     }));
@@ -1109,6 +1136,9 @@ costAnalytics.post("/rate-cards", async (c) => {
         provider: rateCard.provider,
         promptCostPer1kTokens: rateCard.promptCostPer1kTokens,
         completionCostPer1kTokens: rateCard.completionCostPer1kTokens,
+        cachedPromptCostPer1kTokens: rateCard.cachedPromptCostPer1kTokens,
+        cacheCreationCostPer1kTokens: rateCard.cacheCreationCostPer1kTokens,
+        cacheCreation1hCostPer1kTokens: rateCard.cacheCreation1hCostPer1kTokens,
         effectiveDate: rateCard.effectiveDate.toISOString(),
       },
       `/cost-analytics/rate-cards/${rateCard.model}`,

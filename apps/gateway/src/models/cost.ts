@@ -49,11 +49,15 @@ export interface CostRecord {
   promptTokens: number;
   completionTokens: number;
   cachedTokens: number;
+  /** Cache writes are included in promptTokens; 1h writes are a subset. */
+  cacheCreationTokens: number;
+  cacheCreation1hTokens: number;
 
   // Cost calculation (in millicents to avoid floating point)
   promptCostUnits: number;
   completionCostUnits: number;
   cachedCostUnits: number;
+  cacheCreationCostUnits: number;
   totalCostUnits: number;
 
   // Context
@@ -70,6 +74,10 @@ export interface CostRecord {
  * Input for recording a cost event.
  */
 export interface CostRecordInput {
+  /** Stable usage ID for idempotent ingestion by internal producers. */
+  eventId?: string;
+  /** Original occurrence time, preserved during recovery and replay. */
+  timestamp?: Date;
   organizationId?: string;
   projectId?: string;
   agentId?: string;
@@ -80,6 +88,8 @@ export interface CostRecordInput {
   promptTokens: number;
   completionTokens: number;
   cachedTokens?: number;
+  cacheCreationTokens?: number;
+  cacheCreation1hTokens?: number;
   taskType?: string;
   complexityTier?: ComplexityTier;
   success: boolean;
@@ -459,6 +469,9 @@ export interface ModelRateCard {
   promptCostPer1kTokens: number; // In millicents
   completionCostPer1kTokens: number;
   cachedPromptCostPer1kTokens?: number;
+  /** Explicit cache-write rates; missing rates cannot price that write tier. */
+  cacheCreationCostPer1kTokens?: number;
+  cacheCreation1hCostPer1kTokens?: number;
   effectiveDate: Date;
   expiresAt?: Date;
 }
@@ -468,21 +481,28 @@ export interface ModelRateCard {
  * Note: These are placeholder values - actual rates should be configured externally.
  */
 export const DEFAULT_RATE_CARDS: ModelRateCard[] = [
-  // Anthropic models
+  // Anthropic standard prices: https://platform.claude.com/docs/en/about-claude/pricing
+  // USD per million tokens * 100 = millicents per 1,000 tokens.
+  // Cache writes use the published 5-minute and 1-hour rates, not a fallback
+  // for custom cards (which must supply their own write prices).
   {
     model: "claude-opus-4",
     provider: "anthropic",
-    promptCostPer1kTokens: 15000, // $15.00 per 1M = 1500 millicents per 1k
-    completionCostPer1kTokens: 75000,
-    cachedPromptCostPer1kTokens: 1500,
+    promptCostPer1kTokens: 1500,
+    completionCostPer1kTokens: 7500,
+    cachedPromptCostPer1kTokens: 150,
+    cacheCreationCostPer1kTokens: 1875,
+    cacheCreation1hCostPer1kTokens: 3000,
     effectiveDate: new Date("2024-01-01"),
   },
   {
     model: "claude-sonnet-4",
     provider: "anthropic",
-    promptCostPer1kTokens: 3000,
-    completionCostPer1kTokens: 15000,
-    cachedPromptCostPer1kTokens: 300,
+    promptCostPer1kTokens: 300,
+    completionCostPer1kTokens: 1500,
+    cachedPromptCostPer1kTokens: 30,
+    cacheCreationCostPer1kTokens: 375,
+    cacheCreation1hCostPer1kTokens: 600,
     effectiveDate: new Date("2024-01-01"),
   },
   {
@@ -491,21 +511,24 @@ export const DEFAULT_RATE_CARDS: ModelRateCard[] = [
     promptCostPer1kTokens: 80,
     completionCostPer1kTokens: 400,
     cachedPromptCostPer1kTokens: 8,
+    cacheCreationCostPer1kTokens: 100,
+    cacheCreation1hCostPer1kTokens: 160,
     effectiveDate: new Date("2024-01-01"),
   },
-  // OpenAI models
+  // OpenAI standard text prices: https://developers.openai.com/api/docs/models/gpt-4o
+  // https://developers.openai.com/api/docs/models/gpt-4o-mini
   {
     model: "gpt-4o",
     provider: "openai",
-    promptCostPer1kTokens: 2500,
-    completionCostPer1kTokens: 10000,
+    promptCostPer1kTokens: 250,
+    completionCostPer1kTokens: 1000,
     effectiveDate: new Date("2024-01-01"),
   },
   {
     model: "gpt-4o-mini",
     provider: "openai",
-    promptCostPer1kTokens: 150,
-    completionCostPer1kTokens: 600,
+    promptCostPer1kTokens: 15,
+    completionCostPer1kTokens: 60,
     effectiveDate: new Date("2024-01-01"),
   },
   // Google models

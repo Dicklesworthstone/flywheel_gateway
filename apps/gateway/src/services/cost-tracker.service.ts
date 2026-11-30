@@ -10,7 +10,19 @@ import {
   DEFAULT_PAGINATION,
   decodeCursor,
 } from "@flywheel/shared/api/pagination";
-import { and, asc, desc, eq, gte, lt, lte, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  gte,
+  isNull,
+  lt,
+  lte,
+  or,
+  sql,
+} from "drizzle-orm";
 import { db } from "../db/connection";
 import { costAggregates, costRecords, modelRateCards } from "../db/schema";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
@@ -60,7 +72,10 @@ async function refreshRateCardCache(): Promise<void> {
       .where(
         and(
           lte(modelRateCards.effectiveDate, new Date()),
-          sql`(${modelRateCards.expiresAt} IS NULL OR ${modelRateCards.expiresAt} > ${new Date()})`,
+          or(
+            isNull(modelRateCards.expiresAt),
+            gt(modelRateCards.expiresAt, new Date()),
+          ),
         ),
       )
       .orderBy(asc(modelRateCards.effectiveDate));
@@ -76,6 +91,14 @@ async function refreshRateCardCache(): Promise<void> {
       };
       if (card.cachedPromptCostPer1kTokens !== null) {
         rateCard.cachedPromptCostPer1kTokens = card.cachedPromptCostPer1kTokens;
+      }
+      if (card.cacheCreationCostPer1kTokens !== null) {
+        rateCard.cacheCreationCostPer1kTokens =
+          card.cacheCreationCostPer1kTokens;
+      }
+      if (card.cacheCreation1hCostPer1kTokens !== null) {
+        rateCard.cacheCreation1hCostPer1kTokens =
+          card.cacheCreation1hCostPer1kTokens;
       }
       if (card.expiresAt) {
         rateCard.expiresAt = card.expiresAt;
@@ -102,17 +125,9 @@ async function refreshRateCardCache(): Promise<void> {
     );
   } catch (error) {
     logger.error({ error }, "Failed to refresh rate card cache");
-    // Update timestamp even on error to prevent retry storms
-    rateCardCacheLastRefresh = now;
-    // Use defaults on error
-    if (rateCardCache.size === 0) {
-      for (const defaultCard of DEFAULT_RATE_CARDS) {
-        rateCardCache.set(
-          getRateCardKey(defaultCard.model, defaultCard.provider),
-          defaultCard,
-        );
-      }
-    }
+    // A failed lookup must not replace configured prices with defaults and
+    // silently settle real usage at the wrong price. Its journal is retriable.
+    throw error;
   }
 }
 
@@ -131,9 +146,27 @@ export async function getRateCard(
     return rateCardCache.get(key);
   }
 
-  // Try prefix match (e.g., "claude-3-opus-20240229" matches "claude-3-opus")
-  for (const [_cacheKey, card] of rateCardCache) {
-    if (model.startsWith(card.model) && card.provider === provider) {
+  // Keep explicitly configured alias prices above before resolving the short
+  // model names accepted by agent launchers.
+  const canonical =
+    provider === "anthropic" && /^(sonnet|opus)-4$/.test(model)
+      ? `claude-${model}`
+      : model;
+  const canonicalCard = rateCardCache.get(getRateCardKey(canonical, provider));
+  if (canonicalCard) return canonicalCard;
+
+  // Dated versions use their base model's card, with the most specific match
+  // first. Other generations (e.g. sonnet-4-5) require their own prices.
+  for (const card of [...rateCardCache.values()].sort(
+    (a, b) => b.model.length - a.model.length,
+  )) {
+    if (
+      card.provider === provider &&
+      canonical.startsWith(`${card.model}-`) &&
+      /^(?:\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.test(
+        canonical.slice(card.model.length + 1),
+      )
+    ) {
       return card;
     }
   }
@@ -145,6 +178,35 @@ export async function getRateCard(
 // Cost Calculation
 // ============================================================================
 
+function validateTokenBreakdown(
+  promptTokens: number,
+  completionTokens: number,
+  cachedTokens: number,
+  cacheCreationTokens: number,
+  cacheCreation1hTokens: number,
+): void {
+  for (const value of [
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    cacheCreationTokens,
+    cacheCreation1hTokens,
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Error("Token counts must be non-negative safe integers");
+    }
+  }
+  if (
+    !Number.isSafeInteger(promptTokens + completionTokens) ||
+    cachedTokens + cacheCreationTokens > promptTokens ||
+    cacheCreation1hTokens > cacheCreationTokens
+  ) {
+    throw new Error(
+      "Cache reads and writes must be disjoint prompt-token subsets, and 1-hour writes must be a subset of all cache writes",
+    );
+  }
+}
+
 /**
  * Calculate cost in millicents from token counts.
  */
@@ -154,32 +216,52 @@ export async function calculateCost(
   promptTokens: number,
   completionTokens: number,
   cachedTokens = 0,
+  cacheCreationTokens = 0,
+  cacheCreation1hTokens = 0,
 ): Promise<{
   promptCostUnits: number;
   completionCostUnits: number;
   cachedCostUnits: number;
+  cacheCreationCostUnits: number;
   totalCostUnits: number;
 }> {
+  validateTokenBreakdown(
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    cacheCreationTokens,
+    cacheCreation1hTokens,
+  );
   const rateCard = await getRateCard(model, provider);
 
   if (!rateCard) {
-    // Return zero cost with warning if no rate card found
-    logger.warn(
-      { model, provider },
-      "No rate card found for model, using zero cost",
+    throw new Error(
+      `No rate card configured for ${provider}/${model}; configure pricing before continuing billable work`,
     );
-    return {
-      promptCostUnits: 0,
-      completionCostUnits: 0,
-      cachedCostUnits: 0,
-      totalCostUnits: 0,
-    };
   }
 
-  // Calculate costs (rate is per 1k tokens, in millicents)
-  // IMPORTANT: cachedTokens are a SUBSET of promptTokens that hit the cache.
-  // We charge non-cached prompt tokens at full rate, cached tokens at cached rate.
-  const nonCachedPromptTokens = Math.max(0, promptTokens - cachedTokens);
+  const cacheCreation5mTokens = cacheCreationTokens - cacheCreation1hTokens;
+  if (
+    cacheCreation5mTokens > 0 &&
+    rateCard.cacheCreationCostPer1kTokens === undefined
+  ) {
+    throw new Error(
+      `No 5-minute cache-write rate configured for ${provider}/${model}; configure pricing to settle this usage`,
+    );
+  }
+  if (
+    cacheCreation1hTokens > 0 &&
+    rateCard.cacheCreation1hCostPer1kTokens === undefined
+  ) {
+    throw new Error(
+      `No 1-hour cache-write rate configured for ${provider}/${model}; configure pricing to settle this usage`,
+    );
+  }
+
+  // Reads and writes are disjoint subsets of the complete prompt. Charge
+  // each token once at its configured rate, without guessing write premiums.
+  const nonCachedPromptTokens =
+    promptTokens - cachedTokens - cacheCreationTokens;
   const promptCostUnits = Math.round(
     (nonCachedPromptTokens / 1000) * rateCard.promptCostPer1kTokens,
   );
@@ -190,12 +272,27 @@ export async function calculateCost(
     (cachedTokens / 1000) *
       (rateCard.cachedPromptCostPer1kTokens ?? rateCard.promptCostPer1kTokens),
   );
+  const cacheCreationCostUnits = Math.round(
+    (cacheCreation5mTokens / 1000) *
+      (rateCard.cacheCreationCostPer1kTokens ?? 0) +
+      (cacheCreation1hTokens / 1000) *
+        (rateCard.cacheCreation1hCostPer1kTokens ?? 0),
+  );
+  const totalCostUnits =
+    promptCostUnits +
+    completionCostUnits +
+    cachedCostUnits +
+    cacheCreationCostUnits;
+  if (!Number.isSafeInteger(totalCostUnits) || totalCostUnits < 0) {
+    throw new Error("Calculated cost exceeds safe accounting precision");
+  }
 
   return {
     promptCostUnits,
     completionCostUnits,
     cachedCostUnits,
-    totalCostUnits: promptCostUnits + completionCostUnits + cachedCostUnits,
+    cacheCreationCostUnits,
+    totalCostUnits,
   };
 }
 
@@ -222,7 +319,28 @@ function generateCostRecordId(): string {
 export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
   const correlationId = input.correlationId ?? getCorrelationId();
   const log = getLogger();
-  const timestamp = new Date();
+  const timestamp = input.timestamp ?? new Date();
+  validateTokenBreakdown(
+    input.promptTokens,
+    input.completionTokens,
+    input.cachedTokens ?? 0,
+    input.cacheCreationTokens ?? 0,
+    input.cacheCreation1hTokens ?? 0,
+  );
+  if (!Number.isFinite(timestamp.getTime())) {
+    throw new Error("Invalid cost usage timestamp");
+  }
+
+  const id = input.eventId ? `usage_${input.eventId}` : generateCostRecordId();
+  const existing = db
+    .select()
+    .from(costRecords)
+    .where(eq(costRecords.id, id))
+    .get();
+  if (existing) {
+    assertUsageReplay(existing, input);
+    return deserializeCostRecord(existing);
+  }
 
   // Calculate costs
   const costs = await calculateCost(
@@ -231,9 +349,10 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
     input.promptTokens,
     input.completionTokens,
     input.cachedTokens ?? 0,
+    input.cacheCreationTokens ?? 0,
+    input.cacheCreation1hTokens ?? 0,
   );
 
-  const id = generateCostRecordId();
   const record: CostRecord = {
     id,
     timestamp,
@@ -242,6 +361,8 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
     promptTokens: input.promptTokens,
     completionTokens: input.completionTokens,
     cachedTokens: input.cachedTokens ?? 0,
+    cacheCreationTokens: input.cacheCreationTokens ?? 0,
+    cacheCreation1hTokens: input.cacheCreation1hTokens ?? 0,
     ...costs,
     success: input.success,
     correlationId,
@@ -257,29 +378,50 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
     record.requestDurationMs = input.requestDurationMs;
 
   // Insert into database
-  await db.insert(costRecords).values({
-    id: record.id,
-    timestamp: record.timestamp,
-    organizationId: record.organizationId ?? null,
-    projectId: record.projectId ?? null,
-    agentId: record.agentId ?? null,
-    taskId: record.taskId ?? null,
-    sessionId: record.sessionId ?? null,
-    model: record.model,
-    provider: record.provider,
-    promptTokens: record.promptTokens,
-    completionTokens: record.completionTokens,
-    cachedTokens: record.cachedTokens,
-    promptCostUnits: record.promptCostUnits,
-    completionCostUnits: record.completionCostUnits,
-    cachedCostUnits: record.cachedCostUnits,
-    totalCostUnits: record.totalCostUnits,
-    taskType: record.taskType ?? null,
-    complexityTier: record.complexityTier ?? null,
-    success: record.success,
-    requestDurationMs: record.requestDurationMs ?? null,
-    correlationId: record.correlationId ?? null,
-  });
+  const inserted = db
+    .insert(costRecords)
+    .values({
+      id: record.id,
+      timestamp: record.timestamp,
+      organizationId: record.organizationId ?? null,
+      projectId: record.projectId ?? null,
+      agentId: record.agentId ?? null,
+      taskId: record.taskId ?? null,
+      sessionId: record.sessionId ?? null,
+      model: record.model,
+      provider: record.provider,
+      promptTokens: record.promptTokens,
+      completionTokens: record.completionTokens,
+      cachedTokens: record.cachedTokens,
+      cacheCreationTokens: record.cacheCreationTokens,
+      cacheCreation1hTokens: record.cacheCreation1hTokens,
+      promptCostUnits: record.promptCostUnits,
+      completionCostUnits: record.completionCostUnits,
+      cachedCostUnits: record.cachedCostUnits,
+      cacheCreationCostUnits: record.cacheCreationCostUnits,
+      totalCostUnits: record.totalCostUnits,
+      taskType: record.taskType ?? null,
+      complexityTier: record.complexityTier ?? null,
+      success: record.success,
+      requestDurationMs: record.requestDurationMs ?? null,
+      correlationId: record.correlationId ?? null,
+    })
+    .onConflictDoNothing({ target: costRecords.id })
+    .returning()
+    .get();
+
+  // Consumers may race across the asynchronous rate lookup. The primary key
+  // commits a charge once and every replay returns that original charge.
+  if (!inserted) {
+    const persisted = db
+      .select()
+      .from(costRecords)
+      .where(eq(costRecords.id, id))
+      .get();
+    if (!persisted) throw new Error(`Cost record ${id} was not persisted`);
+    assertUsageReplay(persisted, input);
+    return deserializeCostRecord(persisted);
+  }
 
   log.debug({
     type: "cost:recorded",
@@ -291,7 +433,71 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
     completionTokens: record.completionTokens,
   });
 
-  return record;
+  // Return the stored representation, including SQLite's timestamp precision,
+  // so the initial result, later queries and idempotent replays agree.
+  return deserializeCostRecord(inserted);
+}
+
+function assertUsageReplay(
+  row: typeof costRecords.$inferSelect,
+  input: CostRecordInput,
+): void {
+  if (
+    row.model !== input.model ||
+    row.provider !== input.provider ||
+    row.agentId !== (input.agentId ?? null) ||
+    row.projectId !== (input.projectId ?? null) ||
+    row.organizationId !== (input.organizationId ?? null) ||
+    row.sessionId !== (input.sessionId ?? null) ||
+    row.promptTokens !== input.promptTokens ||
+    row.completionTokens !== input.completionTokens ||
+    row.cachedTokens !== (input.cachedTokens ?? 0) ||
+    row.success !== input.success ||
+    row.cacheCreationTokens !== (input.cacheCreationTokens ?? 0) ||
+    row.cacheCreation1hTokens !== (input.cacheCreation1hTokens ?? 0) ||
+    (input.timestamp &&
+      Math.floor(row.timestamp.getTime() / 1000) !==
+        Math.floor(input.timestamp.getTime() / 1000))
+  ) {
+    throw new Error(
+      `Usage event ${input.eventId} was replayed with different contents`,
+    );
+  }
+}
+
+function deserializeCostRecord(
+  row: typeof costRecords.$inferSelect,
+): CostRecord {
+  return {
+    id: row.id,
+    timestamp: row.timestamp,
+    model: row.model,
+    provider: row.provider as ProviderId,
+    promptTokens: row.promptTokens,
+    completionTokens: row.completionTokens,
+    cachedTokens: row.cachedTokens,
+    cacheCreationTokens: row.cacheCreationTokens,
+    cacheCreation1hTokens: row.cacheCreation1hTokens,
+    promptCostUnits: row.promptCostUnits,
+    completionCostUnits: row.completionCostUnits,
+    cachedCostUnits: row.cachedCostUnits,
+    cacheCreationCostUnits: row.cacheCreationCostUnits,
+    totalCostUnits: row.totalCostUnits,
+    success: row.success,
+    ...(row.organizationId !== null && { organizationId: row.organizationId }),
+    ...(row.projectId !== null && { projectId: row.projectId }),
+    ...(row.agentId !== null && { agentId: row.agentId }),
+    ...(row.taskId !== null && { taskId: row.taskId }),
+    ...(row.sessionId !== null && { sessionId: row.sessionId }),
+    ...(row.taskType !== null && { taskType: row.taskType }),
+    ...(row.complexityTier !== null && {
+      complexityTier: row.complexityTier as ComplexityTier,
+    }),
+    ...(row.requestDurationMs !== null && {
+      requestDurationMs: row.requestDurationMs,
+    }),
+    ...(row.correlationId !== null && { correlationId: row.correlationId }),
+  };
 }
 
 // ============================================================================
@@ -413,34 +619,7 @@ export async function getCostRecords(
   const hasMore = rows.length > limit;
   const resultRows = hasMore ? rows.slice(0, limit) : rows;
 
-  const records: CostRecord[] = resultRows.map((row) => {
-    const record: CostRecord = {
-      id: row.id,
-      timestamp: row.timestamp,
-      model: row.model,
-      provider: row.provider as ProviderId,
-      promptTokens: row.promptTokens,
-      completionTokens: row.completionTokens,
-      cachedTokens: row.cachedTokens,
-      promptCostUnits: row.promptCostUnits,
-      completionCostUnits: row.completionCostUnits,
-      cachedCostUnits: row.cachedCostUnits,
-      totalCostUnits: row.totalCostUnits,
-      success: row.success,
-    };
-    if (row.organizationId) record.organizationId = row.organizationId;
-    if (row.projectId) record.projectId = row.projectId;
-    if (row.agentId) record.agentId = row.agentId;
-    if (row.taskId) record.taskId = row.taskId;
-    if (row.sessionId) record.sessionId = row.sessionId;
-    if (row.taskType) record.taskType = row.taskType;
-    if (row.complexityTier !== null)
-      record.complexityTier = row.complexityTier as ComplexityTier;
-    if (row.requestDurationMs !== null)
-      record.requestDurationMs = row.requestDurationMs;
-    if (row.correlationId) record.correlationId = row.correlationId;
-    return record;
-  });
+  const records = resultRows.map(deserializeCostRecord);
 
   const result: CostRecordListResponse = {
     records,
@@ -478,6 +657,9 @@ export async function getCostSummary(filter?: CostFilter): Promise<{
   promptTokens: number;
   completionTokens: number;
   cachedTokens: number;
+  cacheCreationTokens: number;
+  cacheCreation1hTokens: number;
+  cacheCreationCostUnits: number;
   requestCount: number;
   successCount: number;
   failureCount: number;
@@ -509,6 +691,9 @@ export async function getCostSummary(filter?: CostFilter): Promise<{
       promptTokens: sql<number>`coalesce(sum(${costRecords.promptTokens}), 0)`,
       completionTokens: sql<number>`coalesce(sum(${costRecords.completionTokens}), 0)`,
       cachedTokens: sql<number>`coalesce(sum(${costRecords.cachedTokens}), 0)`,
+      cacheCreationTokens: sql<number>`coalesce(sum(${costRecords.cacheCreationTokens}), 0)`,
+      cacheCreation1hTokens: sql<number>`coalesce(sum(${costRecords.cacheCreation1hTokens}), 0)`,
+      cacheCreationCostUnits: sql<number>`coalesce(sum(${costRecords.cacheCreationCostUnits}), 0)`,
       requestCount: sql<number>`count(*)`,
       successCount: sql<number>`sum(case when ${costRecords.success} = 1 then 1 else 0 end)`,
       failureCount: sql<number>`sum(case when ${costRecords.success} = 0 then 1 else 0 end)`,
@@ -521,13 +706,15 @@ export async function getCostSummary(filter?: CostFilter): Promise<{
     promptTokens: 0,
     completionTokens: 0,
     cachedTokens: 0,
+    cacheCreationTokens: 0,
+    cacheCreation1hTokens: 0,
+    cacheCreationCostUnits: 0,
     requestCount: 0,
     successCount: 0,
     failureCount: 0,
   };
 
-  // Note: cachedTokens is a SUBSET of promptTokens (see calculateCost comment),
-  // so we don't add it again to avoid double-counting
+  // Cache reads and writes are already included in promptTokens.
   const totalTokens = row.promptTokens + row.completionTokens;
   const avgCostPerRequest =
     row.requestCount > 0 ? row.totalCostUnits / row.requestCount : 0;
@@ -538,6 +725,9 @@ export async function getCostSummary(filter?: CostFilter): Promise<{
     promptTokens: row.promptTokens,
     completionTokens: row.completionTokens,
     cachedTokens: row.cachedTokens,
+    cacheCreationTokens: row.cacheCreationTokens,
+    cacheCreation1hTokens: row.cacheCreation1hTokens,
+    cacheCreationCostUnits: row.cacheCreationCostUnits,
     requestCount: row.requestCount,
     successCount: row.successCount ?? 0,
     failureCount: row.failureCount ?? 0,
@@ -773,6 +963,19 @@ export async function upsertRateCard(
 ): Promise<ModelRateCard> {
   const now = new Date();
   const effectiveDate = rateCard.effectiveDate ?? now;
+  for (const rate of [
+    rateCard.promptCostPer1kTokens,
+    rateCard.completionCostPer1kTokens,
+    rateCard.cachedPromptCostPer1kTokens,
+    rateCard.cacheCreationCostPer1kTokens,
+    rateCard.cacheCreation1hCostPer1kTokens,
+  ]) {
+    if (rate !== undefined && (!Number.isSafeInteger(rate) || rate < 0)) {
+      throw new Error(
+        "Rates must be non-negative safe integers in millicents per 1,000 tokens",
+      );
+    }
+  }
 
   const id = `rate_${rateCard.provider}_${rateCard.model}_${effectiveDate.getTime()}`;
 
@@ -785,6 +988,10 @@ export async function upsertRateCard(
       promptCostPer1kTokens: rateCard.promptCostPer1kTokens,
       completionCostPer1kTokens: rateCard.completionCostPer1kTokens,
       cachedPromptCostPer1kTokens: rateCard.cachedPromptCostPer1kTokens ?? null,
+      cacheCreationCostPer1kTokens:
+        rateCard.cacheCreationCostPer1kTokens ?? null,
+      cacheCreation1hCostPer1kTokens:
+        rateCard.cacheCreation1hCostPer1kTokens ?? null,
       effectiveDate,
       expiresAt: rateCard.expiresAt ?? null,
       createdAt: now,
@@ -800,6 +1007,10 @@ export async function upsertRateCard(
         completionCostPer1kTokens: rateCard.completionCostPer1kTokens,
         cachedPromptCostPer1kTokens:
           rateCard.cachedPromptCostPer1kTokens ?? null,
+        cacheCreationCostPer1kTokens:
+          rateCard.cacheCreationCostPer1kTokens ?? null,
+        cacheCreation1hCostPer1kTokens:
+          rateCard.cacheCreation1hCostPer1kTokens ?? null,
         expiresAt: rateCard.expiresAt ?? null,
       },
     });
@@ -832,6 +1043,13 @@ export async function getAllRateCards(): Promise<ModelRateCard[]> {
     };
     if (row.cachedPromptCostPer1kTokens !== null) {
       rateCard.cachedPromptCostPer1kTokens = row.cachedPromptCostPer1kTokens;
+    }
+    if (row.cacheCreationCostPer1kTokens !== null) {
+      rateCard.cacheCreationCostPer1kTokens = row.cacheCreationCostPer1kTokens;
+    }
+    if (row.cacheCreation1hCostPer1kTokens !== null) {
+      rateCard.cacheCreation1hCostPer1kTokens =
+        row.cacheCreation1hCostPer1kTokens;
     }
     if (row.expiresAt) {
       rateCard.expiresAt = row.expiresAt;

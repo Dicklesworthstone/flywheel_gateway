@@ -1414,10 +1414,18 @@ export const costRecords = sqliteTable(
     completionTokens: integer("completion_tokens").notNull(),
     cachedTokens: integer("cached_tokens").notNull().default(0),
 
+    cacheCreationTokens: integer("cache_creation_tokens").notNull().default(0),
+    cacheCreation1hTokens: integer("cache_creation_1h_tokens")
+      .notNull()
+      .default(0),
+
     // Cost calculation (in millicents for precision)
     promptCostUnits: integer("prompt_cost_units").notNull(),
     completionCostUnits: integer("completion_cost_units").notNull(),
     cachedCostUnits: integer("cached_cost_units").notNull().default(0),
+    cacheCreationCostUnits: integer("cache_creation_cost_units")
+      .notNull()
+      .default(0),
     totalCostUnits: integer("total_cost_units").notNull(),
 
     // Context
@@ -1704,6 +1712,10 @@ export const modelRateCards = sqliteTable(
       "completion_cost_per_1k_tokens",
     ).notNull(),
     cachedPromptCostPer1kTokens: integer("cached_prompt_cost_per_1k_tokens"),
+    cacheCreationCostPer1kTokens: integer("cache_creation_cost_per_1k_tokens"),
+    cacheCreation1hCostPer1kTokens: integer(
+      "cache_creation_1h_cost_per_1k_tokens",
+    ),
 
     // Validity period
     effectiveDate: integer("effective_date", { mode: "timestamp" }).notNull(),

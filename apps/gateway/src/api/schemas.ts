@@ -1067,13 +1067,22 @@ export const CostRecordInputSchema = z
     }),
     provider: ProviderIdSchema,
     promptTokens: z.number().int().min(0).openapi({
-      description: "Number of prompt tokens",
+      description:
+        "Total prompt tokens, including cache reads and cache writes",
     }),
     completionTokens: z.number().int().min(0).openapi({
       description: "Number of completion tokens",
     }),
     cachedTokens: z.number().int().min(0).optional().openapi({
-      description: "Number of cached prompt tokens",
+      description: "Cache-read tokens included in promptTokens",
+    }),
+    cacheCreationTokens: z.number().int().min(0).optional().openapi({
+      description:
+        "Cache-write tokens included in promptTokens, disjoint from cachedTokens",
+    }),
+    cacheCreation1hTokens: z.number().int().min(0).optional().openapi({
+      description:
+        "Subset of cacheCreationTokens written with a one-hour TTL; remaining writes use five minutes",
     }),
     taskType: z.string().optional().openapi({
       description: "Type of task performed",
@@ -1094,6 +1103,16 @@ export const CostRecordInputSchema = z
       description: "Correlation ID for request tracing",
     }),
   })
+  .refine(
+    (value) =>
+      (value.cachedTokens ?? 0) + (value.cacheCreationTokens ?? 0) <=
+        value.promptTokens &&
+      (value.cacheCreation1hTokens ?? 0) <= (value.cacheCreationTokens ?? 0),
+    {
+      message:
+        "Cache reads and writes must be disjoint prompt-token subsets, with 1-hour writes included in all cache writes",
+    },
+  )
   .openapi("CostRecordInput");
 
 registry.register("CostRecordInput", CostRecordInputSchema);
@@ -1110,8 +1129,18 @@ export const CostRecordSchema = z
     provider: ProviderIdSchema,
     promptTokens: z.number().int(),
     completionTokens: z.number().int(),
+    cachedTokens: z.number().int().min(0),
+    cacheCreationTokens: z.number().int().min(0),
+    cacheCreation1hTokens: z.number().int().min(0),
+    promptCostUnits: z.number().int().min(0),
+    completionCostUnits: z.number().int().min(0),
+    cachedCostUnits: z.number().int().min(0),
+    cacheCreationCostUnits: z.number().int().min(0).openapi({
+      description:
+        "Combined five-minute and one-hour cache-write cost in millicents (1/100,000 of a dollar)",
+    }),
     totalCostUnits: z.number().int().openapi({
-      description: "Total cost in micro-units (1/1,000,000 of a dollar)",
+      description: "Total cost in millicents (1/100,000 of a dollar)",
     }),
     formattedCost: z.string().openapi({
       description: "Human-readable cost string",
@@ -1125,20 +1154,36 @@ export const CostRecordSchema = z
 
 registry.register("CostRecord", CostRecordSchema);
 
+// Recording usage returns a receipt; listing records returns the full breakdown.
+export const CostRecordCreatedSchema = CostRecordSchema.pick({
+  id: true,
+  timestamp: true,
+  model: true,
+  cacheCreationTokens: true,
+  cacheCreation1hTokens: true,
+  cacheCreationCostUnits: true,
+  totalCostUnits: true,
+  formattedCost: true,
+}).openapi("CostRecordCreated");
+
+registry.register("CostRecordCreated", CostRecordCreatedSchema);
+
 export const CostSummarySchema = z
   .object({
     totalCostUnits: z.number().int(),
     formattedTotalCost: z.string(),
-    totalRequests: z.number().int(),
-    totalPromptTokens: z.number().int(),
-    totalCompletionTokens: z.number().int(),
-    avgCostPerRequest: z.number().int(),
+    totalTokens: z.number().int().min(0),
+    promptTokens: z.number().int().min(0),
+    completionTokens: z.number().int().min(0),
+    cachedTokens: z.number().int().min(0),
+    cacheCreationTokens: z.number().int().min(0),
+    cacheCreation1hTokens: z.number().int().min(0),
+    cacheCreationCostUnits: z.number().int().min(0),
+    requestCount: z.number().int().min(0),
+    successCount: z.number().int().min(0),
+    failureCount: z.number().int().min(0),
+    avgCostPerRequest: z.number().min(0),
     formattedAvgCost: z.string(),
-    successRate: z.number(),
-    period: z.object({
-      start: z.string().datetime(),
-      end: z.string().datetime(),
-    }),
   })
   .openapi("CostSummary");
 
@@ -1449,12 +1494,20 @@ export const RateCardSchema = z
     model: z.string(),
     provider: ProviderIdSchema,
     promptCostPer1kTokens: z.number().int().openapi({
-      description: "Cost per 1000 prompt tokens in micro-units",
+      description:
+        "Cost per 1000 prompt tokens in millicents (1/100,000 of a dollar)",
     }),
     completionCostPer1kTokens: z.number().int().openapi({
-      description: "Cost per 1000 completion tokens in micro-units",
+      description:
+        "Cost per 1000 completion tokens in millicents (1/100,000 of a dollar)",
     }),
     cachedPromptCostPer1kTokens: z.number().int().optional(),
+    cacheCreationCostPer1kTokens: z.number().int().min(0).optional().openapi({
+      description: "Five-minute cache-write cost per 1000 tokens in millicents",
+    }),
+    cacheCreation1hCostPer1kTokens: z.number().int().min(0).optional().openapi({
+      description: "One-hour cache-write cost per 1000 tokens in millicents",
+    }),
     effectiveDate: z.string().datetime(),
     expiresAt: z.string().datetime().optional(),
   })
@@ -1478,7 +1531,7 @@ registry.register("TopSpendingAgent", TopSpendingAgentSchema);
 // Cost Analytics response wrappers
 export const CostRecordResponseSchema = createApiResponseSchema(
   "CostRecordResponse",
-  CostRecordSchema,
+  CostRecordCreatedSchema,
   "costRecord",
 );
 
