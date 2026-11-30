@@ -28,6 +28,10 @@ import {
   searchAgentOutputs,
 } from "../services/output-search.service";
 import {
+  StreamSearchQuery,
+  searchRetainedOutput,
+} from "../services/retained-output-search";
+import {
   sendCreated,
   sendError,
   sendList,
@@ -38,6 +42,15 @@ import { transformZodError } from "../utils/validation";
 
 const outputSearch = new Hono();
 outputSearch.use("*", requireAdminMiddleware());
+
+outputSearch.get("/outputs/stream", (c) => {
+  const parsed = StreamSearchQuery.safeParse(c.req.query());
+  if (!parsed.success) {
+    return sendValidationError(c, transformZodError(parsed.error));
+  }
+  const { hits, ...pagination } = searchRetainedOutput(parsed.data);
+  return sendList(c, hits, pagination);
+});
 
 outputSearch.get("/outputs", (c) => {
   const q = c.req.query("q");

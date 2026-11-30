@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
+import { AgentOutputSearch } from "../components/AgentOutputSearch";
 import {
   type AgentInfo,
   MobileAgentCard,
@@ -177,10 +178,6 @@ export function AgentsPage() {
   const [workingDirectory, setWorkingDirectory] = useState("/data/projects");
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [promptInput, setPromptInput] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<
-    Array<{ id?: string; text?: string; snippet?: string }>
-  >([]);
   const [inspectorStatus, setInspectorStatus] = useState<string | null>(null);
 
   const {
@@ -709,24 +706,6 @@ export function AgentsPage() {
     },
   });
 
-  async function handleOutputSearch() {
-    if (!searchQuery.trim()) return;
-    try {
-      const params = new URLSearchParams({ q: searchQuery.trim() });
-      if (selectedAgentId) params.set("agentId", selectedAgentId);
-      const res = await fetch(`/api/search?${params.toString()}`);
-      if (!res.ok) {
-        setSearchResults([]);
-        return;
-      }
-      const json = await res.json();
-      const hits = json.data?.hits ?? json.data ?? json.results ?? [];
-      setSearchResults(Array.isArray(hits) ? hits : []);
-    } catch {
-      setSearchResults([]);
-    }
-  }
-
   const outputLines: OutputLine[] =
     parsedOutput?.source === coalescedOutput
       ? parsedOutput.lines
@@ -1096,29 +1075,8 @@ export function AgentsPage() {
             </button>
           </div>
           {inspectorStatus && <p className="mono">{inspectorStatus}</p>}
-          <div
-            style={{
-              display: "flex",
-              gap: 8,
-              alignItems: "center",
-              marginTop: 8,
-            }}
-          >
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search agent output (FTS5)..."
-              aria-label="Search agent output"
-            />
-            <button type="button" onClick={() => void handleOutputSearch()}>
-              Search Output
-            </button>
-          </div>
-          {searchResults.length > 0 && (
-            <p className="muted" style={{ marginTop: 8 }}>
-              Found {searchResults.length} matching output chunks.
-            </p>
+          {!mockMode && (
+            <AgentOutputSearch key={activeAgentId} agentId={activeAgentId} />
           )}
         </div>
 

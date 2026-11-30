@@ -3,7 +3,9 @@
  */
 
 import { beforeEach, describe, expect, test } from "bun:test";
+import { sqlite } from "../db/connection";
 import app from "../index";
+import { pushOutput } from "../services/output.service";
 import {
   addSessionTags,
   clearOutputSearchForTesting,
@@ -14,6 +16,7 @@ import {
   rebuildOutputSearchIndex,
   searchAgentOutputs,
 } from "../services/output-search.service";
+import { getHub } from "../ws/hub";
 
 describe("Agent Output Search and Tagging (bd-39chi)", () => {
   beforeEach(() => {
@@ -123,5 +126,66 @@ describe("Agent Output Search and Tagging (bd-39chi)", () => {
     };
     expect(getBody.data.length).toBe(1);
     expect(getBody.data[0]?.highlighted).toContain("<mark>WebSocket</mark>");
+  });
+
+  test("stream search follows real agent output with literal matching, bounded excerpts and stable pages", async () => {
+    const agentId = "search-" + crypto.randomUUID();
+    const other = "other-" + agentId;
+    const needle = "KEEP_%";
+    pushOutput(agentId, "text", "first " + needle);
+    pushOutput(
+      agentId,
+      "text",
+      "x".repeat(800) + " second " + needle,
+      "stderr",
+    );
+    pushOutput(agentId, "text", "ignored KEEPxx");
+    pushOutput(other, "text", "another agent " + needle);
+    getHub().publish({ type: "agent:state", agentId }, "state.change", {
+      content: needle,
+    });
+
+    const path =
+      "/search/outputs/stream?" +
+      new URLSearchParams({ agentId, q: needle.toLowerCase(), limit: "1" });
+    const result = await app.request(path);
+    expect(result.status).toBe(200);
+    const page = await result.json();
+    expect(page.data).toHaveLength(1);
+    expect(page.data[0].snippet).toContain("second " + needle);
+    expect(page.data[0].snippet.length).toBeLessThanOrEqual(240);
+    expect(page.data[0].isError).toBe(true);
+    expect(page.hasMore).toBe(true);
+    pushOutput(agentId, "text", "newer " + needle);
+    const next = await (
+      await app.request(path + "&cursor=" + encodeURIComponent(page.nextCursor))
+    ).json();
+    expect(next.data.map((hit: { snippet: string }) => hit.snippet)).toEqual([
+      "first " + needle,
+    ]);
+    expect(next.hasMore).toBe(false);
+    expect(
+      (
+        await app.request(
+          path.replace(agentId, other) +
+            "&cursor=" +
+            encodeURIComponent(page.nextCursor),
+        )
+      ).status,
+    ).toBe(400);
+    const enabled = process.env["WS_EVENT_LOG_ENABLED"];
+    try {
+      process.env["WS_EVENT_LOG_ENABLED"] = "off";
+      expect((await (await app.request(path)).json()).data).toEqual([]);
+    } finally {
+      if (enabled === undefined) delete process.env["WS_EVENT_LOG_ENABLED"];
+      else process.env["WS_EVENT_LOG_ENABLED"] = enabled;
+    }
+    sqlite.run(
+      "UPDATE ws_event_log SET expires_at = unixepoch() - 2 WHERE channel = ?",
+      ["agent:output:" + agentId],
+    );
+    const expired = await (await app.request(path)).json();
+    expect(expired.data).toEqual([]);
   });
 });
