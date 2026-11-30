@@ -10,12 +10,49 @@ import {
   deserializeContext,
   extractFileModifications,
   extractUncommittedChanges,
+  renderHandoffContext,
   serializeContext,
   validateContext,
 } from "../services/handoff-context.service";
 
 describe("Handoff Context Service", () => {
   describe("buildContext", () => {
+    test("preserves an explicit conversation summary instead of replacing it", () => {
+      const summary = "Explicit decisions and remaining work. ".repeat(400);
+      const { context } = buildContext({
+        agentId: "source",
+        taskDescription: "Continue the migration",
+        conversationSummary: summary,
+        conversationHistory: [
+          { role: "assistant", content: "An older partial description" },
+        ],
+      });
+      expect(context.conversationSummary).toBe(summary);
+    });
+
+    test("renders handoff context without changing caller data or exposing secret fields", () => {
+      const context = createMinimalContext(
+        "Finish the migration",
+        "Retain the indexes",
+      );
+      context.workingMemory = {
+        plan: { step: 3, authToken: "private-auth-value" },
+      };
+      context.environmentSnapshot.envVars = {
+        API_KEY: "private-key-value",
+        NODE_ENV: "test",
+      };
+      const original = structuredClone(context);
+      const rendered = renderHandoffContext("handoff-1", "source", context);
+      expect(rendered).toContain("Retain the indexes");
+      expect(rendered).toContain("do not replay them automatically");
+      expect(rendered).toContain('"step": 3');
+      expect(rendered).toContain("[REDACTED]");
+      expect(rendered).not.toContain("private-auth-value");
+      expect(rendered).not.toContain("private-key-value");
+      expect(context).toEqual(original);
+    });
+
     test("should build context from basic parameters", () => {
       const { context, validation } = buildContext({
         agentId: "agent-1",

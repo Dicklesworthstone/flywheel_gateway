@@ -7,6 +7,10 @@ async function runContextScenario(scenario: string): Promise<void> {
   const checkpointUrl = new URL("../services/checkpoint.ts", import.meta.url)
     .href;
   const dbUrl = new URL("../db/index.ts", import.meta.url).href;
+  const handoffContextUrl = new URL(
+    "../services/handoff-context.service.ts",
+    import.meta.url,
+  ).href;
   const child = Bun.spawn(
     [
       process.execPath,
@@ -20,7 +24,8 @@ async function runContextScenario(scenario: string): Promise<void> {
         captureAgentCheckpointState, getManagedAgent, getAgent, getAgentDriver,
         recoverAgent, resumeAgent, sendMessage, withAgentContextMutation, rotateAgentContext,
         spawnAgent, terminateAgent, getAgentContextRotationBlocker, releaseAgentContextRotationBlocker,
-        _clearAgentsForTest } = lifecycle;
+        withManagedHandoff, _clearAgentsForTest } = lifecycle;
+      const { createMinimalContext } = await import(${JSON.stringify(handoffContextUrl)});
       const { restoreCheckpoint } = await import(${JSON.stringify(checkpointUrl)});
       const { db, agents, checkpoints, sqlite } = await import(${JSON.stringify(dbUrl)});
       const driver = new ClaudeSDKDriver({
@@ -61,6 +66,26 @@ async function runContextScenario(scenario: string): Promise<void> {
         ...initial, ...snapshot,
       });
       const checkpointCount = () => sqlite.query("SELECT COUNT(*) AS count FROM checkpoints WHERE agent_id = ?").get("source").count;
+      const createHandoffTarget = async (overrides = {}) => {
+        const targetConfig = { ...config, id: "receiver", model: "receiver-model",
+          systemPrompt: "Keep receiving-agent instructions.",
+          providerOptions: { conversationHistory: [
+            { role: "user", content: "Existing receiver instruction", timestamp },
+            { role: "assistant", content: "Existing receiver response", timestamp },
+          ] }, ...overrides };
+        await driver.spawn(targetConfig);
+        const snapshot = await driver.captureCheckpointState("receiver");
+        await driver.applyCheckpoint("receiver", { ...initial, ...snapshot,
+          tokenUsage: { promptTokens: 20, completionTokens: 30, totalTokens: 50, cachedTokens: 5 },
+          toolState: { receiverPlan: { step: 3 }, openFiles: ["src/receiver.ts"] } });
+        await db.insert(agents).values({ id: "receiver", status: "ready", repoUrl: targetConfig.workingDirectory,
+          task: "handoff receiver", model: targetConfig.model, createdAt: timestamp, updatedAt: timestamp });
+        await initializeAgentService();
+        driver.onUsage("receiver", () => { billableEvents++; });
+        return captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true });
+      };
+      const handoffParams = () => ({ handoffId: "handoff-verified", sourceAgentId: "source", targetAgentId: "receiver",
+        projectId: "context-workspace", context: createMinimalContext("Finish the schema migration", "The API schema is complete; preserve all indexes.") });
       try {
         ${scenario}
         assert.equal(promptExecutions, 0);
@@ -435,5 +460,218 @@ test("policy revocation after source retirement leaves the known replacement pau
     assert.ok(journaled.checkpointId);
     assert.equal((await getAgent(journaled.replacementAgentId)).state, "paused");
     await assert.rejects(getManagedAgent("source"), error => error.code === "AGENT_NOT_FOUND");
+  `);
+});
+
+test("handoff imports verified context without executing work or replacing receiver state", async () => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    const sourceBefore = await capture();
+    const targetConfig = (await getManagedAgent("receiver")).config;
+    const params = handoffParams();
+    params.context.userRequirements = ["Never delete production data"];
+    params.context.todoItems = [{ task: "Verify the migration", priority: 0, status: "pending" }];
+    params.context.environmentSnapshot.envVars = { API_KEY: "must-be-redacted", NODE_ENV: "test" };
+    const receipt = await withManagedHandoff(params, async controls => {
+      assert.equal((await getAgent("source")).state, "paused");
+      assert.equal((await getAgent("receiver")).state, "paused");
+      assert.equal(controls.deliveryReceipt.status, "not_applied");
+      assert.ok(controls.safetyCheckpointId);
+      const safety = await restoreCheckpoint(controls.safetyCheckpointId, { verify: true });
+      assert.deepEqual(safety.conversationHistory, JSON.parse(JSON.stringify(before.conversationHistory)));
+      for (const id of ["source", "receiver"]) {
+        await assert.rejects(sendMessage(id, "user", "racing work"), error => error.code === "CONTEXT_COMPACTION_BUSY");
+        await assert.rejects(compactAgentContext(id), error => error.code === "CONTEXT_COMPACTION_BUSY");
+        await assert.rejects(resumeAgent(id), error => error.code === "CONTEXT_COMPACTION_BUSY");
+      }
+      const delivered = await controls.deliverContext();
+      assert.equal(delivered.status, "verified");
+      assert.equal(controls.deliveryReceipt.status, "verified");
+      await assert.rejects(controls.deliverContext(), error => error.code === "HANDOFF_CONTEXT_ALREADY_ATTEMPTED");
+      return delivered;
+    });
+    const after = await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true });
+    assert.deepEqual(after.conversationHistory.slice(0, -1), before.conversationHistory);
+    assert.deepEqual(after.toolState, before.toolState);
+    assert.deepEqual(after.tokenUsage, before.tokenUsage);
+    assert.deepEqual((await getManagedAgent("receiver")).config, targetConfig);
+    const deliveredText = after.conversationHistory.at(-1).content;
+    assert.ok(deliveredText.includes("The API schema is complete"));
+    assert.ok(deliveredText.includes("Never delete production data"));
+    assert.ok(deliveredText.includes("Verify the migration"));
+    assert.ok(!deliveredText.includes("must-be-redacted"));
+    assert.ok(deliveredText.includes("[REDACTED]"));
+    assert.match(receipt.contextDigest, /^[a-f0-9]{64}$/);
+    assert.ok(receipt.deliveredAt);
+    assert.deepEqual(await capture(), sourceBefore);
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await getAgent("receiver")).state, "idle");
+  `);
+});
+
+test("handoff rejects unknown, mismatched, busy, and unsupported agents before transfer", async () => {
+  await runContextScenario(`
+    await createHandoffTarget({ workspaceId: "other-workspace" });
+    let transfers = 0;
+    const transfer = async () => { transfers++; };
+    await assert.rejects(withManagedHandoff({ ...handoffParams(), targetAgentId: "missing" }, transfer),
+      error => error.code === "AGENT_NOT_FOUND" && error.deliveryReceipt.status === "not_applied");
+    await assert.rejects(withManagedHandoff(handoffParams(), transfer),
+      error => error.code === "HANDOFF_WORKSPACE_MISMATCH");
+    assert.equal(transfers, 0);
+    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints").get().count, 0);
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal((await getAgent("receiver")).state, "idle");
+  `);
+  await runContextScenario(`
+    await createHandoffTarget();
+    let transfers = 0;
+    const transfer = async () => { transfers++; };
+    const originalGetState = driver.getState.bind(driver);
+    driver.getState = async id => ({ ...await originalGetState(id), activityState: "waiting_input" });
+    await assert.rejects(withManagedHandoff(handoffParams(), transfer), error => error.code === "AGENT_BUSY");
+    driver.getState = originalGetState;
+    driver.applyCheckpoint = undefined;
+    await assert.rejects(withManagedHandoff(handoffParams(), transfer), error => error.code === "HANDOFF_CONTEXT_UNSUPPORTED");
+    assert.equal(transfers, 0);
+    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints").get().count, 0);
+  `);
+});
+
+test("handoff respects bound tasks and rejects an oversized context before transfer", async () => {
+  await runContextScenario(`
+    await createHandoffTarget();
+    const now = Date.now();
+    sqlite.query("INSERT INTO jobs (id, type, status, created_at, agent_id) VALUES (?, ?, ?, ?, ?)")
+      .run("bound-job", "session:export", "running", now, "receiver");
+    let transfers = 0;
+    const transfer = async () => { transfers++; };
+    await assert.rejects(withManagedHandoff(handoffParams(), transfer),
+      error => error.code === "CONTEXT_ROTATION_IN_USE");
+    sqlite.query("UPDATE jobs SET status = 'completed' WHERE id = ?").run("bound-job");
+    const params = handoffParams();
+    params.context.conversationSummary = "Protected original instructions ".repeat(3000);
+    await assert.rejects(withManagedHandoff(params, transfer), error => error.code === "HANDOFF_CONTEXT_TOO_LARGE");
+    assert.equal(transfers, 0);
+  `);
+});
+
+test("failed handoff transfer restores prior pauses and preserves both histories", async () => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    await recoverAgent("receiver", "pause");
+    const sourceBefore = await capture();
+    await assert.rejects(withManagedHandoff(handoffParams(), async () => {
+      throw new Error("Resources failed before context import");
+    }), error => error.deliveryReceipt.status === "not_applied" &&
+      error.deliveryReceipt.sourcePaused === false && error.deliveryReceipt.targetPaused === true);
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal((await getAgent("receiver")).state, "paused");
+    assert.deepEqual(await capture(), sourceBefore);
+    assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), before);
+    await assert.rejects(withManagedHandoff(handoffParams(), async controls => {
+      controls.retainPauses();
+      throw new Error("Resource rollback uncertain");
+    }), error => error.deliveryReceipt.status === "not_applied" && error.deliveryReceipt.sourcePaused);
+    assert.equal((await getAgent("source")).state, "paused");
+  `);
+});
+
+test("handoff detects a source change before importing receiving context", async () => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    await assert.rejects(withManagedHandoff(handoffParams(), async controls => {
+      await importSnapshot({ ...await capture(), toolState: { changedWhileTransferring: true } });
+      return controls.deliverContext();
+    }), error => error.code === "HANDOFF_CONTEXT_CONFLICT" && error.deliveryReceipt.status === "not_applied");
+    assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), before);
+    assert.deepEqual((await capture()).toolState, { changedWhileTransferring: true });
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal((await getAgent("receiver")).state, "idle");
+  `);
+});
+
+test("partial import failure retains both pauses and the verified receiver safety checkpoint", async () => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    const originalImport = driver.applyCheckpoint.bind(driver);
+    driver.applyCheckpoint = async (...args) => {
+      await originalImport(...args);
+      throw new Error("Driver disconnected after mutating live state");
+    };
+    let receipt;
+    await assert.rejects(withManagedHandoff(handoffParams(), controls => controls.deliverContext()), error => {
+      receipt = error.deliveryReceipt;
+      return receipt.status === "uncertain";
+    });
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await getAgent("receiver")).state, "paused");
+    const saved = await restoreCheckpoint(receipt.safetyCheckpointId, { verify: true });
+    assert.deepEqual(saved.conversationHistory, JSON.parse(JSON.stringify(before.conversationHistory)));
+    assert.deepEqual(saved.tokenUsage, before.tokenUsage);
+    const after = await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true });
+    assert.equal(after.conversationHistory.length, before.conversationHistory.length + 1);
+    await assert.rejects(sendMessage("receiver", "user", "never replay"), error => error.code === "AGENT_PAUSED");
+  `);
+});
+
+test("verified context followed by a journal failure leaves both sessions paused", async () => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    await assert.rejects(withManagedHandoff(handoffParams(), async controls => {
+      await controls.deliverContext();
+      throw new Error("Completion journal unavailable");
+    }), error => error.deliveryReceipt.status === "verified" && !!error.deliveryReceipt.deliveredAt);
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await getAgent("receiver")).state, "paused");
+    const after = await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true });
+    assert.equal(after.conversationHistory.length, before.conversationHistory.length + 1);
+  `);
+});
+
+test("handoff cancellation before import restores admission after compensation", async () => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    let allowed = true;
+    let compensated = false;
+    await assert.rejects(withManagedHandoff({ ...handoffParams(), canProceed: () => allowed }, async controls => {
+      allowed = false;
+      try {
+        await controls.deliverContext();
+      } catch (error) {
+        assert.equal(controls.deliveryReceipt.status, "not_applied");
+        compensated = true;
+        throw error;
+      }
+    }), error => error.code === "HANDOFF_DELIVERY_CANCELLED" && error.deliveryReceipt.status === "not_applied");
+    assert.equal(compensated, true);
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal((await getAgent("receiver")).state, "idle");
+    assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), before);
+  `);
+});
+
+test("handoff cancellation after import exposes uncertainty inside the resource callback", async () => {
+  await runContextScenario(`
+    await createHandoffTarget();
+    let allowed = true;
+    let insideStatus;
+    const originalImport = driver.applyCheckpoint.bind(driver);
+    driver.applyCheckpoint = async (...args) => {
+      const imported = await originalImport(...args);
+      allowed = false;
+      return imported;
+    };
+    await assert.rejects(withManagedHandoff({ ...handoffParams(), canProceed: () => allowed }, async controls => {
+      try {
+        return await controls.deliverContext();
+      } catch (error) {
+        insideStatus = controls.deliveryReceipt.status;
+        throw error;
+      }
+    }), error => error.code === "HANDOFF_DELIVERY_CANCELLED" && error.deliveryReceipt.status === "uncertain");
+    assert.equal(insideStatus, "uncertain");
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await getAgent("receiver")).state, "paused");
   `);
 });
