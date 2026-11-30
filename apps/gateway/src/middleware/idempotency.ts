@@ -10,23 +10,18 @@
 
 import { createHash } from "node:crypto";
 import type { Context, Next } from "hono";
+import { sqlite } from "../db/connection";
 import { getCorrelationId, getLogger } from "./correlation";
+import {
+  type IdempotencyRecord,
+  SqliteIdempotencyStore,
+} from "./idempotency.store";
 
 // ============================================================================
 // Types
 // ============================================================================
 
-export interface IdempotencyRecord {
-  key: string;
-  method: string;
-  path: string;
-  status: number;
-  headers: Record<string, string>;
-  body: string | ArrayBuffer | null;
-  createdAt: Date;
-  expiresAt: Date;
-  fingerprint: string;
-}
+export type { IdempotencyRecord } from "./idempotency.store";
 
 export interface IdempotencyConfig {
   /** Header name for the idempotency key (default: "Idempotency-Key") */
@@ -41,19 +36,17 @@ export interface IdempotencyConfig {
   excludePaths?: string[];
 }
 
-type PendingOutcome = IdempotencyRecord | "retry" | "still_processing";
-
 type PendingRequest = {
-  fingerprint: string;
-  promise: Promise<PendingOutcome>;
-  settle: (outcome: PendingOutcome) => void;
   createdAt: number;
   waitExpired: boolean;
+  wake: Set<() => void>;
 };
 
-/** Maximum age for pending requests before they're considered stale (5 minutes) */
 const PENDING_REQUEST_MAX_AGE_MS = 5 * 60 * 1000;
-
+const OTHER_WORKER_WAIT_MS = 1000;
+const MAX_REPLAY_BYTES = 10 * 1024 * 1024;
+const activeOwners = new Set<PendingRequest>();
+const defaultStore = new SqliteIdempotencyStore(sqlite);
 // ============================================================================
 // Key Scoping
 // ============================================================================
@@ -84,117 +77,62 @@ function getIdempotencyScopeKey(c: Context): string | null {
 }
 
 function getScopedIdempotencyKey(c: Context, idempotencyKey: string): string {
-  return JSON.stringify([getIdempotencyScopeKey(c), idempotencyKey]);
+  // A token with no subject or API-key ID still identifies a distinct caller.
+  const auth = c.get("auth") as AuthLike | undefined;
+  const inputs = [
+    getIdempotencyScopeKey(c),
+    idempotencyKey,
+    auth?.userId || auth?.apiKeyId ? null : c.req.header("Authorization"),
+  ];
+  return createHash("sha256").update(JSON.stringify(inputs)).digest("hex");
 }
 
-// ============================================================================
-// In-Memory Store
-// ============================================================================
-
-const idempotencyStore = new Map<string, IdempotencyRecord>();
-const pendingRequests = new Map<string, PendingRequest>();
-
-/** Singleton cleanup interval handle */
 let cleanupIntervalHandle: ReturnType<typeof setInterval> | null = null;
 
-/**
- * Get a cached idempotency record.
- */
-export function getIdempotencyRecord(
-  key: string,
-): IdempotencyRecord | undefined {
-  const record = idempotencyStore.get(key);
-  if (!record) {
-    return undefined;
-  }
-  // Check expiration
-  if (record.expiresAt <= new Date()) {
-    idempotencyStore.delete(key);
-    return undefined;
-  }
-  return record;
+export function getIdempotencyRecord(key: string) {
+  return defaultStore.get(key);
 }
 
-/**
- * Store an idempotency record.
- */
 export function setIdempotencyRecord(record: IdempotencyRecord): void {
-  idempotencyStore.set(record.key, record);
+  defaultStore.set(record);
 }
 
-/**
- * Delete an idempotency record.
- */
 export function deleteIdempotencyRecord(key: string): boolean {
-  return idempotencyStore.delete(key);
+  return defaultStore.delete(key);
 }
 
-/**
- * Clear expired records from the store.
- */
 export function pruneExpiredRecords(): number {
-  const now = new Date();
-  let count = 0;
-  for (const [key, record] of idempotencyStore) {
-    if (record.expiresAt <= now) {
-      idempotencyStore.delete(key);
-      count++;
-    }
-  }
-  return count;
+  return defaultStore.prune();
 }
 
-/**
- * Release waiters after the deadline. Only the owner can release the key:
- * a slow handler can still commit a side effect after its waiters time out.
- */
 export function pruneStalePendingRequests(): number {
-  const now = Date.now();
   let count = 0;
-  for (const pending of pendingRequests.values()) {
+  for (const pending of activeOwners) {
     if (
       !pending.waitExpired &&
-      now - pending.createdAt > PENDING_REQUEST_MAX_AGE_MS
+      Date.now() - pending.createdAt > PENDING_REQUEST_MAX_AGE_MS
     ) {
       pending.waitExpired = true;
-      pending.settle("still_processing");
+      for (const wake of pending.wake) wake();
       count++;
     }
   }
   return count;
 }
 
-/**
- * Clear all records from the store (for testing).
- */
+/** Clear the test database and local waiters. */
 export function clearIdempotencyStore(): void {
   stopIdempotencyCleanup();
-  idempotencyStore.clear();
-  pendingRequests.clear();
+  defaultStore.clear();
+  for (const pending of activeOwners) {
+    for (const wake of pending.wake) wake();
+  }
+  activeOwners.clear();
 }
 
-/**
- * Enforce maximum number of records in the store.
- * Removes oldest records (based on insertion order) until size <= max.
- */
 export function enforceMaxRecords(max: number): number {
-  if (idempotencyStore.size <= max) {
-    return 0;
-  }
-
-  let count = 0;
-  // Map iterates in insertion order. Since we only append new records,
-  // the first items are the oldest.
-  const iterator = idempotencyStore.keys();
-  while (idempotencyStore.size > max) {
-    const result = iterator.next();
-    if (result.done) break;
-    idempotencyStore.delete(result.value);
-    count++;
-  }
-  return count;
+  return defaultStore.trim(max);
 }
-
 /**
  * Stop the cleanup interval (for graceful shutdown or testing).
  */
@@ -208,30 +146,8 @@ export function stopIdempotencyCleanup(): void {
 /**
  * Get store statistics.
  */
-export function getIdempotencyStats(): {
-  totalRecords: number;
-  pendingRequests: number;
-  oldestRecord: Date | null;
-  newestRecord: Date | null;
-} {
-  let oldest: Date | null = null;
-  let newest: Date | null = null;
-
-  for (const record of idempotencyStore.values()) {
-    if (!oldest || record.createdAt < oldest) {
-      oldest = record.createdAt;
-    }
-    if (!newest || record.createdAt > newest) {
-      newest = record.createdAt;
-    }
-  }
-
-  return {
-    totalRecords: idempotencyStore.size,
-    pendingRequests: pendingRequests.size,
-    oldestRecord: oldest,
-    newestRecord: newest,
-  };
+export function getIdempotencyStats() {
+  return defaultStore.stats();
 }
 
 // ============================================================================
@@ -247,6 +163,16 @@ async function generateFingerprint(request: Request): Promise<string> {
     request.method,
     url.pathname + url.search,
     request.headers.get("content-type"),
+    // Route-level credentials and selectors must match before replay bypasses
+    // the handler. A changed selector must never start a second operation.
+    ...[
+      "x-pipeline-webhook-token",
+      "x-session-id",
+      "x-agent-id",
+      "x-user-id",
+      "x-user",
+      "x-connection-id",
+    ].map((header) => request.headers.get(header)),
   ];
   return createHash("sha256")
     .update(JSON.stringify(meta))
@@ -286,6 +212,86 @@ const DEFAULT_CONFIG: Required<IdempotencyConfig> = {
   excludePaths: [],
 };
 
+function errorResponse(
+  c: Context,
+  status: 408 | 409 | 503,
+  code: string,
+  message: string,
+) {
+  return c.json(
+    {
+      error: {
+        code,
+        message,
+        correlationId: getCorrelationId(),
+        timestamp: new Date().toISOString(),
+      },
+    },
+    status,
+  );
+}
+
+/** Wake on local completion, remote poll deadline, or client disconnect. */
+function waitForOwner(
+  pending: PendingRequest | undefined,
+  signal: AbortSignal,
+  ms: number,
+) {
+  return new Promise<void>((resolve) => {
+    const wake = () => {
+      clearTimeout(timer);
+      pending?.wake.delete(wake);
+      signal.removeEventListener("abort", wake);
+      resolve();
+    };
+    const timer = setTimeout(wake, ms);
+    pending?.wake.add(wake);
+    signal.addEventListener("abort", wake, { once: true });
+    if (signal.aborted) wake();
+  });
+}
+
+async function responseBody(
+  response: Response,
+): Promise<ArrayBuffer | null | undefined> {
+  if (!response.body) return null;
+  if (
+    Number(response.headers.get("content-length")) > MAX_REPLAY_BYTES ||
+    response.headers
+      .get("content-type")
+      ?.toLowerCase()
+      .startsWith("text/event-stream")
+  ) {
+    return undefined;
+  }
+  const reader = response.clone().body!.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+        return bytes.buffer;
+      }
+      size += value.byteLength;
+      if (size > MAX_REPLAY_BYTES) {
+        // The original branch belongs to the client; never await tee cancellation.
+        void reader.cancel().catch(() => {});
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /**
  * Idempotency middleware for Hono.
  *
@@ -294,14 +300,21 @@ const DEFAULT_CONFIG: Required<IdempotencyConfig> = {
  * app.use("/api/*", idempotencyMiddleware());
  * ```
  */
-export function idempotencyMiddleware(config: IdempotencyConfig = {}) {
+export function idempotencyMiddleware(
+  config: IdempotencyConfig = {},
+  store = defaultStore,
+) {
+  const localOwners = new Map<string, PendingRequest>();
   const settings = { ...DEFAULT_CONFIG, ...config };
 
   // Start periodic cleanup (singleton - only creates one interval regardless of how many times middleware is mounted)
-  if (cleanupIntervalHandle === null) {
+  if (store === defaultStore && cleanupIntervalHandle === null) {
     cleanupIntervalHandle = setInterval(() => {
-      pruneExpiredRecords();
-      enforceMaxRecords(settings.maxRecords);
+      try {
+        store.prune();
+      } catch {
+        getLogger().error("Idempotency receipt cleanup failed");
+      }
       pruneStalePendingRequests();
     }, 60000); // Every minute
 
@@ -354,89 +367,115 @@ export function idempotencyMiddleware(config: IdempotencyConfig = {}) {
     }
 
     const fingerprint = await generateFingerprint(c.req.raw);
-    // Acquire synchronously after fingerprinting. When an owner fails, all
-    // waiters re-enter this loop so only one can become the next owner.
+    const signal = c.req.raw.signal;
+    const remoteDeadline = Date.now() + OTHER_WORKER_WAIT_MS;
+    let token: string;
     while (true) {
-      const cached = getIdempotencyRecord(scopedKey);
-      if (cached) {
-        return cached.fingerprint === fingerprint
-          ? replayResponse(cached)
-          : mismatchResponse(c);
-      }
-      const pending = pendingRequests.get(scopedKey);
-      if (!pending) break;
-      if (pending.fingerprint !== fingerprint) return mismatchResponse(c);
-
-      const outcome = await pending.promise;
-      if (outcome === "still_processing") {
-        return c.json(
-          {
-            error: {
-              code: "IDEMPOTENCY_IN_PROGRESS",
-              message:
-                "The original request is still processing. Retry with the same key.",
-              correlationId: getCorrelationId(),
-              timestamp: new Date().toISOString(),
-            },
-          },
-          409,
+      if (signal.aborted)
+        return errorResponse(
+          c,
+          408,
+          "REQUEST_ABORTED",
+          "The request was canceled.",
+        );
+      let claim: ReturnType<SqliteIdempotencyStore["claim"]>;
+      try {
+        claim = store.claim(scopedKey, fingerprint, settings.maxRecords);
+      } catch {
+        log.error("Idempotency receipt store unavailable");
+        return errorResponse(
+          c,
+          503,
+          "IDEMPOTENCY_STORE_UNAVAILABLE",
+          "The gateway cannot verify this idempotency key.",
         );
       }
-      if (outcome !== "retry") return replayResponse(outcome);
+      if (claim.kind === "acquired") {
+        token = claim.owner;
+        break;
+      }
+      if (claim.kind === "completed") return replayResponse(claim.record);
+      if (claim.kind === "mismatch") return mismatchResponse(c);
+      if (claim.kind === "full")
+        return errorResponse(
+          c,
+          503,
+          "IDEMPOTENCY_STORE_FULL",
+          "The gateway cannot accept a new idempotency key yet.",
+        );
+      if (claim.kind === "unavailable")
+        return errorResponse(
+          c,
+          409,
+          "IDEMPOTENCY_RESULT_UNAVAILABLE",
+          "The request completed, but its response cannot be replayed. Check the operation status.",
+        );
+      const local = localOwners.get(scopedKey);
+      const wait = local
+        ? local.createdAt + PENDING_REQUEST_MAX_AGE_MS - Date.now()
+        : remoteDeadline - Date.now();
+      if (local?.waitExpired || wait <= 0) {
+        return errorResponse(
+          c,
+          409,
+          "IDEMPOTENCY_IN_PROGRESS",
+          "The original request has no confirmed result. Check its status before retrying.",
+        );
+      }
+      await waitForOwner(local, signal, local ? wait : Math.min(wait, 100));
     }
 
-    const { promise, resolve: settle } =
-      Promise.withResolvers<PendingOutcome>();
-    const owner = {
-      fingerprint,
-      promise,
-      settle,
+    const owner: PendingRequest = {
       createdAt: Date.now(),
       waitExpired: false,
+      wake: new Set(),
     };
-    pendingRequests.set(scopedKey, owner);
-    let outcome: PendingOutcome = "retry";
+    activeOwners.add(owner);
+    localOwners.set(scopedKey, owner);
     try {
       await next();
-
       const response = c.res;
       const { status } = response;
       const cacheable =
         (status >= 200 && status < 300) ||
         (status >= 400 && status < 500 && ![408, 425, 429].includes(status));
-      if (cacheable) {
+      if (!cacheable) {
+        // Preserve explicit retryable HTTP failures. If the worker disappears
+        // before receiving a response, the durable owner is intentionally kept.
+        store.release(scopedKey, token);
+        return;
+      }
+      const body = await responseBody(response);
+      const createdAt = new Date();
+      const expiresAt = new Date(createdAt.getTime() + settings.ttlMs);
+      let record: IdempotencyRecord | undefined;
+      if (body !== undefined) {
         const headers: Record<string, string> = {};
         response.headers.forEach((value, key) => {
           if (
             key === "content-type" ||
             key === "location" ||
             key.startsWith("x-")
-          ) {
+          )
             headers[key] = value;
-          }
         });
-        const record: IdempotencyRecord = {
+        record = {
           key: scopedKey,
           method,
           path,
           status,
           headers,
-          body:
-            response.body === null
-              ? null
-              : await response.clone().arrayBuffer(),
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + settings.ttlMs),
+          body,
+          createdAt,
+          expiresAt,
           fingerprint,
         };
-        setIdempotencyRecord(record);
-        outcome = record;
-        log.debug({ status }, "Cached idempotent response");
       }
+      store.finish(scopedKey, token, expiresAt.getTime(), record);
     } finally {
-      if (pendingRequests.get(scopedKey) === owner)
-        pendingRequests.delete(scopedKey);
-      settle(outcome);
+      activeOwners.delete(owner);
+      localOwners.delete(scopedKey);
+      for (const wake of owner.wake) wake();
     }
   };
 }

@@ -2035,3 +2035,18 @@ export const fileReservations = sqliteTable(
 // ============================================================================
 
 export * from "./schema/alert-channels";
+
+// An unresolved owner may have performed an external effect before a crash.
+// Only completed records receive an expiry and become eligible for reuse.
+export const httpIdempotency = sqliteTable(
+  "http_idempotency",
+  {
+    keyHash: text("key_hash").primaryKey(),
+    fingerprint: text("fingerprint").notNull(),
+    owner: text("owner"),
+    createdAt: integer("created_at").notNull(),
+    expiresAt: integer("expires_at"),
+    response: blob("response", { mode: "buffer" }),
+  },
+  (table) => [index("http_idempotency_expiry_idx").on(table.expiresAt)],
+);

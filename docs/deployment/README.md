@@ -154,6 +154,20 @@ The gateway build includes SQLite migrations in `dist/migrations`. Set
 `DB_AUTO_MIGRATE=1` when the gateway should apply them at startup, and persist the
 SQLite file configured by `DB_FILE_NAME` outside the container's writable layer.
 
+HTTP mutation retries share receipts through the gateway database. Each gateway
+worker should use the same database and stable `FLYWHEEL_SECRET_KEY` to replay
+encrypted responses after a restart. With no configured secret, the gateway
+creates a private `<database filename>.idempotency.key` file. Persist and back
+up that file alongside SQLite. An unreadable receipt returns HTTP 503.
+
+A worker claims a key before dispatch. If it dies before recording a result,
+a retry returns HTTP 409 with `IDEMPOTENCY_IN_PROGRESS`. Reconcile the original
+operation with its resource or external system before issuing a fresh key.
+Unresolved claims stay reserved. Completed receipts expire after 24 hours by
+default. Event streams and bodies over 10 MiB are delivered to the first
+caller; a retry within the TTL returns HTTP 409 with
+`IDEMPOTENCY_RESULT_UNAVAILABLE`.
+
 The Claude Agent SDK remains an external runtime dependency because it resolves
 its native executable and assets from its installed package. Keep optional
 dependencies enabled during installation and retain both the root and gateway
