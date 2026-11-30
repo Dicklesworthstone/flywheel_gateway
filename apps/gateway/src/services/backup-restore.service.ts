@@ -3,8 +3,8 @@
  * (bd-96zfn, bd-2qmrc, bd-4gn6m)
  *
  * Provides:
- * - Pre-backup SQLite `PRAGMA integrity_check` verification and SHA-256 manifest signing (bd-4gn6m)
- * - Redacted workspace snapshots (config, policies, event logs, redacted secrets) (bd-96zfn)
+ * - Pre-backup SQLite `PRAGMA integrity_check` verification and SHA-256 manifest checksums (bd-4gn6m)
+ * - Workspace policy snapshots (safety settings, budgets, approval workflows and rules) (bd-96zfn)
  * - Fail-closed restore validation (refuses corrupt or tampered backups) (bd-4gn6m)
  * - Two-step mark-then-purge data retention policies for sessions, event logs, job logs,
  *   and protected audit records (bd-2qmrc)
@@ -13,8 +13,21 @@
 import { createHash } from "node:crypto";
 import { ulid } from "ulid";
 import { z } from "zod";
-import { sqlite } from "../db";
-import { redactSensitiveData } from "./audit-redaction.service";
+import { auditLogs, db, sqlite } from "../db";
+import { getCorrelationId } from "../middleware/correlation";
+import {
+  kvClearNamespace,
+  kvGet,
+  kvGetAll,
+  kvSet,
+} from "./kv-persistence.service";
+import {
+  applyWorkspacePolicy,
+  captureWorkspacePolicy,
+  InvalidBackupError,
+  validatePolicyForRecovery,
+  WorkspacePolicySnapshotSchema,
+} from "./workspace-policy-snapshot";
 
 // ============================================================================
 // Schemas & Types
@@ -39,19 +52,47 @@ export const RetentionPolicyConfigSchema = z.object({
 
 export type RetentionPolicyConfig = z.infer<typeof RetentionPolicyConfigSchema>;
 
-export interface BackupManifest {
-  id: string;
-  workspaceId: string;
-  label: string;
-  integrityCheck: "ok" | "corrupt";
-  sqliteIntegrityDetail: string;
-  checksumSha256: string;
-  payload: {
-    configSnapshot: Record<string, unknown>;
-    redactedSecrets: Record<string, unknown>;
-    eventLogCount: number;
-  };
-  createdAt: string;
+const manifestFields = z.strictObject({
+  formatVersion: z.literal(1),
+  id: z.string().regex(/^bkp_[0-9A-HJKMNP-TV-Z]{26}$/),
+  workspaceId: z.string().min(1),
+  label: z.string().min(1).max(120),
+  integrityCheck: z.enum(["ok", "corrupt"]),
+  sqliteIntegrityDetail: z.string(),
+  createdAt: z.iso.datetime(),
+  payload: z.strictObject({
+    configSnapshot: WorkspacePolicySnapshotSchema,
+    redactedSecrets: z.record(z.string(), z.literal("[REMOVED]")),
+    eventLogCount: z.literal(0),
+  }),
+});
+export const BackupArchiveSchema = manifestFields.extend({
+  checksumSha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export type BackupManifest = z.infer<typeof BackupArchiveSchema>;
+
+export const backupArchiveMaxBytes = 4 * 1024 * 1024;
+const backupNamespace = "workspace_policy_backups_v1";
+const required = { required: true };
+export { InvalidBackupError };
+
+function auditBackup(
+  action: "create" | "import" | "restore",
+  manifest: BackupManifest,
+  actor?: string,
+) {
+  db.insert(auditLogs)
+    .values({
+      id: ulid(),
+      action: `backup.${action}`,
+      resource: manifest.id,
+      resourceType: "workspace_backup",
+      outcome: "success",
+      createdAt: new Date(),
+      correlationId: getCorrelationId(),
+      metadata: { workspaceId: manifest.workspaceId, actor: actor ?? "local" },
+    })
+    .run();
 }
 
 export interface RetentionSubjectRow {
@@ -65,7 +106,6 @@ export interface RetentionSubjectRow {
 // State Stores
 // ============================================================================
 
-const backupsStore = new Map<string, BackupManifest>();
 const retentionRowsStore = new Map<string, RetentionSubjectRow>();
 let currentRetentionPolicy: RetentionPolicyConfig =
   RetentionPolicyConfigSchema.parse({});
@@ -84,14 +124,11 @@ export function runSqliteIntegrityCheck(simulateCorrupt: boolean = false): {
       detail: "Simulated PRAGMA integrity_check corruption error",
     };
   }
-  if (!sqlite) {
-    return { status: "ok", detail: "ok (in-memory store)" };
-  }
   try {
     const row = sqlite.query("PRAGMA integrity_check").get() as
       | { integrity_check?: string }
       | undefined;
-    const msg = row?.integrity_check ?? "ok";
+    const msg = row?.integrity_check ?? "No SQLite integrity result";
     return {
       status: msg.toLowerCase() === "ok" ? "ok" : "corrupt",
       detail: msg,
@@ -104,52 +141,127 @@ export function runSqliteIntegrityCheck(simulateCorrupt: boolean = false): {
   }
 }
 
-function computePayloadChecksum(payload: BackupManifest["payload"]): string {
-  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+function checksum(fields: z.infer<typeof manifestFields>): string {
+  return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+}
+
+function verifyArchive(input: unknown, workspaceId?: string): BackupManifest {
+  const parsed = BackupArchiveSchema.safeParse(input);
+  if (!parsed.success)
+    throw new InvalidBackupError(
+      "Invalid or unsupported workspace backup format",
+    );
+  const { checksumSha256, ...fields } = parsed.data;
+  if (fields.integrityCheck !== "ok" || fields.sqliteIntegrityDetail !== "ok") {
+    throw new InvalidBackupError("Backup failed SQLite integrity check");
+  }
+  if (checksum(fields) !== checksumSha256)
+    throw new InvalidBackupError("Backup manifest SHA-256 checksum mismatch");
+  if (workspaceId !== undefined && workspaceId !== fields.workspaceId) {
+    throw new InvalidBackupError("Backup belongs to a different workspace");
+  }
+  validatePolicyForRecovery(fields.payload.configSnapshot);
+  return parsed.data;
 }
 
 export function createWorkspaceBackup(
   input: z.input<typeof CreateBackupInputSchema> = {},
+  actor?: string,
 ): BackupManifest {
   const parsed = CreateBackupInputSchema.parse(input);
-  const integrity = runSqliteIntegrityCheck(parsed.simulateCorruptIntegrity);
-
-  const payload: BackupManifest["payload"] = {
-    configSnapshot: redactSensitiveData(parsed.configSnapshot) as Record<
-      string,
-      unknown
-    >,
-    redactedSecrets: redactSensitiveData(parsed.secretsSnapshot) as Record<
-      string,
-      unknown
-    >,
-    eventLogCount: parsed.eventLogCount,
-  };
-
-  const manifest: BackupManifest = {
-    id: `bkp_${ulid()}`,
-    workspaceId: parsed.workspaceId,
-    label: parsed.label,
-    integrityCheck: integrity.status,
-    sqliteIntegrityDetail: integrity.detail,
-    checksumSha256: computePayloadChecksum(payload),
-    payload,
-    createdAt: new Date().toISOString(),
-  };
-
-  backupsStore.set(manifest.id, manifest);
-  return manifest;
+  return sqlite
+    .transaction(() => {
+      const integrity = runSqliteIntegrityCheck(
+        parsed.simulateCorruptIntegrity,
+      );
+      const fields: z.infer<typeof manifestFields> = {
+        formatVersion: 1,
+        id: `bkp_${ulid()}`,
+        workspaceId: parsed.workspaceId,
+        label: parsed.label,
+        integrityCheck: integrity.status,
+        sqliteIntegrityDetail: integrity.detail,
+        createdAt: new Date().toISOString(),
+        payload: {
+          configSnapshot: captureWorkspacePolicy(parsed.workspaceId),
+          redactedSecrets: Object.fromEntries(
+            Object.keys(parsed.secretsSnapshot).map((key) => [
+              key,
+              "[REMOVED]" as const,
+            ]),
+          ),
+          eventLogCount: 0,
+        },
+      };
+      const manifest = { ...fields, checksumSha256: checksum(fields) };
+      if (Buffer.byteLength(JSON.stringify(manifest)) > backupArchiveMaxBytes) {
+        throw new InvalidBackupError(
+          "Workspace policy backup exceeds the 4 MiB archive limit",
+        );
+      }
+      kvSet(backupNamespace, manifest.id, manifest, required);
+      auditBackup("create", manifest, actor);
+      return manifest;
+    })
+    .immediate();
 }
 
 export function listWorkspaceBackups(workspaceId?: string): BackupManifest[] {
-  const all = Array.from(backupsStore.values());
-  if (!workspaceId) return all;
-  return all.filter((b) => b.workspaceId === workspaceId);
+  return kvGetAll<BackupManifest>(backupNamespace, required)
+    .map((row) => row.value)
+    .filter(
+      (backup) =>
+        workspaceId === undefined || backup.workspaceId === workspaceId,
+    )
+    .sort((a, b) => b.id.localeCompare(a.id));
+}
+
+export function exportWorkspaceBackup(id: string): BackupManifest | undefined {
+  const manifest = kvGet<BackupManifest>(backupNamespace, id, required);
+  if (!manifest) return undefined;
+  if (manifest.id !== id)
+    throw new InvalidBackupError("Backup identifier mismatch");
+  return verifyArchive(manifest);
+}
+
+export function importWorkspaceBackup(
+  workspaceId: string,
+  archive: unknown,
+  actor?: string,
+): BackupManifest {
+  const manifest = verifyArchive(archive, workspaceId);
+  return sqlite
+    .transaction(() => {
+      const existing = kvGet<BackupManifest>(
+        backupNamespace,
+        manifest.id,
+        required,
+      );
+      if (existing) {
+        if (
+          verifyArchive(existing, workspaceId).checksumSha256 !==
+          manifest.checksumSha256
+        ) {
+          throw new InvalidBackupError(
+            "A different backup already uses this identifier",
+          );
+        }
+        return manifest;
+      }
+      kvSet(backupNamespace, manifest.id, manifest, required);
+      auditBackup("import", manifest, actor);
+      return manifest;
+    })
+    .immediate();
 }
 
 export function restoreWorkspaceBackup(
   backupId: string,
-  options?: { tamperPayloadForTest?: boolean },
+  options?: {
+    workspaceId?: string | undefined;
+    tamperPayloadForTest?: boolean | undefined;
+  },
+  actor?: string,
 ): {
   restored: boolean;
   backupId: string;
@@ -157,50 +269,49 @@ export function restoreWorkspaceBackup(
   reason: string;
   restoredPayload?: BackupManifest["payload"];
 } {
-  const manifest = backupsStore.get(backupId);
-  if (!manifest) {
+  try {
+    return sqlite
+      .transaction(() => {
+        const manifest = kvGet<BackupManifest>(
+          backupNamespace,
+          backupId,
+          required,
+        );
+        if (!manifest)
+          throw new InvalidBackupError(`Backup not found: ${backupId}`);
+        if (manifest.id !== backupId)
+          throw new InvalidBackupError("Backup identifier mismatch");
+        if (options?.tamperPayloadForTest) manifest.label += "!";
+        const verified = verifyArchive(manifest, options?.workspaceId);
+        applyWorkspacePolicy(
+          verified.workspaceId,
+          verified.payload.configSnapshot,
+        );
+        if (runSqliteIntegrityCheck().status !== "ok")
+          throw new InvalidBackupError(
+            "Restored database failed SQLite integrity check",
+          );
+        auditBackup("restore", verified, actor);
+        return {
+          restored: true,
+          backupId,
+          integrityVerified: true,
+          reason: "Workspace safety policies restored",
+          restoredPayload: verified.payload,
+        };
+      })
+      .immediate();
+  } catch (error) {
     return {
       restored: false,
       backupId,
       integrityVerified: false,
-      reason: `Backup not found: ${backupId}`,
+      reason:
+        error instanceof Error
+          ? error.message
+          : "Workspace policy restore failed",
     };
   }
-
-  // Gate 1: Refuse if backup's recorded SQLite integrity check was corrupt
-  if (manifest.integrityCheck !== "ok") {
-    return {
-      restored: false,
-      backupId,
-      integrityVerified: false,
-      reason: `Fail-closed: backup '${backupId}' failed SQLite integrity check (${manifest.sqliteIntegrityDetail})`,
-    };
-  }
-
-  // Gate 2: Verify SHA-256 manifest checksum
-  const candidatePayload = options?.tamperPayloadForTest
-    ? {
-        ...manifest.payload,
-        eventLogCount: manifest.payload.eventLogCount + 999,
-      }
-    : manifest.payload;
-  const actualChecksum = computePayloadChecksum(candidatePayload);
-  if (actualChecksum !== manifest.checksumSha256) {
-    return {
-      restored: false,
-      backupId,
-      integrityVerified: false,
-      reason: `Fail-closed: backup manifest SHA-256 checksum mismatch`,
-    };
-  }
-
-  return {
-    restored: true,
-    backupId,
-    integrityVerified: true,
-    reason: "Backup integrity and manifest checksum verified; restore complete",
-    restoredPayload: structuredClone(manifest.payload),
-  };
 }
 
 // ============================================================================
@@ -277,7 +388,7 @@ export function runRetentionPurgeJob(params?: {
 }
 
 export function clearBackupRestoreForTesting(): void {
-  backupsStore.clear();
+  kvClearNamespace(backupNamespace);
   retentionRowsStore.clear();
   currentRetentionPolicy = RetentionPolicyConfigSchema.parse({});
 }

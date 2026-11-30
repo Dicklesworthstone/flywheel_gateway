@@ -5,12 +5,17 @@
  */
 
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { requireAdminMiddleware } from "../middleware/auth";
 import {
+  backupArchiveMaxBytes,
   CreateBackupInputSchema,
   configureRetentionPolicy,
   createWorkspaceBackup,
+  exportWorkspaceBackup,
+  InvalidBackupError,
+  importWorkspaceBackup,
   listWorkspaceBackups,
   RetentionPolicyConfigSchema,
   restoreWorkspaceBackup,
@@ -56,26 +61,96 @@ backups.get("/", (c) => {
 });
 
 backups.post("/", async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const parsed = CreateBackupInputSchema.safeParse(body);
+  const body = await c.req.json().catch(() => null);
+  const parsed = CreateBackupInputSchema.omit({
+    simulateCorruptIntegrity: true,
+  }).safeParse(body);
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-  const manifest = createWorkspaceBackup(parsed.data);
-  return sendCreated(
-    c,
-    "workspace_backup",
-    manifest,
-    `/backups/${manifest.id}`,
-  );
+  try {
+    const manifest = createWorkspaceBackup(parsed.data, c.get("auth")?.userId);
+    return sendCreated(
+      c,
+      "workspace_backup",
+      manifest,
+      `/backups/${manifest.id}/export`,
+    );
+  } catch (error) {
+    if (error instanceof InvalidBackupError)
+      return sendError(c, "INVALID_REQUEST", error.message, 400);
+    throw error;
+  }
 });
+
+backups.get("/:id/export", (c) => {
+  try {
+    const manifest = exportWorkspaceBackup(c.req.param("id"));
+    if (!manifest)
+      return sendNotFound(c, "workspace_backup", c.req.param("id"));
+    c.header(
+      "Content-Disposition",
+      `attachment; filename="${manifest.id}.json"`,
+    );
+    c.header("Cache-Control", "no-store");
+    return c.json(manifest);
+  } catch (error) {
+    if (error instanceof InvalidBackupError)
+      return sendError(c, "INVALID_REQUEST", error.message, 400);
+    throw error;
+  }
+});
+
+backups.post(
+  "/import",
+  bodyLimit({ maxSize: backupArchiveMaxBytes }),
+  async (c) => {
+    const workspaceId = c.req.query("workspaceId");
+    if (!workspaceId)
+      return sendError(
+        c,
+        "INVALID_REQUEST",
+        "Select the target workspaceId before importing",
+        400,
+      );
+    const archive = await c.req.json().catch(() => null);
+    try {
+      const manifest = importWorkspaceBackup(
+        workspaceId,
+        archive,
+        c.get("auth")?.userId,
+      );
+      return sendCreated(
+        c,
+        "workspace_backup",
+        manifest,
+        `/backups/${manifest.id}/export`,
+      );
+    } catch (error) {
+      if (error instanceof InvalidBackupError)
+        return sendError(c, "INVALID_REQUEST", error.message, 400);
+      throw error;
+    }
+  },
+);
 
 backups.post("/:id/restore", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json().catch(() => ({}))) as {
-    tamperPayloadForTest?: boolean;
-  };
-  const res = restoreWorkspaceBackup(id, body);
+  const text = await c.req.text();
+  let body: unknown = {};
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return sendError(c, "INVALID_REQUEST", "Invalid restore body", 400);
+    }
+  }
+  const options = z
+    .object({ workspaceId: z.string().min(1).optional() })
+    .safeParse(body);
+  if (!options.success)
+    return sendValidationError(c, transformZodError(options.error));
+  const res = restoreWorkspaceBackup(id, options.data, c.get("auth")?.userId);
   if (!res.restored) {
     return sendError(c, "INVALID_REQUEST", res.reason, 400);
   }
