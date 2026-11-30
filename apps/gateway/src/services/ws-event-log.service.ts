@@ -41,6 +41,7 @@ export interface ReplayResult {
   hasMore: boolean;
   cursorExpired: boolean;
   usedSnapshot: boolean;
+  retryAfterMs?: number;
 }
 
 export interface WsEventLogStats {
@@ -104,9 +105,7 @@ const CHANNEL_CONFIG_CACHE_TTL_MS = isTestEnvironment() ? 0 : 5000;
 let cachedChannelConfigs: (typeof wsChannelConfig.$inferSelect)[] | undefined;
 let cachedChannelConfigsAt = 0;
 
-async function getChannelConfigs(): Promise<
-  (typeof wsChannelConfig.$inferSelect)[]
-> {
+function getChannelConfigs(): (typeof wsChannelConfig.$inferSelect)[] {
   if (CHANNEL_CONFIG_CACHE_TTL_MS > 0) {
     const ageMs = Date.now() - cachedChannelConfigsAt;
     if (cachedChannelConfigs && ageMs < CHANNEL_CONFIG_CACHE_TTL_MS) {
@@ -114,7 +113,7 @@ async function getChannelConfigs(): Promise<
     }
   }
 
-  const configs = await db.select().from(wsChannelConfig);
+  const configs = db.select().from(wsChannelConfig).all();
   cachedChannelConfigs = configs;
   cachedChannelConfigsAt = Date.now();
   return configs;
@@ -135,10 +134,8 @@ function getDefaultConfigForChannel(channel: string): ResolvedChannelConfig {
   return { ...DEFAULT_CONFIG, retentionMs, maxEvents };
 }
 
-async function resolveChannelConfig(
-  channel: string,
-): Promise<ResolvedChannelConfig> {
-  const configs = await getChannelConfigs();
+function resolveChannelConfig(channel: string): ResolvedChannelConfig {
+  const configs = getChannelConfigs();
 
   let best: typeof wsChannelConfig.$inferSelect | undefined;
   let bestScore = -1;
@@ -190,7 +187,9 @@ function toHubMessage(row: typeof wsEventLog.$inferSelect): HubMessage | null {
   return {
     id: row.id,
     cursor: row.cursor,
-    timestamp: row.createdAt.toISOString(),
+    timestamp: new Date(
+      decodeCursor(row.cursor)?.timestamp ?? row.createdAt,
+    ).toISOString(),
     channel: row.channel,
     type: row.messageType as HubMessage["type"],
     payload: parsedPayload,
@@ -201,7 +200,7 @@ function toHubMessage(row: typeof wsEventLog.$inferSelect): HubMessage | null {
 export async function persistEvent(event: PersistableEvent): Promise<boolean> {
   if (!isEnabled()) return false;
 
-  const config = await resolveChannelConfig(event.channel);
+  const config = resolveChannelConfig(event.channel);
   if (!config.persistEvents) return false;
 
   const cursorData = decodeCursor(event.cursor);
@@ -220,8 +219,7 @@ export async function persistEvent(event: PersistableEvent): Promise<boolean> {
       : null;
 
   try {
-    await db
-      .insert(wsEventLog)
+    db.insert(wsEventLog)
       .values({
         id: event.id,
         channel: event.channel,
@@ -241,7 +239,8 @@ export async function persistEvent(event: PersistableEvent): Promise<boolean> {
         createdAt,
         ...(expiresAt !== null && { expiresAt }),
       })
-      .onConflictDoNothing();
+      .onConflictDoNothing()
+      .run();
     return true;
   } catch (error) {
     logger.warn(
@@ -273,35 +272,46 @@ export function clearConnectionRateLimits(connectionId: string): void {
   connectionRateLimits.delete(connectionId);
 }
 
-function isRateLimited(connectionId: string, maxPerMinute: number): boolean {
-  if (maxPerMinute <= 0) return false;
+function replayRetryAfterMs(
+  connectionId: string,
+  maxPerMinute: number,
+): number {
+  if (maxPerMinute <= 0) return 0;
 
   const now = Date.now();
   const state = connectionRateLimits.get(connectionId);
   if (!state) {
     connectionRateLimits.set(connectionId, { windowStartMs: now, count: 1 });
-    return false;
+    return 0;
   }
 
   const elapsed = now - state.windowStartMs;
   if (elapsed >= 60_000) {
     connectionRateLimits.set(connectionId, { windowStartMs: now, count: 1 });
-    return false;
+    return 0;
   }
 
-  if (state.count >= maxPerMinute) return true;
+  if (state.count >= maxPerMinute) return 60_000 - elapsed;
   state.count++;
-  return false;
+  return 0;
 }
 
 export async function replayEvents(
   request: ReplayRequest,
   limit = 100,
 ): Promise<ReplayResult> {
+  return readEventReplay(request, limit);
+}
+
+// bun:sqlite is synchronous. Keeping the read and the handoff to live delivery
+// in the same event-loop turn prevents a publish from overtaking missed events.
+export function readEventReplay(
+  request: ReplayRequest,
+  limit = 100,
+): ReplayResult {
   const startedAt = Date.now();
   const safeLimit = Math.max(1, Math.min(limit, 1000));
 
-  const config = await resolveChannelConfig(request.channel);
   const now = new Date();
 
   const emptyResult: ReplayResult = {
@@ -311,9 +321,17 @@ export async function replayEvents(
     usedSnapshot: false,
   };
 
-  // Rate limit (per-connection, per-minute)
-  if (isRateLimited(request.connectionId, config.maxReplayRequestsPerMinute)) {
-    await writeReplayAuditLog({
+  if (!isEnabled())
+    return { ...emptyResult, cursorExpired: !!request.fromCursor };
+  const config = resolveChannelConfig(request.channel);
+  if (!config.persistEvents)
+    return { ...emptyResult, cursorExpired: !!request.fromCursor };
+  const retryAfterMs = replayRetryAfterMs(
+    request.connectionId,
+    config.maxReplayRequestsPerMinute,
+  );
+  if (retryAfterMs > 0) {
+    writeReplayAuditLog({
       request,
       cursorExpired: false,
       usedSnapshot: false,
@@ -321,7 +339,7 @@ export async function replayEvents(
       startedAt,
       finishedAt: Date.now(),
     });
-    return emptyResult;
+    return { ...emptyResult, retryAfterMs };
   }
 
   // Only return non-expired events (cleanup job is best-effort).
@@ -330,55 +348,25 @@ export async function replayEvents(
     or(sql`${wsEventLog.expiresAt} IS NULL`, gt(wsEventLog.expiresAt, now)),
   );
 
-  let cursorExpired = false;
+  // Sequence counters restart with the gateway and created_at stores seconds.
+  // SQLite insertion order survives a restart even within the same second.
+  const rowId = sql<number>`rowid`;
   const fromCursor = request.fromCursor?.trim();
-  const cursorData = fromCursor ? decodeCursor(fromCursor) : undefined;
-
-  if (fromCursor && !cursorData) {
-    cursorExpired = true;
-  }
-
-  if (fromCursor && cursorData) {
-    const tooOld = Date.now() - cursorData.timestamp > config.retentionMs;
-    if (tooOld) {
-      cursorExpired = true;
-    } else {
-      const exists = await db
-        .select({ id: wsEventLog.id })
+  const anchor = fromCursor
+    ? db
+        .select({ rowId })
         .from(wsEventLog)
-        .where(
-          and(
-            eq(wsEventLog.channel, request.channel),
-            eq(wsEventLog.cursor, fromCursor),
-          ),
-        )
-        .limit(1);
-      if (exists.length === 0) {
-        cursorExpired = true;
-      }
-    }
-  }
-
-  const whereClause =
-    fromCursor && cursorData && !cursorExpired
-      ? and(
-          baseWhere,
-          or(
-            gt(wsEventLog.createdAt, new Date(cursorData.timestamp)),
-            and(
-              eq(wsEventLog.createdAt, new Date(cursorData.timestamp)),
-              gt(wsEventLog.sequence, cursorData.sequence),
-            ),
-          ),
-        )
-      : baseWhere;
-
-  const rows = await db
+        .where(and(baseWhere, eq(wsEventLog.cursor, fromCursor)))
+        .get()
+    : undefined;
+  const cursorExpired = !!fromCursor && !anchor;
+  const rows = db
     .select()
     .from(wsEventLog)
-    .where(whereClause)
-    .orderBy(asc(wsEventLog.createdAt), asc(wsEventLog.sequence))
-    .limit(safeLimit + 1);
+    .where(anchor ? and(baseWhere, gt(rowId, anchor.rowId)) : baseWhere)
+    .orderBy(asc(rowId))
+    .limit(safeLimit + 1)
+    .all();
 
   const hasMore = rows.length > safeLimit;
   const trimmed = hasMore ? rows.slice(0, safeLimit) : rows;
@@ -398,7 +386,7 @@ export async function replayEvents(
     usedSnapshot: false,
   };
 
-  await writeReplayAuditLog({
+  writeReplayAuditLog({
     request,
     cursorExpired,
     usedSnapshot: result.usedSnapshot,
@@ -411,7 +399,7 @@ export async function replayEvents(
   return result;
 }
 
-async function writeReplayAuditLog(options: {
+function writeReplayAuditLog(options: {
   request: ReplayRequest;
   cursorExpired: boolean;
   usedSnapshot: boolean;
@@ -419,32 +407,36 @@ async function writeReplayAuditLog(options: {
   lastCursor?: string;
   startedAt: number;
   finishedAt: number;
-}): Promise<void> {
+}): void {
   if (!isEnabled()) return;
 
   const durationMs = options.finishedAt - options.startedAt;
 
   try {
-    await db.insert(wsReplayAuditLog).values({
-      id: crypto.randomUUID(),
-      connectionId: options.request.connectionId,
-      ...(options.request.userId !== undefined && {
-        userId: options.request.userId,
-      }),
-      channel: options.request.channel,
-      ...(options.request.fromCursor !== undefined && {
-        fromCursor: options.request.fromCursor,
-      }),
-      ...(options.lastCursor !== undefined && { toCursor: options.lastCursor }),
-      messagesReplayed: options.messagesReplayed,
-      cursorExpired: options.cursorExpired,
-      usedSnapshot: options.usedSnapshot,
-      requestedAt: new Date(options.startedAt),
-      durationMs,
-      ...(options.request.correlationId !== undefined && {
-        correlationId: options.request.correlationId,
-      }),
-    });
+    db.insert(wsReplayAuditLog)
+      .values({
+        id: crypto.randomUUID(),
+        connectionId: options.request.connectionId,
+        ...(options.request.userId !== undefined && {
+          userId: options.request.userId,
+        }),
+        channel: options.request.channel,
+        ...(options.request.fromCursor !== undefined && {
+          fromCursor: options.request.fromCursor,
+        }),
+        ...(options.lastCursor !== undefined && {
+          toCursor: options.lastCursor,
+        }),
+        messagesReplayed: options.messagesReplayed,
+        cursorExpired: options.cursorExpired,
+        usedSnapshot: options.usedSnapshot,
+        requestedAt: new Date(options.startedAt),
+        durationMs,
+        ...(options.request.correlationId !== undefined && {
+          correlationId: options.request.correlationId,
+        }),
+      })
+      .run();
   } catch (error) {
     logger.warn({ error }, "ws_event_log: failed to write replay audit log");
   }
@@ -469,7 +461,7 @@ export async function cleanupExpiredEvents(): Promise<number> {
 export async function trimChannelEvents(channel: string): Promise<number> {
   if (!isEnabled()) return 0;
 
-  const config = await resolveChannelConfig(channel);
+  const config = resolveChannelConfig(channel);
   if (config.maxEvents <= 0) return 0;
 
   const totalRows = await db
@@ -485,7 +477,7 @@ export async function trimChannelEvents(channel: string): Promise<number> {
     .select({ id: wsEventLog.id })
     .from(wsEventLog)
     .where(eq(wsEventLog.channel, channel))
-    .orderBy(asc(wsEventLog.createdAt), asc(wsEventLog.sequence))
+    .orderBy(sql`rowid`)
     .limit(excess);
 
   if (ids.length === 0) return 0;

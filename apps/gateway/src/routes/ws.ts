@@ -117,6 +117,16 @@ export async function replayChannel(
       limit,
     );
 
+    if (result.retryAfterMs !== undefined) {
+      c.header("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));
+      return sendError(
+        c,
+        "RATE_LIMIT_EXCEEDED",
+        "Replay rate limit exceeded",
+        429,
+      );
+    }
+
     const ipAddress = getClientIp(c);
     const userAgent = c.req.header("User-Agent") ?? undefined;
 

@@ -239,6 +239,73 @@ describe("replayEvents", () => {
     expect(result.messages[1]?.id).toBe(events[2]?.id);
   });
 
+  test("resumes in publication order across a restart in the same second", async () => {
+    const second = Math.floor(Date.now() / 1000) * 1000 - 1000;
+    const events = [
+      [91, 100],
+      [92, 101],
+      [0, 120],
+      [1, 125],
+    ].map(([seq, ms]) =>
+      createTestEvent({
+        sequence: seq!,
+        cursor: createCursor(seq!, second + ms!),
+      }),
+    );
+    await persistEventBatch(events);
+    const request = { connectionId: "restarted", channel: events[0]!.channel };
+    const first = await replayEvents(
+      { ...request, fromCursor: events[0]!.cursor },
+      2,
+    );
+    expect(first.messages.map((event) => event.id)).toEqual([
+      events[1]!.id,
+      events[2]!.id,
+    ]);
+    expect(first.messages[1]?.timestamp).toBe(
+      new Date(second + 120).toISOString(),
+    );
+    expect(first.hasMore).toBe(true);
+    const secondPage = await replayEvents(
+      { ...request, fromCursor: first.lastCursor! },
+      2,
+    );
+    expect(secondPage.messages.map((event) => event.id)).toEqual([
+      events[3]!.id,
+    ]);
+    expect(secondPage.hasMore).toBe(false);
+  });
+
+  test("honors the stored retention boundary, including unlimited retention", async () => {
+    const channel = "agent:output:unlimited";
+    await db.insert(wsChannelConfig).values({
+      id: crypto.randomUUID(),
+      channelPattern: channel,
+      retentionMs: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const anchor = createTestEvent({
+      channel,
+      cursor: createCursor(5, Date.now() - 86_400_000),
+    });
+    const next = createTestEvent({ channel });
+    await persistEventBatch([anchor, next]);
+    const request = {
+      connectionId: "retention",
+      channel,
+      fromCursor: anchor.cursor,
+    };
+    expect((await replayEvents(request)).cursorExpired).toBe(false);
+    await db
+      .update(wsEventLog)
+      .set({ expiresAt: new Date(0) })
+      .where(eq(wsEventLog.id, anchor.id));
+    const replay = await replayEvents(request);
+    expect(replay.cursorExpired).toBe(true);
+    expect(replay.messages.map((event) => event.id)).toEqual([next.id]);
+  });
+
   test("indicates hasMore when limit is reached", async () => {
     const baseTime = Date.now();
     const events = [
@@ -277,6 +344,7 @@ describe("replayEvents", () => {
 
     expect(result.messages).toHaveLength(0);
     expect(result.hasMore).toBe(false);
+    expect(result.retryAfterMs).toBeGreaterThan(0);
 
     // Clean up rate limit tracking
     clearConnectionRateLimits("rate-limit-test-conn");
