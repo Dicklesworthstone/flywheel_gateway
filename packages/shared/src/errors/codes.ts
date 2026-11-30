@@ -88,6 +88,14 @@ export const ErrorCodes = {
   },
   RATE_LIMITED: { httpStatus: 429, message: "Too many requests" },
   QUOTA_EXCEEDED: { httpStatus: 429, message: "Quota exceeded" },
+  COST_ACCOUNTING_UNAVAILABLE: {
+    httpStatus: 503,
+    message: "Pending usage must be accounted for before more work can run",
+  },
+  COST_RATE_CARD_MISSING: {
+    httpStatus: 412,
+    message: "A model rate card is required by the configured cost controls",
+  },
 
   // Accounts / BYOA
   ACCOUNT_NOT_FOUND: { httpStatus: 404, message: "Account not found" },

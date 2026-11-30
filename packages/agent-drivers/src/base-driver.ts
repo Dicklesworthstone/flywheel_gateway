@@ -330,6 +330,21 @@ export abstract class BaseDriver implements AgentDriver {
     return output.slice(-limit);
   }
 
+  onUsage(
+    agentId: string,
+    listener: (event: Extract<AgentEvent, { type: "usage" }>) => void,
+  ): () => void {
+    const state = this.agents.get(agentId);
+    if (!state) throw new Error(`Agent not found: ${agentId}`);
+    const observer = (event: AgentEvent) => {
+      if (event.type === "usage") listener(event);
+    };
+    state.eventSubscribers.add(observer);
+    return () => {
+      state.eventSubscribers.delete(observer);
+    };
+  }
+
   async *subscribe(
     agentId: string,
     signal?: AbortSignal,
@@ -504,6 +519,22 @@ export abstract class BaseDriver implements AgentDriver {
       nextUsage.cachedTokens =
         (state.tokenUsage.cachedTokens ?? 0) + (usage.cachedTokens ?? 0);
     }
+    if (
+      usage.cacheCreationTokens !== undefined ||
+      state.tokenUsage.cacheCreationTokens !== undefined
+    ) {
+      nextUsage.cacheCreationTokens =
+        (state.tokenUsage.cacheCreationTokens ?? 0) +
+        (usage.cacheCreationTokens ?? 0);
+    }
+    if (
+      usage.cacheCreation1hTokens !== undefined ||
+      state.tokenUsage.cacheCreation1hTokens !== undefined
+    ) {
+      nextUsage.cacheCreation1hTokens =
+        (state.tokenUsage.cacheCreation1hTokens ?? 0) +
+        (usage.cacheCreation1hTokens ?? 0);
+    }
     state.tokenUsage = nextUsage;
 
     // Only newly consumed tokens are billable. setTokenUsage() intentionally
@@ -527,6 +558,12 @@ export abstract class BaseDriver implements AgentDriver {
             (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0),
           ...(usage.cachedTokens !== undefined && {
             cachedTokens: usage.cachedTokens,
+          }),
+          ...(usage.cacheCreationTokens !== undefined && {
+            cacheCreationTokens: usage.cacheCreationTokens,
+          }),
+          ...(usage.cacheCreation1hTokens !== undefined && {
+            cacheCreation1hTokens: usage.cacheCreation1hTokens,
           }),
         },
         success: details.success ?? true,
@@ -552,6 +589,12 @@ export abstract class BaseDriver implements AgentDriver {
         (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0),
       ...(usage.cachedTokens !== undefined && {
         cachedTokens: usage.cachedTokens,
+      }),
+      ...(usage.cacheCreationTokens !== undefined && {
+        cacheCreationTokens: usage.cacheCreationTokens,
+      }),
+      ...(usage.cacheCreation1hTokens !== undefined && {
+        cacheCreation1hTokens: usage.cacheCreation1hTokens,
       }),
     };
 
@@ -674,6 +717,7 @@ function getDefaultCapabilities(type: AgentDriverType): DriverCapabilities {
   switch (type) {
     case "sdk":
       return {
+        usageAccounting: true,
         structuredEvents: true,
         toolCalls: true,
         fileOperations: true,
@@ -696,6 +740,7 @@ function getDefaultCapabilities(type: AgentDriverType): DriverCapabilities {
       };
     case "acp":
       return {
+        usageAccounting: false,
         structuredEvents: true,
         toolCalls: true,
         fileOperations: true,

@@ -24,6 +24,12 @@ import { agents as agentsTable, db } from "../db";
 import { getLogger } from "../middleware/correlation";
 import { isTerminalState, LifecycleState } from "../models/agent-state";
 import {
+  authorizeAgentCost,
+  CostControlError,
+  reconcileAgentUsage,
+  recordAgentUsage,
+} from "./agent-cost.service";
+import {
   clearAgentHealth,
   getAgentHealth,
   getFleetHealthSummary,
@@ -65,6 +71,8 @@ const agents = new Map<string, AgentRecord>();
 
 // Active monitoring subscriptions (agentId -> AbortController)
 const activeMonitors = new Map<string, AbortController>();
+const monitorTasks = new Map<string, Promise<void>>();
+const usageObservers = new Map<string, () => void>();
 
 // Keep the exact owner of each session. Driver selection is only for spawning;
 // selecting again for an existing session can route it to a different backend.
@@ -79,6 +87,71 @@ interface AgentRecord {
   /** Count of messages sent BY the agent - TODO: implement when output streaming is added */
   messagesSent: number;
   toolCalls: number;
+}
+
+function stopUsageObserver(agentId: string): void {
+  usageObservers.get(agentId)?.();
+  usageObservers.delete(agentId);
+}
+
+function startAgentMonitor(agentId: string, driver: AgentDriver): void {
+  stopUsageObserver(agentId);
+  const config = agents.get(agentId)?.agent.config;
+  if (config && driver.onUsage) {
+    usageObservers.set(
+      agentId,
+      driver.onUsage(agentId, (event) => {
+        // recordAgentUsage writes the receipt synchronously before its first
+        // await, so an output backlog cannot delay admission accounting until
+        // after the driver announces idle. Reconciliation awaits settlement.
+        void recordAgentUsage(event, config).catch((error) => {
+          getLogger().error(
+            { error, agentId, eventId: event.eventId },
+            "Agent usage accounting is pending",
+          );
+          recordAgentErrorEvent(agentId, "cost_accounting_pending");
+        });
+      }),
+    );
+  }
+  const task = handleAgentEvents(agentId, driver).catch((error) => {
+    getLogger().error(
+      { error, agentId },
+      "Unhandled error in agent event handler",
+    );
+  });
+  monitorTasks.set(agentId, task);
+  void task.finally(() => {
+    if (monitorTasks.get(agentId) === task) monitorTasks.delete(agentId);
+  });
+}
+
+async function checkAgentCost(
+  config: AgentConfig,
+  operation: "spawn" | "send",
+) {
+  try {
+    return await authorizeAgentCost(config, operation);
+  } catch (error) {
+    if (error instanceof CostControlError)
+      throw new AgentError(error.code, error.message);
+    throw new AgentError(
+      "COST_ACCOUNTING_UNAVAILABLE",
+      `Cannot verify cost controls: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function requireUsageAccounting(driver: AgentDriver, required: boolean): void {
+  if (
+    required &&
+    (!driver.getCapabilities().usageAccounting || !driver.onUsage)
+  ) {
+    throw new AgentError(
+      "COST_ACCOUNTING_UNAVAILABLE",
+      `Driver ${driver.driverType} does not report durable provider usage; use a metered driver before executing work with cost controls`,
+    );
+  }
 }
 
 /**
@@ -162,6 +235,23 @@ async function handleAgentEvents(
             log.warn({ err, agentId }, "Failed to mark agent failed");
           }
         }
+      } else if (event.type === "usage") {
+        // Built-in drivers journal synchronously through onUsage. Keep this
+        // idempotent path for drivers exposing only the event iterator.
+        if (usageObservers.has(agentId)) continue;
+        const record = agents.get(agentId);
+        if (!record) continue;
+        try {
+          await recordAgentUsage(event, record.agent.config);
+        } catch (error) {
+          // The receipt remains pending; the next admission will retry it or
+          // fail closed. A pricing failure must not stop output monitoring.
+          log.error(
+            { error, agentId, eventId: event.eventId },
+            "Agent usage accounting is pending",
+          );
+          recordAgentErrorEvent(agentId, "cost_accounting_pending");
+        }
       }
 
       // 3. Handle Termination
@@ -182,6 +272,7 @@ async function handleAgentEvents(
         cleanupOutputBuffer(agentId);
         clearAgentHealth(agentId);
         clearAgentErrorEvents(agentId);
+        stopUsageObserver(agentId);
         agents.delete(agentId);
         agentDrivers.delete(agentId);
 
@@ -496,9 +587,6 @@ export async function spawnAgent(config: {
     );
   }
 
-  // Initialize lifecycle state tracking
-  initializeAgentState(agentId);
-
   let drv: AgentDriver | undefined;
   let spawned = false;
 
@@ -507,8 +595,36 @@ export async function spawnAgent(config: {
     codex: "codex-mini-latest",
     gemini: "gemini-2.5-pro",
   };
-  const provider: ModelProvider = config.provider ?? "claude";
-  const model = config.model ?? defaultModelsByProvider[provider] ?? "sonnet-4";
+  const requestedProvider: ModelProvider = config.provider ?? "claude";
+  const requestedModel =
+    config.model ?? defaultModelsByProvider[requestedProvider] ?? "sonnet-4";
+  const workspaceId = config.workspaceId ?? config.workingDirectory;
+  const { provider, model, requiresUsageAccounting } = await checkAgentCost(
+    {
+      id: agentId,
+      provider: requestedProvider,
+      model: requestedModel,
+      workingDirectory: config.workingDirectory,
+      workspaceId,
+    },
+    "spawn",
+  );
+
+  // Admission can yield to another spawn using this ID. Claim lifecycle state
+  // only after checking again, before the next asynchronous operation.
+  const currentState = getAgentState(agentId);
+  if (
+    agents.has(agentId) ||
+    (currentState && !isTerminalState(currentState.currentState))
+  ) {
+    throw new AgentError(
+      "AGENT_ALREADY_EXISTS",
+      `Agent ${agentId} already exists`,
+    );
+  }
+
+  // Cost admission happens before publishing any lifecycle or spawning work.
+  initializeAgentState(agentId);
 
   const agentConfig: AgentConfig = {
     id: agentId,
@@ -516,9 +632,7 @@ export async function spawnAgent(config: {
     provider,
     model,
     workingDirectory: config.workingDirectory,
-    ...(config.workspaceId !== undefined && {
-      workspaceId: config.workspaceId,
-    }),
+    workspaceId,
     ...(config.systemPrompt && { systemPrompt: config.systemPrompt }),
     ...(config.maxTokens && { maxTokens: config.maxTokens }),
     providerOptions: {
@@ -529,6 +643,7 @@ export async function spawnAgent(config: {
 
   try {
     drv = await getDriver(config.driver, provider);
+    requireUsageAccounting(drv, requiresUsageAccounting);
     if (config.initialCheckpoint && !drv.applyCheckpoint) {
       throw new Error(
         `Driver ${drv.driverType} cannot import a persisted checkpoint`,
@@ -586,12 +701,7 @@ export async function spawnAgent(config: {
     // If subscribe comes after markReady + the awaited DB update, a concurrent
     // terminateAgent call during the await could remove the agent from the
     // driver before subscribe runs, causing "Agent not found" errors.
-    handleAgentEvents(agentId, drv).catch((err) => {
-      log.error(
-        { error: err, agentId },
-        "Unhandled error in agent event handler",
-      );
-    });
+    startAgentMonitor(agentId, drv);
 
     // Transition to READY state
     markAgentReady(agentId);
@@ -651,6 +761,7 @@ export async function spawnAgent(config: {
       }
       agents.delete(agentId);
     }
+    stopUsageObserver(agentId);
     agentDrivers.delete(agentId);
     // Mark agent as failed in lifecycle state, then clean up state.
     // Use try-finally to ensure removeAgentState is always called even if markAgentFailed throws.
@@ -681,6 +792,7 @@ export async function spawnAgent(config: {
       outcome: "failure",
       metadata: { error: String(error) },
     });
+    if (error instanceof AgentError) throw error;
     throw new AgentError("SPAWN_FAILED", `Failed to spawn agent: ${error}`);
   }
 }
@@ -825,6 +937,7 @@ export async function getAgent(agentId: string): Promise<{
   lastActivityAt: string;
   config: {
     workingDirectory: string;
+    workspaceId: string;
     provider?: ModelProvider;
     model?: string;
     timeout: number;
@@ -859,6 +972,7 @@ export async function getAgent(agentId: string): Promise<{
     lastActivityAt: agent.lastActivityAt.toISOString(),
     config: {
       workingDirectory: agent.config.workingDirectory,
+      workspaceId: agent.config.workspaceId ?? agent.config.workingDirectory,
       provider: agent.config.provider,
       model: agent.config.model,
       timeout: record.timeout,
@@ -915,6 +1029,8 @@ export async function terminateAgent(
   try {
     await drv.terminate(agentId, graceful);
     terminated = true;
+    // Drain usage emitted during cancellation before aborting the subscriber.
+    await monitorTasks.get(agentId);
 
     log.info({ agentId, graceful }, "Agent terminated");
 
@@ -936,6 +1052,7 @@ export async function terminateAgent(
       try {
         await drv.terminate(agentId, false);
         terminated = true;
+        await monitorTasks.get(agentId);
         log.warn(
           { agentId },
           "Graceful termination failed; force-terminated agent",
@@ -1016,6 +1133,7 @@ export async function terminateAgent(
     }
 
     if (terminated) {
+      stopUsageObserver(agentId);
       const state = getAgentState(agentId);
       if (state && !isTerminalState(state.currentState)) {
         try {
@@ -1054,14 +1172,22 @@ export async function sendMessage(
     );
   }
 
+  const drv = getAgentDriver(agentId);
+  const costAdmission = await checkAgentCost(record.agent.config, "send");
+  requireUsageAccounting(drv, costAdmission.requiresUsageAccounting);
+  if (agents.get(agentId) !== record) {
+    throw new AgentError(
+      "AGENT_NOT_FOUND",
+      `Agent ${agentId} ended during cost admission`,
+    );
+  }
+
   // Transition to EXECUTING state when processing a message
   try {
     markAgentExecuting(agentId);
   } catch {
     // May already be in EXECUTING state, which is fine
   }
-
-  const drv = getAgentDriver(agentId);
 
   try {
     const result = await drv.send(agentId, content);
@@ -1279,6 +1405,12 @@ export function getFleetHealth() {
  */
 export async function initializeAgentService(): Promise<void> {
   const log = getLogger();
+  await reconcileAgentUsage().catch((error) => {
+    log.error(
+      { error },
+      "Pending usage requires accounting recovery before new work",
+    );
+  });
 
   const activeAgents = await db
     .select()
@@ -1355,12 +1487,7 @@ export async function initializeAgentService(): Promise<void> {
       // Subscribe BEFORE hydrating state to prevent TOCTOU race.
       // Once hydrated to READY, a concurrent terminateAgent could remove
       // the agent from the driver before subscribe runs.
-      handleAgentEvents(row.id, drv).catch((err) => {
-        log.error(
-          { error: err, agentId: row.id },
-          "Unhandled error in restored agent event handler",
-        );
-      });
+      startAgentMonitor(row.id, drv);
 
       let lifecycleState = LifecycleState.READY;
       if (
@@ -1390,6 +1517,7 @@ export async function initializeAgentService(): Promise<void> {
       // Failed recovery is not evidence that an external process terminated.
       // Keep checkpoints/history intact for an explicit operator recovery.
       activeMonitors.get(row.id)?.abort();
+      stopUsageObserver(row.id);
       activeMonitors.delete(row.id);
       removeAutoCheckpointService(row.id);
       agents.delete(row.id);
@@ -1413,10 +1541,12 @@ export async function initializeAgentService(): Promise<void> {
 // ============================================================================
 
 export function _clearAgentsForTest(): void {
+  for (const agentId of usageObservers.keys()) stopUsageObserver(agentId);
   for (const controller of activeMonitors.values()) {
     controller.abort();
   }
   activeMonitors.clear();
+  monitorTasks.clear();
   for (const agentId of agents.keys()) {
     removeAutoCheckpointService(agentId);
   }

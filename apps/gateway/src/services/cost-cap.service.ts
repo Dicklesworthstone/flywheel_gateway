@@ -7,8 +7,11 @@
  * auto-suppression, and per-workspace audit/report export.
  */
 
+import { and, eq, gte, lt, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { z } from "zod";
+import { db } from "../db/connection";
+import { costRecords } from "../db/schema";
 import { routeAlert } from "./alert-channel.service";
 import {
   kvClearNamespace,
@@ -121,25 +124,48 @@ export interface WorkspaceCostEvaluation {
 // ============================================================================
 
 const policiesByWorkspace = new Map<string, CostCapPolicy>();
-const spendByWorkspace = new Map<string, number>();
+interface SpendBucket {
+  dayStartMs: number;
+  amountUnits: number;
+}
+// Manual/imported expenses supplement the authoritative agent cost records.
+// Daily buckets permit policy changes without losing weekly/monthly totals.
+const spendByWorkspace = new Map<string, SpendBucket[]>();
 const overridesByWorkspace = new Map<string, CostCapOverride>();
 const auditLogByWorkspace = new Map<string, CostEnforcementAuditEntry[]>();
 let costCapsHydrated = false;
 
 function hydrateCostCapsFromDb(): void {
   if (costCapsHydrated) return;
-  costCapsHydrated = true;
-  for (const row of kvGetAll<CostCapPolicy>("cost_cap_policies")) {
+  for (const row of kvGetAll<CostCapPolicy>("cost_cap_policies", {
+    required: true,
+  })) {
     if (!policiesByWorkspace.has(row.key)) {
       policiesByWorkspace.set(row.key, row.value);
     }
   }
-  for (const row of kvGetAll<number>("cost_cap_spend")) {
+  for (const row of kvGetAll<SpendBucket[] | number>("cost_cap_spend", {
+    required: true,
+  })) {
     if (!spendByWorkspace.has(row.key)) {
-      spendByWorkspace.set(row.key, row.value);
+      // Legacy totals have only a last-updated timestamp. Preserve that known
+      // spend in its last recorded day rather than silently discarding it.
+      spendByWorkspace.set(
+        row.key,
+        typeof row.value === "number"
+          ? [
+              {
+                dayStartMs: getCostCapPeriod("daily", row.updatedAt).start,
+                amountUnits: Math.round(row.value * 100_000),
+              },
+            ]
+          : row.value,
+      );
     }
   }
-  for (const row of kvGetAll<CostCapOverride>("cost_cap_overrides")) {
+  for (const row of kvGetAll<CostCapOverride>("cost_cap_overrides", {
+    required: true,
+  })) {
     if (!overridesByWorkspace.has(row.key)) {
       overridesByWorkspace.set(row.key, row.value);
     }
@@ -149,6 +175,53 @@ function hydrateCostCapsFromDb(): void {
       auditLogByWorkspace.set(row.key, row.value);
     }
   }
+  costCapsHydrated = true;
+}
+
+/** Cost-cap periods use UTC calendar boundaries, independent of server TZ. */
+function getCostCapPeriod(
+  period: CostCapPolicy["period"],
+  nowMs: number,
+): { start: number; end: number } {
+  const start = new Date(nowMs);
+  start.setUTCHours(0, 0, 0, 0);
+  if (period === "weekly")
+    start.setUTCDate(start.getUTCDate() - start.getUTCDay());
+  if (period === "monthly") start.setUTCDate(1);
+  const end = new Date(start);
+  if (period === "monthly") end.setUTCMonth(end.getUTCMonth() + 1);
+  else end.setUTCDate(end.getUTCDate() + (period === "weekly" ? 7 : 1));
+  return { start: start.getTime(), end: end.getTime() };
+}
+
+function currentWorkspaceSpend(
+  workspaceId: string,
+  nowMs = Date.now(),
+): number {
+  const period = getCostCapPeriod(
+    policiesByWorkspace.get(workspaceId)?.period ?? "daily",
+    nowMs,
+  );
+  const manualUnits = (spendByWorkspace.get(workspaceId) ?? [])
+    .filter(
+      (bucket) =>
+        bucket.dayStartMs >= period.start && bucket.dayStartMs < period.end,
+    )
+    .reduce((total, bucket) => total + bucket.amountUnits, 0);
+  const recorded = db
+    .select({
+      total: sql<number>`coalesce(sum(${costRecords.totalCostUnits}), 0)`,
+    })
+    .from(costRecords)
+    .where(
+      and(
+        eq(costRecords.projectId, workspaceId),
+        gte(costRecords.timestamp, new Date(period.start)),
+        lt(costRecords.timestamp, new Date(period.end)),
+      ),
+    )
+    .get();
+  return (manualUnits + Number(recorded?.total ?? 0)) / 100_000;
 }
 
 function appendAudit(entry: CostEnforcementAuditEntry): void {
@@ -172,8 +245,8 @@ export function upsertCostCapPolicy(
     ...parsed,
     updatedAt: new Date().toISOString(),
   };
+  kvSet("cost_cap_policies", policy.workspaceId, policy, { required: true });
   policiesByWorkspace.set(policy.workspaceId, policy);
-  kvSet("cost_cap_policies", policy.workspaceId, policy);
   return policy;
 }
 
@@ -183,7 +256,7 @@ export function listCostCapPolicies(): Array<
   hydrateCostCapsFromDb();
   return Array.from(policiesByWorkspace.values()).map((p) => ({
     ...p,
-    currentSpendUsd: spendByWorkspace.get(p.workspaceId) ?? 0,
+    currentSpendUsd: currentWorkspaceSpend(p.workspaceId),
   }));
 }
 
@@ -211,11 +284,11 @@ export function createCostCapOverride(
     actor: parsed.actor,
     createdAt: new Date(nowMs).toISOString(),
   };
+  kvSet("cost_cap_overrides", parsed.workspaceId, override, { required: true });
   overridesByWorkspace.set(parsed.workspaceId, override);
-  kvSet("cost_cap_overrides", parsed.workspaceId, override);
 
   const policy = policiesByWorkspace.get(parsed.workspaceId);
-  const currentSpend = spendByWorkspace.get(parsed.workspaceId) ?? 0;
+  const currentSpend = currentWorkspaceSpend(parsed.workspaceId, nowMs);
   appendAudit({
     id: `cea_${ulid()}`,
     workspaceId: parsed.workspaceId,
@@ -264,10 +337,28 @@ export async function recordWorkspaceSpend(params: {
 }> {
   hydrateCostCapsFromDb();
   const nowMs = params.nowMs ?? Date.now();
-  const prev = spendByWorkspace.get(params.workspaceId) ?? 0;
-  const next = Number((prev + params.amountUsd).toFixed(4));
-  spendByWorkspace.set(params.workspaceId, next);
-  kvSet("cost_cap_spend", params.workspaceId, next);
+  const amountUnits = Math.round(params.amountUsd * 100_000);
+  if (
+    !Number.isSafeInteger(amountUnits) ||
+    amountUnits < 0 ||
+    !Number.isFinite(new Date(nowMs).getTime())
+  ) {
+    throw new Error(
+      "Spend must have a valid timestamp and non-negative finite amount",
+    );
+  }
+  const dayStartMs = getCostCapPeriod("daily", nowMs).start;
+  const buckets = structuredClone(
+    spendByWorkspace.get(params.workspaceId) ?? [],
+  );
+  const bucket = buckets.find((item) => item.dayStartMs === dayStartMs);
+  if (bucket) bucket.amountUnits += amountUnits;
+  else buckets.push({ dayStartMs, amountUnits });
+  if (bucket && !Number.isSafeInteger(bucket.amountUnits))
+    throw new Error("Workspace spend exceeds safe accounting precision");
+  kvSet("cost_cap_spend", params.workspaceId, buckets, { required: true });
+  spendByWorkspace.set(params.workspaceId, buckets);
+  const next = currentWorkspaceSpend(params.workspaceId, nowMs);
 
   const policy = policiesByWorkspace.get(params.workspaceId);
   let anomalyDetected = false;
@@ -337,7 +428,7 @@ export async function evaluateWorkspaceCostCap(params: {
   hydrateCostCapsFromDb();
   const nowMs = params.nowMs ?? Date.now();
   const policy = policiesByWorkspace.get(params.workspaceId);
-  const currentSpendUsd = spendByWorkspace.get(params.workspaceId) ?? 0;
+  const currentSpendUsd = currentWorkspaceSpend(params.workspaceId, nowMs);
 
   if (!policy) {
     return {
@@ -390,7 +481,8 @@ export async function evaluateWorkspaceCostCap(params: {
     }
 
     const hardAction = policy.actions.onHardCap;
-    const allowed = hardAction === "downgrade" || hardAction === "queue";
+    // Queueing defers execution; it must never authorize immediate work.
+    const allowed = hardAction === "downgrade";
     const evalResult: WorkspaceCostEvaluation = {
       workspaceId: params.workspaceId,
       allowed,
@@ -483,7 +575,7 @@ export function exportWorkspaceCostCapReport(workspaceId: string): {
     workspaceId,
     generatedAt: new Date().toISOString(),
     policy: policiesByWorkspace.get(workspaceId) ?? null,
-    currentSpendUsd: spendByWorkspace.get(workspaceId) ?? 0,
+    currentSpendUsd: currentWorkspaceSpend(workspaceId),
     activeOverride: getActiveOverride(workspaceId) ?? null,
     auditTrail: auditLogByWorkspace.get(workspaceId) ?? [],
   };

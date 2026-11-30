@@ -352,6 +352,73 @@ describe("ClaudeSDKDriver", () => {
       expect(await usage.finish()).toHaveLength(0);
     });
 
+    it("preserves disjoint cache reads and cache writes in a billable receipt", async () => {
+      globalThis.fetch = (async () =>
+        Response.json({
+          content: [{ type: "text", text: "Cached response" }],
+          usage: {
+            input_tokens: 12,
+            cache_read_input_tokens: 100,
+            cache_creation_input_tokens: 7,
+            cache_creation: {
+              ephemeral_5m_input_tokens: 3,
+              ephemeral_1h_input_tokens: 4,
+            },
+            output_tokens: 8,
+          },
+        })) as typeof fetch;
+      await driver.spawn(agentConfig);
+      const usage = watchUsage();
+      await driver.send(agentConfig.id, "Read a cached prompt");
+      await waitForState("idle");
+      const expected = {
+        promptTokens: 119,
+        cachedTokens: 100,
+        cacheCreationTokens: 7,
+        cacheCreation1hTokens: 4,
+        completionTokens: 8,
+        totalTokens: 127,
+      };
+      expect((await driver.getState(agentConfig.id)).tokenUsage).toEqual(
+        expected,
+      );
+      expect((await usage.finish())[0]?.usage).toEqual(expected);
+    });
+
+    it("bounds termination of a transport ignoring abort and retains late reported usage", async () => {
+      let release!: (response: Response) => void;
+      globalThis.fetch = (() =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+        })) as typeof fetch;
+      driver = new ClaudeSDKDriver(
+        { ...createDriverOptions("sdk"), stallThresholdMs: 0 },
+        {
+          apiKey: "test-value",
+          streaming: false,
+          terminationTimeoutMs: 5,
+        },
+      );
+      await driver.spawn(agentConfig);
+      const usage = watchUsage();
+      await driver.send(agentConfig.id, "Unresponsive transport");
+      try {
+        await expect(driver.terminate(agentConfig.id)).rejects.toThrow(
+          "session retained",
+        );
+        expect((await driver.getState(agentConfig.id)).id).toBe(agentConfig.id);
+      } finally {
+        release(response("Cancelled late response"));
+      }
+      await driver.terminate(agentConfig.id);
+      const events = await usage.finish();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        success: false,
+        usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 },
+      });
+    });
+
     it("ignores late interrupted responses and preserves cancellation of the new request", async () => {
       const pending: Array<{
         signal: AbortSignal;
@@ -560,6 +627,44 @@ describe("ClaudeSDKDriver", () => {
           promptTokens: 25,
           completionTokens: 5,
           totalTokens: 30,
+        });
+      });
+
+      it("retains cache categories across output-only cumulative stream deltas", async () => {
+        globalThis.fetch = (async () =>
+          streamResponse(
+            frame({
+              type: "message_start",
+              message: {
+                usage: {
+                  input_tokens: 25,
+                  cache_read_input_tokens: 100,
+                  cache_creation_input_tokens: 5,
+                  cache_creation: {
+                    ephemeral_5m_input_tokens: 2,
+                    ephemeral_1h_input_tokens: 3,
+                  },
+                  output_tokens: 1,
+                },
+              },
+            }) +
+              frame({ type: "message_delta", usage: { output_tokens: 7 } }) +
+              frame({ type: "message_delta", usage: { output_tokens: 9 } }) +
+              frame({ type: "message_stop" }),
+          )) as typeof fetch;
+        await driver.spawn(agentConfig);
+        const usage = watchUsage();
+        await driver.send(agentConfig.id, "Cached stream");
+        await waitForState("idle");
+        const events = await usage.finish();
+        expect(events).toHaveLength(1);
+        expect(events[0]?.usage).toEqual({
+          promptTokens: 130,
+          cachedTokens: 100,
+          cacheCreationTokens: 5,
+          cacheCreation1hTokens: 3,
+          completionTokens: 9,
+          totalTokens: 139,
         });
       });
 

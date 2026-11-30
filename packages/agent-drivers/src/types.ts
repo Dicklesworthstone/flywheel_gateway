@@ -36,6 +36,8 @@ export interface DriverCapabilities {
   interrupt: boolean;
   /** Driver supports streaming output */
   streaming: boolean;
+  /** Driver reports actual provider token usage for durable cost accounting. */
+  usageAccounting?: boolean;
 }
 
 // ============================================================================
@@ -95,6 +97,10 @@ export interface TokenUsage {
   totalTokens: number;
   /** Cache-read tokens, included in promptTokens. */
   cachedTokens?: number;
+  /** Prompt tokens written to a provider cache; need explicit write pricing. */
+  cacheCreationTokens?: number;
+  /** Subset of cacheCreationTokens written with the provider's one-hour TTL. */
+  cacheCreation1hTokens?: number;
   estimatedCost?: number;
 }
 

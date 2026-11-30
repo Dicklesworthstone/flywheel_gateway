@@ -106,7 +106,12 @@ export type RotationHandlers = {
   spawnAgent?: (
     config: Pick<
       AgentConfig,
-      "workingDirectory" | "provider" | "model" | "systemPrompt" | "maxTokens"
+      | "workingDirectory"
+      | "workspaceId"
+      | "provider"
+      | "model"
+      | "systemPrompt"
+      | "maxTokens"
     > & {
       driver: AgentDriverType;
       conversationHistory?: unknown[];
@@ -356,6 +361,9 @@ export async function executeRotation(
     const restored = await restoreCheckpoint(checkpoint.id, { verify: true });
     const replacement = await handlers.spawnAgent({
       workingDirectory: agent.config.workingDirectory,
+      ...(agent.config.workspaceId !== undefined && {
+        workspaceId: agent.config.workspaceId,
+      }),
       provider: agent.config.provider,
       model: agent.config.model,
       driver: agent.driverType,

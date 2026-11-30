@@ -59,6 +59,7 @@ const MAX_CSV_ITEMS = 50;
 
 const SpawnRequestSchema = z.object({
   workingDirectory: z.string().min(1),
+  workspaceId: z.string().min(1).optional(),
   agentId: z.string().min(1).optional(),
   provider: z.enum(["claude", "codex", "gemini"]).optional(),
   model: z.string().min(1).optional(),
@@ -136,6 +137,7 @@ agents.post("/", async (c) => {
     const validated = SpawnRequestSchema.parse(body);
     const result = await spawnAgent({
       workingDirectory: validated.workingDirectory,
+      ...(validated.workspaceId && { workspaceId: validated.workspaceId }),
       ...(validated.agentId && { agentId: validated.agentId }),
       ...(validated.provider && { provider: validated.provider }),
       ...(validated.model && { model: validated.model }),

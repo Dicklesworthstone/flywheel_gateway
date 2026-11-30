@@ -31,6 +31,16 @@ const AI_HINT_OVERRIDES: Partial<Record<ErrorCode, AIHint>> = {
     severity: "recoverable",
     suggestedAction: "Reduce usage or free capacity before retrying.",
   },
+  COST_ACCOUNTING_UNAVAILABLE: {
+    severity: "recoverable",
+    suggestedAction:
+      "Restore accounting storage or configure the missing model rate card, then retry to reconcile pending usage.",
+  },
+  COST_RATE_CARD_MISSING: {
+    severity: "recoverable",
+    suggestedAction:
+      "Configure a rate card for the requested provider and model before retrying.",
+  },
   BYOA_REQUIRED: {
     severity: "recoverable",
     suggestedAction: "Link at least one account before retrying the request.",

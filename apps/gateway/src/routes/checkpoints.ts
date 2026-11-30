@@ -64,6 +64,9 @@ const CreateCheckpointSchema = z.object({
       promptTokens: z.number().min(0),
       completionTokens: z.number().min(0),
       totalTokens: z.number().min(0),
+      cachedTokens: z.number().int().min(0).optional(),
+      cacheCreationTokens: z.number().int().min(0).optional(),
+      cacheCreation1hTokens: z.number().int().min(0).optional(),
     })
     .optional(),
 });
@@ -92,6 +95,9 @@ const ImportCheckpointSchema = z.object({
       promptTokens: z.number(),
       completionTokens: z.number(),
       totalTokens: z.number(),
+      cachedTokens: z.number().int().min(0).optional(),
+      cacheCreationTokens: z.number().int().min(0).optional(),
+      cacheCreation1hTokens: z.number().int().min(0).optional(),
     }),
     description: z.string().optional(),
     tags: z.array(z.string()).optional(),

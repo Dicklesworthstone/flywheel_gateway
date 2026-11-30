@@ -16,6 +16,7 @@ export function registerDrivers() {
     description: "Claude SDK Driver",
     supportedProviders: ["claude"],
     defaultCapabilities: {
+      usageAccounting: true,
       streaming: true,
       interrupt: true,
       checkpoint: true,
@@ -35,6 +36,7 @@ export function registerDrivers() {
     // require their own configured adapter, not just a different model name.
     supportedProviders: ["claude"],
     defaultCapabilities: {
+      usageAccounting: false,
       streaming: true,
       interrupt: true,
       checkpoint: true,

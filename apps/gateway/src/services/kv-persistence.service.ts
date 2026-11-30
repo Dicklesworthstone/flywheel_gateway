@@ -29,7 +29,12 @@ function ensureKvTable(): void {
   }
 }
 
-export function kvSet<T>(namespace: string, key: string, value: T): void {
+export function kvSet<T>(
+  namespace: string,
+  key: string,
+  value: T,
+  options: { required?: boolean } = {},
+): void {
   ensureKvTable();
   try {
     sqlite
@@ -38,12 +43,17 @@ export function kvSet<T>(namespace: string, key: string, value: T): void {
          VALUES (?, ?, ?, ?)`,
       )
       .run(namespace, key, JSON.stringify(value), Date.now());
-  } catch {
+  } catch (error) {
+    if (options.required) throw error;
     // Non-fatal fallback if DB is closed
   }
 }
 
-export function kvGet<T>(namespace: string, key: string): T | undefined {
+export function kvGet<T>(
+  namespace: string,
+  key: string,
+  options: { required?: boolean } = {},
+): T | undefined {
   ensureKvTable();
   try {
     const row = sqlite
@@ -53,13 +63,15 @@ export function kvGet<T>(namespace: string, key: string): T | undefined {
       .get(namespace, key) as { value_json?: string } | null;
     if (!row || typeof row.value_json !== "string") return undefined;
     return JSON.parse(row.value_json) as T;
-  } catch {
+  } catch (error) {
+    if (options.required) throw error;
     return undefined;
   }
 }
 
 export function kvGetAll<T>(
   namespace: string,
+  options: { required?: boolean } = {},
 ): Array<{ key: string; value: T; updatedAt: number }> {
   ensureKvTable();
   try {
@@ -80,23 +92,30 @@ export function kvGetAll<T>(
           value: JSON.parse(row.value_json) as T,
           updatedAt: Number(row.updated_at),
         });
-      } catch {
+      } catch (error) {
+        if (options.required) throw error;
         // Skip malformed entry
       }
     }
     return out;
-  } catch {
+  } catch (error) {
+    if (options.required) throw error;
     return [];
   }
 }
 
-export function kvDelete(namespace: string, key: string): void {
+export function kvDelete(
+  namespace: string,
+  key: string,
+  options: { required?: boolean } = {},
+): void {
   ensureKvTable();
   try {
     sqlite
       .query(`DELETE FROM gateway_kv_store WHERE namespace = ? AND key = ?`)
       .run(namespace, key);
-  } catch {
+  } catch (error) {
+    if (options.required) throw error;
     // Ignore
   }
 }

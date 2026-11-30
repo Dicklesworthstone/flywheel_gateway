@@ -127,6 +127,10 @@ export interface AcpDriverOptions extends DriverOptions {
   verboseProtocol?: boolean;
   /** Maximum number of messages to retain in conversation history (default: 100) */
   maxHistoryMessages?: number;
+  /** Enable only for a configured adapter emitting the supported raw usage events. */
+  usageAccounting?: boolean;
+  /** Deadline for output pipes to close after the process exits (default: 5 seconds). */
+  outputDrainTimeoutMs?: number;
 }
 
 /**
@@ -154,6 +158,11 @@ interface AcpAgentSession {
   }>;
   inputBuffer: string;
   tokenUsage: TokenUsage;
+  messageUsage: TokenUsage;
+  billedMessageUsage: TokenUsage;
+  messageModel: string;
+  messageInterrupted: boolean;
+  outputDrained: Promise<void>;
 }
 
 // ============================================================================
@@ -170,10 +179,19 @@ export class AcpDriver extends BaseDriver {
   private rpcTimeoutMs: number;
   private verboseProtocol: boolean;
   private maxHistoryMessages: number;
+  private outputDrainTimeoutMs: number;
   private sessions = new Map<string, AcpAgentSession>();
 
   constructor(config: BaseDriverConfig, options: AcpDriverOptions = {}) {
-    super(config);
+    // The default Claude CLI wrapper protocol is not a complete usage source.
+    // Compatible custom adapters must opt in explicitly to metered execution.
+    super({
+      ...config,
+      capabilities: {
+        ...config.capabilities,
+        usageAccounting: options.usageAccounting === true,
+      },
+    });
     this.agentBinary = options.agentBinary ?? "claude";
     this.agentArgs = options.agentArgs ?? [
       "--print",
@@ -184,6 +202,13 @@ export class AcpDriver extends BaseDriver {
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? 60000;
     this.verboseProtocol = options.verboseProtocol ?? false;
     this.maxHistoryMessages = options.maxHistoryMessages ?? 100;
+    this.outputDrainTimeoutMs = options.outputDrainTimeoutMs ?? 5000;
+    if (
+      !Number.isFinite(this.outputDrainTimeoutMs) ||
+      this.outputDrainTimeoutMs <= 0
+    ) {
+      throw new Error("outputDrainTimeoutMs must be a positive finite number");
+    }
   }
 
   // ============================================================================
@@ -249,6 +274,15 @@ export class AcpDriver extends BaseDriver {
         completionTokens: 0,
         totalTokens: 0,
       },
+      messageUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      billedMessageUsage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      },
+      messageModel: config.model,
+      messageInterrupted: false,
+      outputDrained: Promise.resolve(),
     };
 
     this.sessions.set(config.id, session);
@@ -344,8 +378,9 @@ export class AcpDriver extends BaseDriver {
       pid: session.process.pid,
     });
 
-    // Terminate the process
-    if (graceful) {
+    // Terminate the process. It may already have exited while a descendant
+    // still holds an inherited stdout/stderr pipe open.
+    if (session.process.exitCode === null && graceful) {
       // Send SIGTERM and wait for graceful shutdown
       session.process.kill("SIGTERM");
       // Wait up to 5 seconds for graceful shutdown
@@ -354,9 +389,12 @@ export class AcpDriver extends BaseDriver {
       }, 5000);
       await session.process.exited;
       clearTimeout(timeout);
-    } else {
+    } else if (session.process.exitCode === null) {
       session.process.kill("SIGKILL");
+      await session.process.exited;
     }
+    await this.waitForOutputDrain(agentId, session);
+    this.settleMessageUsage(agentId, session, false);
 
     // Clean up session
     this.sessions.delete(agentId);
@@ -369,7 +407,9 @@ export class AcpDriver extends BaseDriver {
     }
 
     // Send SIGINT to interrupt current operation
+    session.messageInterrupted = true;
     session.process.kill("SIGINT");
+    this.settleMessageUsage(agentId, session, false);
 
     logDriver("info", this.driverType, "action=interrupt", {
       agentId,
@@ -519,49 +559,112 @@ export class AcpDriver extends BaseDriver {
     const stdout = session.process.stdout;
     const stderr = session.process.stderr;
 
+    const readers: Promise<void>[] = [];
     // Read stdout for main output
     if (stdout && typeof stdout !== "number") {
-      this.readStream(agentId, session, stdout, "stdout");
+      readers.push(this.readStream(agentId, session, stdout, "stdout"));
     }
 
     // Read stderr for errors/warnings
     if (stderr && typeof stderr !== "number") {
-      this.readStream(agentId, session, stderr, "stderr");
+      readers.push(this.readStream(agentId, session, stderr, "stderr"));
     }
+    session.outputDrained = Promise.all(readers).then(() => {});
 
     // Handle process exit
-    session.process.exited.then((exitCode) => {
-      if (this.sessions.has(agentId)) {
-        // Reject any pending RPC requests
-        for (const [, pending] of session.pendingRequests) {
+    void session.process.exited
+      .then(async (exitCode) => {
+        if (this.sessions.get(agentId) !== session) return;
+        for (const pending of session.pendingRequests.values()) {
           clearTimeout(pending.timeout);
           pending.reject(new Error("Agent process exited"));
         }
         session.pendingRequests.clear();
-
-        // Emit terminated event first (while agents Map still has subscribers)
-        this.emitEvent(agentId, {
-          type: "terminated",
-          agentId,
-          timestamp: new Date(),
-          reason: exitCode === 0 ? "normal" : "error",
-          exitCode,
-        });
-
-        // Clean up BaseDriver agent state
-        const state = this.agents.get(agentId);
-        if (state) {
-          if (state.stallCheckInterval) {
-            clearInterval(state.stallCheckInterval);
-          }
-          state.eventSubscribers.clear();
-          this.agents.delete(agentId);
+        try {
+          await this.waitForOutputDrain(agentId, session);
+        } catch (error) {
+          if (this.sessions.get(agentId) !== session) return;
+          this.emitEvent(agentId, {
+            type: "error",
+            agentId,
+            timestamp: new Date(),
+            error: error instanceof Error ? error : new Error(String(error)),
+            recoverable: true,
+          });
+          this.updateState(agentId, { activityState: "error" });
+          // Leave the accounting observer attached for late data, but report
+          // the failed exit immediately instead of showing a working agent.
+          void session.outputDrained
+            .then(() => {
+              this.finishProcessExit(agentId, session, exitCode);
+            })
+            .catch((drainError) => {
+              logDriver("error", this.driverType, "late_output_drain_error", {
+                agentId,
+                error: String(drainError),
+              });
+            });
+          return;
         }
+        this.finishProcessExit(agentId, session, exitCode);
+      })
+      .catch((error) => {
+        logDriver("error", this.driverType, "process_exit_error", {
+          agentId,
+          error: String(error),
+        });
+      });
+  }
 
-        // Clean up driver session
-        this.sessions.delete(agentId);
-      }
+  private async waitForOutputDrain(
+    agentId: string,
+    session: AcpAgentSession,
+  ): Promise<void> {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        session.outputDrained,
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  "Agent output pipes did not close after process exit; session retained for accounting and a termination retry",
+                ),
+              ),
+            this.outputDrainTimeoutMs,
+          );
+        }),
+      ]);
+    } catch (error) {
+      this.settleMessageUsage(agentId, session, false);
+      throw error;
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
+  }
+
+  private finishProcessExit(
+    agentId: string,
+    session: AcpAgentSession,
+    exitCode: number,
+  ): void {
+    if (this.sessions.get(agentId) !== session) return;
+    this.settleMessageUsage(agentId, session, false);
+    this.emitEvent(agentId, {
+      type: "terminated",
+      agentId,
+      timestamp: new Date(),
+      reason: exitCode === 0 ? "normal" : "error",
+      exitCode,
     });
+    const state = this.agents.get(agentId);
+    if (state) {
+      if (state.stallCheckInterval) clearInterval(state.stallCheckInterval);
+      state.eventSubscribers.clear();
+      this.agents.delete(agentId);
+    }
+    this.sessions.delete(agentId);
   }
 
   /**
@@ -572,7 +675,7 @@ export class AcpDriver extends BaseDriver {
     session: AcpAgentSession,
     stream: ReadableStream<Uint8Array>,
     type: "stdout" | "stderr",
-  ): void {
+  ): Promise<void> {
     const decoder = new TextDecoder();
     const reader = stream.getReader();
 
@@ -589,6 +692,9 @@ export class AcpDriver extends BaseDriver {
               } else {
                 this.processStderr(agentId, session, remaining);
               }
+            }
+            if (type === "stdout" && session.inputBuffer.trim()) {
+              this.processStdout(agentId, session, "\n");
             }
             break;
           }
@@ -612,7 +718,7 @@ export class AcpDriver extends BaseDriver {
       }
     };
 
-    read();
+    return read();
   }
 
   /**
@@ -685,6 +791,25 @@ export class AcpDriver extends BaseDriver {
 
     switch (eventType) {
       case "message_start":
+        this.settleMessageUsage(agentId, session, false);
+        session.messageUsage = {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+        };
+        session.billedMessageUsage = {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+        };
+        session.messageInterrupted = false;
+        session.messageModel = session.config.model;
+        if (event["message"] && typeof event["message"] === "object") {
+          const message = event["message"] as Record<string, unknown>;
+          if (typeof message["model"] === "string")
+            session.messageModel = message["model"];
+          this.handleMessageDelta(agentId, session, message);
+        }
         this.updateState(agentId, { activityState: "working" });
         break;
 
@@ -705,6 +830,7 @@ export class AcpDriver extends BaseDriver {
         break;
 
       case "message_stop":
+        this.settleMessageUsage(agentId, session, !session.messageInterrupted);
         this.updateState(agentId, { activityState: "idle" });
         break;
 
@@ -717,6 +843,7 @@ export class AcpDriver extends BaseDriver {
         break;
 
       case "error":
+        this.settleMessageUsage(agentId, session, false);
         this.handleError(agentId, event);
         break;
 
@@ -829,26 +956,137 @@ export class AcpDriver extends BaseDriver {
   }
 
   private handleMessageDelta(
-    agentId: string,
+    _agentId: string,
     session: AcpAgentSession,
     event: Record<string, unknown>,
   ): void {
     // Update token usage if provided
-    const usage = event["usage"] as Record<string, number> | undefined;
+    const usage = event["usage"] as Record<string, unknown> | undefined;
     if (usage) {
-      // Use 0 as fallback for missing fields to avoid double-counting.
-      // updateTokenUsage accumulates values, so using session.tokenUsage
-      // (which contains previously accumulated values) would double-count.
-      const promptTokens = usage["input_tokens"] ?? 0;
-      const completionTokens = usage["output_tokens"] ?? 0;
-      const tokenUsage: TokenUsage = {
+      // Stream usage is cumulative within a message. Retain missing fields
+      // and do not charge every cumulative output delta as a new request.
+      const current = session.messageUsage;
+      const readCount = (key: string, previous: number, source = usage) => {
+        const value = source[key];
+        if (value === undefined) return previous;
+        if (
+          typeof value !== "number" ||
+          !Number.isSafeInteger(value) ||
+          value < 0
+        )
+          throw new Error(`Invalid ACP ${key}`);
+        return Math.max(previous, value);
+      };
+      const inputTokens = readCount(
+        "input_tokens",
+        current.promptTokens -
+          (current.cachedTokens ?? 0) -
+          (current.cacheCreationTokens ?? 0),
+      );
+      const cachedTokens = readCount(
+        "cache_read_input_tokens",
+        current.cachedTokens ?? 0,
+      );
+      const cacheCreationTokens = readCount(
+        "cache_creation_input_tokens",
+        current.cacheCreationTokens ?? 0,
+      );
+      const creation = usage["cache_creation"];
+      if (
+        creation !== undefined &&
+        (creation === null ||
+          typeof creation !== "object" ||
+          Array.isArray(creation))
+      ) {
+        throw new Error("Invalid ACP cache_creation usage");
+      }
+      const creationValues = (creation ?? {}) as Record<string, unknown>;
+      const cacheCreation1hTokens = readCount(
+        "ephemeral_1h_input_tokens",
+        current.cacheCreation1hTokens ?? 0,
+        creationValues,
+      );
+      if (
+        cacheCreation1hTokens > cacheCreationTokens ||
+        (creationValues["ephemeral_5m_input_tokens"] !== undefined &&
+          readCount("ephemeral_5m_input_tokens", 0, creationValues) +
+            cacheCreation1hTokens !==
+            cacheCreationTokens)
+      ) {
+        throw new Error("Inconsistent ACP cache creation token counts");
+      }
+      const completionTokens = readCount(
+        "output_tokens",
+        current.completionTokens,
+      );
+      const promptTokens = inputTokens + cachedTokens + cacheCreationTokens;
+      if (!Number.isSafeInteger(promptTokens + completionTokens))
+        throw new Error("Invalid ACP total token count");
+      session.messageUsage = {
         promptTokens,
         completionTokens,
         totalTokens: promptTokens + completionTokens,
+        ...(cachedTokens > 0 && { cachedTokens }),
+        ...(cacheCreationTokens > 0 && { cacheCreationTokens }),
+        ...(cacheCreation1hTokens > 0 && { cacheCreation1hTokens }),
       };
-      session.tokenUsage = tokenUsage;
-      this.updateTokenUsage(agentId, tokenUsage);
     }
+  }
+
+  private settleMessageUsage(
+    agentId: string,
+    session: AcpAgentSession,
+    success: boolean,
+  ): void {
+    const promptTokens =
+      session.messageUsage.promptTokens -
+      session.billedMessageUsage.promptTokens;
+    const completionTokens =
+      session.messageUsage.completionTokens -
+      session.billedMessageUsage.completionTokens;
+    if (promptTokens === 0 && completionTokens === 0) return;
+    const cachedTokens =
+      (session.messageUsage.cachedTokens ?? 0) -
+      (session.billedMessageUsage.cachedTokens ?? 0);
+    const cacheCreationTokens =
+      (session.messageUsage.cacheCreationTokens ?? 0) -
+      (session.billedMessageUsage.cacheCreationTokens ?? 0);
+    const cacheCreation1hTokens =
+      (session.messageUsage.cacheCreation1hTokens ?? 0) -
+      (session.billedMessageUsage.cacheCreation1hTokens ?? 0);
+    const increment: TokenUsage = {
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      ...(cachedTokens > 0 && { cachedTokens }),
+      ...(cacheCreationTokens > 0 && { cacheCreationTokens }),
+      ...(cacheCreation1hTokens > 0 && { cacheCreation1hTokens }),
+    };
+    session.billedMessageUsage = { ...session.messageUsage };
+    session.tokenUsage = {
+      promptTokens: session.tokenUsage.promptTokens + promptTokens,
+      completionTokens: session.tokenUsage.completionTokens + completionTokens,
+      totalTokens: session.tokenUsage.totalTokens + increment.totalTokens,
+      ...((cachedTokens > 0 ||
+        session.tokenUsage.cachedTokens !== undefined) && {
+        cachedTokens: (session.tokenUsage.cachedTokens ?? 0) + cachedTokens,
+      }),
+      ...((cacheCreationTokens > 0 ||
+        session.tokenUsage.cacheCreationTokens !== undefined) && {
+        cacheCreationTokens:
+          (session.tokenUsage.cacheCreationTokens ?? 0) + cacheCreationTokens,
+      }),
+      ...((cacheCreation1hTokens > 0 ||
+        session.tokenUsage.cacheCreation1hTokens !== undefined) && {
+        cacheCreation1hTokens:
+          (session.tokenUsage.cacheCreation1hTokens ?? 0) +
+          cacheCreation1hTokens,
+      }),
+    };
+    this.updateTokenUsage(agentId, increment, {
+      model: session.messageModel,
+      success,
+    });
   }
 
   private handleToolUse(

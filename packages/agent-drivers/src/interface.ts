@@ -29,6 +29,12 @@ import type {
  * The core interface that all agent drivers must implement.
  */
 export interface AgentDriver {
+  /** Observe newly billed usage synchronously, before subsequent state events. */
+  onUsage?(
+    agentId: string,
+    listener: (event: Extract<AgentEvent, { type: "usage" }>) => void,
+  ): () => void;
+
   /**
    * Unique identifier for this driver instance.
    */

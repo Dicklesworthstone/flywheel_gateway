@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { type AcpDriver, type AcpDriverOptions, createAcpDriver } from "../acp";
-import type { AgentConfig } from "../types";
+import type { AgentConfig, UsageEvent } from "../types";
 
 const testWorkspace = "/tmp/flywheel-test-workspace";
 let workspaceAvailable = false;
@@ -83,6 +83,7 @@ describe("AcpDriver", () => {
       expect(caps.checkpoint).toBe(true);
       expect(caps.interrupt).toBe(true);
       expect(caps.streaming).toBe(true);
+      expect(caps.usageAccounting).toBe(false);
     });
   });
 
@@ -111,7 +112,7 @@ describe("AcpDriver", () => {
     beforeEach(async () => {
       driver = await createAcpDriver({
         agentBinary: "/bin/sh",
-        agentArgs: ["-c", "sleep 60"],
+        agentArgs: ["-c", "exec sleep 60"],
       });
     });
 
@@ -160,11 +161,227 @@ describe("AcpDriver", () => {
     });
   });
 
+  describe.skipIf(!shellAvailable)("usage accounting", () => {
+    const start = JSON.stringify({
+      type: "message_start",
+      message: {
+        model: "claude-opus-4-20250514",
+        usage: { input_tokens: 10, output_tokens: 1 },
+      },
+    });
+    const deltas = [
+      JSON.stringify({ type: "message_delta", usage: { output_tokens: 7 } }),
+      JSON.stringify({ type: "message_delta", usage: { output_tokens: 9 } }),
+    ];
+
+    it("charges cumulative stream totals once and retains totals across requests", async () => {
+      const frames = [
+        start,
+        ...deltas,
+        JSON.stringify({ type: "message_stop" }),
+      ];
+      driver = await createAcpDriver({
+        agentBinary: "/bin/sh",
+        agentArgs: [
+          "-c",
+          `while IFS= read -r line; do printf '%s\\n' ${frames.map((frame) => `'${frame}'`).join(" ")}; done`,
+        ],
+        usageAccounting: true,
+      });
+      expect(driver.getCapabilities().usageAccounting).toBe(true);
+      const config = createTestConfig({ id: `usage-${crypto.randomUUID()}` });
+      await driver.spawn(config);
+      const events: UsageEvent[] = [];
+      const monitor = (async () => {
+        for await (const event of driver.subscribe(config.id)) {
+          if (event.type === "usage") events.push(event);
+        }
+      })();
+      try {
+        for (let request = 1; request <= 2; request++) {
+          await driver.send(config.id, "A metered request");
+          for (let attempt = 0; attempt < 100; attempt++) {
+            if (events.length === request) break;
+            await Bun.sleep(5);
+          }
+          expect(events).toHaveLength(request);
+        }
+        expect((await driver.getState(config.id)).tokenUsage.totalTokens).toBe(
+          38,
+        );
+        expect(events[0]?.eventId).not.toBe(events[1]?.eventId);
+        for (const event of events) {
+          expect(event).toMatchObject({
+            model: "claude-opus-4-20250514",
+            success: true,
+            usage: { promptTokens: 10, completionTokens: 9, totalTokens: 19 },
+          });
+        }
+      } finally {
+        await driver.terminate(config.id, false);
+        await monitor;
+      }
+      expect(events).toHaveLength(2);
+    });
+
+    it("preserves cached reads and writes reported separately from ordinary input", async () => {
+      const cachedStart = JSON.stringify({
+        type: "message_start",
+        message: {
+          usage: {
+            input_tokens: 10,
+            cache_read_input_tokens: 100,
+            cache_creation_input_tokens: 5,
+            cache_creation: {
+              ephemeral_5m_input_tokens: 2,
+              ephemeral_1h_input_tokens: 3,
+            },
+            output_tokens: 1,
+          },
+        },
+      });
+      const stop = JSON.stringify({ type: "message_stop" });
+      driver = await createAcpDriver({
+        agentBinary: "/bin/sh",
+        agentArgs: [
+          "-c",
+          `IFS= read -r line; printf '%s\\n' '${cachedStart}' '${deltas[1]}' '${stop}'`,
+        ],
+      });
+      const config = createTestConfig({
+        id: `cache-usage-${crypto.randomUUID()}`,
+      });
+      await driver.spawn(config);
+      const events: UsageEvent[] = [];
+      const monitor = (async () => {
+        for await (const event of driver.subscribe(config.id)) {
+          if (event.type === "usage") events.push(event);
+        }
+      })();
+      await driver.send(config.id, "Cached request");
+      await monitor;
+      expect(events).toHaveLength(1);
+      expect(events[0]?.usage).toEqual({
+        promptTokens: 115,
+        cachedTokens: 100,
+        cacheCreationTokens: 5,
+        cacheCreation1hTokens: 3,
+        completionTokens: 9,
+        totalTokens: 124,
+      });
+    });
+
+    it("bounds termination when a descendant holds output pipes and settles reported usage once", async () => {
+      driver = await createAcpDriver({
+        agentBinary: "/bin/sh",
+        agentArgs: [
+          "-c",
+          `IFS= read -r line; sleep 2 & child=$!; printf '%s\\n' '${start}' '${deltas[0]}'; printf 'descendant_pid=%s\\n' "$child"`,
+        ],
+        outputDrainTimeoutMs: 10,
+        usageAccounting: true,
+      });
+      const config = createTestConfig({
+        id: `held-pipe-${crypto.randomUUID()}`,
+      });
+      await driver.spawn(config);
+      const events: UsageEvent[] = [];
+      const errors: Error[] = [];
+      const monitor = (async () => {
+        for await (const event of driver.subscribe(config.id)) {
+          if (event.type === "usage") events.push(event);
+          if (event.type === "error") errors.push(event.error);
+        }
+      })();
+      let descendantPid: number | undefined;
+      try {
+        await driver.send(config.id, "Exit while a child retains stdout");
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const line = (await driver.getOutput(config.id)).find((output) =>
+            output.content.startsWith("descendant_pid="),
+          );
+          if (line) {
+            descendantPid = Number(
+              line.content.slice("descendant_pid=".length),
+            );
+            break;
+          }
+          await Bun.sleep(5);
+        }
+        expect(Number.isSafeInteger(descendantPid) && descendantPid! > 1).toBe(
+          true,
+        );
+        for (let attempt = 0; attempt < 100; attempt++) {
+          if ((await driver.getState(config.id)).activityState === "error")
+            break;
+          await Bun.sleep(5);
+        }
+        expect((await driver.getState(config.id)).activityState).toBe("error");
+        expect(errors[0]?.message).toContain("output pipes did not close");
+        await expect(driver.terminate(config.id, false)).rejects.toThrow(
+          "session retained",
+        );
+        expect((await driver.getState(config.id)).tokenUsage.totalTokens).toBe(
+          17,
+        );
+        await expect(driver.terminate(config.id, false)).rejects.toThrow(
+          "session retained",
+        );
+      } finally {
+        if (
+          descendantPid !== undefined &&
+          Number.isSafeInteger(descendantPid) &&
+          descendantPid > 1
+        ) {
+          try {
+            process.kill(descendantPid, "SIGKILL");
+          } catch {
+            /* Child already exited. */
+          }
+        }
+        await monitor;
+      }
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        success: false,
+        usage: { promptTokens: 10, completionTokens: 7, totalTokens: 17 },
+      });
+      await expect(driver.getState(config.id)).rejects.toThrow("not found");
+    });
+
+    it("drains final provider usage before a process exit removes the session", async () => {
+      driver = await createAcpDriver({
+        agentBinary: "/bin/sh",
+        agentArgs: [
+          "-c",
+          `IFS= read -r line; printf '%s\\n' '${start}' '${deltas[0]}'`,
+        ],
+      });
+      const config = createTestConfig({
+        id: `exit-usage-${crypto.randomUUID()}`,
+      });
+      await driver.spawn(config);
+      const events: UsageEvent[] = [];
+      const monitor = (async () => {
+        for await (const event of driver.subscribe(config.id)) {
+          if (event.type === "usage") events.push(event);
+        }
+      })();
+      await driver.send(config.id, "Exit with partial usage");
+      await monitor;
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        success: false,
+        usage: { promptTokens: 10, completionTokens: 7, totalTokens: 17 },
+      });
+    });
+  });
+
   describe.skipIf(!shellAvailable)("checkpointing", () => {
     beforeEach(async () => {
       driver = await createAcpDriver({
         agentBinary: "/bin/sh",
-        agentArgs: ["-c", "sleep 60"],
+        agentArgs: ["-c", "exec sleep 60"],
       });
     });
 

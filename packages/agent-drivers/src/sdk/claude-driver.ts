@@ -40,6 +40,8 @@ export interface ClaudeDriverOptions extends DriverOptions {
   streaming?: boolean;
   /** Maximum number of messages to retain in conversation history (default: 100) */
   maxHistoryMessages?: number;
+  /** Deadline for an aborted transport to settle before termination fails. */
+  terminationTimeoutMs?: number;
 }
 
 /**
@@ -79,6 +81,7 @@ export class ClaudeSDKDriver extends BaseDriver {
   private defaultMaxTokens: number;
   private streaming: boolean;
   private maxHistoryMessages: number;
+  private terminationTimeoutMs: number;
   private sessions = new Map<string, ClaudeAgentSession>();
 
   constructor(config: BaseDriverConfig, options: ClaudeDriverOptions = {}) {
@@ -88,6 +91,13 @@ export class ClaudeSDKDriver extends BaseDriver {
     this.defaultMaxTokens = options.defaultMaxTokens ?? 4096;
     this.streaming = options.streaming ?? true;
     this.maxHistoryMessages = options.maxHistoryMessages ?? 100;
+    this.terminationTimeoutMs = options.terminationTimeoutMs ?? 5000;
+    if (
+      !Number.isFinite(this.terminationTimeoutMs) ||
+      this.terminationTimeoutMs <= 0
+    ) {
+      throw new Error("terminationTimeoutMs must be a positive finite number");
+    }
   }
 
   // ============================================================================
@@ -251,7 +261,27 @@ export class ClaudeSDKDriver extends BaseDriver {
     }
     // Settle the aborted stream (including its final usage) before BaseDriver
     // removes the state and event subscribers.
-    await Promise.all(session.pendingRequests);
+    if (session.pendingRequests.size > 0) {
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.all(session.pendingRequests),
+          new Promise<never>((_, reject) => {
+            deadline = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    "Provider request did not settle after cancellation; session retained for accounting and a termination retry",
+                  ),
+                ),
+              this.terminationTimeoutMs,
+            );
+          }),
+        ]);
+      } finally {
+        if (deadline) clearTimeout(deadline);
+      }
+    }
 
     // Log termination
     logDriver("info", this.driverType, "action=terminate", {
@@ -780,12 +810,9 @@ export class ClaudeSDKDriver extends BaseDriver {
   private readUsage(target: TokenUsage, usage: unknown): void {
     if (!usage || typeof usage !== "object") return;
     const values = usage as Record<string, unknown>;
-    for (const [key, field] of [
-      ["input_tokens", "promptTokens"],
-      ["output_tokens", "completionTokens"],
-    ] as const) {
-      const value = values[key];
-      if (value === undefined) continue;
+    const readCount = (key: string, fallback: number, source = values) => {
+      const value = source[key];
+      if (value === undefined) return fallback;
       if (
         typeof value !== "number" ||
         !Number.isSafeInteger(value) ||
@@ -793,9 +820,68 @@ export class ClaudeSDKDriver extends BaseDriver {
       ) {
         throw new Error(`Anthropic API returned invalid ${key}`);
       }
-      target[field] = value;
+      return value;
+    };
+    // Anthropic reports these as disjoint input categories, not a cached
+    // subset of input_tokens. Preserve them across output-only stream deltas.
+    // https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+    const inputTokens = readCount(
+      "input_tokens",
+      target.promptTokens -
+        (target.cachedTokens ?? 0) -
+        (target.cacheCreationTokens ?? 0),
+    );
+    const cachedTokens = readCount(
+      "cache_read_input_tokens",
+      target.cachedTokens ?? 0,
+    );
+    const cacheCreationTokens = readCount(
+      "cache_creation_input_tokens",
+      target.cacheCreationTokens ?? 0,
+    );
+    const creation = values["cache_creation"];
+    if (
+      creation !== undefined &&
+      (creation === null ||
+        typeof creation !== "object" ||
+        Array.isArray(creation))
+    ) {
+      throw new Error("Anthropic API returned invalid cache_creation usage");
     }
-    target.totalTokens = target.promptTokens + target.completionTokens;
+    const creationValues = (creation ?? {}) as Record<string, unknown>;
+    const cacheCreation1hTokens = readCount(
+      "ephemeral_1h_input_tokens",
+      target.cacheCreation1hTokens ?? 0,
+      creationValues,
+    );
+    if (
+      cacheCreation1hTokens > cacheCreationTokens ||
+      (creationValues["ephemeral_5m_input_tokens"] !== undefined &&
+        readCount("ephemeral_5m_input_tokens", 0, creationValues) +
+          cacheCreation1hTokens !==
+          cacheCreationTokens)
+    ) {
+      throw new Error(
+        "Anthropic API returned inconsistent cache creation token counts",
+      );
+    }
+    const completionTokens = readCount(
+      "output_tokens",
+      target.completionTokens,
+    );
+    const promptTokens = inputTokens + cachedTokens + cacheCreationTokens;
+    if (!Number.isSafeInteger(promptTokens + completionTokens)) {
+      throw new Error("Anthropic API returned an invalid total token count");
+    }
+    target.promptTokens = promptTokens;
+    target.completionTokens = completionTokens;
+    if (cachedTokens > 0 || target.cachedTokens !== undefined)
+      target.cachedTokens = cachedTokens;
+    if (cacheCreationTokens > 0 || target.cacheCreationTokens !== undefined)
+      target.cacheCreationTokens = cacheCreationTokens;
+    if (cacheCreation1hTokens > 0 || target.cacheCreation1hTokens !== undefined)
+      target.cacheCreation1hTokens = cacheCreation1hTokens;
+    target.totalTokens = promptTokens + completionTokens;
   }
 
   private readConversationHistory(history: unknown): ConversationMessage[] {

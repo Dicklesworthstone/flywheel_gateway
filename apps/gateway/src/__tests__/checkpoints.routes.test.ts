@@ -223,7 +223,19 @@ describe("Live checkpoint restoration routes", () => {
 
   test("exports and imports runtime configuration for recovery into a new agent", async () => {
     const sourceId = await createSource();
-    const checkpointId = await saveCheckpoint(sourceId);
+    const tokenUsage = {
+      promptTokens: 100,
+      completionTokens: 20,
+      totalTokens: 120,
+      cachedTokens: 60,
+      cacheCreationTokens: 20,
+      cacheCreation1hTokens: 5,
+    };
+    const checkpoint = await createCheckpoint(sourceId, {
+      ...(await captureAgentCheckpointState(sourceId)),
+      tokenUsage,
+    });
+    const checkpointId = checkpoint.id;
     const saved = await restoreCheckpoint(checkpointId);
     const exportedResponse = await app.request(
       `/sessions/${sourceId}/checkpoints/${checkpointId}/export`,
@@ -247,6 +259,9 @@ describe("Live checkpoint restoration routes", () => {
     expect((await restoreCheckpoint(imported.id)).agentConfig).toEqual(
       saved.agentConfig,
     );
+    expect((await restoreCheckpoint(imported.id)).tokenUsage).toEqual(
+      tokenUsage,
+    );
 
     const response = await restore(sourceId, imported.id, '{"createNew":true}');
     const data = (await response.json()).data;
@@ -255,6 +270,7 @@ describe("Live checkpoint restoration routes", () => {
     expect(data.createdNew).toBe(true);
     expect(data.sessionId).not.toBe(sourceId);
     const recovered = await getManagedAgent(data.sessionId);
+    expect(recovered.tokenUsage).toEqual(tokenUsage);
     expect(recovered.config).toMatchObject({
       provider: "claude",
       model: "claude-sonnet-4-20250514",

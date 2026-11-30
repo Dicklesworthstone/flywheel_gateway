@@ -4,7 +4,7 @@
  * Manages cost budgets, tracks usage against limits, and triggers alerts.
  */
 
-import { and, desc, eq, gte, lt, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { db } from "../db/connection";
 import { budgetAlerts, budgets, costRecords } from "../db/schema";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
@@ -516,35 +516,38 @@ export async function checkBudgetThresholds(
     }
 
     // Check if we already alerted for this threshold in this period
-    const existingAlert = await db
-      .select()
-      .from(budgetAlerts)
-      .where(
-        and(
-          eq(budgetAlerts.budgetId, budgetId),
-          eq(budgetAlerts.threshold, threshold),
-          gte(budgetAlerts.periodStart, status.periodStart),
-          lte(budgetAlerts.periodEnd, status.periodEnd),
-        ),
-      )
-      .limit(1);
+    const alertCreated = db.transaction((tx) => {
+      const existingAlert = tx
+        .select()
+        .from(budgetAlerts)
+        .where(
+          and(
+            eq(budgetAlerts.budgetId, budgetId),
+            eq(budgetAlerts.threshold, threshold),
+            gte(budgetAlerts.periodStart, status.periodStart),
+            lte(budgetAlerts.periodEnd, status.periodEnd),
+          ),
+        )
+        .get();
+      if (existingAlert) return false;
+      tx.insert(budgetAlerts)
+        .values({
+          id: generateAlertId(),
+          budgetId,
+          threshold,
+          usedPercent: status.usedPercent,
+          usedUnits: status.usedUnits,
+          budgetUnits: status.budget.amountUnits,
+          periodStart: status.periodStart,
+          periodEnd: status.periodEnd,
+          acknowledged: false,
+          createdAt: new Date(),
+        })
+        .run();
+      return true;
+    });
 
-    if (existingAlert.length === 0) {
-      // Create new alert
-      const alertId = generateAlertId();
-      await db.insert(budgetAlerts).values({
-        id: alertId,
-        budgetId,
-        threshold,
-        usedPercent: status.usedPercent,
-        usedUnits: status.usedUnits,
-        budgetUnits: status.budget.amountUnits,
-        periodStart: status.periodStart,
-        periodEnd: status.periodEnd,
-        acknowledged: false,
-        createdAt: new Date(),
-      });
-
+    if (alertCreated) {
       log.info({
         type: "budget:threshold_crossed",
         correlationId: getCorrelationId(),
@@ -686,19 +689,7 @@ export async function shouldBlockOperation(filter: {
   reason?: string;
   budgetId?: string;
 }> {
-  const conditions = [eq(budgets.enabled, true)];
-
-  if (filter.organizationId) {
-    conditions.push(eq(budgets.organizationId, filter.organizationId));
-  }
-  if (filter.projectId) {
-    conditions.push(eq(budgets.projectId, filter.projectId));
-  }
-
-  const matchingBudgets = await db
-    .select()
-    .from(budgets)
-    .where(and(...conditions));
+  const matchingBudgets = await getApplicableBudgets(filter);
 
   for (const budget of matchingBudgets) {
     if (budget.actionOnExceed !== "block") {
@@ -729,20 +720,16 @@ export async function shouldThrottleOperation(filter: {
   delayMs?: number;
   reason?: string;
   budgetId?: string;
+  limits?: Array<{ budgetId: string; delayMs: number }>;
 }> {
-  const conditions = [eq(budgets.enabled, true)];
-
-  if (filter.organizationId) {
-    conditions.push(eq(budgets.organizationId, filter.organizationId));
-  }
-  if (filter.projectId) {
-    conditions.push(eq(budgets.projectId, filter.projectId));
-  }
-
-  const matchingBudgets = await db
-    .select()
-    .from(budgets)
-    .where(and(...conditions));
+  const matchingBudgets = await getApplicableBudgets(filter);
+  let strongest: {
+    throttle: boolean;
+    delayMs?: number;
+    reason?: string;
+    budgetId?: string;
+  } = { throttle: false };
+  const limits: Array<{ budgetId: string; delayMs: number }> = [];
 
   for (const budget of matchingBudgets) {
     if (budget.actionOnExceed !== "throttle") {
@@ -760,17 +747,50 @@ export async function shouldThrottleOperation(filter: {
       } else {
         delayMs = 1000;
       }
+      limits.push({ budgetId: budget.id, delayMs });
 
-      return {
-        throttle: true,
-        delayMs,
-        reason: `Budget "${budget.name}" at ${status.usedPercent.toFixed(1)}%`,
-        budgetId: budget.id,
-      };
+      if (delayMs > (strongest.delayMs ?? 0)) {
+        strongest = {
+          throttle: true,
+          delayMs,
+          reason: `Budget "${budget.name}" at ${status.usedPercent.toFixed(1)}%`,
+          budgetId: budget.id,
+        };
+      }
     }
   }
 
-  return { throttle: false };
+  return { ...strongest, ...(limits.length > 0 && { limits }) };
+}
+
+/** Global limits apply alongside scoped limits, but never across unrelated scopes. */
+export async function getApplicableBudgets(filter: {
+  organizationId?: string;
+  projectId?: string;
+}): Promise<Array<typeof budgets.$inferSelect>> {
+  const now = new Date();
+  return db
+    .select()
+    .from(budgets)
+    .where(
+      and(
+        eq(budgets.enabled, true),
+        lte(budgets.effectiveDate, now),
+        or(isNull(budgets.expiresAt), gt(budgets.expiresAt, now)),
+        filter.organizationId
+          ? or(
+              isNull(budgets.organizationId),
+              eq(budgets.organizationId, filter.organizationId),
+            )
+          : isNull(budgets.organizationId),
+        filter.projectId
+          ? or(
+              isNull(budgets.projectId),
+              eq(budgets.projectId, filter.projectId),
+            )
+          : isNull(budgets.projectId),
+      ),
+    );
 }
 
 // ============================================================================
