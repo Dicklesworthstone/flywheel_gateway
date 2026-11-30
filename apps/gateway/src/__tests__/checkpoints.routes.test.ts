@@ -512,10 +512,10 @@ describe("Live checkpoint restoration routes", () => {
     const sourceId = await createSource();
     const checkpointId = await saveCheckpoint(sourceId);
     const driver = getAgentDriver(sourceId);
-    const read = driver.getCheckpoint;
+    const read = driver.captureCheckpointState;
     if (!read) throw new Error("Expected checkpoint support");
-    driver.getCheckpoint = async (agentId, id) => {
-      const snapshot = await read.call(driver, agentId, id);
+    driver.captureCheckpointState = async (agentId) => {
+      const snapshot = await read.call(driver, agentId);
       await driver.send(agentId, "Concurrent instruction must survive");
       await waitForIdle(agentId);
       return snapshot;
@@ -527,7 +527,7 @@ describe("Live checkpoint restoration routes", () => {
       expect(body.error.message).toContain("changed while preparing");
       expect(body.error.details.safetyCheckpointId).toBeDefined();
     } finally {
-      driver.getCheckpoint = read;
+      driver.captureCheckpointState = read;
     }
     const current = await captureAgentCheckpointState(sourceId);
     expect(current.conversationHistory[2]).toMatchObject({

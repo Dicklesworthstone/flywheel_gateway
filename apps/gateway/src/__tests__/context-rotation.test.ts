@@ -4,8 +4,12 @@
 
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { Agent, TokenUsage } from "@flywheel/agent-drivers";
-import { agents, db } from "../db";
+import { agents, db, sqlite } from "../db";
 import { restoreCheckpoint } from "../services/checkpoint";
+import {
+  ContextAutomationService,
+  getContextAutomationPolicy,
+} from "../services/context-automation.service";
 import {
   calculateHealthLevel,
   executeRotation,
@@ -213,6 +217,7 @@ describe("Context Rotation Service", () => {
         totalTokens: 1000000,
       });
       agent.contextUsage = { tokens: 20000, estimated: true };
+      setRotationConfig(agent.id, { autoRotate: true });
       const health = getContextHealth(agent);
       expect(health.level).toBe("healthy");
       expect(health.currentTokens).toBe(20000);
@@ -230,6 +235,7 @@ describe("Context Rotation Service", () => {
         totalTokens: 1000000,
       });
       delete agent.contextUsage;
+      setRotationConfig(agent.id, { autoRotate: true });
       const health = getContextHealth(agent);
       expect(health.level).toBe("unknown");
       expect(health.currentTokens).toBeNull();
@@ -266,7 +272,7 @@ describe("Context Rotation Service", () => {
         completionTokens: 26000,
         totalTokens: 96000,
       });
-
+      setRotationConfig(agent.id, { autoRotate: true });
       expect(needsRotation(agent)).toBe(true);
     });
 
@@ -276,7 +282,7 @@ describe("Context Rotation Service", () => {
         completionTokens: 30000,
         totalTokens: 80000, // 80% - critical but not emergency
       });
-
+      setRotationConfig(agent.id, { autoRotate: true });
       expect(needsRotation(agent)).toBe(false);
     });
 
@@ -297,7 +303,7 @@ describe("Context Rotation Service", () => {
     test("getRotationConfig returns defaults for unknown agent", () => {
       const config = getRotationConfig("unknown-agent");
       expect(config.strategy).toBe("checkpoint_and_restart");
-      expect(config.autoRotate).toBe(true);
+      expect(config.autoRotate).toBe(false);
       expect(config.thresholds.warning).toBe(75);
       expect(config.thresholds.critical).toBe(85);
       expect(config.thresholds.emergency).toBe(95);
@@ -329,6 +335,49 @@ describe("Context Rotation Service", () => {
       expect(config.thresholds.warning).toBe(60);
       expect(config.thresholds.critical).toBe(85); // Default preserved
       expect(config.thresholds.emergency).toBe(95); // Default preserved
+    });
+
+    test("legacy rotation settings and automation use one durable policy", () => {
+      const agentId = `single-policy-${crypto.randomUUID()}`;
+      setRotationConfig(agentId, {
+        autoRotate: true,
+        thresholds: { warning: 70 },
+        summarizationPrompt: "Preserve decisions and constraints",
+      });
+      const policy = getContextAutomationPolicy(agentId);
+      expect(policy.enabled).toBe(true);
+      expect(policy.revision).toBe(1);
+      expect(policy.thresholds).toEqual({
+        warning: 70,
+        critical: 85,
+        emergency: 95,
+      });
+
+      const reloadedStore = new ContextAutomationService({ database: sqlite });
+      expect(reloadedStore.getPolicy(agentId)).toEqual(policy);
+      reloadedStore.updatePolicy(agentId, {
+        enabled: false,
+        expectedRevision: policy.revision,
+        thresholds: { emergency: 97 },
+      });
+      expect(getRotationConfig(agentId)).toEqual({
+        autoRotate: false,
+        strategy: "checkpoint_and_restart",
+        thresholds: { warning: 70, critical: 85, emergency: 97 },
+        summarizationPrompt: "Preserve decisions and constraints",
+      });
+      setRotationConfig(agentId, { strategy: "fresh_start" });
+      expect(reloadedStore.getPolicy(agentId).strategy).toBe("fresh_start");
+      expect(reloadedStore.getPolicy(agentId).revision).toBe(3);
+      expect(reloadedStore.getPolicy(agentId).enabled).toBe(false);
+
+      const view = getRotationConfig(agentId);
+      view.thresholds.warning = 5;
+      expect(getRotationConfig(agentId).thresholds.warning).toBe(70);
+      expect(() =>
+        setRotationConfig(agentId, { thresholds: { critical: 65 } }),
+      ).toThrow(/warning < critical/);
+      expect(reloadedStore.getPolicy(agentId).revision).toBe(3);
     });
   });
 

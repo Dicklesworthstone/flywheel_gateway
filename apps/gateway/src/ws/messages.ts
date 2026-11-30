@@ -137,6 +137,8 @@ export type MessageType =
   // Context Health
   | "context.warning"
   | "context.compacted"
+  | "context.automation_compacted"
+  | "context.automation_deferred"
   | "context.emergency_rotated"
   // Supervisor/Daemon
   | "daemon.started"

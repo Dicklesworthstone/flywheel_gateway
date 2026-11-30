@@ -26,7 +26,7 @@ import {
 } from "@flywheel/shared/schemas";
 import { eq, notInArray } from "drizzle-orm";
 import { registerDrivers } from "../config/drivers";
-import { agents as agentsTable, db } from "../db";
+import { agents as agentsTable, db, sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
 import { isTerminalState, LifecycleState } from "../models/agent-state";
 import { getHub } from "../ws/hub";
@@ -124,6 +124,13 @@ export interface AgentContextMaintenanceOptions
   preparationId?: string;
   /** Synchronous policy/admission check, repeated before every live mutation. */
   canProceed?: () => boolean;
+  /** Durably bind the still-paused replacement and checkpoint before retirement. */
+  onReplacementCreated?: (
+    receipt: AgentContextMaintenanceResult & {
+      replacementAgentId: string;
+      checkpointId: string;
+    },
+  ) => void;
 }
 
 export type PreparedAgentContext = AgentContextPlanMetrics & {
@@ -154,6 +161,7 @@ interface PreparedContextState {
   plan: AgentContextPlan;
   options: ManagedContextCompactionOptions;
   expiresAt: number;
+  estimatedBytes: number;
 }
 
 // Prepared summaries are disposable; durable safety checkpoints remain the
@@ -162,6 +170,8 @@ interface PreparedContextState {
 const preparedContexts = new Map<string, PreparedContextState>();
 const MAX_PREPARED_CONTEXTS = 128;
 const PREPARED_CONTEXT_TTL_MS = 10 * 60_000;
+const MAX_PREPARED_CONTEXT_BYTES = 16 * 1024 * 1024;
+const MAX_PREPARED_CONTEXT_ITEM_BYTES = 2 * 1024 * 1024;
 
 interface AgentRecord {
   agent: Agent;
@@ -678,11 +688,19 @@ export async function captureAgentCheckpointState(
   try {
     const d = getAgentDriver(agentId);
     try {
-      if (!d.createCheckpoint || !d.getCheckpoint) {
-        throw new Error("Driver does not support checkpoints");
+      let driverCheckpoint: Pick<
+        Checkpoint,
+        "conversationHistory" | "toolState" | "tokenUsage"
+      >;
+      if (d.captureCheckpointState) {
+        driverCheckpoint = await d.captureCheckpointState(agentId);
+      } else {
+        if (!d.createCheckpoint || !d.getCheckpoint) {
+          throw new Error("Driver does not support checkpoints");
+        }
+        const meta = await d.createCheckpoint(agentId, "gateway-state-capture");
+        driverCheckpoint = await d.getCheckpoint(agentId, meta.id);
       }
-      const meta = await d.createCheckpoint(agentId, "gateway-state-capture");
-      const driverCheckpoint = await d.getCheckpoint(agentId, meta.id);
       if (options.requireDriverCheckpoint) {
         if (!Array.isArray(driverCheckpoint.conversationHistory)) {
           throw new Error(
@@ -994,8 +1012,8 @@ export async function prepareAgentContext(
       const driver = getAgentDriver(agentId);
       if (
         !driver.applyCheckpoint ||
-        !driver.createCheckpoint ||
-        !driver.getCheckpoint
+        (!driver.captureCheckpointState &&
+          (!driver.createCheckpoint || !driver.getCheckpoint))
       ) {
         throw new AgentError(
           "CONTEXT_COMPACTION_UNSUPPORTED",
@@ -1028,20 +1046,38 @@ export async function prepareAgentContext(
         if (prepared.expiresAt <= Date.now()) preparedContexts.delete(id);
       }
       preparedContexts.delete(agentId);
-      if (preparedContexts.size >= MAX_PREPARED_CONTEXTS) {
+      // Count UTF-8 payload twice to conservatively cover retained strings and
+      // structural copies. Oversized plans are recomputed at application time.
+      const estimatedBytes =
+        Buffer.byteLength(
+          JSON.stringify({ config: source.config, captured, plan }),
+        ) * 2;
+      let retainedBytes = [...preparedContexts.values()].reduce(
+        (sum, prepared) => sum + prepared.estimatedBytes,
+        0,
+      );
+      while (
+        estimatedBytes <= MAX_PREPARED_CONTEXT_ITEM_BYTES &&
+        (preparedContexts.size >= MAX_PREPARED_CONTEXTS ||
+          retainedBytes + estimatedBytes > MAX_PREPARED_CONTEXT_BYTES)
+      ) {
         const oldest = preparedContexts.keys().next().value;
-        if (oldest !== undefined) preparedContexts.delete(oldest);
+        if (oldest === undefined) break;
+        retainedBytes -= preparedContexts.get(oldest)?.estimatedBytes ?? 0;
+        preparedContexts.delete(oldest);
       }
-      preparedContexts.set(agentId, {
-        receipt,
-        owner: agents.get(agentId)!,
-        driver,
-        config: structuredClone(source.config),
-        source: structuredClone(captured),
-        plan,
-        options: planOptions,
-        expiresAt: Date.now() + PREPARED_CONTEXT_TTL_MS,
-      });
+      if (estimatedBytes <= MAX_PREPARED_CONTEXT_ITEM_BYTES)
+        preparedContexts.set(agentId, {
+          receipt,
+          owner: agents.get(agentId)!,
+          driver,
+          config: structuredClone(source.config),
+          source: structuredClone(captured),
+          plan,
+          options: planOptions,
+          expiresAt: Date.now() + PREPARED_CONTEXT_TTL_MS,
+          estimatedBytes,
+        });
       return structuredClone(receipt);
     },
     guarded,
@@ -1052,6 +1088,33 @@ export async function prepareAgentContext(
 export function releaseAgentContextRotationBlocker(agentId: string): void {
   const record = agents.get(agentId);
   if (record) delete record.contextRotationBlocker;
+}
+
+/** A source ID held by a live task must not disappear underneath its consumer. */
+export function getAgentContextRotationBlocker(
+  agentId: string,
+): string | undefined {
+  const binding = agents.get(agentId)?.contextRotationBlocker;
+  if (binding) return binding;
+  const job = sqlite
+    .query(`
+    SELECT id FROM jobs
+    WHERE (agent_id = ? OR session_id = ?)
+      AND status IN ('pending', 'running', 'paused')
+    LIMIT 1
+  `)
+    .get(agentId, agentId) as { id: string } | null;
+  return job ? "job:" + job.id : undefined;
+}
+
+function assertNoContextRotationConsumer(agentId: string): void {
+  const blocker = getAgentContextRotationBlocker(agentId);
+  if (blocker) {
+    throw new AgentError(
+      "CONTEXT_ROTATION_IN_USE",
+      "Context rotation waits for the active consumer: " + blocker,
+    );
+  }
 }
 
 /**
@@ -1223,6 +1286,346 @@ export async function compactAgentContext(
       }
     },
     options,
+  );
+}
+
+/**
+ * Replace an idle source with a verified, smaller context on its exact owner.
+ * The full source remains recoverable, and no prompt is sent to either agent.
+ */
+export async function rotateAgentContext(
+  agentId: string,
+  options: AgentContextMaintenanceOptions = {},
+): Promise<AgentContextMaintenanceResult> {
+  const guarded = { ...options, respectPause: options.respectPause ?? true };
+  return withAgentContextMutation(
+    agentId,
+    async (assertCurrent) => {
+      const owner = agents.get(agentId)!;
+      const driver = getAgentDriver(agentId);
+      const originallyPaused =
+        pausedAgents.has(agentId) ||
+        getAgentState(agentId)?.currentState === LifecycleState.PAUSED;
+      let before: AgentContextSnapshot | undefined;
+      let receipt: AgentContextMaintenanceResult | undefined;
+      let replacementId: string | undefined;
+      let ownsPause = false;
+      let retirementStarted = false;
+      let sourceRetired = false;
+      try {
+        const source = await getManagedAgent(agentId);
+        assertCurrent();
+        assertContextIdle(source);
+        assertNoContextRotationConsumer(agentId);
+        if (
+          !driver.applyCheckpoint ||
+          (!driver.captureCheckpointState &&
+            (!driver.createCheckpoint || !driver.getCheckpoint))
+        ) {
+          throw new AgentError(
+            "CONTEXT_COMPACTION_UNSUPPORTED",
+            "The owning driver cannot import a reduced checkpoint into a replacement",
+          );
+        }
+        if (
+          !source.contextUsage ||
+          !Number.isSafeInteger(source.contextUsage.tokens) ||
+          source.contextUsage.tokens <= 0
+        ) {
+          throw new AgentError(
+            "CONTEXT_USAGE_UNKNOWN",
+            "Automatic rotation requires known active context usage",
+          );
+        }
+        before = await captureAgentCheckpointState(agentId, {
+          requireDriverCheckpoint: true,
+        });
+        assertCurrent();
+        const { plan, preparedReused, sourceFingerprint } = getContextPlan(
+          agentId,
+          source,
+          before,
+          guarded,
+        );
+        receipt = {
+          ...contextPlanMetrics(plan),
+          agentId,
+          changed: false,
+          sourceFingerprint,
+          preparedReused,
+          appliedAt: new Date(),
+        };
+        // Re-importing the same full history is not an emergency intervention.
+        if (!plan.compacted || plan.afterTokens >= plan.beforeTokens)
+          return receipt;
+        const maxTokens = source.config.maxTokens ?? 100000;
+        if (
+          !Number.isFinite(maxTokens) ||
+          maxTokens <= 0 ||
+          plan.afterTokens >= maxTokens
+        ) {
+          throw new AgentError(
+            "CONTEXT_COMPACTION_INSUFFICIENT",
+            "Protected context cannot fit into the replacement window",
+          );
+        }
+
+        const safety = await createCheckpoint(agentId, before, {
+          description: "Before reduced-context rotation",
+          tags: ["context_rotation", "pre_compact"],
+          compress: true,
+        });
+        receipt.safetyCheckpointId = safety.id;
+        receipt.checkpointId = safety.id;
+        assertCurrent();
+        const saved = await restoreCheckpoint(safety.id, { verify: true });
+        const current = await getManagedAgent(agentId);
+        assertCurrent();
+        assertContextIdle(current);
+        assertNoContextRotationConsumer(agentId);
+        ownsPause = true;
+        await persistAgentPause(agentId);
+        assertCurrent(true);
+
+        replacementId = generateAgentId();
+        activeRecoveries.add(replacementId);
+        const replacement = await spawnAgent({
+          agentId: replacementId,
+          workingDirectory: source.config.workingDirectory,
+          ...(source.config.workspaceId !== undefined && {
+            workspaceId: source.config.workspaceId,
+          }),
+          provider: source.config.provider,
+          model: source.config.model,
+          driver: source.driverType,
+          ...(source.config.systemPrompt !== undefined && {
+            systemPrompt: source.config.systemPrompt,
+          }),
+          ...(source.config.maxTokens !== undefined && {
+            maxTokens: source.config.maxTokens,
+          }),
+          timeout: owner.timeout,
+          initialCheckpoint: {
+            ...saved,
+            conversationHistory: plan.conversationHistory,
+          },
+          recoveryDriver: driver,
+          recoverySource: source.config,
+          startPaused: true,
+        });
+        receipt.replacementAgentId = replacement.agentId;
+        guarded.onReplacementCreated?.({
+          ...receipt,
+          replacementAgentId: replacement.agentId,
+          checkpointId: safety.id,
+        });
+        assertCurrent(true);
+        const replacementOwner = agents.get(replacement.agentId);
+        const ready = await getManagedAgent(replacement.agentId);
+        const imported = await captureAgentCheckpointState(
+          replacement.agentId,
+          { requireDriverCheckpoint: true },
+        );
+        assertCurrent(true);
+        assertContextIdle(ready);
+        if (
+          !replacementOwner ||
+          getAgentDriver(replacement.agentId) !== driver ||
+          ready.config.provider !== source.config.provider ||
+          ready.config.model !== source.config.model ||
+          ready.config.workingDirectory !== source.config.workingDirectory ||
+          (ready.config.workspaceId ?? ready.config.workingDirectory) !==
+            (source.config.workspaceId ?? source.config.workingDirectory) ||
+          ready.config.systemPrompt !== source.config.systemPrompt ||
+          ready.config.maxTokens !== source.config.maxTokens ||
+          JSON.stringify(imported.conversationHistory) !==
+            JSON.stringify(plan.conversationHistory) ||
+          !isDeepStrictEqual(imported.toolState, saved.toolState) ||
+          !isDeepStrictEqual(imported.tokenUsage, before.tokenUsage)
+        ) {
+          throw new AgentError(
+            "CONTEXT_MAINTENANCE_CONFLICT",
+            "The replacement did not preserve the verified reduced state and effective configuration",
+          );
+        }
+        if (
+          !ready.contextUsage ||
+          !Number.isSafeInteger(ready.contextUsage.tokens) ||
+          ready.contextUsage.tokens < 0 ||
+          ready.contextUsage.tokens >= source.contextUsage.tokens ||
+          ready.contextUsage.tokens >= maxTokens
+        ) {
+          throw new AgentError(
+            "CONTEXT_COMPACTION_INSUFFICIENT",
+            "The replacement did not demonstrate a smaller usable active context",
+          );
+        }
+
+        const assertReplacement = () => {
+          assertContextPolicy(guarded);
+          if (
+            agents.get(replacement.agentId) !== replacementOwner ||
+            getAgentDriver(replacement.agentId) !== driver ||
+            !pausedAgents.has(replacement.agentId) ||
+            getAgentState(replacement.agentId)?.currentState !==
+              LifecycleState.PAUSED ||
+            !["idle", "waiting_input"].includes(
+              replacementOwner.agent.activityState,
+            )
+          ) {
+            throw new AgentError(
+              "CONTEXT_MAINTENANCE_CONFLICT",
+              "The paused replacement changed before source retirement or activation",
+            );
+          }
+        };
+
+        const finalSource = await getManagedAgent(agentId);
+        const finalCapture = await captureAgentCheckpointState(agentId, {
+          requireDriverCheckpoint: true,
+        });
+        assertCurrent(true);
+        assertContextIdle(finalSource);
+        if (
+          finalSource.lastActivityAt.getTime() !==
+            source.lastActivityAt.getTime() ||
+          !isDeepStrictEqual(finalCapture, before) ||
+          !isDeepStrictEqual(finalSource.contextUsage, source.contextUsage)
+        ) {
+          throw new AgentError(
+            "CONTEXT_MAINTENANCE_CONFLICT",
+            "The source changed while the replacement was prepared; both agents were preserved",
+          );
+        }
+        assertNoContextRotationConsumer(agentId);
+        assertCurrent(true);
+        assertReplacement();
+        retirementStarted = true;
+        await terminateAgent(agentId);
+        sourceRetired = true;
+        receipt.changed = true;
+        await releaseAgentPause(replacement.agentId, assertReplacement);
+        preparedContexts.delete(agentId);
+        receipt.appliedAt = new Date();
+        try {
+          audit({
+            action: "session.restore",
+            resource: agentId,
+            resourceType: "session",
+            outcome: "success",
+            metadata: {
+              operation: "context.rotate",
+              checkpointId: safety.id,
+              newAgentId: replacement.agentId,
+              beforeTokens: receipt.beforeTokens,
+              afterTokens: receipt.afterTokens,
+              tokenEstimate: true,
+            },
+          });
+          const payload = {
+            sourceSessionId: agentId,
+            targetSessionId: replacement.agentId,
+            oldAgentId: agentId,
+            newAgentId: replacement.agentId,
+            checkpointId: safety.id,
+            reason: "context_pressure",
+            beforeTokens: receipt.beforeTokens,
+            afterTokens: receipt.afterTokens,
+            freedTokens: receipt.reduction,
+            tokenEstimate: true,
+            method: receipt.method,
+            timestamp: receipt.appliedAt.toISOString(),
+          };
+          getHub().publish(
+            { type: "system:context" },
+            "context.emergency_rotated",
+            payload,
+          );
+          getHub().publish(
+            { type: "session:health", id: agentId },
+            "context.emergency_rotated",
+            payload,
+          );
+        } catch (error) {
+          getLogger().warn(
+            { error, agentId },
+            "Could not publish completed context rotation",
+          );
+        }
+        return receipt;
+      } catch (error) {
+        const replacementRetained =
+          replacementId !== undefined && agents.has(replacementId);
+        if (replacementRetained && replacementId) {
+          if (receipt) {
+            receipt.replacementAgentId = replacementId;
+            receipt.replacementRetained = true;
+          }
+          try {
+            await persistAgentPause(replacementId);
+          } catch (pauseError) {
+            getLogger().error(
+              { agentId: replacementId, error: pauseError },
+              "Could not persist retained context replacement pause",
+            );
+          }
+        } else if (
+          ownsPause &&
+          !originallyPaused &&
+          !retirementStarted &&
+          agents.get(agentId) === owner &&
+          before
+        ) {
+          // Roll back our own pause when no replacement survived and the source
+          // is provably unchanged. Cancellation never replays the interrupted task.
+          try {
+            const current = await getManagedAgent(agentId);
+            const captured = await captureAgentCheckpointState(agentId, {
+              requireDriverCheckpoint: true,
+            });
+            if (
+              ["idle", "waiting_input"].includes(current.activityState) &&
+              isDeepStrictEqual(captured, before)
+            ) {
+              await releaseAgentPause(agentId);
+              ownsPause = false;
+            }
+          } catch (rollbackError) {
+            getLogger().error(
+              { agentId, error: rollbackError },
+              "Could not restore source admission after context rotation failed",
+            );
+          }
+        }
+        const uncertain = replacementRetained || retirementStarted || ownsPause;
+        if (!replacementRetained && receipt) delete receipt.replacementAgentId;
+        if (
+          error instanceof AgentError &&
+          !receipt?.safetyCheckpointId &&
+          !uncertain
+        )
+          throw error;
+        throw new AgentContextMaintenanceError(
+          error instanceof AgentError ? error.code : "CONTEXT_ROTATION_FAILED",
+          "Context rotation failed: " +
+            (error instanceof Error ? error.message : String(error)),
+          {
+            ...receipt,
+            agentId,
+            changed: sourceRetired,
+            uncertain,
+            ...(replacementRetained &&
+              replacementId && {
+                replacementAgentId: replacementId,
+                replacementRetained: true,
+              }),
+          },
+        );
+      } finally {
+        if (replacementId) activeRecoveries.delete(replacementId);
+      }
+    },
+    guarded,
   );
 }
 
@@ -2304,7 +2707,11 @@ async function persistAgentPause(agentId: string): Promise<void> {
   }
 }
 
-async function releaseAgentPause(agentId: string): Promise<void> {
+async function releaseAgentPause(
+  agentId: string,
+  beforeActivate?: () => void,
+): Promise<void> {
+  beforeActivate?.();
   const lifecycle = getAgentState(agentId)?.currentState;
   if (
     lifecycle &&
@@ -2323,6 +2730,14 @@ async function releaseAgentPause(agentId: string): Promise<void> {
     .returning({ id: agentsTable.id });
   if (saved.length !== 1 || !agents.has(agentId)) {
     throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  }
+  try {
+    beforeActivate?.();
+  } catch (error) {
+    // The policy may change while the durable ready status is being written.
+    // Keep the in-memory gate closed and restore the durable paused status.
+    await persistAgentPause(agentId);
+    throw error;
   }
   pausedAgents.delete(agentId);
   if (getAgentState(agentId)?.currentState === LifecycleState.PAUSED) {

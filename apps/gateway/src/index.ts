@@ -38,6 +38,10 @@ import {
 import { initCassService } from "./services/cass.service";
 import { getConfig, loadConfig } from "./services/config.service";
 import {
+  startContextAutomationScheduler,
+  stopContextAutomationScheduler,
+} from "./services/context-automation.service";
+import {
   startDCGCleanupJob,
   stopDCGCleanupJob,
 } from "./services/dcg-pending.service";
@@ -158,6 +162,7 @@ export async function startGateway() {
   jobService.start();
   startAgentHealthScoreBroadcaster();
   startRunbookScheduler();
+  startContextAutomationScheduler();
 
   // Initialize CASS service
   initCassService({ cwd: process.cwd() });
@@ -371,6 +376,7 @@ export async function startGateway() {
     // Enter drain mode first: closes active WebSockets and returns 503 for mutating routes.
     startDraining({ deadlineSeconds, reason: `shutdown:${signal}` });
     const runbookStopped = stopRunbookScheduler();
+    const contextAutomationStopped = stopContextAutomationScheduler();
 
     let wsActiveConnections = 0;
     try {
@@ -412,7 +418,11 @@ export async function startGateway() {
 
     // Let already admitted work finish within the overall shutdown deadline.
     await Promise.race([
-      Promise.all([getJobService().stop(), runbookStopped]),
+      Promise.all([
+        getJobService().stop(),
+        runbookStopped,
+        contextAutomationStopped,
+      ]),
       Bun.sleep(Math.max(0, shutdownDeadlineAt - Date.now())),
     ]);
 

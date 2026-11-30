@@ -137,6 +137,16 @@ export function quarantineStagedDatabase(
       "UPDATE agent_runbooks SET enabled = 0 WHERE enabled <> 0",
     );
     update(
+      "agent_context_policies",
+      "UPDATE agent_context_policies SET enabled = 0, revision = revision + 1 WHERE enabled <> 0",
+    );
+    update(
+      "agent_context_attempts",
+      "UPDATE agent_context_attempts SET status = 'interrupted', error = ?, completed_at = ?, acknowledged_at = NULL, acknowledged_by = NULL WHERE status = 'running'",
+      REVIEW_REASON,
+      new Date().toISOString(),
+    );
+    update(
       "agent_recovery_history",
       "UPDATE agent_recovery_history SET status = 'interrupted', block_reason = 'recovery_unresolved', reason = ? WHERE status = 'running'",
       REVIEW_REASON,
@@ -172,7 +182,7 @@ export function quarantineStagedDatabase(
       "Start with RUNBOOK_AUTO_RECOVERY_ENABLED=false and NTM_ENABLED=false.",
       "Jobs and pipeline runs are paused; review completed external effects before explicitly resuming or creating replacement work.",
       "Restore agents explicitly from verified checkpoints; saved session IDs have been detached from external backends.",
-      "Review and re-enable pipeline triggers, schedules, runbooks, and alert channels individually.",
+      "Review and re-enable pipeline triggers, schedules, runbooks, context automation, and alert channels individually.",
       "Pending authorizations have been invalidated. Obtain new approval for any operation that still needs to run.",
       "This database recovery does not rewind repository files, external processes, provider usage, or external secret stores.",
     ],

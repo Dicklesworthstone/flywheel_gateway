@@ -284,7 +284,6 @@ describe("Context Routes", () => {
       return source.agentId;
     }
 
-
     const longHistory = Array.from({ length: 8 }, (_, index) => [
       {
         role: "user",
@@ -294,7 +293,9 @@ describe("Context Routes", () => {
         role: "assistant",
         content:
           "Decision: retain the public API.\n" +
-          "Verbose debugging transcript with repeated intermediate observations. ".repeat(120) +
+          "Verbose debugging transcript with repeated intermediate observations. ".repeat(
+            120,
+          ) +
           "\nNext: verify empty inputs and error recovery.",
       },
     ]).flat();
@@ -305,9 +306,12 @@ describe("Context Routes", () => {
       const stream = driver.subscribe(agentId, controller.signal);
       const completed = (async () => {
         for await (const event of stream) {
-          if (event.type === "state_change" && event.newState === "idle") return;
+          if (event.type === "state_change" && event.newState === "idle")
+            return;
         }
-        throw new Error("Agent event stream ended before the response completed");
+        throw new Error(
+          "Agent event stream ended before the response completed",
+        );
       })();
       try {
         await driver.send(agentId, prompt);
@@ -320,7 +324,8 @@ describe("Context Routes", () => {
     test("compacts live context, preserves recoverable state and billing, and changes the next provider prompt", async () => {
       const sourceId = await createSource(longHistory);
       const driver = getAgentDriver(sourceId);
-      if (!driver.applyCheckpoint) throw new Error("Expected checkpoint import");
+      if (!driver.applyCheckpoint)
+        throw new Error("Expected checkpoint import");
       const initial = await captureAgentCheckpointState(sourceId, {
         requireDriverCheckpoint: true,
       });
@@ -339,7 +344,10 @@ describe("Context Routes", () => {
         },
         { description: "Fixture with existing usage and tool state" },
       );
-      await driver.applyCheckpoint(sourceId, await restoreCheckpoint(fixture.id));
+      await driver.applyCheckpoint(
+        sourceId,
+        await restoreCheckpoint(fixture.id),
+      );
       const before = await captureAgentCheckpointState(sourceId, {
         requireDriverCheckpoint: true,
       });
@@ -386,7 +394,9 @@ describe("Context Routes", () => {
       const afterHealth = (await healthAfter.json()).data;
       expect(afterHealth.usageKnown).toBe(true);
       expect(afterHealth.tokenEstimate).toBe(true);
-      expect(afterHealth.currentTokens).toBeLessThan(beforeHealth.currentTokens);
+      expect(afterHealth.currentTokens).toBeLessThan(
+        beforeHealth.currentTokens,
+      );
       expect(afterHealth.currentTokens).toBeLessThan(usage.totalTokens);
 
       const prompt = "Continue with the preserved requirements.";
@@ -435,8 +445,12 @@ describe("Context Routes", () => {
       if (!originalApply) throw new Error("Expected checkpoint import");
       let release = () => {};
       let announce = () => {};
-      const gate = new Promise<void>((resolve) => { release = resolve; });
-      const started = new Promise<void>((resolve) => { announce = resolve; });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const started = new Promise<void>((resolve) => {
+        announce = resolve;
+      });
       driver.applyCheckpoint = async (...args) => {
         announce();
         await gate;
@@ -453,10 +467,12 @@ describe("Context Routes", () => {
           { method: "POST" },
         );
         expect(duplicate.status).toBe(409);
-        expect((await duplicate.json()).error.code).toBe("CONTEXT_COMPACTION_BUSY");
-        await expect(sendMessage(sourceId, "user", "Do new work")).rejects.toThrow(
-          "compaction",
+        expect((await duplicate.json()).error.code).toBe(
+          "CONTEXT_COMPACTION_BUSY",
         );
+        await expect(
+          sendMessage(sourceId, "user", "Do new work"),
+        ).rejects.toThrow("compaction");
         await expect(resumeAgent(sourceId)).rejects.toThrow("compaction");
         await expect(recoverAgent(sourceId, "restart")).rejects.toThrow(
           "compaction",
@@ -480,7 +496,11 @@ describe("Context Routes", () => {
           ...snapshot,
           conversationHistory: [
             ...before.conversationHistory,
-            { role: "user", content: "Newer work must survive", timestamp: new Date() },
+            {
+              role: "user",
+              content: "Newer work must survive",
+              timestamp: new Date(),
+            },
           ],
           tokenUsage: before.tokenUsage,
           toolState: before.toolState,
@@ -659,10 +679,10 @@ describe("Context Routes", () => {
       const sourceId = await createSource();
       const source = await getManagedAgent(sourceId);
       const driver = getDriverRegistry().getInstance(source.driverId);
-      if (!driver?.createCheckpoint)
+      if (!driver?.captureCheckpointState)
         throw new Error("Expected checkpoint-capable SDK driver");
-      const originalCreateCheckpoint = driver.createCheckpoint;
-      driver.createCheckpoint = async () => {
+      const originalCapture = driver.captureCheckpointState;
+      driver.captureCheckpointState = async () => {
         throw new Error("driver checkpoint failed");
       };
       try {
@@ -680,7 +700,7 @@ describe("Context Routes", () => {
         expect(body.error.details.newAgentId).toBeUndefined();
         expect((await getManagedAgent(sourceId)).activityState).toBe("idle");
       } finally {
-        driver.createCheckpoint = originalCreateCheckpoint;
+        driver.captureCheckpointState = originalCapture;
       }
       expect(
         (await captureAgentCheckpointState(sourceId)).conversationHistory,

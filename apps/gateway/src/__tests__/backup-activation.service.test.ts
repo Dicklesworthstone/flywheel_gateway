@@ -168,6 +168,49 @@ describe("staged database activation quarantine", () => {
     expect(row("jobs", "active")["error_message"]).toBe(firstReason);
   });
 
+  test("disables restored context automation and retains unresolved mutation evidence", () => {
+    database.exec(
+      "CREATE TABLE agent_context_policies (agent_id TEXT PRIMARY KEY, enabled INTEGER, revision INTEGER, config_json TEXT);" +
+        "CREATE TABLE agent_context_attempts (id TEXT PRIMARY KEY, status TEXT, error TEXT, completed_at TEXT, acknowledged_at TEXT, acknowledged_by TEXT, record_json TEXT);" +
+        "INSERT INTO agent_context_policies VALUES ('source',1,4,'{\"targetReduction\":0.3}'),('disabled',0,2,'{}');" +
+        "INSERT INTO agent_context_attempts VALUES ('active','running',NULL,NULL,NULL,NULL,'{\"checkpointId\":\"safety-checkpoint\"}'),('done','applied',NULL,'before-recovery',NULL,NULL,'{\"replacementAgentId\":\"replacement\"}');",
+    );
+
+    const report = quarantineStagedDatabase(database);
+    const policies = database
+      .query(
+        "SELECT agent_id, enabled, revision, config_json FROM agent_context_policies ORDER BY agent_id",
+      )
+      .all();
+    expect(policies).toEqual([
+      { agent_id: "disabled", enabled: 0, revision: 2, config_json: "{}" },
+      {
+        agent_id: "source",
+        enabled: 0,
+        revision: 5,
+        config_json: '{"targetReduction":0.3}',
+      },
+    ]);
+    expect(report.quarantined["agent_context_policies"]).toBe(1);
+    expect(report.quarantined["agent_context_attempts"]).toBe(1);
+    expect(row("agent_context_attempts", "active")).toMatchObject({
+      status: "interrupted",
+      acknowledged_at: null,
+      acknowledged_by: null,
+      record_json: '{"checkpointId":"safety-checkpoint"}',
+    });
+    expect(row("agent_context_attempts", "active")["error"]).toContain(
+      "Review effects",
+    );
+    expect(row("agent_context_attempts", "done")["status"]).toBe("applied");
+    expect(row("agent_context_attempts", "done")["record_json"]).toContain(
+      "replacement",
+    );
+    expect(
+      Object.values(quarantineStagedDatabase(database).quarantined),
+    ).toEqual([0, 0]);
+  });
+
   test("rolls back every quarantine change when a known table is incompatible", () => {
     database.exec(
       "CREATE TABLE jobs (id TEXT, status TEXT, progress_message TEXT, error_code TEXT, error_message TEXT, retry_next_at INTEGER); INSERT INTO jobs (id,status) VALUES ('active','running'); CREATE TABLE pipelines (id TEXT, enabled INTEGER)",

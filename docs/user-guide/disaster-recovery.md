@@ -71,10 +71,11 @@ The gateway then copies the snapshot into a newly created private file and verif
 Staging deliberately changes operational state so a restart does not automatically repeat old work:
 
 - Pending and running jobs are paused, and active pipeline runs require explicit review.
-- Pipeline triggers, schedules, runbooks, and outbound alert delivery are disabled.
+- Pipeline triggers, schedules, runbooks, automatic context management, and outbound alert delivery are disabled.
 - Saved agent IDs are detached from external backends. Restore agents explicitly from verified checkpoints.
 - Pending or reusable operation approvals are invalidated. Active pipeline approval gates require fresh decisions and deadlines.
 - Uncertain recovery attempts remain interrupted, requiring explicit acknowledgement.
+- In-flight automatic context actions retain their checkpoint and replacement evidence and require review before automation can be enabled again.
 - Completed execution results, checkpoints, and audit evidence remain available.
 
 Review and re-enable these capabilities individually. Resuming an interrupted operation can repeat an external effect that happened after the snapshot; the restored database cannot establish what happened outside SQLite.

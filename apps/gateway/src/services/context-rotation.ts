@@ -14,6 +14,11 @@ import type {
 } from "@flywheel/agent-drivers";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import { createCheckpoint, restoreCheckpoint } from "./checkpoint";
+import {
+  type ContextAutomationPolicyUpdate,
+  getContextAutomationPolicy,
+  updateContextAutomationPolicy,
+} from "./context-automation.service";
 
 // ============================================================================
 // Types
@@ -138,20 +143,13 @@ export type RotationHandlers = {
 // Default Configuration
 // ============================================================================
 
-const DEFAULT_CONFIG: RotationConfig = {
-  strategy: "checkpoint_and_restart",
-  thresholds: {
-    warning: 75,
-    critical: 85,
-    emergency: 95,
-  },
-  autoRotate: true,
+const DEFAULT_THRESHOLDS: RotationThresholds = {
+  warning: 75,
+  critical: 85,
+  emergency: 95,
 };
 
 const DEFAULT_MAX_TOKENS = 100000;
-
-/** Agent rotation configs */
-const agentConfigs = new Map<string, RotationConfig>();
 
 /** A source agent may have only one replacement in flight. */
 const activeRotations = new Set<string>();
@@ -161,28 +159,50 @@ const activeRotations = new Set<string>();
 // ============================================================================
 
 /**
- * Set rotation configuration for an agent.
+ * Update the same durable policy used by automatic context maintenance.
  */
 export function setRotationConfig(
   agentId: string,
   config: RotationConfigUpdate,
 ): void {
-  const existing = agentConfigs.get(agentId) || { ...DEFAULT_CONFIG };
-  agentConfigs.set(agentId, {
-    ...existing,
-    ...config,
-    thresholds: {
-      ...existing.thresholds,
-      ...config.thresholds,
-    },
-  });
+  const patch: ContextAutomationPolicyUpdate = {
+    ...(config.autoRotate !== undefined && { enabled: config.autoRotate }),
+    ...(config.strategy !== undefined && { strategy: config.strategy }),
+    ...(config.summarizationPrompt !== undefined && {
+      summarizationPrompt: config.summarizationPrompt,
+    }),
+    ...(config.thresholds !== undefined && {
+      thresholds: {
+        ...(config.thresholds.warning !== undefined && {
+          warning: config.thresholds.warning,
+        }),
+        ...(config.thresholds.critical !== undefined && {
+          critical: config.thresholds.critical,
+        }),
+        ...(config.thresholds.emergency !== undefined && {
+          emergency: config.thresholds.emergency,
+        }),
+      },
+    }),
+  };
+  if (Object.keys(patch).length > 0) {
+    updateContextAutomationPolicy(agentId, patch);
+  }
 }
 
 /**
- * Get rotation configuration for an agent.
+ * Read a compatibility view of the durable policy. Automation defaults off.
  */
 export function getRotationConfig(agentId: string): RotationConfig {
-  return agentConfigs.get(agentId) || DEFAULT_CONFIG;
+  const policy = getContextAutomationPolicy(agentId);
+  return {
+    strategy: policy.strategy,
+    thresholds: { ...policy.thresholds },
+    autoRotate: policy.enabled,
+    ...(policy.summarizationPrompt !== undefined && {
+      summarizationPrompt: policy.summarizationPrompt,
+    }),
+  };
 }
 
 // ============================================================================
@@ -195,7 +215,7 @@ export function getRotationConfig(agentId: string): RotationConfig {
 export function calculateHealthLevel(
   tokenUsage: TokenUsage,
   maxTokens: number,
-  thresholds = DEFAULT_CONFIG.thresholds,
+  thresholds = DEFAULT_THRESHOLDS,
 ): ContextHealthLevel {
   const safeMaxTokens =
     Number.isFinite(maxTokens) && maxTokens > 0

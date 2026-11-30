@@ -18,7 +18,8 @@ async function runContextScenario(scenario: string): Promise<void> {
       const lifecycle = await import(${JSON.stringify(agentUrl)});
       const { initializeAgentService, prepareAgentContext, compactAgentContext,
         captureAgentCheckpointState, getManagedAgent, getAgent, getAgentDriver,
-        recoverAgent, resumeAgent, sendMessage, withAgentContextMutation,
+        recoverAgent, resumeAgent, sendMessage, withAgentContextMutation, rotateAgentContext,
+        spawnAgent, terminateAgent, getAgentContextRotationBlocker, releaseAgentContextRotationBlocker,
         _clearAgentsForTest } = lifecycle;
       const { restoreCheckpoint } = await import(${JSON.stringify(checkpointUrl)});
       const { db, agents, checkpoints, sqlite } = await import(${JSON.stringify(dbUrl)});
@@ -222,5 +223,217 @@ test("manual rotation and automatic maintenance share prompt and recovery exclus
     release();
     assert.equal(await rotation, "complete");
     assert.equal((await getAgent("source")).state, "idle");
+  `);
+});
+
+test("automatic snapshots do not retain native checkpoints and oversized preparations are recomputed", async () => {
+  await runContextScenario(`
+    const nativeCount = (await driver.listCheckpoints("source")).length;
+    for (let index = 0; index < 8; index++) await prepareAgentContext("source");
+    assert.equal((await driver.listCheckpoints("source")).length, nativeCount);
+    const snapshot = await capture();
+    snapshot.conversationHistory[1].content = "Decision: retain all constraints.\\n" + "large older detail ".repeat(65000);
+    await importSnapshot(snapshot);
+    const prepared = await prepareAgentContext("source");
+    const result = await compactAgentContext("source", { preparationId: prepared.preparationId, respectPause: true });
+    assert.equal(result.changed, true);
+    assert.equal(result.preparedReused, false);
+    assert.equal((await driver.listCheckpoints("source")).length, nativeCount);
+  `);
+});
+
+test("emergency rotation imports reduced real state before retiring source and preserves billing", async () => {
+  await runContextScenario(`
+    const before = await capture();
+    const sourceUsage = (await getManagedAgent("source")).contextUsage.tokens;
+    const prepared = await prepareAgentContext("source");
+    const transitions = [];
+    let journaled;
+    const originalTerminate = driver.terminate.bind(driver);
+    driver.terminate = async (id, graceful) => {
+      if (id === "source") {
+        assert.ok(journaled);
+        assert.equal((await getAgent(journaled.replacementAgentId)).state, "paused");
+        transitions.push("retired");
+      }
+      return originalTerminate(id, graceful);
+    };
+    const result = await rotateAgentContext("source", {
+      preparationId: prepared.preparationId,
+      onReplacementCreated: receipt => {
+        journaled = receipt;
+        assert.equal(receipt.changed, false);
+        assert.ok(receipt.checkpointId);
+        assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(receipt.replacementAgentId).status, "paused");
+        assert.equal(sqlite.query("SELECT status FROM agents WHERE id = 'source'").get().status, "paused");
+        transitions.push("journaled");
+      },
+    });
+    assert.deepEqual(transitions, ["journaled", "retired"]);
+    assert.equal(result.changed, true);
+    assert.equal(result.preparedReused, true);
+    assert.ok(result.replacementAgentId);
+    assert.equal(getAgentDriver(result.replacementAgentId), driver);
+    const replacement = await getManagedAgent(result.replacementAgentId);
+    assert.equal((await getAgent(result.replacementAgentId)).state, "idle");
+    assert.ok(replacement.contextUsage.tokens < sourceUsage);
+    assert.deepEqual(replacement.tokenUsage, billing);
+    assert.equal(replacement.config.systemPrompt, config.systemPrompt);
+    assert.equal(replacement.config.model, config.model);
+    await assert.rejects(getManagedAgent("source"), error => error.code === "AGENT_NOT_FOUND");
+    const imported = await captureAgentCheckpointState(result.replacementAgentId, { requireDriverCheckpoint: true });
+    assert.deepEqual(imported.toolState, before.toolState);
+    assert.deepEqual(imported.conversationHistory.filter(message => message.role === "user"),
+      before.conversationHistory.filter(message => message.role === "user"));
+    assert.deepEqual(imported.conversationHistory.slice(-5), before.conversationHistory.slice(-5));
+    const safety = await restoreCheckpoint(result.checkpointId, { verify: true });
+    assert.deepEqual(safety.conversationHistory, JSON.parse(JSON.stringify(before.conversationHistory)));
+    assert.deepEqual(safety.tokenUsage, before.tokenUsage);
+  `);
+});
+
+test("active pipeline and durable job bindings prevent automatic source replacement", async () => {
+  await runContextScenario(`
+    const task = await spawnAgent({
+      agentId: "pipeline-source", workingDirectory: "/tmp", provider: "claude", model: "test-model",
+      recoveryDriver: driver, contextRotationBlocker: "pipeline_task", conversationHistory: history, maxTokens: 10000,
+    });
+    assert.equal(getAgentContextRotationBlocker(task.agentId), "pipeline_task");
+    await assert.rejects(rotateAgentContext(task.agentId), error => error.code === "CONTEXT_ROTATION_IN_USE");
+    releaseAgentContextRotationBlocker(task.agentId);
+    assert.equal(getAgentContextRotationBlocker(task.agentId), undefined);
+    sqlite.query("INSERT INTO jobs (id,type,status,agent_id,created_at) VALUES (?,?,?,?,?)")
+      .run("active-job", "session_export", "pending", "source", 1);
+    for (const status of ["pending", "running", "paused"]) {
+      sqlite.query("UPDATE jobs SET status = ? WHERE id = 'active-job'").run(status);
+      await assert.rejects(rotateAgentContext("source"), error => error.code === "CONTEXT_ROTATION_IN_USE");
+    }
+    assert.equal(checkpointCount(), 0);
+    assert.equal((await getAgent("source")).state, "idle");
+    sqlite.query("UPDATE jobs SET status = 'completed' WHERE id = 'active-job'").run();
+    assert.equal(getAgentContextRotationBlocker("source"), undefined);
+  `);
+});
+
+test("protected short context is an honest no-op and active work is never interrupted", async () => {
+  await runContextScenario(`
+    const originalGetState = driver.getState.bind(driver);
+    let interruptions = 0;
+    driver.interrupt = async () => { interruptions++; };
+    driver.getState = async id => ({ ...await originalGetState(id), activityState: "working" });
+    await assert.rejects(rotateAgentContext("source"), error => error.code === "AGENT_BUSY");
+    assert.equal(interruptions, 0);
+    driver.getState = originalGetState;
+    const before = await capture();
+    await importSnapshot({ ...before, conversationHistory: before.conversationHistory.slice(-3) });
+    const result = await rotateAgentContext("source");
+    assert.equal(result.changed, false);
+    assert.equal(result.compacted, false);
+    assert.equal(result.replacementAgentId, undefined);
+    assert.equal(checkpointCount(), 0);
+    assert.equal((await getAgent("source")).state, "idle");
+  `);
+});
+
+test("failed replacement import restores untouched source admission without replay", async () => {
+  await runContextScenario(`
+    const before = await capture();
+    const originalImport = driver.applyCheckpoint.bind(driver);
+    driver.applyCheckpoint = async (id, ...args) => {
+      if (id !== "source") throw new Error("Replacement import is unavailable");
+      return originalImport(id, ...args);
+    };
+    await assert.rejects(rotateAgentContext("source"), error => {
+      assert.equal(error.contextMaintenanceResult.uncertain, false);
+      assert.equal(error.contextMaintenanceResult.replacementAgentId, undefined);
+      assert.ok(error.contextMaintenanceResult.checkpointId);
+      return true;
+    });
+    assert.deepEqual(await capture(), before);
+    assert.equal((await getAgent("source")).state, "idle");
+  `);
+});
+
+test("failed durable replacement journaling preserves both sessions paused", async () => {
+  await runContextScenario(`
+    let candidate;
+    await assert.rejects(rotateAgentContext("source", {
+      onReplacementCreated: receipt => { candidate = receipt; throw new Error("Journal transaction failed"); },
+    }), error => error.contextMaintenanceResult.uncertain === true &&
+      error.contextMaintenanceResult.replacementRetained === true);
+    assert.ok(candidate.replacementAgentId);
+    assert.ok(candidate.checkpointId);
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await getAgent(candidate.replacementAgentId)).state, "paused");
+    await assert.rejects(sendMessage(candidate.replacementAgentId, "user", "must not activate"),
+      error => error.code === "AGENT_PAUSED");
+  `);
+});
+
+test("replacement loss during source verification never retires the surviving source", async () => {
+  await runContextScenario(`
+    let candidate;
+    let removed = false;
+    let sourceStops = 0;
+    const originalTerminate = driver.terminate.bind(driver);
+    driver.terminate = async (id, graceful) => {
+      if (id === "source") sourceStops++;
+      return originalTerminate(id, graceful);
+    };
+    const originalCapture = driver.captureCheckpointState.bind(driver);
+    driver.captureCheckpointState = async id => {
+      const snapshot = await originalCapture(id);
+      if (id === "source" && candidate && !removed) {
+        removed = true;
+        await terminateAgent(candidate.replacementAgentId);
+      }
+      return snapshot;
+    };
+    await assert.rejects(rotateAgentContext("source", {
+      onReplacementCreated: receipt => { candidate = receipt; },
+    }), error => error.code === "CONTEXT_MAINTENANCE_CONFLICT" && error.contextMaintenanceResult.uncertain === false);
+    assert.equal(sourceStops, 0);
+    assert.equal((await getAgent("source")).state, "idle");
+    await assert.rejects(getManagedAgent(candidate.replacementAgentId), error => error.code === "AGENT_NOT_FOUND");
+  `);
+});
+
+test("failed source retirement reports every retained resource and keeps replacement closed", async () => {
+  await runContextScenario(`
+    const originalTerminate = driver.terminate.bind(driver);
+    driver.terminate = async (id, graceful) => {
+      if (id === "source") throw new Error("Source process has not stopped");
+      return originalTerminate(id, graceful);
+    };
+    let receipt;
+    await assert.rejects(rotateAgentContext("source"), error => {
+      receipt = error.contextMaintenanceResult;
+      return receipt.uncertain === true && receipt.replacementRetained === true;
+    });
+    assert.ok(receipt.checkpointId);
+    assert.ok(receipt.replacementAgentId);
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await getAgent(receipt.replacementAgentId)).state, "paused");
+    assert.equal(getAgentDriver(receipt.replacementAgentId), driver);
+  `);
+});
+
+test("policy revocation after source retirement leaves the known replacement paused", async () => {
+  await runContextScenario(`
+    let allowed = true;
+    let journaled;
+    const originalTerminate = driver.terminate.bind(driver);
+    driver.terminate = async (id, graceful) => {
+      const result = await originalTerminate(id, graceful);
+      if (id === "source") allowed = false;
+      return result;
+    };
+    await assert.rejects(rotateAgentContext("source", {
+      canProceed: () => allowed, onReplacementCreated: receipt => { journaled = receipt; },
+    }), error => error.code === "CONTEXT_MAINTENANCE_CANCELLED" &&
+      error.contextMaintenanceResult.changed === true && error.contextMaintenanceResult.uncertain === true);
+    assert.ok(journaled.checkpointId);
+    assert.equal((await getAgent(journaled.replacementAgentId)).state, "paused");
+    await assert.rejects(getManagedAgent("source"), error => error.code === "AGENT_NOT_FOUND");
   `);
 });

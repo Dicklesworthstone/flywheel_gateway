@@ -4,12 +4,13 @@
 
 import { Hono, type Context as HonoContext } from "hono";
 import { z } from "zod";
-import { requireAdminMiddleware } from "../middleware/auth";
+import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
   AgentError,
   captureAgentCheckpointState,
   compactAgentContext,
+  getAgentContextRotationBlocker,
   getManagedAgent,
   spawnAgent,
   terminateAgent,
@@ -21,9 +22,14 @@ import {
   renderContextPack,
 } from "../services/context.service";
 import {
-  ContextHealthError,
-  getContextHealthService,
-} from "../services/context-health.service";
+  acknowledgeContextAutomationAttempt,
+  ContextAutomationError,
+  ContextAutomationPolicyUpdateSchema,
+  getContextAutomationStatus,
+  listContextAutomationAttempts,
+  listContextAutomationSamples,
+  updateContextAutomationPolicy,
+} from "../services/context-automation.service";
 import {
   executeRotation,
   getContextHealth,
@@ -44,7 +50,7 @@ import {
 } from "../utils/response";
 import { transformZodError } from "../utils/validation";
 
-const context = new Hono();
+const context = new Hono<{ Variables: { auth?: AuthContext } }>();
 context.use("*", requireAdminMiddleware());
 
 // ============================================================================
@@ -133,6 +139,10 @@ function handleContextError(error: unknown, c: HonoContext) {
 
   if (error instanceof SyntaxError) {
     return sendError(c, "INVALID_REQUEST", "Invalid JSON in request body", 400);
+  }
+
+  if (error instanceof ContextAutomationError) {
+    return sendError(c, error.code, error.message, error.status);
   }
 
   if (error instanceof AgentError) {
@@ -292,8 +302,18 @@ async function rotateManagedAgent(
   strategy?: RotationStrategy,
 ) {
   return withAgentContextMutation(sessionId, async (assertCurrent) => {
+    const assertNoConsumer = () => {
+      const blocker = getAgentContextRotationBlocker(sessionId);
+      if (blocker) {
+        throw new AgentError(
+          "CONTEXT_ROTATION_IN_USE",
+          `Context rotation waits for the active consumer: ${blocker}`,
+        );
+      }
+    };
     const agent = await getManagedAgent(sessionId);
     assertCurrent();
+    assertNoConsumer();
     const selectedStrategy = strategy ?? getRotationConfig(sessionId).strategy;
 
     // Only the SDK driver currently imports conversation history at spawn.
@@ -346,6 +366,7 @@ async function rotateManagedAgent(
             "Source agent changed during rotation; both agents were preserved",
           );
         }
+        assertNoConsumer();
         await terminateAgent(agentId);
       },
       getConversationHistory: async () => (await capture()).conversationHistory,
@@ -367,6 +388,11 @@ context.get("/:sessionId/context/health", async (c) => {
     const sessionId = c.req.param("sessionId");
     const agent = await getManagedAgent(sessionId);
     const health = getContextHealth(agent);
+    const applied = listContextAutomationAttempts(sessionId, {
+      limit: 500,
+    }).filter(
+      (attempt) => attempt.status === "applied" && attempt.result?.changed,
+    );
 
     return sendResource(c, "context_health", {
       sessionId,
@@ -378,16 +404,17 @@ context.get("/:sessionId/context/health", async (c) => {
       percentUsed: health.usagePercent,
       projectedOverflowInMessages: null,
       estimatedTimeToWarning: null,
-      lastCompaction: null,
-      lastRotation: null,
+      lastCompaction:
+        applied.find((attempt) => attempt.action === "compact")?.completedAt ??
+        null,
+      lastRotation:
+        applied.find((attempt) => attempt.action === "rotate")?.completedAt ??
+        null,
       recommendations: [],
       suggestion: health.suggestion,
       checkedAt: new Date().toISOString(),
     });
   } catch (error) {
-    if (error instanceof ContextHealthError) {
-      return sendNotFound(c, "session", c.req.param("sessionId"));
-    }
     return handleContextError(error, c);
   }
 });
@@ -471,34 +498,108 @@ context.post("/:sessionId/context/rotate", async (c) => {
   }
 });
 
-/**
- * GET /sessions/:sessionId/context/history - Get token history
- */
+const ContextHistoryQuerySchema = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(500).default(100),
+    since: z.string().datetime({ offset: true }).optional(),
+  })
+  .strict();
+
+function readHistoryQuery(c: HonoContext) {
+  const query = ContextHistoryQuerySchema.parse(c.req.query());
+  return {
+    limit: query.limit,
+    ...(query.since && { since: new Date(query.since) }),
+  };
+}
+
+/** Get the live policy and evidence, including receipts for retired sources. */
+context.get("/:sessionId/context/automation", async (c) => {
+  try {
+    return sendResource(
+      c,
+      "context_automation",
+      await getContextAutomationStatus(c.req.param("sessionId")),
+    );
+  } catch (error) {
+    return handleContextError(error, c);
+  }
+});
+
+/** An explicit opt-in; updating a policy never triggers a synchronous mutation. */
+context.put("/:sessionId/context/automation", async (c) => {
+  try {
+    const sessionId = c.req.param("sessionId");
+    const validated = ContextAutomationPolicyUpdateSchema.parse(
+      await c.req.json(),
+    );
+    if (validated.enabled === true) await getManagedAgent(sessionId);
+    updateContextAutomationPolicy(sessionId, validated);
+    return sendResource(
+      c,
+      "context_automation",
+      await getContextAutomationStatus(sessionId),
+    );
+  } catch (error) {
+    return handleContextError(error, c);
+  }
+});
+
+context.get("/:sessionId/context/automation/history", (c) => {
+  try {
+    const sessionId = c.req.param("sessionId");
+    const options = readHistoryQuery(c);
+    return sendResource(c, "context_automation_history", {
+      samples: listContextAutomationSamples(sessionId, options),
+      attempts: listContextAutomationAttempts(sessionId, options),
+    });
+  } catch (error) {
+    return handleContextError(error, c);
+  }
+});
+
+context.post(
+  "/:sessionId/context/automation/attempts/:attemptId/acknowledge",
+  async (c) => {
+    try {
+      z.object({ acknowledge: z.literal(true) })
+        .strict()
+        .parse(await c.req.json());
+      const auth = c.get("auth");
+      const actorId =
+        auth?.userId ??
+        auth?.apiKeyId ??
+        (auth?.isAdmin ? "admin-key" : "local-admin");
+      const attempt = acknowledgeContextAutomationAttempt(
+        c.req.param("sessionId"),
+        c.req.param("attemptId"),
+        actorId,
+      );
+      return sendResource(c, "context_automation_attempt", attempt);
+    } catch (error) {
+      return handleContextError(error, c);
+    }
+  },
+);
+
+/** GET /sessions/:sessionId/context/history - Real persisted occupancy samples. */
 context.get("/:sessionId/context/history", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const sinceParam = c.req.query("since");
-    const limitParam = c.req.query("limit");
-
-    const sinceDate = sinceParam ? new Date(sinceParam) : undefined;
-    const since =
-      sinceDate && !Number.isNaN(sinceDate.getTime()) ? sinceDate : undefined;
-    const parsedLimit = limitParam ? parseInt(limitParam, 10) : 100;
-    const limit = Number.isNaN(parsedLimit) ? 100 : parsedLimit;
-
-    const healthService = getContextHealthService();
-    const history = healthService.getHistory(sessionId, {
-      limit,
-      ...(since && { since }),
-    });
+    const history = listContextAutomationSamples(
+      sessionId,
+      readHistoryQuery(c),
+    );
 
     return sendList(
       c,
       history.map((entry) => ({
-        timestamp: entry.timestamp.toISOString(),
+        timestamp: entry.timestamp,
         tokens: entry.tokens,
         delta: entry.delta,
         event: entry.event,
+        usageKnown: entry.usageKnown,
+        tokenEstimate: entry.tokenEstimate,
       })),
       { total: history.length },
     );
@@ -511,33 +612,40 @@ context.get("/:sessionId/context/history", async (c) => {
 // Agent Context Window Rotation Routes (context-rotation.ts)
 // ============================================================================
 
-const RotationConfigUpdateSchema = z.object({
-  strategy: z
-    .enum([
-      "summarize_and_continue",
-      "fresh_start",
-      "checkpoint_and_restart",
-      "graceful_handoff",
-    ])
-    .optional(),
-  thresholds: z
-    .object({
-      warning: z.number().min(1).max(100).optional(),
-      critical: z.number().min(1).max(100).optional(),
-      emergency: z.number().min(1).max(100).optional(),
-    })
-    .optional(),
-  autoRotate: z.boolean().optional(),
-  summarizationPrompt: z.string().optional(),
-});
+const RotationConfigUpdateSchema = z
+  .object({
+    strategy: z
+      .enum([
+        "summarize_and_continue",
+        "fresh_start",
+        "checkpoint_and_restart",
+        "graceful_handoff",
+      ])
+      .optional(),
+    thresholds: z
+      .object({
+        warning: z.number().min(1).max(100).optional(),
+        critical: z.number().min(1).max(100).optional(),
+        emergency: z.number().min(1).max(100).optional(),
+      })
+      .strict()
+      .optional(),
+    autoRotate: z.boolean().optional(),
+    summarizationPrompt: z.string().max(10000).optional(),
+  })
+  .strict();
 
 context.get("/:sessionId/context/rotation/config", (c) => {
-  const sessionId = c.req.param("sessionId");
-  const config = getRotationConfig(sessionId);
-  return sendResource(c, "context_rotation_config", {
-    sessionId,
-    ...config,
-  });
+  try {
+    const sessionId = c.req.param("sessionId");
+    const config = getRotationConfig(sessionId);
+    return sendResource(c, "context_rotation_config", {
+      sessionId,
+      ...config,
+    });
+  } catch (error) {
+    return handleContextError(error, c);
+  }
 });
 
 context.put("/:sessionId/context/rotation/config", async (c) => {
@@ -545,6 +653,7 @@ context.put("/:sessionId/context/rotation/config", async (c) => {
     const sessionId = c.req.param("sessionId");
     const body = await c.req.json();
     const validated = RotationConfigUpdateSchema.parse(body);
+    if (validated.autoRotate === true) await getManagedAgent(sessionId);
     setRotationConfig(
       sessionId,
       removeUndefined(validated) as Parameters<typeof setRotationConfig>[1],

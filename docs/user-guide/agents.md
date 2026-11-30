@@ -141,6 +141,69 @@ Successful creation returns the actual `provider`, `model`, `driver`, and `routi
 
 **Preview model routing** in Settings and `POST /routing/evaluate` produce preview decisions only. They do not start agents or change live cooldowns. New-session routing is not invoked when sending messages, restoring checkpoints, creating recovery replacements, or rotating context, and it does not replay prior work.
 
+## Automatic Context Management
+
+The Agents inspector shows the live agent's active context occupancy, the automation policy, and recorded maintenance attempts. Unknown occupancy stays unknown. SDK estimates are labelled as estimates; lifetime token usage is accounting history and does not measure how full the current context is.
+
+Automatic context management is **off by default**. Enable it for an individual managed agent using **Enable automatic context management** in the context panel. The gateway checks enabled agents every ten seconds. The policy is saved in SQLite and survives a gateway restart.
+
+| Default threshold | Automatic action |
+| --- | --- |
+| 75% warning | Prepare an extractive reduction plan from the real driver history. Preparation does not change the live conversation. |
+| 85% critical | Apply a verified reduction to the same idle agent after saving and verifying a full safety checkpoint. |
+| 95% emergency | Import reduced history into a paused replacement on the same driver, provider, and model. Verify it before retiring the source, then activate the replacement. |
+
+Reduction preserves user instructions, system messages, tool results, current tool state, lifetime usage, and recent conversation turns. It condenses older assistant responses without making a provider request. A prepared plan is revalidated against the current source; new turns are retained. Protected history can prevent a safe reduction, in which case the result is recorded as `no_change` and the original context remains intact.
+
+Automatic actions wait for an idle, unpaused agent. Maintenance mode, shutdown, unsupported drivers, and unknown occupancy prevent changes. Emergency rotation also defers while a pipeline task or active job holds the source agent ID. The default mutation cooldown is five minutes, with at most three actions per hour. These limits follow replacement agents and survive restarts.
+
+### Policy and History API
+
+Use the normal gateway authentication headers for these admin endpoints. Read the policy first:
+
+```http
+GET /sessions/AGENT_ID/context/automation
+```
+
+The response's `data` contains `policy`, `state`, `reason`, `lastSample`, `lastAttempt`, `prepared`, `nextEligibleAt`, and driver `capabilities`. Enable or update a policy with the revision you just read:
+
+```http
+PUT /sessions/AGENT_ID/context/automation
+Content-Type: application/json
+
+{
+  "enabled": true,
+  "expectedRevision": 0,
+  "thresholds": { "warning": 75, "critical": 85, "emergency": 95 },
+  "targetReduction": 0.3,
+  "cooldownMs": 300000,
+  "maxActionsPerHour": 3
+}
+```
+
+`expectedRevision` rejects an update if another operator changed the policy. Thresholds must satisfy `warning < critical < emergency`. `targetReduction` is a goal; the response reports whether the preserved history allowed it. The legacy `/context/rotation/config` endpoint uses the same persistent policy, with `autoRotate` mapped to `enabled`.
+
+```http
+GET /sessions/AGENT_ID/context/automation/history?limit=20
+```
+
+History returns `data.samples` and `data.attempts`. Attempts distinguish prepared plans, completed changes, no-change outcomes, deferrals, and interrupted operations. Only a completed `applied` attempt with `result.changed: true` confirms a change. Receipts include verified checkpoint IDs and replacement IDs when available. A retired source's receipts remain accessible, and the inspector offers an explicit link to inspect its replacement. History accepts `limit` from 1 to 500 and an optional ISO timestamp in `since`; live samples are bounded to the latest 200 per agent.
+
+### Interrupted Maintenance
+
+If the gateway cannot establish the outcome of a context mutation, automation stops for that recovery lineage and reports `needs_review`. Check the source, any reported replacement, and the recorded safety checkpoint before acknowledging the attempt:
+
+```http
+POST /sessions/AGENT_ID/context/automation/attempts/ATTEMPT_ID/acknowledge
+Content-Type: application/json
+
+{ "acknowledge": true }
+```
+
+Acknowledgement records the operator and keeps automation disabled across the lineage. It does not resume paused agents or repeat the operation. Re-enable automation explicitly after resolving the interrupted state. A staged database recovery also disables saved policies and preserves unfinished operation evidence for review.
+
+The manual **Compact context now** action reduces the live conversation. **Rotate context now** uses the configured manual rotation strategy; a checkpoint-and-restart operation preserves full history and does not promise a context reduction. Checkpoint file compaction is a separate storage operation.
+
 ## Restarting Agents
 
 To restart an agent:
