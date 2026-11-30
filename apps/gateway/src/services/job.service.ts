@@ -11,7 +11,17 @@
  */
 
 import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
-import { and, desc, eq, isNull, lt, lte, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  isNull,
+  lt,
+  lte,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
 import { db } from "../db/connection";
 import { jobLogs, jobs } from "../db/schema";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
@@ -934,36 +944,59 @@ export class JobService {
   private async processQueue(): Promise<void> {
     if (!this.started) return;
 
-    const { concurrency } = this.config;
-    const globalConcurrency = concurrency.global;
+    const globalLimit = this.config.concurrency.global;
+    const blockedTypes = new Set<JobType>();
+    const blockedSessions = new Set<string>();
 
-    // Check concurrency limits (including starting jobs)
-    if (this.running.size + this.starting.size >= globalConcurrency) {
-      return;
-    }
+    while (this.started) {
+      const free = globalLimit - this.running.size - this.starting.size;
+      if (free <= 0) return;
 
-    // Get pending jobs ordered by priority and creation time
-    const now = new Date();
-    const pendingJobs = await db
-      .select()
-      .from(jobs)
-      .where(
-        and(
-          eq(jobs.status, "pending"),
-          or(isNull(jobs.retryNextAt), lte(jobs.retryNextAt, now)),
-        ),
-      )
-      .orderBy(desc(jobs.priority), jobs.createdAt)
-      .limit(globalConcurrency - (this.running.size + this.starting.size));
+      // Fetch at most one batch of runnable slots. Once a group reaches its
+      // cap, skip its entire backlog in SQLite on the next pass.
+      const rows = await db
+        .select()
+        .from(jobs)
+        .where(
+          and(
+            eq(jobs.status, "pending"),
+            or(isNull(jobs.retryNextAt), lte(jobs.retryNextAt, new Date())),
+            notInArray(jobs.type, [...blockedTypes]),
+            or(
+              isNull(jobs.sessionId),
+              this.config.concurrency.perSession <= 0
+                ? eq(jobs.sessionId, "")
+                : notInArray(jobs.sessionId, [...blockedSessions]),
+            ),
+            notInArray(jobs.id, [
+              ...this.starting.keys(),
+              ...this.running.keys(),
+            ]),
+          ),
+        )
+        .orderBy(desc(jobs.priority), jobs.createdAt, sql`rowid`)
+        .limit(free);
 
-    for (const row of pendingJobs) {
-      if (!this.started) return;
-      const job = this.rowToJob(row);
+      if (rows.length === 0) return;
+      for (const row of rows) {
+        // Other queue polls can reserve slots while this select is pending.
+        if (
+          !this.started ||
+          this.running.size + this.starting.size >= globalLimit
+        )
+          return;
+        if (this.starting.has(row.id) || this.running.has(row.id)) continue;
+        const job = this.rowToJob(row);
+        const blocked = this.blockedByConcurrency(job);
+        if (blocked === "type") {
+          blockedTypes.add(job.type);
+          continue;
+        }
+        if (blocked === "session" && job.sessionId) {
+          blockedSessions.add(job.sessionId);
+          continue;
+        }
 
-      // Skip if already starting (concurrency check might have missed it if DB query was slow)
-      if (this.starting.has(job.id) || this.running.has(job.id)) continue;
-
-      if (this.canRunJob(job)) {
         this.starting.set(job.id, { type: job.type, sessionId: job.sessionId });
         this.startJob(job)
           .catch((err) => {
@@ -982,16 +1015,8 @@ export class JobService {
     }
   }
 
-  /**
-   * Check if a job can be started based on concurrency limits.
-   */
-  private canRunJob(job: Job): boolean {
+  private blockedByConcurrency(job: Job): "type" | "session" | undefined {
     const { concurrency } = this.config;
-
-    // Check global limit
-    if (this.running.size + this.starting.size >= concurrency.global) {
-      return false;
-    }
 
     // Check per-type limit
     const typeLimit = concurrency.perType[job.type] ?? concurrency.global;
@@ -1007,7 +1032,7 @@ export class JobService {
     }
 
     if (typeCount >= typeLimit) {
-      return false;
+      return "type";
     }
 
     // Check per-session limit
@@ -1021,11 +1046,11 @@ export class JobService {
         if (startingJob.sessionId === job.sessionId) sessionCount++;
       }
       if (sessionCount >= concurrency.perSession) {
-        return false;
+        return "session";
       }
     }
 
-    return true;
+    return undefined;
   }
 
   /**

@@ -449,6 +449,94 @@ describe("JobService", () => {
     });
   });
 
+  test("free workers skip blocked types and sessions in priority and FIFO order", async () => {
+    service = initializeJobService({
+      concurrency: { global: 2, perType: { context_build: 1 }, perSession: 1 },
+      timeouts: { default: 20000, perType: {} },
+      retry: {
+        maxAttempts: 0,
+        backoffMultiplier: 1,
+        initialBackoffMs: 0,
+        maxBackoffMs: 0,
+      },
+      cleanup: { completedRetentionHours: 1, failedRetentionHours: 2 },
+      // Eligible jobs must dispatch in the initial pass or when a slot opens.
+      worker: { pollIntervalMs: 60000, shutdownTimeoutMs: 100 },
+    });
+    const release = Promise.withResolvers<void>();
+    const started: string[] = [];
+    const handler: JobHandler = {
+      validate: async () => ({ valid: true, errors: [] }),
+      execute: async (context) => {
+        const name = String((context.input as { name: string }).name);
+        started.push(name);
+        if (name === "owner") await release.promise;
+        return {};
+      },
+    };
+    service.registerHandler("codebase_scan", handler);
+    service.registerHandler("context_build", handler);
+    await service.createJob({
+      type: "context_build",
+      sessionId: "busy",
+      input: { name: "owner" },
+      priority: 3,
+    });
+    const blocked: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      blocked.push(
+        (
+          await service.createJob({
+            type: "context_build",
+            sessionId: "other",
+            input: { name: "type-blocked" },
+            priority: 3,
+          })
+        ).id,
+      );
+      blocked.push(
+        (
+          await service.createJob({
+            type: "codebase_scan",
+            sessionId: "busy",
+            input: { name: "session-blocked" },
+            priority: 3,
+          })
+        ).id,
+      );
+    }
+    const last = await service.createJob({
+      type: "codebase_scan",
+      input: { name: "normal" },
+      priority: 1,
+    });
+    await service.createJob({
+      type: "codebase_scan",
+      sessionId: "available",
+      input: { name: "high-first" },
+      priority: 2,
+    });
+    await service.createJob({
+      type: "codebase_scan",
+      input: { name: "high-second" },
+      priority: 2,
+    });
+    service.start();
+    try {
+      await waitForJobStatus(service, last.id, "completed");
+      expect(started).toEqual(["owner", "high-first", "high-second", "normal"]);
+      for (const id of blocked)
+        expect((await service.getJob(id))?.status).toBe("pending");
+    } finally {
+      release.resolve();
+    }
+    await waitForJobStatus(service, blocked.at(-1)!, "completed");
+    expect(started.filter((name) => name === "type-blocked")).toHaveLength(4);
+    expect(started.filter((name) => name === "session-blocked")).toHaveLength(
+      4,
+    );
+  });
+
   describe("bounded execution", () => {
     beforeEach(() => {
       service = initializeJobService({
