@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { AgentOutputSearch } from "../components/AgentOutputSearch";
-import { SessionCheckpointExport } from "../components/SessionCheckpointExport";
+import { AgentContextPanel } from "../components/agents/AgentContextPanel";
 import {
   buildNewSessionConfig,
   createNewSessionOptions,
@@ -11,6 +11,7 @@ import {
   type AgentInfo,
   MobileAgentCard,
 } from "../components/mobile/MobileAgentCard";
+import { SessionCheckpointExport } from "../components/SessionCheckpointExport";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
   type OutputLine,
@@ -181,6 +182,7 @@ export function AgentsPage() {
   );
   const { driver, workingDirectory } = newSessionOptions;
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [contextAgentId, setContextAgentId] = useState("");
   const [promptInput, setPromptInput] = useState("");
   const [inspectorStatus, setInspectorStatus] = useState<string | null>(null);
 
@@ -318,6 +320,12 @@ export function AgentsPage() {
     agentsList.find((agent) => agent.agentId === selectedAgentId)?.agentId ??
     agentsList[0]?.agentId ??
     "";
+  // Keep the context source available after automatic replacement removes it
+  // from live discovery. Only an explicit selection switches its history.
+  useEffect(() => {
+    if (selectedAgentId) setContextAgentId(selectedAgentId);
+    else if (!contextAgentId && activeAgentId) setContextAgentId(activeAgentId);
+  }, [selectedAgentId, activeAgentId, contextAgentId]);
   const agentIds = JSON.stringify(agentsList.map((agent) => agent.agentId));
 
   useEffect(() => {
@@ -647,42 +655,6 @@ export function AgentsPage() {
     },
   });
 
-  const rotateContextMutation = useMutation({
-    mutationFn: async (agentId: string) => {
-      const res = await fetch(
-        `/api/sessions/${encodeURIComponent(agentId)}/context/rotate`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            reason: "manual",
-          }),
-        },
-      );
-      const body = await res.json();
-      if (!res.ok) {
-        throw new Error(body?.error?.message ?? `HTTP ${res.status}`);
-      }
-      return body;
-    },
-    onSuccess: (body, agentId) => {
-      const data = body?.data ?? body;
-      setSelectedAgentId(data.newSessionId);
-      setInspectorStatus(
-        `Replaced ${agentId} with ${data.newSessionId}; checkpoint ${data.checkpointId} preserves the source session`,
-      );
-      queryClient.invalidateQueries({ queryKey: ["agents"] });
-      addToast({
-        type: "info",
-        title: "Context Rotated",
-        message: `Continued ${agentId} as ${data.newSessionId}`,
-      });
-    },
-    onError: (error) => {
-      setInspectorStatus(`Context rotation failed: ${error.message}`);
-    },
-  });
-
   const decideApprovalMutation = useMutation({
     mutationFn: async (params: {
       id: string;
@@ -990,7 +962,17 @@ export function AgentsPage() {
         </div>
       </div>
 
-      {/* Wave 7 Session Lifecycle Inspector: Checkpoints, Context Rotation, Output Search & Approvals */}
+      <AgentContextPanel
+        key={contextAgentId}
+        agentId={contextAgentId}
+        isLive={agentsList.some((agent) => agent.agentId === contextAgentId)}
+        onInspectAgent={(agentId) => {
+          setSelectedAgentId(agentId);
+          void queryClient.invalidateQueries({ queryKey: ["agents", "list"] });
+        }}
+      />
+
+      {/* Wave 7 Session Lifecycle Inspector: Checkpoints, Output Search & Approvals */}
       <div className="grid grid--2" style={{ marginTop: 16 }}>
         <div className="card">
           <div className="card__header">
@@ -998,7 +980,7 @@ export function AgentsPage() {
             <StatusPill tone="positive">{activeAgentId}</StatusPill>
           </div>
           <p className="muted">
-            Manage checkpoint retention compaction, context window rotation, and
+            Manage checkpoint retention compaction, periodic checkpoints, and
             full-text output search for the selected agent.
           </p>
           <div
@@ -1022,15 +1004,6 @@ export function AgentsPage() {
             </button>
             <button
               type="button"
-              onClick={() => rotateContextMutation.mutate(activeAgentId)}
-              disabled={
-                !activeAgentId || rotateContextMutation.isPending || mockMode
-              }
-            >
-              Rotate Context Window
-            </button>
-            <button
-              type="button"
               onClick={() =>
                 toggleAutoCheckpointMutation.mutate({
                   agentId: activeAgentId,
@@ -1049,7 +1022,10 @@ export function AgentsPage() {
             </button>
           </div>
           {inspectorStatus && <p className="mono">{inspectorStatus}</p>}
-          <SessionCheckpointExport agentId={activeAgentId} disabled={mockMode} />
+          <SessionCheckpointExport
+            agentId={activeAgentId}
+            disabled={mockMode}
+          />
           {!mockMode && (
             <AgentOutputSearch key={activeAgentId} agentId={activeAgentId} />
           )}

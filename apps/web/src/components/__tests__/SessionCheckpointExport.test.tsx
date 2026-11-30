@@ -1,12 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  waitFor,
-} from "@testing-library/react";
 import { SessionCheckpointExport } from "../SessionCheckpointExport";
 
 try {
@@ -14,6 +7,12 @@ try {
 } catch {
   /* The DOM may already be registered. */
 }
+
+// React's input-event support is detected at import time. Register the DOM
+// first so this file cannot disable change events in later Agents tests.
+const { act, cleanup, fireEvent, render, waitFor } = await import(
+  "@testing-library/react"
+);
 
 const originalFetch = globalThis.fetch;
 const originalCreate = URL.createObjectURL;
