@@ -63,6 +63,7 @@ import {
   stopNtmWsBridge,
 } from "./services/ntm-ws-bridge.service";
 import { initTracing, shutdownTracing } from "./services/otel.service";
+import { recoverInterruptedPipelineRuns } from "./services/pipeline.service";
 import {
   startCleanupJob as startReservationCleanupJob,
   stopCleanupJob as stopReservationCleanupJob,
@@ -127,6 +128,16 @@ export async function startGateway() {
   const host = config.server.host;
   logStartupSecurityWarnings({ host, port });
   enforceStartupSecurity({ host, port });
+
+  // Recover persisted work before accepting requests or dispatching jobs. A
+  // restart must never silently repeat an unfinished external side effect.
+  const interruptedRuns = recoverInterruptedPipelineRuns();
+  if (interruptedRuns > 0) {
+    logger.warn(
+      { interruptedRuns },
+      "Interrupted pipeline runs paused for explicit recovery",
+    );
+  }
 
   // Start background jobs
   startReservationCleanupJob();

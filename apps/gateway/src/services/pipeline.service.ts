@@ -76,6 +76,20 @@ const pipelines = new Map<string, Pipeline>();
 /** Storage for pipeline runs */
 const runs = new Map<string, PipelineRun>();
 
+interface RunDefinition {
+  version: number;
+  steps: PipelineStep[];
+  retryPolicy?: RetryPolicy;
+}
+
+interface RunExecutionState {
+  approvals: Record<string, { records: ApprovalRecord[]; deadline?: number }>;
+}
+
+/** Definitions never change when the editable pipeline is updated. */
+const runDefinitions = new Map<string, RunDefinition>();
+const runExecutionStates = new Map<string, RunExecutionState>();
+
 /** Pending approvals: runId -> stepId -> Promise resolver */
 const pendingApprovals = new Map<
   string,
@@ -108,8 +122,7 @@ let pipelinesHydrated = false;
 
 function ensurePipelineTables(): void {
   if (pipelineTablesReady) return;
-  try {
-    sqlite.exec(`
+  sqlite.exec(`
       CREATE TABLE IF NOT EXISTS pipelines (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -171,11 +184,13 @@ function ensurePipelineTables(): void {
         duration_ms INTEGER
       );
       CREATE UNIQUE INDEX IF NOT EXISTS pipeline_step_results_run_step_idx ON pipeline_step_results(run_id, step_id);
+      CREATE TABLE IF NOT EXISTS pipeline_run_snapshots (
+        run_id TEXT PRIMARY KEY REFERENCES pipeline_runs(id) ON DELETE CASCADE,
+        definition BLOB NOT NULL,
+        execution_state BLOB NOT NULL
+      );
     `);
-    pipelineTablesReady = true;
-  } catch {
-    // Ignore if sqlite is mocked in unit tests
-  }
+  pipelineTablesReady = true;
 }
 
 function parseJsonColumn<T>(val: unknown, fallback: T): T {
@@ -261,8 +276,12 @@ function persistPipelineToDb(pipeline: Pipeline): void {
         pipeline.updatedAt.getTime(),
         toEpochSeconds(pipeline.lastRunAt),
       );
-  } catch {
-    // Ignore if sqlite is mocked
+  } catch (error) {
+    getLogger().error(
+      { error, pipelineId: pipeline.id },
+      "Failed to persist pipeline",
+    );
+    throw error;
   }
 }
 
@@ -270,17 +289,19 @@ function deletePipelineFromDb(id: string): void {
   try {
     ensurePipelineTables();
     sqlite.query(`DELETE FROM pipelines WHERE id = ?`).run(id);
-  } catch {
-    // Ignore if sqlite is mocked
+  } catch (error) {
+    getLogger().error({ error, pipelineId: id }, "Failed to delete pipeline");
+    throw error;
   }
 }
 
-function persistRunToDb(run: PipelineRun, pipelineVersion = 1): void {
+function persistRunToDb(run: PipelineRun): void {
   try {
     ensurePipelineTables();
-    sqlite
-      .query(
-        `INSERT INTO pipeline_runs (
+    sqlite.transaction(() => {
+      sqlite
+        .query(
+          `INSERT INTO pipeline_runs (
           id, pipeline_id, pipeline_version, status, current_step_index,
           executed_step_ids, context, trigger_params, triggered_by_type, triggered_by_id,
           started_at, completed_at, duration_ms, error_code, error_message, error_step_id
@@ -295,30 +316,30 @@ function persistRunToDb(run: PipelineRun, pipelineVersion = 1): void {
           error_code = excluded.error_code,
           error_message = excluded.error_message,
           error_step_id = excluded.error_step_id`,
-      )
-      .run(
-        run.id,
-        run.pipelineId,
-        pipelineVersion,
-        run.status,
-        run.currentStepIndex,
-        JSON.stringify(run.executedStepIds),
-        JSON.stringify(run.context),
-        run.triggerParams ? JSON.stringify(run.triggerParams) : null,
-        run.triggeredBy.type,
-        run.triggeredBy.id ?? null,
-        run.startedAt.getTime(),
-        toEpochSeconds(run.completedAt),
-        run.durationMs ?? null,
-        run.error?.code ?? null,
-        run.error?.message ?? null,
-        run.error?.stepId ?? null,
-      );
+        )
+        .run(
+          run.id,
+          run.pipelineId,
+          run.pipelineVersion,
+          run.status,
+          run.currentStepIndex,
+          JSON.stringify(run.executedStepIds),
+          JSON.stringify(run.context),
+          run.triggerParams ? JSON.stringify(run.triggerParams) : null,
+          run.triggeredBy.type,
+          run.triggeredBy.id ?? null,
+          run.startedAt.getTime(),
+          toEpochSeconds(run.completedAt),
+          run.durationMs ?? null,
+          run.error?.code ?? null,
+          run.error?.message ?? null,
+          run.error?.stepId ?? null,
+        );
 
-    for (const step of run.steps) {
-      sqlite
-        .query(
-          `INSERT INTO pipeline_step_results (
+      for (const step of run.steps) {
+        sqlite
+          .query(
+            `INSERT INTO pipeline_step_results (
             id, run_id, step_id, step_name, step_type, status,
             success, output, error_code, error_message, error_details,
             retry_count, started_at, completed_at, duration_ms
@@ -334,37 +355,55 @@ function persistRunToDb(run: PipelineRun, pipelineVersion = 1): void {
             started_at = excluded.started_at,
             completed_at = excluded.completed_at,
             duration_ms = excluded.duration_ms`,
-        )
-        .run(
-          `${run.id}:${step.id}`,
-          run.id,
-          step.id,
-          step.name,
-          step.type,
-          step.status,
-          step.result ? (step.result.success ? 1 : 0) : null,
-          step.result?.output !== undefined
-            ? JSON.stringify(step.result.output)
-            : null,
-          step.result?.error?.code ?? null,
-          step.result?.error?.message ?? null,
-          step.result?.error?.details
-            ? JSON.stringify(step.result.error.details)
-            : null,
-          step.result?.retryCount ?? 0,
-          toEpochSeconds(step.startedAt),
-          toEpochSeconds(step.completedAt),
-          step.result?.durationMs ?? null,
-        );
-    }
-  } catch {
-    // Ignore if sqlite is mocked
+          )
+          .run(
+            `${run.id}:${step.id}`,
+            run.id,
+            step.id,
+            step.name,
+            step.type,
+            step.status,
+            step.result ? (step.result.success ? 1 : 0) : null,
+            step.result?.output !== undefined
+              ? JSON.stringify(step.result.output)
+              : null,
+            step.result?.error?.code ?? null,
+            step.result?.error?.message ?? null,
+            step.result?.error?.details
+              ? JSON.stringify(step.result.error.details)
+              : null,
+            step.result?.retryCount ?? 0,
+            toEpochSeconds(step.startedAt),
+            toEpochSeconds(step.completedAt),
+            step.result?.durationMs ?? null,
+          );
+      }
+      const definition = runDefinitions.get(run.id);
+      if (definition) {
+        sqlite
+          .query(`
+        INSERT INTO pipeline_run_snapshots (run_id, definition, execution_state)
+        VALUES (?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET execution_state = excluded.execution_state
+      `)
+          .run(
+            run.id,
+            JSON.stringify(definition),
+            JSON.stringify(runExecutionStates.get(run.id) ?? { approvals: {} }),
+          );
+      }
+    })();
+  } catch (error) {
+    getLogger().error(
+      { error, runId: run.id },
+      "Failed to persist pipeline run",
+    );
+    throw error;
   }
 }
 
-function hydratePipelinesAndRunsFromDb(): void {
-  if (pipelinesHydrated) return;
-  pipelinesHydrated = true;
+function hydratePipelinesAndRunsFromDb(): number {
+  if (pipelinesHydrated) return 0;
   try {
     ensurePipelineTables();
     const pipelineRows = sqlite.query(`SELECT * FROM pipelines`).all() as Array<
@@ -436,6 +475,12 @@ function hydratePipelinesAndRunsFromDb(): void {
     const stepRows = sqlite
       .query(`SELECT * FROM pipeline_step_results`)
       .all() as Array<Record<string, unknown>>;
+    const snapshotRows = sqlite
+      .query(`SELECT * FROM pipeline_run_snapshots`)
+      .all() as Array<Record<string, unknown>>;
+    const snapshotsByRunId = new Map(
+      snapshotRows.map((row) => [String(row["run_id"]), row]),
+    );
 
     const stepsByRunId = new Map<string, Array<Record<string, unknown>>>();
     for (const sRow of stepRows) {
@@ -449,14 +494,60 @@ function hydratePipelinesAndRunsFromDb(): void {
       const runId = String(row["id"]);
       if (runs.has(runId)) continue;
       const pipelineId = String(row["pipeline_id"]);
+      const pipelineVersion = Number(row["pipeline_version"]);
       const parentPipeline = pipelines.get(pipelineId);
       const savedSteps = stepsByRunId.get(runId) ?? [];
       const savedStepMap = new Map(
         savedSteps.map((s) => [String(s["step_id"]), s]),
       );
 
-      const baseSteps: PipelineStep[] = parentPipeline
-        ? parentPipeline.steps.map((s) => ({ ...s }))
+      const snapshot = snapshotsByRunId.get(runId);
+      let definition: RunDefinition | undefined;
+      let executionState: RunExecutionState = { approvals: {} };
+      if (snapshot) {
+        definition = parseJsonColumn<RunDefinition | undefined>(
+          snapshot["definition"],
+          undefined,
+        );
+        const state = parseJsonColumn<RunExecutionState | undefined>(
+          snapshot["execution_state"],
+          undefined,
+        );
+        if (
+          !definition ||
+          definition.version !== pipelineVersion ||
+          !Array.isArray(definition.steps) ||
+          !state ||
+          !state.approvals ||
+          typeof state.approvals !== "object"
+        ) {
+          throw new Error(
+            `Invalid persisted definition or checkpoint for run ${runId}`,
+          );
+        }
+        executionState = state;
+        for (const approval of Object.values(executionState.approvals)) {
+          approval.records = approval.records.map((record) => ({
+            ...record,
+            timestamp: new Date(record.timestamp),
+          }));
+        }
+      } else if (parentPipeline?.version === pipelineVersion) {
+        // Upgrade old runs only when their recorded version is still available.
+        // A changed definition cannot safely reconstruct an older execution.
+        definition = {
+          version: pipelineVersion,
+          steps: structuredClone(parentPipeline.steps),
+          ...(parentPipeline.retryPolicy && {
+            retryPolicy: structuredClone(parentPipeline.retryPolicy),
+          }),
+        };
+      }
+      if (definition) runDefinitions.set(runId, definition);
+      runExecutionStates.set(runId, executionState);
+
+      const baseSteps: PipelineStep[] = definition
+        ? structuredClone(definition.steps)
         : savedSteps.map((s) => ({
             id: String(s["step_id"]),
             name: String(s["step_name"]),
@@ -497,6 +588,9 @@ function hydratePipelinesAndRunsFromDb(): void {
         return {
           ...s,
           status: String(sr["status"] ?? "pending") as StepStatus,
+          ...(executionState.approvals[s.id] && {
+            approvals: executionState.approvals[s.id]!.records,
+          }),
           ...(startedAt !== undefined && { startedAt }),
           ...(completedAt !== undefined && { completedAt }),
           ...(stepResult !== undefined && { result: stepResult }),
@@ -512,6 +606,7 @@ function hydratePipelinesAndRunsFromDb(): void {
       const run: PipelineRun = {
         id: runId,
         pipelineId,
+        pipelineVersion,
         status: String(row["status"]) as PipelineRun["status"],
         currentStepIndex: Number(row["current_step_index"] ?? 0),
         executedStepIds: parseJsonColumn<string[]>(
@@ -545,11 +640,58 @@ function hydratePipelinesAndRunsFromDb(): void {
           },
         }),
       };
+      if (!snapshot && definition) {
+        // Preserve the last available copy of a legacy run's definition before
+        // any subsequent edit advances its parent pipeline's version.
+        persistRunToDb(run);
+      }
       runs.set(runId, run);
     }
-  } catch {
-    // Ignore if sqlite is mocked
+    pipelinesHydrated = true;
+    return recoverOrphanedRuns();
+  } catch (error) {
+    getLogger().error({ error }, "Failed to restore pipeline state");
+    throw error;
   }
+}
+
+function recoverOrphanedRuns(): number {
+  let recovered = 0;
+  for (const run of runs.values()) {
+    if (
+      run.status !== "running" ||
+      activeRunExecutions.has(run.id) ||
+      activeRunControllers.has(run.id)
+    )
+      continue;
+
+    const recoveredRun = structuredClone(run);
+    recoveredRun.status = "paused";
+    recoveredRun.error = {
+      code: "RUN_INTERRUPTED",
+      message:
+        "Gateway stopped during execution. Review unfinished steps before explicitly resuming; an interrupted external operation may have taken effect.",
+    };
+    for (const step of recoveredRun.steps) {
+      if (step.status === "running") step.status = "pending";
+      step.webhookWait = undefined;
+    }
+    // A process-local nesting marker is not an execution checkpoint.
+    delete recoveredRun.context["__loopDepth"];
+    persistRunToDb(recoveredRun);
+    runs.set(run.id, recoveredRun);
+    recovered++;
+    getLogger().warn(
+      { runId: run.id },
+      "Recovered interrupted pipeline as paused",
+    );
+  }
+  return recovered;
+}
+
+/** Startup recovery never dispatches work or repeats external side effects. */
+export function recoverInterruptedPipelineRuns(): number {
+  return hydratePipelinesAndRunsFromDb() + recoverOrphanedRuns();
 }
 
 // ============================================================================
@@ -702,6 +844,16 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+export class PipelineResumeError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PipelineResumeError";
+  }
 }
 
 class PipelineExecutionError extends Error {
@@ -1073,13 +1225,13 @@ async function executeParallel(
  */
 async function executeApproval(
   step: PipelineStep,
-  runId: string,
+  run: PipelineRun,
   config: ApprovalConfig,
   signal?: AbortSignal,
 ): Promise<{ approved: boolean; approvals: ApprovalRecord[] }> {
   const log = getLogger();
+  const runId = run.id;
   const stepId = step.id;
-  const approvals: ApprovalRecord[] = [];
   const approvers = new Set(config.approvers);
   const minApprovals = config.minApprovals ?? 1;
   if (
@@ -1092,7 +1244,25 @@ async function executeApproval(
       "Approval quorum must be a positive integer within the distinct approver count",
     );
   }
+  const state = runExecutionStates.get(runId)!;
+  const repeatedLoopStep =
+    Number(run.context["__loopDepth"] ?? 0) > 0 &&
+    run.executedStepIds.includes(stepId);
+  if (!Object.hasOwn(state.approvals, stepId) || repeatedLoopStep) {
+    Object.defineProperty(state.approvals, stepId, {
+      value: {
+        records: [],
+        ...(config.timeout && { deadline: Date.now() + config.timeout }),
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  const checkpoint = state.approvals[stepId]!;
+  const approvals = checkpoint.records;
   step.approvals = approvals;
+  persistRunToDb(run);
 
   log.info(
     { stepId, runId, approvers: config.approvers },
@@ -1107,10 +1277,12 @@ async function executeApproval(
     }
 
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
     const cleanup = () => {
+      settled = true;
       if (timeoutId) clearTimeout(timeoutId);
       const runApprovals = pendingApprovals.get(runId);
-      runApprovals?.delete(stepId);
+      if (runApprovals?.get(stepId) === handler) runApprovals.delete(stepId);
       if (runApprovals?.size === 0) pendingApprovals.delete(runId);
       signal?.removeEventListener("abort", onAbort);
     };
@@ -1119,28 +1291,40 @@ async function executeApproval(
       reject(new Error("Execution cancelled"));
     };
 
-    // Set up timeout if configured
-    if (config.timeout) {
-      timeoutId = setTimeout(() => {
-        cleanup();
+    const expire = () => {
+      if (settled) return;
+      cleanup();
 
-        switch (config.onTimeout) {
-          case "approve":
-            resolve({ approved: true, approvals });
-            break;
-          case "reject":
-            resolve({ approved: false, approvals });
-            break;
-          default:
-            reject(
-              new PipelineExecutionError(
-                "APPROVAL_TIMEOUT",
-                "Approval timeout",
-              ),
-            );
-        }
-      }, config.timeout);
-    }
+      switch (config.onTimeout) {
+        case "approve":
+          resolve({ approved: true, approvals });
+          break;
+        case "reject":
+          resolve({ approved: false, approvals });
+          break;
+        default:
+          reject(
+            new PipelineExecutionError("APPROVAL_TIMEOUT", "Approval timeout"),
+          );
+      }
+    };
+
+    const settleDecision = (): boolean => {
+      if (approvals.some((record) => record.decision === "rejected")) {
+        cleanup();
+        resolve({ approved: false, approvals });
+        return true;
+      }
+      if (
+        approvals.filter((record) => record.decision === "approved").length >=
+        minApprovals
+      ) {
+        cleanup();
+        resolve({ approved: true, approvals });
+        return true;
+      }
+      return false;
+    };
 
     // Register approval handler
     if (!pendingApprovals.has(runId)) {
@@ -1150,30 +1334,43 @@ async function executeApproval(
 
     const handler = (record: ApprovalRecord): boolean => {
       if (
+        settled ||
+        signal?.aborted ||
+        run.status !== "running" ||
         !approvers.has(record.userId) ||
         approvals.some((approval) => approval.userId === record.userId)
       ) {
         return false;
       }
-      approvals.push(record);
-
-      // Check if we have enough approvals
-      const approvedCount = approvals.filter(
-        (a) => a.decision === "approved",
-      ).length;
-      const rejectedCount = approvals.filter(
-        (a) => a.decision === "rejected",
-      ).length;
-      if (rejectedCount > 0) {
-        cleanup();
-        resolve({ approved: false, approvals });
-      } else if (approvedCount >= minApprovals) {
-        cleanup();
-        resolve({ approved: true, approvals });
+      if (
+        checkpoint.deadline !== undefined &&
+        Date.now() >= checkpoint.deadline
+      ) {
+        expire();
+        return false;
       }
+      approvals.push(record);
+      try {
+        // A vote is acknowledged only after it is durably recorded.
+        persistRunToDb(run);
+      } catch (error) {
+        approvals.pop();
+        throw error;
+      }
+      settleDecision();
       return true;
     };
 
+    // A quorum/rejection may have been saved immediately before interruption.
+    if (settleDecision()) return;
+    if (checkpoint.deadline !== undefined) {
+      const remaining = checkpoint.deadline - Date.now();
+      if (remaining <= 0) {
+        expire();
+        return;
+      }
+      timeoutId = setTimeout(expire, remaining);
+    }
     runApprovals.set(stepId, handler);
 
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -1262,12 +1459,13 @@ async function executeScript(
     : // Never resolves; keeps race signature stable when no signal provided.
       new Promise<never>(() => {});
 
-  const resultPromise = (async () => {
-    const exitCode = await proc.exited;
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-    return { exitCode, stdout, stderr };
-  })();
+  // Drain both pipes while the child runs; waiting for exit first deadlocks
+  // verbose commands once either operating-system pipe buffer is full.
+  const resultPromise = Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]).then(([exitCode, stdout, stderr]) => ({ exitCode, stdout, stderr }));
 
   try {
     const result = await Promise.race([
@@ -2876,7 +3074,9 @@ async function executeStep(
 
   // Get retry policy
   const retryPolicy =
-    step.retryPolicy ?? pipeline.retryPolicy ?? DEFAULT_RETRY_POLICY;
+    step.retryPolicy ??
+    runDefinitions.get(run.id)?.retryPolicy ??
+    DEFAULT_RETRY_POLICY;
 
   // Determine if error is retryable
   const isRetryable = (error: unknown): boolean => {
@@ -2935,7 +3135,7 @@ async function executeStep(
             };
             const approval = await executeApproval(
               step,
-              run.id,
+              run,
               config.config,
               signal,
             );
@@ -3250,7 +3450,7 @@ async function executePipeline(
       step.status = "running";
       step.startedAt = new Date();
       run.currentStepIndex = run.steps.indexOf(step);
-      persistRunToDb(run, pipeline.version);
+      persistRunToDb(run);
 
       // Execute the step
       const result = await executeStep(
@@ -3298,7 +3498,7 @@ async function executePipeline(
       ) {
         run.executedStepIds.push(stepId);
       }
-      persistRunToDb(run, pipeline.version);
+      persistRunToDb(run);
 
       // Handle failure
       if (!result.success && (!step.continueOnFailure || approvalFailed)) {
@@ -3371,14 +3571,15 @@ async function executePipeline(
 
     throw error;
   } finally {
-    // Persist final run and pipeline stats to SQLite
-    persistPipelineToDb(pipeline);
-    persistRunToDb(run, pipeline.version);
-
-    // Clean up
-    if (activeRunControllers.get(run.id)?.signal === signal) {
-      activeRunControllers.delete(run.id);
-      pendingApprovals.delete(run.id);
+    try {
+      // Persist final run and pipeline stats to SQLite.
+      persistRunToDb(run);
+      persistPipelineToDb(pipeline);
+    } finally {
+      if (activeRunControllers.get(run.id)?.signal === signal) {
+        activeRunControllers.delete(run.id);
+        pendingApprovals.delete(run.id);
+      }
     }
   }
 }
@@ -3433,8 +3634,8 @@ export function createPipeline(input: CreatePipelineInput): Pipeline {
     },
   };
 
-  pipelines.set(id, pipeline);
   persistPipelineToDb(pipeline);
+  pipelines.set(id, pipeline);
 
   log.info({ pipelineId: id, name: input.name }, "[PIPELINE] Created pipeline");
 
@@ -3625,9 +3826,16 @@ function startRunExecution(
   run: PipelineRun,
   signal: AbortSignal,
 ): void {
-  const execution = executePipeline(pipeline, run, signal).catch(() => {
-    // Error and terminal state are recorded by executePipeline.
-  });
+  const execution = executePipeline(pipeline, run, signal).catch(
+    (error: unknown) => {
+      // Execution failures already carry a terminal state. Persistence failures
+      // still have to be visible rather than disappearing in a background task.
+      getLogger().error(
+        { error, runId: run.id, status: run.status },
+        "Pipeline execution stopped",
+      );
+    },
+  );
   activeRunExecutions.set(run.id, execution);
   void execution.then(() => {
     if (activeRunExecutions.get(run.id) === execution) {
@@ -3663,33 +3871,48 @@ export async function runPipeline(
 
   const runId = generateRunId();
   const abortController = new AbortController();
+  const definition: RunDefinition = {
+    version: pipeline.version,
+    steps: structuredClone(pipeline.steps),
+    ...(pipeline.retryPolicy && {
+      retryPolicy: structuredClone(pipeline.retryPolicy),
+    }),
+  };
 
   // Create run record with a deep copy of steps to isolate state
   const run: PipelineRun = {
     id: runId,
     pipelineId: id,
+    pipelineVersion: definition.version,
     status: "running",
     currentStepIndex: 0,
     executedStepIds: [],
-    context: {
+    context: structuredClone({
       ...(pipeline.contextDefaults ?? {}),
       ...(options.params ?? {}),
-    },
-    triggerParams: options.params,
-    triggeredBy: options.triggeredBy ?? { type: "api" },
+    }),
+    triggerParams: structuredClone(options.params),
+    triggeredBy: structuredClone(options.triggeredBy ?? { type: "api" }),
     startedAt: new Date(),
-    steps: pipeline.steps.map((s) => ({
+    steps: structuredClone(definition.steps).map((s) => ({
       ...s,
       status: "pending", // Reset status for the run
       result: undefined,
       startedAt: undefined,
       completedAt: undefined,
-      // Deep copy nested objects if necessary (retryPolicy, etc. are usually immutable config)
     })),
   };
 
+  runDefinitions.set(runId, definition);
+  runExecutionStates.set(runId, { approvals: {} });
+  try {
+    persistRunToDb(run);
+  } catch (error) {
+    runDefinitions.delete(runId);
+    runExecutionStates.delete(runId);
+    throw error;
+  }
   runs.set(runId, run);
-  persistRunToDb(run, pipeline.version);
   activeRunControllers.set(runId, abortController);
 
   log.info(
@@ -3715,12 +3938,11 @@ export function pauseRun(runId: string): PipelineRun | undefined {
 
   // Set status first, then abort (executePipeline checks status before overwriting)
   run.status = "paused";
-  persistRunToDb(run, pipelines.get(run.pipelineId)?.version ?? 1);
-
-  // Abort the current execution - resume will restart from checkpoint
-  const controller = activeRunControllers.get(runId);
-  if (controller) {
-    controller.abort();
+  try {
+    persistRunToDb(run);
+  } finally {
+    // Stop side effects even if durable storage became unavailable.
+    activeRunControllers.get(runId)?.abort();
   }
 
   const log = getLogger();
@@ -3753,8 +3975,36 @@ export async function resumeRun(
     return undefined;
   }
 
+  if (!runDefinitions.has(run.id)) {
+    throw new PipelineResumeError(
+      "RUN_DEFINITION_UNAVAILABLE",
+      "The original pipeline version was not saved and the definition has changed. Review this run and start a new one; it cannot be safely resumed.",
+    );
+  }
+  const interruptedLoop = run.steps.find(
+    (step) =>
+      step.type === "loop" &&
+      step.startedAt &&
+      step.status !== "completed" &&
+      step.status !== "skipped",
+  );
+  if (interruptedLoop) {
+    throw new PipelineResumeError(
+      "UNSAFE_LOOP_RESUME",
+      `Loop ${interruptedLoop.id} was interrupted without an iteration checkpoint. Inspect completed iterations and start a new run to avoid repeating their side effects.`,
+    );
+  }
+
+  const previousError = run.error;
   run.status = "running";
-  persistRunToDb(run, pipeline.version);
+  run.error = undefined;
+  try {
+    persistRunToDb(run);
+  } catch (error) {
+    run.status = "paused";
+    run.error = previousError;
+    throw error;
+  }
   const abortController = new AbortController();
   activeRunControllers.set(runId, abortController);
 
@@ -3787,7 +4037,7 @@ export function cancelRun(runId: string): PipelineRun | undefined {
   run.status = "cancelled";
   run.completedAt = new Date();
   run.durationMs = run.completedAt.getTime() - run.startedAt.getTime();
-  persistRunToDb(run, pipelines.get(run.pipelineId)?.version ?? 1);
+  persistRunToDb(run);
 
   log.info({ runId }, "[PIPELINE] Run cancelled");
 
@@ -3899,35 +4149,45 @@ export function submitWebhook(
 // Testing Utilities
 // ============================================================================
 
-/**
- * Clear all pipelines and runs (for testing).
- */
-export function clearAll(): void {
+/** Clear test data only after all previous execution callbacks have settled. */
+export async function clearAll(): Promise<void> {
+  for (const controller of activeRunControllers.values()) controller.abort();
+  await Promise.allSettled(activeRunExecutions.values());
   pipelines.clear();
   runs.clear();
+  runDefinitions.clear();
+  runExecutionStates.clear();
   pendingApprovals.clear();
-  for (const controller of activeRunControllers.values()) {
-    controller.abort();
-  }
   activeRunControllers.clear();
   activeRunExecutions.clear();
   pendingWebhooks.clear();
   pipelinesHydrated = true;
-  try {
-    ensurePipelineTables();
+  ensurePipelineTables();
+  sqlite.transaction(() => {
+    sqlite.query(`DELETE FROM pipeline_run_snapshots`).run();
     sqlite.query(`DELETE FROM pipeline_step_results`).run();
     sqlite.query(`DELETE FROM pipeline_runs`).run();
     sqlite.query(`DELETE FROM pipelines`).run();
-  } catch {
-    // Ignore if sqlite is mocked
-  }
+  })();
 }
 
-/**
- * Evict only in-memory pipeline/run cache to test SQLite hydration on restart.
- */
+/** Evict inactive caches without disrupting executions owned by this process. */
 export function _evictPipelineCacheForTesting(): void {
-  pipelines.clear();
-  runs.clear();
+  for (const [id] of pipelines) {
+    if (
+      ![...runs.values()].some(
+        (run) => run.pipelineId === id && activeRunExecutions.has(run.id),
+      )
+    ) {
+      pipelines.delete(id);
+    }
+  }
+  for (const [id] of runs) {
+    if (!activeRunExecutions.has(id)) {
+      runs.delete(id);
+      runDefinitions.delete(id);
+      runExecutionStates.delete(id);
+    }
+  }
   pipelinesHydrated = false;
 }

@@ -5,8 +5,12 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AgentEvent } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
+import { sqlite } from "../db";
 import { authMiddleware } from "../middleware/auth";
 import type { AgentTaskConfig, CreatePipelineInput } from "../models/pipeline";
 import { pipelines } from "../routes/pipelines";
@@ -19,6 +23,7 @@ import {
   getPipeline,
   getRun,
   pauseRun,
+  recoverInterruptedPipelineRuns,
   resumeRun,
   runPipeline,
   submitApproval,
@@ -33,12 +38,12 @@ import {
 const app = new Hono();
 app.route("/pipelines", pipelines);
 
-beforeEach(() => {
-  clearAll();
+beforeEach(async () => {
+  await clearAll();
 });
 
-afterEach(() => {
-  clearAll();
+afterEach(async () => {
+  await clearAll();
 });
 
 // ============================================================================
@@ -104,6 +109,320 @@ function executionPipeline(
     steps,
   };
 }
+
+async function waitForPipeline(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!check()) {
+    if (Date.now() >= deadline)
+      throw new Error("Pipeline did not reach expected state");
+    await Bun.sleep(1);
+  }
+}
+
+describe("Durable pipeline recovery", () => {
+  function approvalStep(): CreatePipelineInput["steps"][number] {
+    return {
+      id: "gate",
+      name: "Approve",
+      type: "approval",
+      config: {
+        type: "approval",
+        config: {
+          approvers: ["alice", "bob"],
+          minApprovals: 2,
+          message: "Continue?",
+        },
+      },
+    };
+  }
+
+  test("a real process restart preserves the original definition, completed work and partial quorum", async () => {
+    const directory = mkdtempSync(
+      join(tmpdir(), "flywheel-pipeline-recovery-"),
+    );
+    const databasePath = join(directory, "gateway.db");
+    const markerPath = join(directory, "executions.txt");
+    const modulePath = new URL(
+      "../services/pipeline.service.ts",
+      import.meta.url,
+    ).pathname;
+    const prelude = `
+      import * as p from ${JSON.stringify(modulePath)};
+      const waitFor = async (check) => {
+        const deadline = Date.now() + 3000;
+        while (!check()) {
+          if (Date.now() > deadline) throw new Error("child pipeline timed out");
+          await Bun.sleep(1);
+        }
+      };
+      const result = (value) => { console.log("RESULT " + JSON.stringify(value)); process.exit(0); };
+    `;
+    async function child(source: string): Promise<Record<string, any>> {
+      const processHandle = Bun.spawn(
+        [process.execPath, "-e", prelude + source],
+        {
+          env: {
+            ...process.env,
+            NODE_ENV: "test",
+            DB_FILE_NAME: databasePath,
+            LOG_LEVEL: "silent",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [exitCode, stdout, stderr] = await Promise.all([
+        processHandle.exited,
+        new Response(processHandle.stdout).text(),
+        new Response(processHandle.stderr).text(),
+      ]);
+      if (exitCode !== 0) throw new Error(`Child failed: ${stderr}\n${stdout}`);
+      const line = stdout
+        .split("\n")
+        .find((entry) => entry.startsWith("RESULT "));
+      if (!line) throw new Error(`No child result: ${stdout}`);
+      return JSON.parse(line.slice(7));
+    }
+    const definition = executionPipeline([
+      {
+        id: "write",
+        name: "Count executions",
+        type: "script",
+        config: {
+          type: "script",
+          config: {
+            script: 'printf x >> "$MARKER_PATH"',
+            env: { MARKER_PATH: markerPath },
+          },
+        },
+      },
+      approvalStep(),
+      markerStep("original"),
+    ]);
+    const first = await child(`
+      const pipeline = p.createPipeline(${JSON.stringify(definition)});
+      const run = await p.runPipeline(pipeline.id);
+      await waitFor(() => run.steps[1].approvals !== undefined);
+      if (!p.submitApproval(run.id, "gate", {userId:"alice",decision:"approved",timestamp:new Date()})) throw new Error("Vote failed");
+      p.updatePipeline(pipeline.id, { steps: ${JSON.stringify([markerStep("replacement")])}, retryPolicy:{maxRetries:9,initialDelay:1,maxDelay:1} });
+      result({runId:run.id,pipelineId:pipeline.id});
+    `);
+    expect(readFileSync(markerPath, "utf8")).toBe("x");
+    const second = await child(`
+      const recovered = p.recoverInterruptedPipelineRuns();
+      const run = p.getRun(${JSON.stringify(first["runId"])});
+      const before = {recovered,status:run.status,code:run.error.code,version:run.pipelineVersion,ids:run.steps.map(s=>s.id),votes:run.steps[1].approvals.length};
+      await p.resumeRun(run.id);
+      await waitFor(() => run.steps[1].status === "running");
+      const duplicate = p.submitApproval(run.id, "gate", {userId:"alice",decision:"approved",timestamp:new Date()});
+      const accepted = p.submitApproval(run.id, "gate", {userId:"bob",decision:"approved",timestamp:new Date()});
+      await waitFor(() => run.status === "completed");
+      result({before,duplicate,accepted,status:run.status,context:run.context});
+    `);
+    expect(second["before"]).toEqual({
+      recovered: 1,
+      status: "paused",
+      code: "RUN_INTERRUPTED",
+      version: 1,
+      ids: ["write", "gate", "original"],
+      votes: 1,
+    });
+    expect(second["duplicate"]).toBe(false);
+    expect(second["accepted"]).toBe(true);
+    expect(second["status"]).toBe("completed");
+    expect(second["context"].original).toBe(true);
+    expect(second["context"].replacement).toBeUndefined();
+    expect(readFileSync(markerPath, "utf8")).toBe("x");
+    const third = await child(`
+      const recovered = p.recoverInterruptedPipelineRuns();
+      const run = p.getRun(${JSON.stringify(first["runId"])});
+      result({recovered,status:run.status,version:run.pipelineVersion,ids:run.steps.map(s=>s.id)});
+    `);
+    expect(third).toEqual({
+      recovered: 0,
+      status: "completed",
+      version: 1,
+      ids: ["write", "gate", "original"],
+    });
+  }, 20000);
+
+  test("rejects unsafe interrupted loop replay with an actionable conflict response", async () => {
+    const pipeline = createPipeline(
+      executionPipeline([
+        {
+          id: "loop",
+          name: "Repeat",
+          type: "loop",
+          config: {
+            type: "loop",
+            config: {
+              mode: "times",
+              count: 2,
+              maxIterations: 2,
+              itemVariable: "item",
+              indexVariable: "index",
+              steps: ["gate"],
+              outputVariable: "results",
+            },
+          },
+        },
+        approvalStep(),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitForPipeline(() => run.steps[1]?.approvals !== undefined);
+    pauseRun(run.id);
+    const response = await app.request(
+      `/pipelines/${pipeline.id}/runs/${run.id}/resume`,
+      { method: "POST" },
+    );
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body.error.code).toBe("UNSAFE_LOOP_RESUME");
+    expect(run.status).toBe("paused");
+  });
+
+  test("approval deadlines and votes survive pause without extending the deadline", async () => {
+    const gate = approvalStep();
+    if (gate.config.type === "approval") gate.config.config.timeout = 50;
+    const pipeline = createPipeline(
+      executionPipeline([gate, markerStep("later")]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitForPipeline(() => run.steps[0]?.approvals !== undefined);
+    expect(
+      submitApproval(run.id, "gate", {
+        userId: "alice",
+        decision: "approved",
+        timestamp: new Date(),
+      }),
+    ).toBe(true);
+    pauseRun(run.id);
+    await Bun.sleep(75);
+    await resumeRun(run.id);
+    await waitForPipeline(() => run.status === "failed");
+    expect(run.error?.code).toBe("APPROVAL_TIMEOUT");
+    expect(run.steps[0]?.approvals).toHaveLength(1);
+    expect(run.context["later"]).toBeUndefined();
+  });
+
+  test("does not dispatch or leave partial run rows when the durable snapshot write fails", async () => {
+    const pipeline = createPipeline(executionPipeline([markerStep("unsafe")]));
+    sqlite.exec(
+      `CREATE TEMP TRIGGER reject_pipeline_snapshot BEFORE INSERT ON pipeline_run_snapshots BEGIN SELECT RAISE(ABORT, 'snapshot unavailable'); END`,
+    );
+    try {
+      await expect(runPipeline(pipeline.id)).rejects.toThrow(
+        "snapshot unavailable",
+      );
+      const row = sqlite
+        .query(
+          "SELECT COUNT(*) AS count FROM pipeline_runs WHERE pipeline_id = ?",
+        )
+        .get(pipeline.id) as { count: number };
+      expect(row.count).toBe(0);
+      const steps = sqlite
+        .query("SELECT COUNT(*) AS count FROM pipeline_step_results")
+        .get() as { count: number };
+      expect(steps.count).toBe(0);
+    } finally {
+      sqlite.exec("DROP TRIGGER reject_pipeline_snapshot");
+    }
+  });
+
+  test("drains verbose script stdout and stderr before waiting for exit", async () => {
+    const pipeline = createPipeline(
+      executionPipeline([
+        {
+          id: "verbose",
+          name: "Verbose script",
+          type: "script",
+          config: {
+            type: "script",
+            config: {
+              script: "printf '%262144s' x; printf '%262144s' y >&2",
+              timeout: 2000,
+            },
+          },
+        },
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitForPipeline(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    const output = run.steps[0]?.result?.output as {
+      stdout: string;
+      stderr: string;
+    };
+    expect(output.stdout).toHaveLength(262144);
+    expect(output.stderr).toHaveLength(262144);
+    expect(output.stdout.endsWith("x")).toBe(true);
+    expect(output.stderr.endsWith("y")).toBe(true);
+  });
+
+  test("older runs without a saved definition cannot resume against an edited pipeline", async () => {
+    const pipeline = createPipeline(executionPipeline([approvalStep()]));
+    const run = await runPipeline(pipeline.id);
+    pauseRun(run.id);
+    await waitForPipeline(() => run.steps[0]?.status === "pending");
+    updatePipeline(pipeline.id, { steps: [markerStep("replacement")] });
+    sqlite
+      .query("DELETE FROM pipeline_run_snapshots WHERE run_id = ?")
+      .run(run.id);
+    _evictPipelineCacheForTesting();
+    const response = await app.request(
+      `/pipelines/${pipeline.id}/runs/${run.id}/resume`,
+      { method: "POST" },
+    );
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body.error.code).toBe("RUN_DEFINITION_UNAVAILABLE");
+    expect(getRun(run.id)?.status).toBe("paused");
+    expect(getRun(run.id)?.context["replacement"]).toBeUndefined();
+  });
+
+  test("a failed resume write leaves the run paused and starts no new waiter", async () => {
+    const pipeline = createPipeline(executionPipeline([approvalStep()]));
+    const run = await runPipeline(pipeline.id);
+    pauseRun(run.id);
+    await waitForPipeline(() => run.steps[0]?.status === "pending");
+    sqlite.exec(
+      `CREATE TEMP TRIGGER reject_pipeline_resume BEFORE UPDATE ON pipeline_runs WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'resume unavailable'); END`,
+    );
+    try {
+      await expect(resumeRun(run.id)).rejects.toThrow("resume unavailable");
+      expect(run.status).toBe("paused");
+      expect(
+        submitApproval(run.id, "gate", {
+          userId: "alice",
+          decision: "approved",
+          timestamp: new Date(),
+        }),
+      ).toBe(false);
+    } finally {
+      sqlite.exec("DROP TRIGGER reject_pipeline_resume");
+    }
+  });
+
+  test("hydration preserves legacy completed definitions before their pipeline is edited", async () => {
+    const pipeline = createPipeline(
+      executionPipeline([markerStep("original")]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitForPipeline(() => run.status === "completed");
+    sqlite
+      .query("DELETE FROM pipeline_run_snapshots WHERE run_id = ?")
+      .run(run.id);
+    _evictPipelineCacheForTesting();
+    expect(getRun(run.id)?.status).toBe("completed");
+    updatePipeline(pipeline.id, { steps: [markerStep("replacement")] });
+    _evictPipelineCacheForTesting();
+    const restored = getRun(run.id)!;
+    expect(restored.pipelineVersion).toBe(1);
+    expect(restored.steps.map((step) => step.id)).toEqual(["original"]);
+    expect(restored.steps[0]?.config.type).toBe("transform");
+  });
+});
 
 describe("Pipeline webhook waits", () => {
   const secret = "test-webhook-secret";

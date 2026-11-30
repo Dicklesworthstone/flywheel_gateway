@@ -1226,6 +1226,15 @@ export const pipelineRuns = sqliteTable(
   ],
 );
 
+/** Immutable run definitions and durable state for suspended approval gates. */
+export const pipelineRunSnapshots = sqliteTable("pipeline_run_snapshots", {
+  runId: text("run_id")
+    .primaryKey()
+    .references(() => pipelineRuns.id, { onDelete: "cascade" }),
+  definition: blob("definition", { mode: "json" }).notNull(),
+  executionState: blob("execution_state", { mode: "json" }).notNull(),
+});
+
 /**
  * Pipeline step results - Execution results for individual steps within a run.
  *

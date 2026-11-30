@@ -507,6 +507,8 @@ export interface PipelineRun {
   id: string;
   /** Pipeline ID this run belongs to */
   pipelineId: string;
+  /** Immutable version of the definition captured when this run started. */
+  pipelineVersion: number;
   /** Current run status */
   status: PipelineStatus;
   /** Index of the current step being executed */

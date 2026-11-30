@@ -41,16 +41,16 @@ import {
 } from "../../apps/gateway/src/services/reservation.service";
 
 describe("Flywheel Gateway Cross-Service Integration Suite", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     _clearAllReservations();
-    clearAllPipelines();
+    await clearAllPipelines();
     _clearAllGitData();
     _clearAllSyncData();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     _clearAllReservations();
-    clearAllPipelines();
+    await clearAllPipelines();
     _clearAllGitData();
     _clearAllSyncData();
   });

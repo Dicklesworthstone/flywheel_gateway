@@ -30,6 +30,7 @@ import {
   isSafeTransformExpression,
   listPipelines,
   listRuns,
+  PipelineResumeError,
   pauseRun,
   resumeRun,
   runPipeline,
@@ -421,6 +422,10 @@ const WebhookCallbackSchema = z.object({
 
 function handleError(error: unknown, c: Context) {
   const log = getLogger();
+
+  if (error instanceof PipelineResumeError) {
+    return sendError(c, error.code, error.message, 409);
+  }
 
   if (error instanceof z.ZodError) {
     return sendValidationError(c, transformZodError(error));
