@@ -1769,6 +1769,96 @@ describe("Pipeline agent tasks", () => {
     expect(getRun(run.id)?.context["answer"]).toBe("part ".repeat(1200));
   });
 
+  test("passes routing and explicit pins into execution with configured workspace precedence", async () => {
+    const routing = {
+      enabled: true,
+      taskType: "coding",
+      agentTags: { team: "release" },
+    };
+    const run = await runPipeline(
+      createTaskPipeline({
+        workspaceId: "configured-workspace",
+        routing,
+        provider: "codex",
+        model: "pipeline-test-model",
+        driver: "acp",
+      }).id,
+      { params: { workspaceId: "run-workspace", topic: "routing" } },
+    );
+    await waitUntil(() => send.mock.calls.length === 1);
+    expect(spawn.mock.calls[0]?.[0]).toMatchObject({
+      workingDirectory: "/tmp",
+      workspaceId: "configured-workspace",
+      routing,
+      provider: "codex",
+      model: "pipeline-test-model",
+      driver: "acp",
+    });
+    state("idle", "thinking");
+    output("Routed response");
+    state("working", "idle");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+  });
+
+  test("inherits the run workspace and leaves policy choices unpinned", async () => {
+    const run = await runPipeline(
+      createTaskPipeline({
+        routing: { enabled: true },
+      }).id,
+      { params: { workspaceId: "run-workspace", topic: "routing" } },
+    );
+    await waitUntil(() => send.mock.calls.length === 1);
+    expect(spawn.mock.calls[0]?.[0]).toEqual({
+      workingDirectory: "/tmp",
+      workspaceId: "run-workspace",
+      routing: { enabled: true },
+      timeout: 1000,
+    });
+    state("idle", "thinking");
+    output("Routed response");
+    state("working", "idle");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+  });
+
+  test("leaves workspace derivation to creation when run context has no valid workspace", async () => {
+    const run = await runPipeline(
+      createTaskPipeline({
+        routing: { enabled: false },
+      }).id,
+      { params: { workspaceId: { invalid: true }, topic: "legacy" } },
+    );
+    await waitUntil(() => send.mock.calls.length === 1);
+    expect(spawn.mock.calls[0]?.[0]).toEqual({
+      workingDirectory: "/tmp",
+      routing: { enabled: false },
+      timeout: 1000,
+    });
+    state("idle", "thinking");
+    output("Legacy response");
+    state("working", "idle");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+  });
+
+  test("fails a routing rejection before sending a prompt or spawning a fallback", async () => {
+    spawn.mockRejectedValue(
+      Object.assign(new Error("No eligible model for this workspace"), {
+        code: "MODEL_ROUTING_UNAVAILABLE",
+      }),
+    );
+    const run = await runPipeline(
+      createTaskPipeline({ routing: { enabled: true } }).id,
+    );
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.message).toContain("No eligible model");
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+  });
+
   test("captures completion before the send receipt without finishing early", async () => {
     let accept: ((value: typeof receipt) => void) | undefined;
     send.mockImplementation(() => {

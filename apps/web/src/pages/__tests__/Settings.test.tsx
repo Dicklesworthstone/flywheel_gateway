@@ -86,7 +86,7 @@ function connect(
       if (request.url === "/api/instance-backups") return response([snapshot]);
       return response([]);
     },
-  ) as typeof fetch;
+  ) as unknown as typeof fetch;
   return requests;
 }
 

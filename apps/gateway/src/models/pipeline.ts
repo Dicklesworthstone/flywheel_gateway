@@ -10,6 +10,7 @@
  */
 
 import type { AgentDriverType, ModelProvider } from "@flywheel/agent-drivers";
+import type { AgentRoutingOptions } from "@flywheel/shared/schemas";
 
 // ============================================================================
 // Pipeline Status Types
@@ -70,6 +71,10 @@ export interface AgentTaskConfig {
   prompt: string;
   /** Working directory for the agent */
   workingDirectory?: string;
+  /** Workspace for routing and cost admission (otherwise inherited from run context) */
+  workspaceId?: string;
+  /** Explicit opt-in to model selection when this step creates its session */
+  routing?: AgentRoutingOptions;
   /** Provider and model to use for this task */
   provider?: ModelProvider;
   model?: string;

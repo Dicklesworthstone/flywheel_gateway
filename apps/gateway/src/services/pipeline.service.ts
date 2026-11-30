@@ -967,8 +967,16 @@ async function executeAgentTask(
   const prompt = substituteVariables(config.prompt, context);
   const workingDirectory =
     config.workingDirectory ??
-    (context["workingDirectory"] as string) ??
+    (typeof context["workingDirectory"] === "string"
+      ? context["workingDirectory"]
+      : undefined) ??
     "/tmp";
+  const contextWorkspace = context["workspaceId"];
+  const workspaceId =
+    config.workspaceId ??
+    (typeof contextWorkspace === "string" && contextWorkspace.trim()
+      ? contextWorkspace.trim()
+      : undefined);
 
   log.info(
     { workingDirectory, promptLength: prompt.length },
@@ -976,6 +984,8 @@ async function executeAgentTask(
   );
 
   const spawnConfig: Parameters<typeof spawnAgent>[0] = { workingDirectory };
+  if (workspaceId) spawnConfig.workspaceId = workspaceId;
+  if (config.routing) spawnConfig.routing = config.routing;
   if (config.provider) spawnConfig.provider = config.provider;
   if (config.model) spawnConfig.model = config.model;
   if (config.driver) spawnConfig.driver = config.driver;

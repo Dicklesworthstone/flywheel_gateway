@@ -5,6 +5,7 @@
  * pipeline operations like create, run, pause, resume, and cancel.
  */
 
+import type { AgentRoutingOptions } from "@flywheel/shared/schemas";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useUiStore } from "../stores/ui";
 import { useAllowMockFallback } from "./useMockFallback";
@@ -46,6 +47,8 @@ export type TriggerType = "manual" | "schedule" | "webhook" | "bead_event";
 export interface AgentTaskConfig {
   prompt: string;
   workingDirectory?: string;
+  workspaceId?: string;
+  routing?: AgentRoutingOptions;
   provider?: "claude" | "codex" | "gemini";
   driver?: "sdk" | "acp" | "tmux" | "ntm" | "mock";
   model?: string;

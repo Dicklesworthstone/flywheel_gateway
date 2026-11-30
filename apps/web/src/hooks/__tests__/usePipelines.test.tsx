@@ -200,13 +200,13 @@ describe("pipeline UI with real gateway routes", () => {
     fireEvent.change(view.getByLabelText("Working directory"), {
       target: { value: "/projects/example" },
     });
-    fireEvent.change(view.getByLabelText("Agent provider"), {
+    fireEvent.change(view.getByLabelText("Model provider"), {
       target: { value: "codex" },
     });
-    fireEvent.change(view.getByLabelText("Execution driver"), {
+    fireEvent.change(view.getByLabelText("Agent driver"), {
       target: { value: "acp" },
     });
-    fireEvent.change(view.getByLabelText("Model (optional)"), {
+    fireEvent.change(view.getByLabelText("Model name"), {
       target: { value: "chosen-model" },
     });
     fireEvent.click(view.getByRole("button", { name: "Create Pipeline" }));
@@ -228,6 +228,69 @@ describe("pipeline UI with real gateway routes", () => {
       fetch.mock.calls.filter(([, init]) => init?.method === "POST"),
     ).toHaveLength(1);
     expect(view.queryByRole("alert")).toBeNull();
+  });
+
+  test("persists new-session routing without converting defaults to pins", async () => {
+    connectToRoutes();
+    const view = render(<PipelinesPage />);
+    await view.findByText("No pipelines yet");
+    fireEvent.click(view.getByRole("button", { name: "New Pipeline" }));
+    fireEvent.change(view.getByLabelText("New pipeline name"), {
+      target: { value: "Policy-selected verification" },
+    });
+    fireEvent.change(view.getByLabelText("Working directory"), {
+      target: { value: "/projects/routed" },
+    });
+    fireEvent.click(view.getByLabelText("Use routing for new sessions"));
+    fireEvent.change(view.getByLabelText("New session workspace ID"), {
+      target: { value: "workspace-routed" },
+    });
+    fireEvent.change(view.getByLabelText("Routing task type"), {
+      target: { value: "coding" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Create Pipeline" }));
+    await view.findByText("Policy-selected verification");
+    const saved = listPipelines().pipelines[0]!;
+    expect(saved.steps[0]?.config).toEqual({
+      type: "agent_task",
+      config: {
+        prompt: "Run verification suite and summarize results",
+        workingDirectory: "/projects/routed",
+        workspaceId: "workspace-routed",
+        routing: { enabled: true, taskType: "coding" },
+      },
+    });
+    expect(view.queryByRole("alert")).toBeNull();
+  });
+
+  test("rejects malformed routing through the actual pipeline creation route", async () => {
+    for (const routing of [
+      { enabled: true, workspaceId: "hidden-workspace" },
+      { enabled: true, taskType: "" },
+      { taskType: "coding" },
+    ]) {
+      const result = await app.request("/api/pipelines", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Invalid route",
+          trigger: { type: "manual", config: { type: "manual", config: {} } },
+          steps: [
+            {
+              id: "task",
+              name: "Task",
+              type: "agent_task",
+              config: {
+                type: "agent_task",
+                config: { prompt: "Check", routing },
+              },
+            },
+          ],
+        }),
+      });
+      expect(result.status).toBe(400);
+    }
+    expect(listPipelines().total).toBe(0);
   });
 
   test("one enable/disable click writes one pipeline version", async () => {

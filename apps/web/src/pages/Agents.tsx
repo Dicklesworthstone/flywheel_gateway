@@ -2,6 +2,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { AgentOutputSearch } from "../components/AgentOutputSearch";
 import {
+  buildNewSessionConfig,
+  createNewSessionOptions,
+  NewSessionFields,
+} from "../components/agents/NewSessionFields";
+import {
   type AgentInfo,
   MobileAgentCard,
 } from "../components/mobile/MobileAgentCard";
@@ -170,12 +175,10 @@ export function AgentsPage() {
     autoParse: false,
   });
 
-  const [driver, setDriver] = useState<"sdk" | "acp" | "tmux" | "ntm">("sdk");
-  const [provider, setProvider] = useState<"claude" | "codex" | "gemini">(
-    "claude",
+  const [newSessionOptions, setNewSessionOptions] = useState(() =>
+    createNewSessionOptions(),
   );
-  const [model, setModel] = useState("claude-sonnet-4-20250514");
-  const [workingDirectory, setWorkingDirectory] = useState("/data/projects");
+  const { driver, workingDirectory } = newSessionOptions;
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [promptInput, setPromptInput] = useState("");
   const [inspectorStatus, setInspectorStatus] = useState<string | null>(null);
@@ -538,15 +541,15 @@ export function AgentsPage() {
 
   const spawnMutation = useMutation({
     mutationFn: async () => {
+      if (mockMode) throw new Error("Turn off demo mode to create an agent.");
       const res = await fetch("/api/agents", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          workingDirectory,
-          driver,
-          provider,
-          model,
-        }),
+        body: JSON.stringify(
+          buildNewSessionConfig(newSessionOptions, {
+            requireWorkingDirectory: true,
+          }),
+        ),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -733,42 +736,10 @@ export function AgentsPage() {
             alignItems: "center",
           }}
         >
-          <select
-            value={driver}
-            onChange={(e) =>
-              setDriver(e.target.value as "sdk" | "acp" | "tmux" | "ntm")
-            }
-            aria-label="Agent driver"
-          >
-            <option value="sdk">SDK Driver</option>
-            <option value="acp">ACP Driver</option>
-            <option value="tmux">Tmux Driver</option>
-            <option value="ntm">NTM Driver</option>
-          </select>
-          <select
-            value={provider}
-            onChange={(e) =>
-              setProvider(e.target.value as "claude" | "codex" | "gemini")
-            }
-            aria-label="Model provider"
-          >
-            <option value="claude">Claude</option>
-            <option value="codex">Codex</option>
-            <option value="gemini">Gemini</option>
-          </select>
-          <input
-            type="text"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            placeholder="Model name"
-            aria-label="Model name"
-          />
-          <input
-            type="text"
-            value={workingDirectory}
-            onChange={(e) => setWorkingDirectory(e.target.value)}
-            placeholder="Working directory"
-            aria-label="Working directory"
+          <NewSessionFields
+            value={newSessionOptions}
+            onChange={setNewSessionOptions}
+            disabled={spawnMutation.isPending || mockMode}
           />
           <button
             type="button"
@@ -806,7 +777,9 @@ export function AgentsPage() {
           </div>
         )}
         {spawnMutation.error && (
-          <p className="error-text">{(spawnMutation.error as Error).message}</p>
+          <p className="error-text" role="alert">
+            {(spawnMutation.error as Error).message}
+          </p>
         )}
       </div>
 

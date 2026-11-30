@@ -8,6 +8,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { requireAdminMiddleware } from "../middleware/auth";
 import {
+  type CreateRoutingPolicyInput,
   CreateRoutingPolicySchema,
   createRoutingPolicy,
   disableRoutingPolicy,
@@ -18,8 +19,8 @@ import {
   listRoutingPolicies,
   listRoutingPolicyVersions,
   PreviewRoutingRequestSchema,
-  revertRoutingPolicy,
   RoutingSelectionError,
+  revertRoutingPolicy,
   simulateRoutingPolicyWhatIf,
   UpdateRoutingPolicySchema,
   updateRoutingPolicy,
@@ -75,11 +76,19 @@ routing.post("/policies", async (c) => {
   const lint = lintRoutingPolicy(parsed.data);
   if (!lint.valid) {
     return sendError(
-      c, "INVALID_REQUEST", lint.warnings.map((warning) => warning.message).join("; "), 400,
+      c,
+      "INVALID_REQUEST",
+      lint.warnings.map((warning) => warning.message).join("; "),
+      400,
     );
   }
   const policy = createRoutingPolicy(parsed.data);
-  return sendCreated(c, "routing_policy", policy, "/routing/policies/" + policy.id);
+  return sendCreated(
+    c,
+    "routing_policy",
+    policy,
+    "/routing/policies/" + policy.id,
+  );
 });
 
 routing.put("/policies/:id", async (c) => {
@@ -91,13 +100,30 @@ routing.put("/policies/:id", async (c) => {
   }
   const existing = getRoutingPolicy(id);
   if (!existing) return sendNotFound(c, "routing_policy", id);
-  const lint = lintRoutingPolicy({ ...existing, ...parsed.data });
+  // Optional schema fields include undefined in their output type. Preserve
+  // omitted fields when constructing the exact partial update for the service.
+  const update: Partial<CreateRoutingPolicyInput> = {
+    ...(parsed.data.name !== undefined && { name: parsed.data.name }),
+    ...(parsed.data.priority !== undefined && {
+      priority: parsed.data.priority,
+    }),
+    ...(parsed.data.enabled !== undefined && { enabled: parsed.data.enabled }),
+    ...(parsed.data.match !== undefined && { match: parsed.data.match }),
+    ...(parsed.data.route !== undefined && { route: parsed.data.route }),
+    ...(parsed.data.failover !== undefined && {
+      failover: parsed.data.failover,
+    }),
+  };
+  const lint = lintRoutingPolicy({ ...existing, ...update });
   if (!lint.valid) {
     return sendError(
-      c, "INVALID_REQUEST", lint.warnings.map((warning) => warning.message).join("; "), 400,
+      c,
+      "INVALID_REQUEST",
+      lint.warnings.map((warning) => warning.message).join("; "),
+      400,
     );
   }
-  const updated = updateRoutingPolicy(id, parsed.data);
+  const updated = updateRoutingPolicy(id, update);
   if (!updated) return sendNotFound(c, "routing_policy", id);
   return sendResource(c, "routing_policy", updated);
 });
@@ -118,7 +144,11 @@ routing.post("/policies/:id/revert", async (c) => {
   }
   const reverted = revertRoutingPolicy(id, parsed.data.targetVersion);
   if (!reverted) {
-    return sendNotFound(c, "routing_policy_version", id + "@v" + parsed.data.targetVersion);
+    return sendNotFound(
+      c,
+      "routing_policy_version",
+      id + "@v" + parsed.data.targetVersion,
+    );
   }
   return sendResource(c, "routing_policy", reverted);
 });
@@ -130,7 +160,8 @@ routing.post("/simulate", async (c) => {
     return sendValidationError(c, transformZodError(parsed.error));
   }
   return sendResource(
-    c, "routing_simulation",
+    c,
+    "routing_simulation",
     simulateRoutingPolicyWhatIf(parsed.data.policy, parsed.data.samples),
   );
 });
@@ -147,7 +178,10 @@ routing.post("/evaluate", async (c) => {
   } catch (error) {
     if (error instanceof RoutingSelectionError) {
       return sendError(
-        c, error.code, error.message + " (decision " + error.decision.id + ")", 409,
+        c,
+        error.code,
+        error.message + " (decision " + error.decision.id + ")",
+        409,
       );
     }
     throw error;
@@ -159,7 +193,12 @@ routing.get("/decisions", (c) => {
   const policyId = c.req.query("policyId");
   const purpose = c.req.query("purpose");
   if (purpose !== undefined && purpose !== "preview" && purpose !== "execution")
-    return sendError(c, "INVALID_REQUEST", "purpose must be preview or execution", 400);
+    return sendError(
+      c,
+      "INVALID_REQUEST",
+      "purpose must be preview or execution",
+      400,
+    );
   const limitParam = c.req.query("limit");
   const limit = limitParam ? Number.parseInt(limitParam, 10) : 50;
   const decisions = listRoutingDecisions({

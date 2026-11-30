@@ -8,6 +8,7 @@
  * - Submitting approvals for approval steps
  */
 
+import { AgentRoutingOptionsSchema } from "@flywheel/shared/schemas";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
@@ -63,6 +64,8 @@ const StepConfigSchema = z.discriminatedUnion("type", [
     config: z.object({
       prompt: z.string().min(1),
       workingDirectory: z.string().optional(),
+      workspaceId: z.string().trim().min(1).optional(),
+      routing: AgentRoutingOptionsSchema.optional(),
       provider: z.enum(["claude", "codex", "gemini"]).optional(),
       model: z.string().min(1).optional(),
       driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),

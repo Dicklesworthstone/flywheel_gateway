@@ -29,10 +29,14 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
+import {
+  buildNewSessionConfig,
+  createNewSessionOptions,
+  NewSessionFields,
+} from "../components/agents/NewSessionFields";
 import { MockDataBanner } from "../components/ui/MockDataBanner";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
-  type AgentTaskConfig,
   type Pipeline,
   type PipelineRun,
   type PipelineStatus,
@@ -707,11 +711,9 @@ export function PipelinesPage() {
   const [newStepPrompt, setNewStepPrompt] = useState(
     "Run verification suite and summarize results",
   );
-  const [workingDirectory, setWorkingDirectory] = useState("");
-  const [provider, setProvider] =
-    useState<NonNullable<AgentTaskConfig["provider"]>>("claude");
-  const [driver, setDriver] = useState<"" | "sdk" | "acp" | "tmux" | "ntm">("");
-  const [model, setModel] = useState("");
+  const [newSessionOptions, setNewSessionOptions] = useState(() =>
+    createNewSessionOptions({ driver: "", model: "", workingDirectory: "" }),
+  );
   const [actionError, setActionError] = useState<string | null>(null);
   const [runRefreshKey, setRunRefreshKey] = useState(0);
 
@@ -772,7 +774,7 @@ export function PipelinesPage() {
     if (
       !newPipelineName.trim() ||
       !newStepPrompt.trim() ||
-      !workingDirectory.trim() ||
+      !newSessionOptions.workingDirectory.trim() ||
       readOnly
     )
       return;
@@ -794,10 +796,9 @@ export function PipelinesPage() {
               type: "agent_task",
               config: {
                 prompt: newStepPrompt.trim(),
-                workingDirectory: workingDirectory.trim(),
-                provider,
-                ...(driver && { driver }),
-                ...(model.trim() && { model: model.trim() }),
+                ...buildNewSessionConfig(newSessionOptions, {
+                  requireWorkingDirectory: true,
+                }),
               },
             },
           },
@@ -890,57 +891,13 @@ export function PipelinesPage() {
               placeholder="Initial agent step prompt..."
               aria-label="Initial step prompt"
             />
-            <label>
-              Working directory
-              <input
-                type="text"
-                value={workingDirectory}
-                onChange={(event) => setWorkingDirectory(event.target.value)}
-                placeholder="/path/to/repository"
-                required
-              />
-            </label>
-            <label>
-              Agent provider
-              <select
-                value={provider}
-                onChange={(event) =>
-                  setProvider(
-                    event.target.value as NonNullable<
-                      AgentTaskConfig["provider"]
-                    >,
-                  )
-                }
-              >
-                <option value="claude">Claude</option>
-                <option value="codex">Codex</option>
-                <option value="gemini">Gemini</option>
-              </select>
-            </label>
-            <label>
-              Execution driver
-              <select
-                value={driver}
-                onChange={(event) =>
-                  setDriver(event.target.value as typeof driver)
-                }
-              >
-                <option value="">Gateway default</option>
-                <option value="sdk">SDK</option>
-                <option value="acp">ACP</option>
-                <option value="tmux">Tmux</option>
-                <option value="ntm">NTM</option>
-              </select>
-            </label>
-            <label>
-              Model (optional)
-              <input
-                type="text"
-                value={model}
-                onChange={(event) => setModel(event.target.value)}
-                placeholder="Use the gateway's default model"
-              />
-            </label>
+            <NewSessionFields
+              value={newSessionOptions}
+              onChange={setNewSessionOptions}
+              disabled={isCreating || readOnly}
+              allowGatewayDefaults
+              workspacePlaceholder="Workspace ID (inherits run workspace, then working directory)"
+            />
             <div style={{ display: "flex", gap: "0.5rem" }}>
               <button
                 type="button"
@@ -948,7 +905,7 @@ export function PipelinesPage() {
                 disabled={
                   !newPipelineName.trim() ||
                   !newStepPrompt.trim() ||
-                  !workingDirectory.trim() ||
+                  !newSessionOptions.workingDirectory.trim() ||
                   isCreating ||
                   readOnly
                 }
