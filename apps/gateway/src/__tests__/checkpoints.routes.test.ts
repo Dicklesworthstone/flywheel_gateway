@@ -6,6 +6,7 @@ import {
   expect,
   test,
 } from "bun:test";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   createClaudeDriver,
   createDriverOptions,
@@ -40,7 +41,7 @@ describe("Live checkpoint restoration routes", () => {
   const managedIds = new Set<string>();
   let previousRegistry: ReturnType<typeof getDriverRegistry>;
   let server: ReturnType<typeof Bun.serve>;
-  let requests: Array<{ messages: Array<{ role: string; content: string }> }>;
+  let requests: Array<{ prompt: string; resume: string | undefined }>;
   let releaseResponse: (() => void) | undefined;
   let responseGate: Promise<void> | undefined;
 
@@ -60,8 +61,6 @@ describe("Live checkpoint restoration routes", () => {
         if (new URL(request.url).pathname === "/v1/models") {
           return Response.json({ data: [] });
         }
-        requests.push(await request.json());
-        await responseGate;
         return Response.json({
           content: [{ type: "text", text: "The requested work is recorded" }],
           usage: { input_tokens: 24, output_tokens: 12 },
@@ -80,6 +79,41 @@ describe("Live checkpoint restoration routes", () => {
           apiKey: "checkpoint-test-key",
           baseUrl: `http://127.0.0.1:${server.port}`,
           streaming: false,
+          query: ({ prompt, options: sdkOptions }) => {
+            const sessionId = sdkOptions.resume ?? crypto.randomUUID();
+            requests.push({ prompt, resume: sdkOptions.resume });
+            return {
+              async *[Symbol.asyncIterator]() {
+                await responseGate;
+                yield {
+                  type: "assistant",
+                  uuid: crypto.randomUUID(),
+                  session_id: sessionId,
+                  parent_tool_use_id: null,
+                  message: {
+                    id: crypto.randomUUID(),
+                    model: "claude-sonnet-4-20250514",
+                    role: "assistant",
+                    content: [
+                      { type: "text", text: "The requested work is recorded" },
+                    ],
+                    usage: { input_tokens: 24, output_tokens: 12 },
+                  },
+                } as SDKMessage;
+                yield {
+                  type: "result",
+                  subtype: "success",
+                  is_error: false,
+                  uuid: crypto.randomUUID(),
+                  session_id: sessionId,
+                  result: "The requested work is recorded",
+                  modelUsage: {},
+                  usage: { input_tokens: 24, output_tokens: 12 },
+                } as SDKMessage;
+              },
+              close() {},
+            };
+          },
         }),
     });
     setDriverRegistry(registry);
@@ -172,10 +206,14 @@ describe("Live checkpoint restoration routes", () => {
       "Continue from the restored checkpoint",
     );
     await waitForIdle(agentId);
-    expect(requests.at(-1)?.messages).toEqual([
-      ...sourceHistory,
-      { role: "user", content: "Continue from the restored checkpoint" },
-    ]);
+    expect(requests.at(-1)?.prompt).toContain(JSON.stringify(sourceHistory));
+    expect(requests.at(-1)?.prompt).toEndWith(
+      "Continue from the restored checkpoint",
+    );
+    expect(requests.at(-1)?.prompt).not.toContain(
+      "A later instruction to roll back",
+    );
+    expect(requests.at(-1)?.resume).toBeUndefined();
   });
 
   test("createNew imports before the replacement becomes ready and preserves the source", async () => {
@@ -213,10 +251,9 @@ describe("Live checkpoint restoration routes", () => {
         "Continue the copied task",
       );
       await waitForIdle(data.sessionId);
-      expect(requests.at(-1)?.messages).toEqual([
-        ...sourceHistory,
-        { role: "user", content: "Continue the copied task" },
-      ]);
+      expect(requests.at(-1)?.prompt).toContain(JSON.stringify(sourceHistory));
+      expect(requests.at(-1)?.prompt).toEndWith("Continue the copied task");
+      expect(requests.at(-1)?.resume).toBeUndefined();
     } finally {
       sourceDriver.applyCheckpoint = apply;
     }
@@ -297,10 +334,9 @@ describe("Live checkpoint restoration routes", () => {
       "Continue the imported task",
     );
     await waitForIdle(data.sessionId);
-    expect(requests.at(-1)?.messages).toEqual([
-      ...sourceHistory,
-      { role: "user", content: "Continue the imported task" },
-    ]);
+    expect(requests.at(-1)?.prompt).toContain(JSON.stringify(sourceHistory));
+    expect(requests.at(-1)?.prompt).toEndWith("Continue the imported task");
+    expect(requests.at(-1)?.resume).toBeUndefined();
   });
 
   test("rejects imported checkpoints whose runtime configuration was changed or removed", async () => {
@@ -366,10 +402,11 @@ describe("Live checkpoint restoration routes", () => {
         "Continue despite the unavailable source",
       );
       await waitForIdle(data.sessionId);
-      expect(requests.at(-1)?.messages).toEqual([
-        ...sourceHistory,
-        { role: "user", content: "Continue despite the unavailable source" },
-      ]);
+      expect(requests.at(-1)?.prompt).toContain(JSON.stringify(sourceHistory));
+      expect(requests.at(-1)?.prompt).toEndWith(
+        "Continue despite the unavailable source",
+      );
+      expect(requests.at(-1)?.resume).toBeUndefined();
     } finally {
       driver.getState = getState;
     }

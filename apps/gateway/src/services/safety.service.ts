@@ -880,13 +880,16 @@ export async function preFlightCheck(
     }
   }
 
-  // Set result based on evaluation
-  result.allowed = evalResult.allowed;
-  result.action = evalResult.action;
-  if (evalResult.reason) {
-    result.reason = evalResult.reason;
+  // A budget pause remains an approval gate even when the operation's rules
+  // allow it. A hard rule denial still takes precedence over that approval.
+  if (!result.requiresApproval || evalResult.action === "deny") {
+    result.allowed = evalResult.allowed;
+    result.action = evalResult.action;
+    result.requiresApproval = evalResult.requiresApproval;
+    if (evalResult.reason) {
+      result.reason = evalResult.reason;
+    }
   }
-  result.requiresApproval = evalResult.requiresApproval;
   result.warnings.push(...evalResult.warnings);
 
   result.evaluationTimeMs = Date.now() - startTime;

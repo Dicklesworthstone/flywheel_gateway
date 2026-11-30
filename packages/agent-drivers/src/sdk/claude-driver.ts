@@ -1,14 +1,8 @@
-/**
- * Claude SDK Driver - Primary driver using the Claude Agent SDK.
- *
- * This driver provides direct integration with Anthropic's Claude API,
- * supporting all agent capabilities including:
- * - Structured events (tool calls, file operations)
- * - Real-time streaming
- * - Interruption
- * - Checkpointing
- */
-
+/** Claude Code execution through the official Agent SDK. */
+import type {
+  SDKMessage,
+  Options as SDKOptions,
+} from "@anthropic-ai/claude-agent-sdk";
 import {
   BaseDriver,
   type BaseDriverConfig,
@@ -27,34 +21,37 @@ import type {
   TokenUsage,
 } from "../types";
 
-/**
- * Configuration specific to Claude SDK driver.
- */
-export interface ClaudeDriverOptions extends DriverOptions {
-  /** API key for Claude (or use ANTHROPIC_API_KEY env var) */
-  apiKey?: string;
-  /** Base URL for API (optional, for proxies) */
-  baseUrl?: string;
-  /** Default max tokens per request */
-  defaultMaxTokens?: number;
-  /** Enable streaming by default */
-  streaming?: boolean;
-  /** Maximum number of messages to retain in conversation history (default: 100) */
-  maxHistoryMessages?: number;
-  /** Deadline for an aborted transport to settle before termination fails. */
-  terminationTimeoutMs?: number;
+export type ClaudeQuery = (args: {
+  prompt: string;
+  options: SDKOptions;
+}) => AsyncIterable<SDKMessage> & { close(): void };
+
+export interface ClaudeToolRequest {
+  agent: AgentConfig;
+  toolName: string;
+  input: Record<string, unknown>;
+  toolUseId: string;
+  signal: AbortSignal;
+  /** Native permission prompts must still be reviewed, even after preflight. */
+  permissionPrompt: boolean;
+  reason?: string;
 }
 
-/**
- * Internal state for a Claude agent session.
- */
-interface ClaudeAgentSession {
-  config: AgentConfig;
-  conversationHistory: ConversationMessage[];
-  toolState: Record<string, unknown>;
-  currentRequestController: AbortController | undefined;
-  pendingRequests: Set<Promise<void>>;
-  checkpoints: Map<string, Checkpoint>;
+export interface ClaudeDriverOptions extends DriverOptions {
+  apiKey?: string;
+  baseUrl?: string;
+  defaultMaxTokens?: number;
+  streaming?: boolean;
+  maxHistoryMessages?: number;
+  terminationTimeoutMs?: number;
+  /** Local demonstrations/tests only; never inferred from missing credentials. */
+  simulation?: boolean;
+  /** Injectable SDK boundary for contract tests; production uses query(). */
+  query?: ClaudeQuery;
+  /** Host policy runs before every tool, including tools allowed by SDK settings. */
+  authorizeTool?: (
+    request: ClaudeToolRequest,
+  ) => Promise<{ allowed: boolean; reason?: string }>;
 }
 
 interface ConversationMessage {
@@ -64,80 +61,116 @@ interface ConversationMessage {
   tokenUsage?: TokenUsage;
 }
 
-interface ClaudeResponse {
-  content: string;
-  tokenUsage: TokenUsage;
+interface ClaudeAgentSession {
+  config: AgentConfig;
+  conversationHistory: ConversationMessage[];
+  toolState: Record<string, unknown>;
+  currentRequestController: AbortController | undefined;
+  pendingRequests: Set<Promise<void>>;
+  checkpoints: Map<string, Checkpoint>;
+  sdkSessionId: string | undefined;
+  /** SDK modelUsage is cumulative even when resuming in a new query(). */
+  sdkUsage: Map<string, TokenUsage>;
 }
 
-// Bound malformed streams even when the upstream ignores max_tokens.
-const MAX_STREAM_EVENT_CHARS = 1024 * 1024;
 const MAX_RESPONSE_CHARS = 16 * 1024 * 1024;
+const USAGE_FIELDS = [
+  "promptTokens",
+  "completionTokens",
+  "totalTokens",
+  "cachedTokens",
+  "cacheCreationTokens",
+  "cacheCreation1hTokens",
+] as const;
 
-/**
- * Claude SDK Driver implementation.
- */
+function zeroUsage(): TokenUsage {
+  return { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+}
+
+function combineUsage(left: TokenUsage, right: TokenUsage): TokenUsage {
+  const result = { ...left };
+  for (const key of USAGE_FIELDS) {
+    if (left[key] !== undefined || right[key] !== undefined) {
+      const value = (left[key] ?? 0) + (right[key] ?? 0);
+      if (!Number.isSafeInteger(value)) throw new Error("SDK usage overflow");
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+function usageDifference(
+  current: TokenUsage,
+  previous: TokenUsage,
+): TokenUsage {
+  const result = zeroUsage();
+  for (const key of USAGE_FIELDS) {
+    if (current[key] !== undefined || previous[key] !== undefined) {
+      const value = (current[key] ?? 0) - (previous[key] ?? 0);
+      if (value < 0) throw new Error(`SDK cumulative usage regressed: ${key}`);
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
 export class ClaudeSDKDriver extends BaseDriver {
-  private apiKey: string;
-  private baseUrl: string;
-  private defaultMaxTokens: number;
-  private streaming: boolean;
-  private maxHistoryMessages: number;
-  private terminationTimeoutMs: number;
+  private readonly apiKey: string;
+  private readonly baseUrl: string;
+  private readonly defaultMaxTokens: number;
+  private readonly streaming: boolean;
+  private readonly maxHistoryMessages: number;
+  private readonly terminationTimeoutMs: number;
+  private readonly simulation: boolean;
+  private readonly runQuery: ClaudeQuery | undefined;
+  private readonly authorizeTool: ClaudeDriverOptions["authorizeTool"];
   private sessions = new Map<string, ClaudeAgentSession>();
 
   constructor(config: BaseDriverConfig, options: ClaudeDriverOptions = {}) {
     super(config);
     this.apiKey = options.apiKey ?? process.env["ANTHROPIC_API_KEY"] ?? "";
-    this.baseUrl = options.baseUrl ?? "https://api.anthropic.com";
+    this.baseUrl =
+      options.baseUrl ??
+      process.env["ANTHROPIC_BASE_URL"] ??
+      "https://api.anthropic.com";
     this.defaultMaxTokens = options.defaultMaxTokens ?? 4096;
     this.streaming = options.streaming ?? true;
     this.maxHistoryMessages = options.maxHistoryMessages ?? 100;
     this.terminationTimeoutMs = options.terminationTimeoutMs ?? 5000;
+    this.simulation = options.simulation ?? false;
+    this.runQuery = options.query;
+    this.authorizeTool = options.authorizeTool;
     if (
       !Number.isFinite(this.terminationTimeoutMs) ||
       this.terminationTimeoutMs <= 0
     ) {
       throw new Error("terminationTimeoutMs must be a positive finite number");
     }
+    if (
+      !Number.isSafeInteger(this.maxHistoryMessages) ||
+      this.maxHistoryMessages < 2
+    ) {
+      throw new Error("maxHistoryMessages must be an integer of at least two");
+    }
   }
 
-  // ============================================================================
-  // Abstract method implementations
-  // ============================================================================
-
   protected async doHealthCheck(): Promise<boolean> {
-    // Health checks represent real API availability; simulation fallback does not count as "healthy".
-    if (!this.apiKey) return false;
-
-    // Avoid expensive `/v1/messages` calls; `/v1/models` is lightweight and
-    // validates auth + basic API reachability.
+    if (this.simulation || !this.apiKey) return false;
     const controller = new AbortController();
-    const timeoutMs = 5000;
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
+    const timeout = setTimeout(() => controller.abort(), 5000);
     try {
       const response = await fetch(`${this.baseUrl}/v1/models`, {
-        method: "GET",
         headers: {
           "x-api-key": this.apiKey,
           "anthropic-version": "2023-06-01",
+          "User-Agent":
+            "flywheel_gateway-agent (+https://github.com/Dicklesworthstone/flywheel_gateway)",
         },
+        method: "GET",
         signal: controller.signal,
       });
-
-      if (!response.ok) {
-        logDriver("warn", this.driverType, "health_check_failed", {
-          status: response.status,
-        });
-        return false;
-      }
-
-      logDriver("debug", this.driverType, "health_check_passed");
-      return true;
-    } catch (err) {
-      logDriver("warn", this.driverType, "health_check_failed", {
-        error: String(err),
-      });
+      return response.ok;
+    } catch {
       return false;
     } finally {
       clearTimeout(timeout);
@@ -145,18 +178,14 @@ export class ClaudeSDKDriver extends BaseDriver {
   }
 
   protected async doSpawn(config: AgentConfig): Promise<Agent> {
-    // Validate configuration
     if (config.provider !== "claude") {
       throw new Error(
         `ClaudeSDKDriver only supports 'claude' provider, got: ${config.provider}`,
       );
     }
-
     const history = this.readConversationHistory(
       config.providerOptions?.["conversationHistory"],
     );
-
-    // Create session
     const session: ClaudeAgentSession = {
       config,
       conversationHistory: history,
@@ -164,18 +193,10 @@ export class ClaudeSDKDriver extends BaseDriver {
       currentRequestController: undefined,
       pendingRequests: new Set(),
       checkpoints: new Map(),
+      sdkSessionId: undefined,
+      sdkUsage: new Map(),
     };
-
     this.sessions.set(config.id, session);
-
-    // Log spawn
-    logDriver("info", this.driverType, "action=spawn", {
-      agentId: config.id,
-      model: config.model,
-      workingDirectory: config.workingDirectory,
-    });
-
-    // Return agent state
     const now = new Date();
     return {
       id: config.id,
@@ -183,11 +204,7 @@ export class ClaudeSDKDriver extends BaseDriver {
       driverId: this.driverId,
       driverType: this.driverType,
       activityState: "idle",
-      tokenUsage: {
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0,
-      },
+      tokenUsage: zeroUsage(),
       contextUsage: this.estimateContextUsage(session),
       contextHealth: "healthy",
       startedAt: now,
@@ -199,206 +216,151 @@ export class ClaudeSDKDriver extends BaseDriver {
     agentId: string,
     message: string,
   ): Promise<SendResult> {
-    const session = this.sessions.get(agentId);
-    if (!session) {
-      throw new Error(`Session not found for agent: ${agentId}`);
+    const session = this.requireSession(agentId);
+    if (session.pendingRequests.size > 0) {
+      throw new Error(
+        "Previous SDK request has not settled; interrupt or retry termination first",
+      );
     }
-
     const messageId = generateSecureId("msg");
-
-    // Add user message to history
     session.conversationHistory.push({
       role: "user",
       content: message,
       timestamp: new Date(),
     });
-
-    // Prune history to prevent unbounded growth. Until the provider measures
-    // this prompt, report an explicit estimate of the retained conversation.
     this.pruneConversationHistory(session);
-    this.setContextUsage(agentId, this.estimateContextUsage(session));
-
-    // Create abort controller for interruption
+    const previousContext = this.agents.get(agentId)?.contextUsage;
+    // Native resume retains its own transcript. Pruning the portable checkpoint
+    // history does not compact that transcript or refund its context occupancy.
+    this.setContextUsage(
+      agentId,
+      session.sdkSessionId && previousContext
+        ? {
+            tokens: previousContext.tokens + Math.ceil(message.length / 4) + 4,
+            estimated: true,
+          }
+        : this.estimateContextUsage(session),
+    );
     const controller = new AbortController();
     session.currentRequestController = controller;
-
-    // Start async response processing
-    const request = this.processRequest(
-      agentId,
-      session,
-      controller.signal,
-    ).catch((err) => {
-      if (!controller.signal.aborted) {
-        const error = err instanceof Error ? err : new Error(String(err));
-        logDriver("error", this.driverType, "request_processing_error", {
-          agentId,
-          error: String(error),
-        });
-        this.emitEvent(agentId, {
-          type: "error",
-          agentId,
-          timestamp: new Date(),
-          error,
-          recoverable: true,
-        });
-        this.updateState(agentId, { activityState: "error" });
-      }
-    });
+    let succeeded = false;
+    const request = this.processRequest(agentId, session, message, controller)
+      .then(() => {
+        succeeded = true;
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          const error = err instanceof Error ? err : new Error(String(err));
+          logDriver("error", this.driverType, "request_processing_error", {
+            agentId,
+            error: String(error),
+          });
+          this.emitEvent(agentId, {
+            type: "error",
+            agentId,
+            timestamp: new Date(),
+            error,
+            recoverable: true,
+          });
+          this.updateState(agentId, { activityState: "error" });
+        }
+      })
+      .finally(() => {
+        session.pendingRequests.delete(request);
+        if (session.currentRequestController === controller)
+          session.currentRequestController = undefined;
+        if (succeeded && !controller.signal.aborted)
+          this.updateState(agentId, { activityState: "idle" });
+      });
     session.pendingRequests.add(request);
-    void request.finally(() => {
-      session.pendingRequests.delete(request);
-    });
-
     return { messageId, queued: false };
+  }
+
+  private async settleRequests(session: ClaudeAgentSession): Promise<void> {
+    session.currentRequestController?.abort();
+    if (session.pendingRequests.size === 0) return;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(session.pendingRequests),
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  "Provider request did not settle after cancellation; session retained for accounting and a termination retry",
+                ),
+              ),
+            this.terminationTimeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
   }
 
   protected async doTerminate(
     agentId: string,
-    graceful: boolean,
+    _graceful: boolean,
   ): Promise<void> {
     const session = this.sessions.get(agentId);
     if (!session) return;
-
-    // Cancel any pending request
-    if (session.currentRequestController) {
-      session.currentRequestController.abort();
-    }
-    // Settle the aborted stream (including its final usage) before BaseDriver
-    // removes the state and event subscribers.
-    if (session.pendingRequests.size > 0) {
-      let deadline: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          Promise.all(session.pendingRequests),
-          new Promise<never>((_, reject) => {
-            deadline = setTimeout(
-              () =>
-                reject(
-                  new Error(
-                    "Provider request did not settle after cancellation; session retained for accounting and a termination retry",
-                  ),
-                ),
-              this.terminationTimeoutMs,
-            );
-          }),
-        ]);
-      } finally {
-        if (deadline) clearTimeout(deadline);
-      }
-    }
-
-    // Log termination
-    logDriver("info", this.driverType, "action=terminate", {
-      agentId,
-      graceful,
-      historyLength: session.conversationHistory.length,
-    });
-
-    // Clean up session
+    await this.settleRequests(session);
     this.sessions.delete(agentId);
   }
 
   protected async doInterrupt(agentId: string): Promise<void> {
-    const session = this.sessions.get(agentId);
-    if (!session) {
-      throw new Error(`Session not found for agent: ${agentId}`);
-    }
-
-    // Abort current request
-    if (session.currentRequestController) {
-      session.currentRequestController.abort();
-      session.currentRequestController = undefined;
-    }
-    logDriver("info", this.driverType, "action=interrupt", { agentId });
+    await this.settleRequests(this.requireSession(agentId));
   }
-
-  // ============================================================================
-  // Checkpointing (optional methods)
-  // ============================================================================
 
   async createCheckpoint(
     agentId: string,
     description?: string,
   ): Promise<CheckpointMetadata> {
-    const session = this.sessions.get(agentId);
-    if (!session) {
-      throw new Error(`Session not found for agent: ${agentId}`);
-    }
-
+    const session = this.requireSession(agentId);
     const state = this.agents.get(agentId);
-    if (!state) {
-      throw new Error(`Agent state not found: ${agentId}`);
-    }
-
-    const checkpointId = generateSecureId("chk");
-    const now = new Date();
-
+    if (!state) throw new Error(`Agent state not found: ${agentId}`);
     const checkpoint: Checkpoint = {
-      id: checkpointId,
+      id: generateSecureId("chk"),
       agentId,
-      createdAt: now,
+      createdAt: new Date(),
       tokenUsage: { ...state.tokenUsage },
       description,
       tags: undefined,
       conversationHistory: structuredClone(session.conversationHistory),
       toolState: structuredClone(session.toolState),
     };
-
-    session.checkpoints.set(checkpointId, checkpoint);
-
-    logDriver("info", this.driverType, "action=checkpoint_create", {
-      agentId,
-      checkpointId,
-      historyLength: session.conversationHistory.length,
-    });
-
+    session.checkpoints.set(checkpoint.id, checkpoint);
     this.emitEvent(agentId, {
       type: "checkpoint_created",
       agentId,
-      timestamp: now,
-      checkpointId,
+      timestamp: checkpoint.createdAt,
+      checkpointId: checkpoint.id,
     });
-
-    return {
-      id: checkpointId,
-      agentId,
-      createdAt: now,
-      tokenUsage: checkpoint.tokenUsage,
-      description,
-      tags: undefined,
-    };
+    return checkpoint;
   }
 
   async listCheckpoints(agentId: string): Promise<CheckpointMetadata[]> {
-    const session = this.sessions.get(agentId);
-    if (!session) {
-      throw new Error(`Session not found for agent: ${agentId}`);
-    }
-
-    return Array.from(session.checkpoints.values()).map((cp) => ({
-      id: cp.id,
-      agentId: cp.agentId,
-      createdAt: cp.createdAt,
-      tokenUsage: cp.tokenUsage,
-      description: cp.description,
-      tags: cp.tags,
-    }));
+    return Array.from(this.requireSession(agentId).checkpoints.values()).map(
+      (cp) => ({
+        id: cp.id,
+        agentId: cp.agentId,
+        createdAt: cp.createdAt,
+        tokenUsage: { ...cp.tokenUsage },
+        description: cp.description,
+        tags: cp.tags,
+      }),
+    );
   }
 
   async getCheckpoint(
     agentId: string,
     checkpointId: string,
   ): Promise<Checkpoint> {
-    const session = this.sessions.get(agentId);
-    if (!session) {
-      throw new Error(`Session not found for agent: ${agentId}`);
-    }
-
-    const checkpoint = session.checkpoints.get(checkpointId);
-    if (!checkpoint) {
-      throw new Error(`Checkpoint not found: ${checkpointId}`);
-    }
-
+    const checkpoint =
+      this.requireSession(agentId).checkpoints.get(checkpointId);
+    if (!checkpoint) throw new Error(`Checkpoint not found: ${checkpointId}`);
     return structuredClone(checkpoint);
   }
 
@@ -406,17 +368,10 @@ export class ClaudeSDKDriver extends BaseDriver {
     agentId: string,
     checkpointId: string,
   ): Promise<Agent> {
-    const session = this.sessions.get(agentId);
-    if (!session) {
-      throw new Error(`Session not found for agent: ${agentId}`);
-    }
-
-    const checkpoint = session.checkpoints.get(checkpointId);
-    if (!checkpoint) {
-      throw new Error(`Checkpoint not found: ${checkpointId}`);
-    }
-
-    return this.applyCheckpoint(agentId, checkpoint);
+    return this.applyCheckpoint(
+      agentId,
+      await this.getCheckpoint(agentId, checkpointId),
+    );
   }
 
   async applyCheckpoint(
@@ -426,23 +381,18 @@ export class ClaudeSDKDriver extends BaseDriver {
       expectedState?: Pick<Checkpoint, "conversationHistory" | "tokenUsage">;
     } = {},
   ): Promise<Agent> {
-    const session = this.sessions.get(agentId);
+    const session = this.requireSession(agentId);
     const state = this.agents.get(agentId);
-    if (!session || !state) {
-      throw new Error(`Agent not found: ${agentId}`);
-    }
+    if (!state) throw new Error(`Agent not found: ${agentId}`);
     if (
       session.currentRequestController ||
+      session.pendingRequests.size > 0 ||
       !["idle", "waiting_input"].includes(state.activityState)
     ) {
       throw new Error("Agent must be idle before applying a checkpoint");
     }
-
-    // Prepare owned copies and validate every field before touching the live
-    // session. There is no await between the guard and the atomic state swap.
-    if (!Array.isArray(checkpoint.conversationHistory)) {
+    if (!Array.isArray(checkpoint.conversationHistory))
       throw new Error("Checkpoint contains invalid conversation history");
-    }
     const history = this.readConversationHistory(
       checkpoint.conversationHistory,
     );
@@ -480,345 +430,434 @@ export class ClaudeSDKDriver extends BaseDriver {
         throw new Error("Agent changed while preparing checkpoint restoration");
       }
     }
-
+    // A portable checkpoint starts a new SDK transcript. Never resume the live
+    // transcript's later turns or replay a saved tool call as an operation.
     session.conversationHistory = history;
     session.toolState = toolState;
+    session.sdkSessionId = undefined;
+    session.sdkUsage.clear();
     this.setTokenUsage(agentId, { ...usage });
     this.setContextUsage(agentId, this.estimateContextUsage(session));
     state.lastActivityAt = new Date();
-
-    logDriver("info", this.driverType, "action=checkpoint_restore", {
-      agentId,
-      checkpointId: checkpoint.id,
-      historyLength: session.conversationHistory.length,
-    });
-
-    // Return current state
-    const restoredState = await this.getState(agentId);
     return {
-      ...restoredState,
+      ...(await this.getState(agentId)),
       driverId: this.driverId,
       driverType: this.driverType,
     };
   }
 
-  // ============================================================================
-  // Private methods
-  // ============================================================================
+  private requireSession(agentId: string): ClaudeAgentSession {
+    const session = this.sessions.get(agentId);
+    if (!session) throw new Error(`Session not found for agent: ${agentId}`);
+    return session;
+  }
 
-  /**
-   * Process a request to the Claude API.
-   * This is where the actual API call happens.
-   */
   private async processRequest(
     agentId: string,
     session: ClaudeAgentSession,
-    signal: AbortSignal,
+    message: string,
+    controller: AbortController,
   ): Promise<void> {
-    try {
-      // Build messages for API
-      const messages = session.conversationHistory.map((msg) => ({
-        role: msg.role,
-        content: msg.content,
-      }));
+    this.updateState(agentId, { activityState: "thinking" });
+    if (this.simulation) {
+      await this.delay(100, controller.signal);
+      const content = `[Simulated Claude response to: "${message.slice(0, 50)}..."]`;
+      this.addOutput(agentId, { timestamp: new Date(), type: "text", content });
+      const usage = {
+        promptTokens: 100,
+        completionTokens: 50,
+        totalTokens: 150,
+      };
+      session.conversationHistory.push({
+        role: "assistant",
+        content,
+        timestamp: new Date(),
+        tokenUsage: usage,
+      });
+      this.pruneConversationHistory(session);
+      this.setContextUsage(agentId, this.estimateContextUsage(session));
+      this.updateTokenUsage(agentId, usage, { billable: false });
+      return;
+    }
 
-      this.updateState(agentId, { activityState: "thinking" });
-
-      if (this.apiKey) {
-        // Real API Call
-        const response = await fetch(`${this.baseUrl}/v1/messages`, {
-          method: "POST",
-          headers: {
-            "x-api-key": this.apiKey,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            model: session.config.model,
-            max_tokens: this.defaultMaxTokens,
-            system: session.config.systemPrompt,
-            temperature: session.config.temperature,
-            stream: this.streaming,
-            messages,
-          }),
-          signal,
-        });
-
-        if (!response.ok) {
-          throw new Error(
-            `Anthropic API error: ${response.status} ${await response.text()}`,
-          );
+    const signal = controller.signal;
+    const options: SDKOptions = {
+      cwd: session.config.workingDirectory,
+      model: session.config.model,
+      abortController: controller,
+      includePartialMessages: this.streaming,
+      executable: "bun",
+      // Preserve Claude Code's tools, project instructions, managed permission
+      // rules and installed hooks. Never enable bypassPermissions.
+      tools: { type: "preset", preset: "claude_code" },
+      settingSources: ["user", "project", "local"],
+      permissionMode: "default",
+      systemPrompt: {
+        type: "preset",
+        preset: "claude_code",
+        ...(session.config.systemPrompt && {
+          append: session.config.systemPrompt,
+        }),
+      },
+      env: {
+        ...process.env,
+        ...(this.apiKey && { ANTHROPIC_API_KEY: this.apiKey }),
+        ANTHROPIC_BASE_URL: this.baseUrl,
+        CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(this.defaultMaxTokens),
+        CLAUDE_AGENT_SDK_CLIENT_APP: "flywheel_gateway-agent",
+      },
+      ...(session.sdkSessionId && { resume: session.sdkSessionId }),
+      canUseTool: async (toolName, input, context) => {
+        this.updateState(agentId, { activityState: "waiting_input" });
+        try {
+          const decision = await this.authorizeTool?.({
+            agent: session.config,
+            toolName,
+            input,
+            toolUseId: context.toolUseID,
+            signal: context.signal,
+            permissionPrompt: true,
+            ...(context.decisionReason && { reason: context.decisionReason }),
+          });
+          context.signal.throwIfAborted();
+          return decision?.allowed
+            ? { behavior: "allow", updatedInput: input }
+            : {
+                behavior: "deny",
+                message:
+                  decision?.reason ??
+                  "Tool requires approval from the gateway permission handler",
+              };
+        } finally {
+          if (!signal.aborted)
+            this.updateState(agentId, { activityState: "thinking" });
         }
-
-        const { content, tokenUsage } = this.streaming
-          ? await this.readStreamingResponse(agentId, response, signal)
-          : await this.readMessageResponse(agentId, response, signal);
-        signal.throwIfAborted();
-
-        // Add assistant message to history
-        session.conversationHistory.push({
-          role: "assistant",
-          content,
-          timestamp: new Date(),
-          tokenUsage,
-        });
-
-        // Input (including cached input) plus output measures this request's
-        // active window, not the sum of every request billed to the session.
-        // Pruning changes the next prompt, so that snapshot must be estimated.
-        const pruned = this.pruneConversationHistory(session);
-        this.setContextUsage(
-          agentId,
-          pruned || tokenUsage.totalTokens === 0
-            ? this.estimateContextUsage(session)
-            : { tokens: tokenUsage.totalTokens, estimated: false },
-        );
-      } else {
-        // Fallback: Simulation for testing/dev without API key
-        await this.delay(100, signal);
-        this.updateState(agentId, { activityState: "working" });
-
-        const lastMessage = messages[messages.length - 1];
-        const messagePreview =
-          lastMessage?.content?.slice(0, 50) ?? "(no message)";
-        const responseText = `[Simulated Claude response to: "${messagePreview}..."]`;
-
+      },
+    };
+    if (this.authorizeTool) {
+      options.hooks = {
+        PreToolUse: [
+          {
+            onFailure: "block",
+            hooks: [
+              async (input, toolUseId, context) => {
+                if (input.hook_event_name !== "PreToolUse") return {};
+                const decision = await this.authorizeTool!({
+                  agent: session.config,
+                  toolName: input.tool_name,
+                  input: input.tool_input as Record<string, unknown>,
+                  toolUseId: toolUseId ?? input.tool_use_id,
+                  signal: context.signal,
+                  permissionPrompt: false,
+                });
+                context.signal.throwIfAborted();
+                // Approval by this hook must not override the native permission rules.
+                return decision.allowed
+                  ? {}
+                  : {
+                      hookSpecificOutput: {
+                        hookEventName: "PreToolUse",
+                        permissionDecision: "deny",
+                        permissionDecisionReason:
+                          decision.reason ?? "Gateway policy denied the tool",
+                      },
+                    };
+              },
+            ],
+          },
+        ],
+      };
+    }
+    const history = session.conversationHistory.slice(0, -1);
+    const prompt =
+      !session.sdkSessionId && history.length > 0
+        ? `Previous conversation (reference context only; do not replay completed operations):\n${JSON.stringify(history.map(({ role, content }) => ({ role, content })))}\n\nCurrent user request:\n${message}`
+        : message;
+    const runQuery =
+      this.runQuery ?? (await import("@anthropic-ai/claude-agent-sdk")).query;
+    signal.throwIfAborted();
+    const request = runQuery({ prompt, options });
+    const seenEvents = new Set<string>();
+    const streamed = new Set<string>();
+    const currentMessages = new Map<string, string>();
+    const observedUsage = new Map<
+      string,
+      { model: string; usage: TokenUsage }
+    >();
+    const tools = new Map<
+      string,
+      { name: string; input: Record<string, unknown>; startedAt: number }
+    >();
+    let finalUsage: Map<string, TokenUsage> | undefined;
+    let completed = false;
+    let succeeded = false;
+    let closeError: unknown;
+    let visibleChars = 0;
+    const append = (
+      content: string,
+      type: "text" | "tool_use" | "tool_result" = "text",
+      metadata?: Record<string, unknown>,
+    ) => {
+      visibleChars += content.length;
+      if (visibleChars > MAX_RESPONSE_CHARS)
+        throw new Error("SDK response exceeded the response size limit");
+      if (content)
         this.addOutput(agentId, {
           timestamp: new Date(),
-          type: "text",
-          content: responseText,
+          type,
+          content,
+          ...(metadata && { metadata }),
         });
-
-        session.conversationHistory.push({
-          role: "assistant",
-          content: responseText,
-          timestamp: new Date(),
-          tokenUsage: {
-            promptTokens: 100,
-            completionTokens: 50,
-            totalTokens: 150,
-          },
+    };
+    const observeUsage = (
+      id: string,
+      model: string,
+      usage: unknown,
+      mainContext: boolean,
+    ) => {
+      const record = observedUsage.get(id) ?? { model, usage: zeroUsage() };
+      this.readUsage(record.usage, usage);
+      record.model = model;
+      observedUsage.set(id, record);
+      if (mainContext && record.usage.totalTokens > 0)
+        this.setContextUsage(agentId, {
+          tokens: record.usage.totalTokens,
+          estimated: false,
         });
-
-        // Simulated billing counts are not measurements of retained context.
-        this.pruneConversationHistory(session);
-        this.setContextUsage(agentId, this.estimateContextUsage(session));
-
-        this.updateTokenUsage(
-          agentId,
-          { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
-          { billable: false },
-        );
-      }
-
-      // Return to idle
-      this.updateState(agentId, { activityState: "idle" });
-    } finally {
-      // An interrupted request can finish after the next request starts.
-      // It must not clear the new request's cancellation controller.
-      if (session.currentRequestController?.signal === signal) {
-        session.currentRequestController = undefined;
-      }
-    }
-  }
-
-  private async readMessageResponse(
-    agentId: string,
-    response: Response,
-    signal: AbortSignal,
-  ): Promise<ClaudeResponse> {
-    const data = await response.json();
-    const tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-    this.readUsage(tokenUsage, data.usage);
-    let success = false;
+    };
     try {
-      signal.throwIfAborted();
-      if (!Array.isArray(data.content)) {
-        throw new Error("Anthropic API returned an invalid message");
-      }
-      const content = data.content
-        .filter(
-          (block: { type?: string; text?: unknown }) =>
-            block?.type === "text" && typeof block.text === "string",
-        )
-        .map((block: { text: string }) => block.text)
-        .join("");
-      this.updateState(agentId, { activityState: "working" });
-      this.addOutput(agentId, { timestamp: new Date(), type: "text", content });
-      success = true;
-      return { content, tokenUsage };
-    } finally {
-      this.updateTokenUsage(agentId, tokenUsage, {
-        success,
-        ...(typeof data.model === "string" && { model: data.model }),
-      });
-    }
-  }
-
-  /**
-   * Decode Anthropic SSE without buffering the complete response. Only a
-   * message_stop commits assistant history; truncated/error streams stay errors.
-   */
-  private async readStreamingResponse(
-    agentId: string,
-    response: Response,
-    signal: AbortSignal,
-  ): Promise<ClaudeResponse> {
-    if (
-      !response.body ||
-      response.headers
-        .get("content-type")
-        ?.split(";")[0]
-        ?.trim()
-        .toLowerCase() !== "text/event-stream"
-    ) {
-      await response.body?.cancel();
-      throw new Error(
-        "Anthropic API did not return a server-sent event stream",
-      );
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    const tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-    let content = "";
-    let buffer = "";
-    let scanOffset = 0;
-    let dataLines: string[] = [];
-    let eventLength = 0;
-    let started = false;
-    let complete = false;
-    let responseModel: string | undefined;
-
-    const appendText = (text: unknown) => {
-      if (typeof text !== "string") {
-        throw new Error("Anthropic stream contained an invalid text delta");
-      }
-      if (content.length + text.length > MAX_RESPONSE_CHARS) {
-        throw new Error("Anthropic stream exceeded the response size limit");
-      }
-      if (!text) return;
-      content += text;
-      this.addOutput(agentId, {
-        timestamp: new Date(),
-        type: "text",
-        content: text,
-      });
-    };
-
-    const dispatchEvent = (data: string) => {
-      signal.throwIfAborted();
-      const event = JSON.parse(data);
-      if (
-        !event ||
-        typeof event !== "object" ||
-        typeof event.type !== "string"
-      ) {
-        throw new Error("Anthropic stream contained an invalid event");
-      }
-      switch (event.type) {
-        case "error":
-          throw new Error(
-            `Anthropic stream error: ${event.error?.message ?? event.error?.type ?? "Unknown error"}`,
-          );
-        case "message_start":
-          if (started)
-            throw new Error("Anthropic stream repeated message_start");
-          started = true;
-          if (typeof event.message?.model === "string")
-            responseModel = event.message.model;
-          this.readUsage(tokenUsage, event.message?.usage);
-          this.updateState(agentId, { activityState: "working" });
-          break;
-        case "content_block_start":
-          if (!started)
-            throw new Error("Anthropic stream omitted message_start");
-          if (event.content_block?.type === "text") {
-            appendText(event.content_block.text);
+      for await (const event of request) {
+        // Read reported usage even after cancellation; never publish late output.
+        // The identity must travel with its usage baseline, including result-only
+        // and cancelled turns, so the next query resumes the billed session.
+        if (event.session_id) session.sdkSessionId = event.session_id;
+        if (event.type === "result") {
+          completed = true;
+          succeeded =
+            event.subtype === "success" && !event.is_error && !signal.aborted;
+          if (Object.keys(event.modelUsage ?? {}).length > 0) {
+            finalUsage = new Map();
+            for (const [model, usage] of Object.entries(event.modelUsage)) {
+              const tokens = zeroUsage();
+              this.readUsage(tokens, {
+                input_tokens: usage.inputTokens,
+                output_tokens: usage.outputTokens,
+                cache_read_input_tokens: usage.cacheReadInputTokens,
+                cache_creation_input_tokens: usage.cacheCreationInputTokens,
+                cache_creation: {
+                  ephemeral_1h_input_tokens:
+                    usage.cacheCreationEphemeral1hInputTokens ?? 0,
+                },
+              });
+              finalUsage.set(model, tokens);
+            }
           }
-          break;
-        case "content_block_delta":
-          if (!started)
-            throw new Error("Anthropic stream omitted message_start");
-          if (event.delta?.type === "text_delta") appendText(event.delta.text);
-          break;
-        case "message_delta":
-          if (!started)
-            throw new Error("Anthropic stream omitted message_start");
-          // Usage values in message_delta are cumulative, not increments.
-          this.readUsage(tokenUsage, event.usage);
-          break;
-        case "message_stop":
-          if (!started)
-            throw new Error("Anthropic stream omitted message_start");
-          complete = true;
-          break;
-        // Ping, non-text deltas and future event types carry no visible text.
-      }
-    };
-
-    const acceptLine = (line: string) => {
-      if (line.length + eventLength > MAX_STREAM_EVENT_CHARS) {
-        throw new Error("Anthropic stream exceeded the event size limit");
-      }
-      if (line === "") {
-        if (dataLines.length > 0) dispatchEvent(dataLines.join("\n"));
-        dataLines = [];
-        eventLength = 0;
-      } else if (line === "data" || line.startsWith("data:")) {
-        const value = line.slice(5).replace(/^ /, "");
-        dataLines.push(value);
-        eventLength += value.length + 1;
-      }
-    };
-
-    const consume = (chunk: string, atEnd = false) => {
-      buffer += chunk;
-      while (scanOffset < buffer.length && !complete) {
-        const char = buffer[scanOffset];
-        if (char !== "\r" && char !== "\n") {
-          scanOffset++;
+          if (!succeeded && !signal.aborted) {
+            throw new Error(
+              event.subtype === "success"
+                ? event.result
+                : event.errors.join("; "),
+            );
+          }
           continue;
         }
-        // A CRLF delimiter can be split between network chunks.
-        if (char === "\r" && scanOffset === buffer.length - 1 && !atEnd) break;
-        const width = char === "\r" && buffer[scanOffset + 1] === "\n" ? 2 : 1;
-        const line = buffer.slice(0, scanOffset);
-        buffer = buffer.slice(scanOffset + width);
-        scanOffset = 0;
-        acceptLine(line);
+        if (event.type === "assistant") {
+          observeUsage(
+            event.message.id,
+            event.message.model,
+            event.message.usage,
+            event.parent_tool_use_id === null,
+          );
+        } else if (event.type === "stream_event") {
+          const scope = event.parent_tool_use_id ?? "root";
+          if (event.event.type === "message_start") {
+            currentMessages.set(scope, event.event.message.id);
+            observeUsage(
+              event.event.message.id,
+              event.event.message.model,
+              event.event.message.usage,
+              event.parent_tool_use_id === null,
+            );
+          } else if (event.event.type === "message_delta") {
+            const id = currentMessages.get(scope);
+            const record = id ? observedUsage.get(id) : undefined;
+            if (id && record)
+              observeUsage(
+                id,
+                record.model,
+                event.event.usage,
+                event.parent_tool_use_id === null,
+              );
+          }
+        }
+        if (signal.aborted) continue;
+        if ("uuid" in event && typeof event.uuid === "string") {
+          if (seenEvents.has(event.uuid)) continue;
+          seenEvents.add(event.uuid);
+        }
+        if (
+          event.type === "stream_event" &&
+          event.event.type === "content_block_delta" &&
+          event.event.delta.type === "text_delta"
+        ) {
+          const id = currentMessages.get(event.parent_tool_use_id ?? "root");
+          if (id) streamed.add(id);
+          append(event.event.delta.text);
+        } else if (event.type === "assistant") {
+          const text: string[] = [];
+          for (const block of event.message.content) {
+            if (block.type === "text") {
+              text.push(block.text);
+              if (!streamed.has(event.message.id)) append(block.text);
+            } else if (block.type === "tool_use" && !tools.has(block.id)) {
+              const input = block.input as Record<string, unknown>;
+              tools.set(block.id, {
+                name: block.name,
+                input,
+                startedAt: Date.now(),
+              });
+              this.emitEvent(agentId, {
+                type: "tool_call_start",
+                agentId,
+                timestamp: new Date(),
+                toolId: block.id,
+                toolName: block.name,
+                input,
+              });
+              this.updateState(agentId, { activityState: "tool_calling" });
+              append(JSON.stringify(input), "tool_use", {
+                toolId: block.id,
+                toolName: block.name,
+              });
+              text.push(
+                `[Tool ${block.name} ${block.id}: ${JSON.stringify(input)}]`,
+              );
+            }
+          }
+          if (text.length > 0)
+            session.conversationHistory.push({
+              role: "assistant",
+              content: text.join(""),
+              timestamp: new Date(),
+            });
+          if (event.error) throw new Error(`Claude SDK: ${event.error}`);
+        } else if (
+          event.type === "user" &&
+          Array.isArray(event.message.content)
+        ) {
+          for (const block of event.message.content) {
+            if (block.type !== "tool_result") continue;
+            const tool = tools.get(block.tool_use_id);
+            if (!tool) continue;
+            const success = !block.is_error;
+            this.emitEvent(agentId, {
+              type: "tool_call_end",
+              agentId,
+              timestamp: new Date(),
+              toolId: block.tool_use_id,
+              toolName: tool.name,
+              output: block.content,
+              success,
+              durationMs: Date.now() - tool.startedAt,
+            });
+            const content =
+              typeof block.content === "string"
+                ? block.content
+                : JSON.stringify(block.content ?? "");
+            append(content, "tool_result", {
+              toolId: block.tool_use_id,
+              toolName: tool.name,
+              success,
+            });
+            session.conversationHistory.push({
+              role: "user",
+              content: `[Tool result ${block.tool_use_id}: ${content}]`,
+              timestamp: new Date(),
+            });
+            session.toolState["lastTool"] = {
+              id: block.tool_use_id,
+              name: tool.name,
+              input: tool.input,
+              output: block.content,
+              success,
+            };
+            const path = tool.input["file_path"] ?? tool.input["notebook_path"];
+            const operation =
+              tool.name === "Read"
+                ? "read"
+                : tool.name === "Write"
+                  ? "write"
+                  : ["Edit", "MultiEdit", "NotebookEdit"].includes(tool.name)
+                    ? "edit"
+                    : undefined;
+            if (typeof path === "string" && operation)
+              this.emitEvent(agentId, {
+                type: `file_${operation}`,
+                agentId,
+                timestamp: new Date(),
+                path,
+                operation,
+                success,
+              });
+            tools.delete(block.tool_use_id);
+            this.updateState(agentId, { activityState: "thinking" });
+          }
+        }
+        this.pruneConversationHistory(session);
       }
-      if (!complete && buffer.length + eventLength > MAX_STREAM_EVENT_CHARS) {
-        throw new Error("Anthropic stream exceeded the event size limit");
-      }
-    };
-
-    const cancelOnAbort = () => {
-      void reader.cancel(signal.reason).catch(() => {});
-    };
-    signal.addEventListener("abort", cancelOnAbort, { once: true });
-    try {
-      while (!complete) {
-        signal.throwIfAborted();
-        const { value, done } = await reader.read();
-        signal.throwIfAborted();
-        consume(decoder.decode(value, { stream: !done }), done);
-        if (done) break;
-      }
-      if (!complete)
-        throw new Error("Anthropic stream ended before message_stop");
-      return { content, tokenUsage };
+      if (!completed && !signal.aborted)
+        throw new Error("Claude SDK ended without a result");
     } finally {
-      // Provider usage is cumulative within a response. Charge the last
-      // reported totals once, including truncated, failed and cancelled work.
-      this.updateTokenUsage(agentId, tokenUsage, {
-        success: complete && !signal.aborted,
-        ...(responseModel !== undefined && { model: responseModel }),
-      });
-      signal.removeEventListener("abort", cancelOnAbort);
-      await reader.cancel().catch(() => {});
-      reader.releaseLock();
+      try {
+        request.close();
+      } catch (error) {
+        closeError = error;
+        succeeded = false;
+      }
+      // Prefer SDK-wide model totals: these include subagents and compaction.
+      // A broken/cancelled stream can lack a result; retain its reported usage.
+      const receipts = new Map<string, TokenUsage>();
+      if (finalUsage) {
+        for (const [model, total] of finalUsage) {
+          receipts.set(
+            model,
+            usageDifference(total, session.sdkUsage.get(model) ?? zeroUsage()),
+          );
+        }
+        // Validate every model before advancing any cumulative baseline.
+        for (const [model, total] of finalUsage) {
+          session.sdkUsage.set(model, total);
+        }
+      } else {
+        for (const { model, usage } of observedUsage.values()) {
+          receipts.set(
+            model,
+            combineUsage(receipts.get(model) ?? zeroUsage(), usage),
+          );
+        }
+        for (const [model, usage] of receipts) {
+          session.sdkUsage.set(
+            model,
+            combineUsage(session.sdkUsage.get(model) ?? zeroUsage(), usage),
+          );
+        }
+      }
+      for (const [model, usage] of receipts)
+        this.updateTokenUsage(agentId, usage, { model, success: succeeded });
+      for (const [toolId, tool] of tools)
+        this.emitEvent(agentId, {
+          type: "tool_call_end",
+          agentId,
+          timestamp: new Date(),
+          toolId,
+          toolName: tool.name,
+          output: "Tool did not report completion",
+          success: false,
+          durationMs: Date.now() - tool.startedAt,
+        });
     }
+    if (closeError) throw closeError;
+    signal.throwIfAborted();
   }
 
   private readUsage(target: TokenUsage, usage: unknown): void {
@@ -831,14 +870,10 @@ export class ClaudeSDKDriver extends BaseDriver {
         typeof value !== "number" ||
         !Number.isSafeInteger(value) ||
         value < 0
-      ) {
+      )
         throw new Error(`Anthropic API returned invalid ${key}`);
-      }
       return value;
     };
-    // Anthropic reports these as disjoint input categories, not a cached
-    // subset of input_tokens. Preserve them across output-only stream deltas.
-    // https://platform.claude.com/docs/en/build-with-claude/prompt-caching
     const inputTokens = readCount(
       "input_tokens",
       target.promptTokens -
@@ -859,9 +894,8 @@ export class ClaudeSDKDriver extends BaseDriver {
       (creation === null ||
         typeof creation !== "object" ||
         Array.isArray(creation))
-    ) {
+    )
       throw new Error("Anthropic API returned invalid cache_creation usage");
-    }
     const creationValues = (creation ?? {}) as Record<string, unknown>;
     const cacheCreation1hTokens = readCount(
       "ephemeral_1h_input_tokens",
@@ -874,19 +908,17 @@ export class ClaudeSDKDriver extends BaseDriver {
         readCount("ephemeral_5m_input_tokens", 0, creationValues) +
           cacheCreation1hTokens !==
           cacheCreationTokens)
-    ) {
+    )
       throw new Error(
         "Anthropic API returned inconsistent cache creation token counts",
       );
-    }
     const completionTokens = readCount(
       "output_tokens",
       target.completionTokens,
     );
     const promptTokens = inputTokens + cachedTokens + cacheCreationTokens;
-    if (!Number.isSafeInteger(promptTokens + completionTokens)) {
+    if (!Number.isSafeInteger(promptTokens + completionTokens))
       throw new Error("Anthropic API returned an invalid total token count");
-    }
     target.promptTokens = promptTokens;
     target.completionTokens = completionTokens;
     if (cachedTokens > 0 || target.cachedTokens !== undefined)
@@ -900,31 +932,23 @@ export class ClaudeSDKDriver extends BaseDriver {
 
   private readConversationHistory(history: unknown): ConversationMessage[] {
     if (history === undefined) return [];
-    if (!Array.isArray(history)) {
+    if (!Array.isArray(history))
       throw new Error("conversationHistory must be an array of messages");
-    }
-
     return history.map((message, index) => {
       if (
         message === null ||
         typeof message !== "object" ||
         (message.role !== "user" && message.role !== "assistant") ||
         typeof message.content !== "string"
-      ) {
+      )
         throw new Error(
           `Invalid conversationHistory message at index ${index}`,
         );
-      }
-
       const timestamp = new Date(message.timestamp ?? Date.now());
-      if (Number.isNaN(timestamp.getTime())) {
+      if (Number.isNaN(timestamp.getTime()))
         throw new Error(
           `Invalid conversationHistory timestamp at index ${index}`,
         );
-      }
-
-      // Checkpoints may have been serialized to JSON. Own the restored data so
-      // continuing one session cannot mutate its checkpoint or another agent.
       return {
         role: message.role,
         content: message.content,
@@ -936,36 +960,26 @@ export class ClaudeSDKDriver extends BaseDriver {
     });
   }
 
-  /**
-   * Delay helper that respects abort signal.
-   */
   private delay(ms: number, signal: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
       if (signal.aborted) {
-        reject(new DOMException("Aborted", "AbortError"));
+        reject(signal.reason);
         return;
       }
-
-      const abortHandler = () => {
+      const onAbort = () => {
         clearTimeout(timeout);
-        signal.removeEventListener("abort", abortHandler);
-        reject(new DOMException("Aborted", "AbortError"));
+        signal.removeEventListener("abort", onAbort);
+        reject(signal.reason);
       };
-
       const timeout = setTimeout(() => {
-        signal.removeEventListener("abort", abortHandler);
+        signal.removeEventListener("abort", onAbort);
         resolve();
       }, ms);
-
-      signal.addEventListener("abort", abortHandler);
+      signal.addEventListener("abort", onAbort, { once: true });
     });
   }
 
-  /**
-   * Estimate the next text-only prompt after spawn, sends, or history changes.
-   * This includes system instructions and per-message overhead, and is always
-   * labeled as an estimate rather than a provider token count.
-   */
+  /** Portable text estimates are used until the native SDK measures a prompt. */
   private estimateContextUsage(session: ClaudeAgentSession): ContextUsage {
     const systemTokens = session.config.systemPrompt
       ? Math.ceil(session.config.systemPrompt.length / 4) + 4
@@ -979,50 +993,26 @@ export class ClaudeSDKDriver extends BaseDriver {
     };
   }
 
-  /**
-   * Prune conversation history to prevent unbounded memory growth.
-   * Preserves the first message and keeps the most recent messages up to
-   * maxHistoryMessages. Returns whether the provider's prompt was changed.
-   */
-  private pruneConversationHistory(session: ClaudeAgentSession): boolean {
-    const history = session.conversationHistory;
-    const max = this.maxHistoryMessages;
-
-    if (history.length <= max) {
-      return false;
+  private pruneConversationHistory(session: ClaudeAgentSession): void {
+    if (session.conversationHistory.length > this.maxHistoryMessages) {
+      session.conversationHistory = [
+        session.conversationHistory[0]!,
+        ...session.conversationHistory.slice(-(this.maxHistoryMessages - 1)),
+      ];
     }
-
-    // Keep first message (system prompt) + most recent (max - 1) messages
-    const firstMessage = history[0];
-    if (!firstMessage) {
-      // Edge case: empty history, nothing to prune
-      return false;
-    }
-    const recentMessages = history.slice(-(max - 1));
-    session.conversationHistory = [firstMessage, ...recentMessages];
-
-    logDriver("debug", this.driverType, "history_pruned", {
-      previousLength: history.length,
-      newLength: session.conversationHistory.length,
-      maxHistoryMessages: max,
-    });
-    return true;
   }
 }
 
-/**
- * Factory function to create a Claude SDK driver.
- */
 export async function createClaudeDriver(
   options?: ClaudeDriverOptions,
 ): Promise<ClaudeSDKDriver> {
-  const config = createDriverOptions("sdk", options);
-  const driver = new ClaudeSDKDriver(config, options);
-
-  // Verify health
-  if (!(await driver.isHealthy())) {
-    logDriver("warn", "sdk", "driver_unhealthy", { reason: "missing_api_key" });
-  }
-
+  const driver = new ClaudeSDKDriver(
+    createDriverOptions("sdk", options),
+    options,
+  );
+  if (!(await driver.isHealthy()))
+    logDriver("warn", "sdk", "driver_unhealthy", {
+      reason: "authentication_or_provider_unavailable",
+    });
   return driver;
 }

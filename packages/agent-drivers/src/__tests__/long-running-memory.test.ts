@@ -41,6 +41,7 @@ describe("Long-running agent memory", () => {
     });
     driver = new ClaudeSDKDriver(config, {
       apiKey: "",
+      simulation: true,
       maxHistoryMessages: HISTORY_LIMIT,
     });
 
