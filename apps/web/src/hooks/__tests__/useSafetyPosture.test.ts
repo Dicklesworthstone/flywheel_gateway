@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { readHealthReport } from "../../lib/health-report";
 import type {
   ChecksumStatus,
   SafetyPostureResponse,
@@ -160,5 +161,29 @@ describe("SafetyPosture Degraded Scenario", () => {
 
     expect(stale.checksums.isStale).toBe(true);
     expect(stale.summary.checksumsStale).toBe(true);
+  });
+});
+
+describe("safety_posture HTTP reports", () => {
+  it("accepts raw and wrapped reports with measured health", async () => {
+    for (const status of ["healthy", "degraded", "unhealthy"] as const) {
+      const data = { ...FIXTURE_POSTURE, status };
+      expect(await readHealthReport(Response.json(data), "safety_posture")).toEqual(data);
+      const response = Response.json({ object: "safety_posture", data }, { status: status === "unhealthy" ? 503 : 200 });
+      expect(await readHealthReport(response, "safety_posture")).toEqual(data);
+    }
+  });
+
+  it("rejects error envelopes, wrong report types and malformed nested data", async () => {
+    for (const body of [
+      {},
+      { error: { message: "Unavailable" } },
+      { object: "other_report", data: FIXTURE_POSTURE },
+      { ...FIXTURE_POSTURE, checksums: {} },
+      { ...FIXTURE_POSTURE, tools: {} },
+    ]) {
+      await expect(readHealthReport(Response.json(body), "safety_posture")).rejects.toThrow();
+    }
+    await expect(readHealthReport(Response.json({ error: { message: "Maintenance" } }, { status: 503 }), "safety_posture")).rejects.toThrow("Maintenance");
   });
 });

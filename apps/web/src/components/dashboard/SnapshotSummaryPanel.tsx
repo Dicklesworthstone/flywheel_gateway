@@ -20,6 +20,7 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle,
+  CircleHelp,
   ChevronRight,
   GitBranch,
   Loader2,
@@ -443,7 +444,7 @@ export function SnapshotSummaryPanel({
   }
 
   const statusIcon =
-    data.summary.status === "healthy" ? (
+    data.summary.status === "unknown" ? <CircleHelp size={24} /> : data.summary.status === "healthy" ? (
       <CheckCircle size={24} style={{ color: "var(--color-green-500)" }} />
     ) : data.summary.status === "degraded" ? (
       <AlertTriangle size={24} style={{ color: "var(--color-amber-500)" }} />
@@ -496,7 +497,7 @@ export function SnapshotSummaryPanel({
                 ? "All Systems Healthy"
                 : data.summary.status === "degraded"
                   ? "Degraded"
-                  : "Unhealthy"}
+                  : data.summary.status === "unknown" ? "Unknown" : "Unhealthy"}
             </StatusPill>
             <button
               type="button"

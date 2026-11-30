@@ -6,6 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { readHealthReport } from "../../lib/health-report";
 import type { SystemSnapshot } from "@flywheel/shared";
 
 // ============================================================================
@@ -272,5 +273,29 @@ describe("Mock Mode Toggle", () => {
     expect(snapshot.summary.healthyCount).toBeGreaterThanOrEqual(0);
     expect(snapshot.summary.degradedCount).toBeGreaterThanOrEqual(0);
     expect(snapshot.summary.unhealthyCount).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("system_snapshot HTTP reports", () => {
+  it("accepts raw and wrapped reports with measured health", async () => {
+    for (const status of ["healthy", "degraded", "unknown", "unhealthy"] as const) {
+      const data = { ...FIXTURE_SNAPSHOT, summary: { ...FIXTURE_SNAPSHOT.summary, status } };
+      expect(await readHealthReport(Response.json(data), "system_snapshot")).toEqual(data);
+      const response = Response.json({ object: "system_snapshot", data }, { status: status === "unhealthy" ? 503 : 200 });
+      expect(await readHealthReport(response, "system_snapshot")).toEqual(data);
+    }
+  });
+
+  it("rejects error envelopes, wrong report types and malformed nested data", async () => {
+    for (const body of [
+      {},
+      { error: { message: "Unavailable" } },
+      { object: "other_report", data: FIXTURE_SNAPSHOT },
+      { ...FIXTURE_SNAPSHOT, ntm: { ...FIXTURE_SNAPSHOT.ntm, sessions: [{ name: "work", agents: [null] }] } },
+      { ...FIXTURE_SNAPSHOT, tools: {} },
+    ]) {
+      await expect(readHealthReport(Response.json(body), "system_snapshot")).rejects.toThrow();
+    }
+    await expect(readHealthReport(Response.json({ error: { message: "Maintenance" } }, { status: 503 }), "system_snapshot")).rejects.toThrow("Maintenance");
   });
 });

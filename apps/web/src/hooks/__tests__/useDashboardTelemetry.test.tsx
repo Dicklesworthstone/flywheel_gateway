@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, mock } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { readHealthReport } from "../../lib/health-report";
 import { summarizeSlos, useDashboardTelemetry } from "../useDashboardTelemetry";
 
 try {
@@ -65,13 +64,5 @@ describe("dashboard telemetry", () => {
     expect(summarizeSlos({ data: [] })?.configured).toBe(0);
     expect(summarizeSlos({ data: [{ sampleCount: 0 }] })?.observed).toBe(0);
     expect(summarizeSlos({ data: [{}] })).toBeUndefined();
-  });
-
-  it("preserves completed unhealthy reports and rejects service errors", async () => {
-    for (const kind of ["system_snapshot", "safety_posture"] as const) {
-      const data = kind === "system_snapshot" ? { summary: { status: "unhealthy" } } : { status: "unhealthy" };
-      expect(await readHealthReport(Response.json({ object: kind, data }, { status: 503 }), kind)).toEqual(data);
-      await expect(readHealthReport(Response.json({ error: { message: "Maintenance" } }, { status: 503 }), kind)).rejects.toThrow("Maintenance");
-    }
   });
 });
