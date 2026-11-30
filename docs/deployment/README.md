@@ -125,26 +125,40 @@ WORKDIR /app
 FROM base AS deps
 COPY package.json bun.lock ./
 COPY apps/gateway/package.json apps/gateway/
+COPY apps/web/package.json apps/web/
+COPY packages/agent-drivers/package.json packages/agent-drivers/
 COPY packages/shared/package.json packages/shared/
 COPY packages/flywheel-clients/package.json packages/flywheel-clients/
+COPY packages/test-utils/package.json packages/test-utils/
 RUN bun install --frozen-lockfile
 
 # Build
 FROM base AS builder
-COPY --from=deps /app/node_modules ./node_modules
+COPY --from=deps /app/ ./
 COPY . .
-RUN bun run build
+RUN bun run --filter @flywheel/gateway build
 
 # Production image
 FROM base AS runner
 ENV NODE_ENV=production
 
-COPY --from=builder /app/apps/gateway/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/apps/gateway/node_modules ./apps/gateway/node_modules
+COPY --from=builder /app/apps/gateway/dist ./apps/gateway/dist
 
 EXPOSE 3000
-CMD ["bun", "run", "dist/index.js"]
+CMD ["bun", "run", "apps/gateway/dist/index.js"]
 ```
+
+The gateway build includes SQLite migrations in `dist/migrations`. Set
+`DB_AUTO_MIGRATE=1` when the gateway should apply them at startup, and persist the
+SQLite file configured by `DB_FILE_NAME` outside the container's writable layer.
+
+The Claude Agent SDK remains an external runtime dependency because it resolves
+its native executable and assets from its installed package. Keep optional
+dependencies enabled during installation and retain both the root and gateway
+workspace `node_modules` directories, as shown above. Copying only `dist/index.js`
+does not produce a complete deployment.
 
 ## Kubernetes Deployment
 

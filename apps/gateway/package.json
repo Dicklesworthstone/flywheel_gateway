@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "bun --hot src/server.ts",
-    "build": "bun build src/server.ts --outfile dist/index.js --target bun",
+    "build": "bun build.ts",
     "test": "bun test",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
@@ -12,6 +12,8 @@
     "db:studio": "drizzle-kit studio"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
+    "@flywheel/agent-drivers": "workspace:*",
     "@flywheel/flywheel-clients": "workspace:*",
     "@flywheel/shared": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.26.0",
