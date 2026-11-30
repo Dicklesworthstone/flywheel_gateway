@@ -324,27 +324,7 @@ export async function createCheckpoint(
         ? compressCheckpoint(checkpoint)
         : undefined;
 
-      // A session checkpoint can precede the managed agent record.
-      db.insert(agents)
-        .values({
-          id: agentId,
-          repoUrl: process.cwd(),
-          task: "Auto/session checkpoint",
-          status: "ready",
-          model: "claude-sonnet-4-20250514",
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
-      db.insert(checkpointsTable)
-        .values({
-          id: checkpointId,
-          agentId,
-          state: checkpoint,
-          createdAt: now,
-        })
-        .run();
+      persistCheckpoint(checkpoint, now, "capture");
       return { checkpoint, compressionStats };
     })
     .immediate();
@@ -630,6 +610,39 @@ export async function getLatestCheckpoint(
     const stored = readLatestStoredCheckpoint(agentId);
     return stored && materialize(stored);
   })();
+}
+
+/** Both writes run in the caller's transaction. An imported checkpoint can be
+ * the first record on a new gateway. Its owner stays offline until explicitly
+ * restored. An existing live or historical owner keeps its configuration. */
+function persistCheckpoint(
+  checkpoint: StoredCheckpoint,
+  storedAt: Date,
+  source: "capture" | "import",
+): void {
+  db.insert(agents)
+    .values({
+      id: checkpoint.agentId,
+      repoUrl: checkpoint.agentConfig?.workingDirectory ?? process.cwd(),
+      model: checkpoint.agentConfig?.model ?? "claude-sonnet-4-20250514",
+      task:
+        source === "import"
+          ? "Imported session checkpoint"
+          : "Auto/session checkpoint",
+      status: source === "import" ? "terminated" : "ready",
+      createdAt: storedAt,
+      updatedAt: storedAt,
+    })
+    .onConflictDoNothing()
+    .run();
+  db.insert(checkpointsTable)
+    .values({
+      id: checkpoint.id,
+      agentId: checkpoint.agentId,
+      state: checkpoint,
+      createdAt: storedAt,
+    })
+    .run();
 }
 
 function readStoredCheckpoint(id: string): StoredCheckpoint | undefined {
@@ -1191,13 +1204,11 @@ export async function importCheckpoint(
     parentCheckpointId: undefined,
   };
 
-  // Store
-  await db.insert(checkpointsTable).values({
-    id: newId,
-    agentId,
-    state: importedCheckpoint,
-    createdAt: new Date(),
-  });
+  sqlite
+    .transaction(() => {
+      persistCheckpoint(importedCheckpoint, new Date(), "import");
+    })
+    .immediate();
 
   log.info(
     {

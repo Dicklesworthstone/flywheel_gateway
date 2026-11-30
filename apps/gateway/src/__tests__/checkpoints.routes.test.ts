@@ -13,9 +13,10 @@ import {
   getDriverRegistry,
   setDriverRegistry,
 } from "@flywheel/agent-drivers";
+import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { Hono } from "hono";
-import { db } from "../db";
+import { agents, db } from "../db";
 import { checkpoints } from "../routes/checkpoints";
 import {
   captureAgentCheckpointState,
@@ -221,7 +222,7 @@ describe("Live checkpoint restoration routes", () => {
     }
   });
 
-  test("exports and imports runtime configuration for recovery into a new agent", async () => {
+  test("recovers a portable export in an empty target session and resumes its conversation", async () => {
     const sourceId = await createSource();
     const tokenUsage = {
       promptTokens: 100,
@@ -245,8 +246,9 @@ describe("Live checkpoint restoration routes", () => {
     expect(exported.checkpoint.agentConfig).toEqual(saved.agentConfig);
     await terminateAgent(sourceId);
 
+    const targetId = `recovered-${crypto.randomUUID()}`;
     const importedResponse = await app.request(
-      `/sessions/${sourceId}/checkpoints/import`,
+      `/sessions/${targetId}/checkpoints/import`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -256,6 +258,17 @@ describe("Live checkpoint restoration routes", () => {
     expect(importedResponse.status).toBe(201);
     const imported = (await importedResponse.json()).data;
     expect(imported.id).not.toBe(checkpointId);
+    expect(imported.sessionId).toBe(targetId);
+    const owner = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, targetId))
+      .get();
+    expect(owner).toMatchObject({
+      status: "terminated",
+      repoUrl: "/tmp/checkpoint-workspace",
+      model: saved.agentConfig?.model,
+    });
     expect((await restoreCheckpoint(imported.id)).agentConfig).toEqual(
       saved.agentConfig,
     );
@@ -263,7 +276,7 @@ describe("Live checkpoint restoration routes", () => {
       tokenUsage,
     );
 
-    const response = await restore(sourceId, imported.id, '{"createNew":true}');
+    const response = await restore(targetId, imported.id, '{"createNew":true}');
     const data = (await response.json()).data;
     if (data?.sessionId) managedIds.add(data.sessionId);
     expect(response.status).toBe(200);
