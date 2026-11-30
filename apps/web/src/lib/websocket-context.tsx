@@ -99,6 +99,7 @@ export function WebSocketProvider({
   const subscriptionsRef = useRef<Map<string, Set<(data: unknown) => void>>>(
     new Map(),
   );
+  const cursorsRef = useRef(new Map<string, string>());
   const messageQueueRef = useRef<QueuedMessage[]>(__testMessageQueue ?? []);
 
   // Build WebSocket URL
@@ -176,7 +177,13 @@ export function WebSocketProvider({
 
     for (const channel of subscriptionsRef.current.keys()) {
       try {
-        wsRef.current.send(JSON.stringify({ type: "subscribe", channel }));
+        wsRef.current.send(
+          JSON.stringify({
+            type: "subscribe",
+            channel,
+            cursor: cursorsRef.current.get(channel),
+          }),
+        );
       } catch {
         // Will be handled by message queue
       }
@@ -237,18 +244,39 @@ export function WebSocketProvider({
           const data = JSON.parse(event.data) as {
             type?: unknown;
             channel?: unknown;
+            cursor?: unknown;
             payload?: unknown;
             id?: unknown;
             ackRequired?: unknown;
             message?: {
               id?: unknown;
               channel?: unknown;
+              cursor?: unknown;
               payload?: unknown;
             };
           };
 
-          // Handle heartbeat
           if (data.type === "heartbeat") {
+            // The gateway expires connections that receive but never send.
+            ws.send(JSON.stringify({ type: "ping", timestamp: Date.now() }));
+            return;
+          }
+
+          if (data.type === "subscribed") {
+            if (
+              typeof data.channel === "string" &&
+              subscriptionsRef.current.has(data.channel)
+            ) {
+              // The gateway sends missed messages before this confirmation.
+              // An empty channel has no head yet; "0" replays its first events.
+              cursorsRef.current.set(
+                data.channel,
+                typeof data.cursor === "string" ? data.cursor : "0",
+              );
+            }
+            return;
+          }
+          if (data.type === "unsubscribed" || data.type === "error") {
             return;
           }
 
@@ -262,6 +290,9 @@ export function WebSocketProvider({
             const channel = hubMessage.channel;
 
             if (subscriptionsRef.current.has(channel)) {
+              if (typeof hubMessage.cursor === "string") {
+                cursorsRef.current.set(channel, hubMessage.cursor);
+              }
               const handlers = subscriptionsRef.current.get(channel);
               handlers?.forEach((handler) => {
                 try {
@@ -391,13 +422,17 @@ export function WebSocketProvider({
   const subscribe = useCallback(
     (channel: string, handler: (data: unknown) => void) => {
       // Add to subscriptions
-      if (!subscriptionsRef.current.has(channel)) {
+      const firstSubscriber = !subscriptionsRef.current.has(channel);
+      if (firstSubscriber) {
         subscriptionsRef.current.set(channel, new Set());
       }
       subscriptionsRef.current.get(channel)?.add(handler);
 
       // Send subscribe message if connected
-      if (wsRef.current?.readyState === WS_READY_STATE_OPEN) {
+      if (
+        firstSubscriber &&
+        wsRef.current?.readyState === WS_READY_STATE_OPEN
+      ) {
         try {
           wsRef.current.send(JSON.stringify({ type: "subscribe", channel }));
         } catch {
@@ -413,6 +448,7 @@ export function WebSocketProvider({
         // Unsubscribe from channel if no more handlers
         if (handlers?.size === 0) {
           subscriptionsRef.current.delete(channel);
+          cursorsRef.current.delete(channel);
           if (wsRef.current?.readyState === WS_READY_STATE_OPEN) {
             try {
               wsRef.current.send(
@@ -432,6 +468,7 @@ export function WebSocketProvider({
   const unsubscribeAll = useCallback(() => {
     const channels = Array.from(subscriptionsRef.current.keys());
     subscriptionsRef.current.clear();
+    cursorsRef.current.clear();
 
     if (wsRef.current?.readyState === WS_READY_STATE_OPEN) {
       for (const channel of channels) {
@@ -461,8 +498,9 @@ export function WebSocketProvider({
         wsRef.current = null;
       }
 
-      // Clear subscriptions
-      subscriptionsRef.current.clear();
+      // Mounted listeners survive endpoint or mock-mode changes. Cursors and
+      // outbound messages belong to the previous connection configuration.
+      cursorsRef.current.clear();
       messageQueueRef.current = [];
     };
   }, [connect]);

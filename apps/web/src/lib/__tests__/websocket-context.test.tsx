@@ -245,6 +245,85 @@ describe("WebSocketProvider", () => {
     expect(api).not.toBeNull();
     unmount();
   });
+
+  it("resumes each active channel from its last confirmed position", () => {
+    let api!: ReturnType<typeof useWebSocket>;
+    const onMessage = mock((_payload: unknown) => {});
+    function Probe() {
+      api = useWebSocket();
+      return null;
+    }
+
+    const view = render(
+      <WebSocketProvider
+        url="ws://example.test/ws"
+        __testCreateWebSocket={createWebSocket}
+      >
+        <Probe />
+      </WebSocketProvider>,
+    );
+    const first = MockWebSocket.instances[0]!;
+    act(() => first.open());
+    const stop = api.subscribe("system:dcg", onMessage);
+    const stopSecondListener = api.subscribe("system:dcg", () => {});
+    api.subscribe("user:notifications:operator", onMessage);
+    api.subscribe("system:health", onMessage);
+    const subscribeFrames = first.sent.map((frame) => JSON.parse(frame));
+    expect(subscribeFrames).toHaveLength(3);
+    const frame = (socket: MockWebSocket, value: unknown) =>
+      socket.onmessage?.({ data: JSON.stringify(value) });
+    frame(first, { type: "subscribed", channel: "system:dcg", cursor: "c1" });
+    frame(first, {
+      type: "subscribed",
+      channel: "user:notifications:operator",
+    });
+    frame(first, {
+      type: "subscribed",
+      channel: "system:health",
+      cursor: "health-head",
+    });
+    frame(first, {
+      type: "message",
+      message: { channel: "system:dcg", cursor: "c2", payload: "before" },
+    });
+    frame(first, { type: "heartbeat", serverTime: 42 });
+    expect(JSON.parse(first.sent.at(-1)!)).toEqual({
+      type: "ping",
+      timestamp: expect.any(Number),
+    });
+    stopSecondListener();
+    act(() => api.reconnect());
+    frame(first, {
+      type: "message",
+      message: { channel: "system:dcg", cursor: "stale", payload: "late" },
+    });
+    const second = MockWebSocket.instances[1]!;
+    act(() => second.open());
+    expect(second.sent.map((item) => JSON.parse(item))).toEqual([
+      { type: "subscribe", channel: "system:dcg", cursor: "c2" },
+      {
+        type: "subscribe",
+        channel: "user:notifications:operator",
+        cursor: "0",
+      },
+      { type: "subscribe", channel: "system:health", cursor: "health-head" },
+    ]);
+    frame(second, {
+      type: "message",
+      message: { channel: "system:dcg", cursor: "c3", payload: "replayed" },
+    });
+    expect(onMessage.mock.calls).toEqual([["before"], ["replayed"]]);
+    stop();
+    api.subscribe("system:dcg", onMessage);
+    act(() => api.reconnect());
+    const third = MockWebSocket.instances[2]!;
+    act(() => third.open());
+    expect(third.sent.map((item) => JSON.parse(item))).toContainEqual({
+      type: "subscribe",
+      channel: "system:dcg",
+    });
+    view.unmount();
+  });
 });
 
 describe("notification subscriptions", () => {
