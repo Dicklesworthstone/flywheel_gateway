@@ -1212,7 +1212,11 @@ export class JobService {
 
     this.emitEvent("job.completed", job, {
       durationMs,
-      output: job.output,
+      // The portable archive can contain an entire session transcript. Keep it
+      // on the authorized result endpoint instead of copying it into event logs.
+      ...(job.type === "session_export"
+        ? { outputUrl: `/jobs/${job.id}/output` }
+        : { output: job.output }),
     });
   }
 

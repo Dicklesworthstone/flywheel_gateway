@@ -1149,6 +1149,11 @@ export async function exportCheckpoint(
     );
   }
 
+  return createCheckpointArchive(checkpoint);
+}
+
+/** Encode an already materialized checkpoint without reopening its delta chain. */
+export async function createCheckpointArchive(checkpoint: Checkpoint): Promise<ExportedCheckpoint> {
   // Resolve delta to full checkpoint for export
   const fullCheckpoint = standalone(checkpoint as DeltaCheckpoint);
 

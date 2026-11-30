@@ -13566,6 +13566,65 @@
         }
       }
     },
+    "/backups/{id}/export": {
+      "get": {
+        "tags": [
+          "Backups"
+        ],
+        "summary": "GET /backups/{id}/export",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful operation"
+          },
+          "400": {
+            "description": "Validation or request error"
+          },
+          "404": {
+            "description": "Resource not found"
+          }
+        }
+      }
+    },
+    "/backups/import": {
+      "post": {
+        "tags": [
+          "Backups"
+        ],
+        "summary": "POST /backups/import",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation"
+          },
+          "400": {
+            "description": "Validation or request error"
+          },
+          "404": {
+            "description": "Resource not found"
+          }
+        }
+      }
+    },
     "/backups/{id}/restore": {
       "post": {
         "tags": ["Backups"],
@@ -22894,6 +22953,25 @@
       "get": {
         "tags": ["Scanner"],
         "summary": "GET /scanner/health",
+        "responses": {
+          "200": {
+            "description": "Successful operation"
+          },
+          "400": {
+            "description": "Validation or request error"
+          },
+          "404": {
+            "description": "Resource not found"
+          }
+        }
+      }
+    },
+    "/search/outputs/stream": {
+      "get": {
+        "tags": [
+          "Search"
+        ],
+        "summary": "GET /search/outputs/stream",
         "responses": {
           "200": {
             "description": "Successful operation"

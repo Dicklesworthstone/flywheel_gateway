@@ -9,10 +9,13 @@ import type { JobHandler, JobType } from "../../types/job.types";
 import { CodebaseScanHandler } from "./codebase-scan.handler";
 import { ContextBuildHandler } from "./context-build.handler";
 
+import { SessionExportHandler } from "./session-export.handler";
+
 // Handler registry
 const handlers: Partial<Record<JobType, JobHandler>> = {
   codebase_scan: new CodebaseScanHandler(),
   context_build: new ContextBuildHandler(),
+  session_export: new SessionExportHandler(),
 };
 
 /**
