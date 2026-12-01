@@ -15,6 +15,7 @@ Welcome to the Flywheel Gateway User Guide. This documentation covers how to use
 9. [Troubleshooting](./troubleshooting.md) - Common issues and solutions
 
 10. [Pipelines](./pipelines.md) - Multi-step workflows, schedules, webhooks, and bead triggers
+11. [Agent Handoffs](./handoffs.md) - Transfer work with verified context delivery and recovery receipts
 
 ## Quick Links
 

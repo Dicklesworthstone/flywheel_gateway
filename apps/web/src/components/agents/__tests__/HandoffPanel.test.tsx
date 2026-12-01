@@ -1,0 +1,605 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import type { HandoffContext } from "@flywheel/shared/types";
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type {
+  HandoffAgent,
+  HandoffDeliveryReceipt,
+  HandoffDetail,
+} from "../../../hooks/useHandoffs";
+import { useUiStore } from "../../../stores/ui";
+import { HandoffPanel } from "../HandoffPanel";
+
+try {
+  GlobalRegistrator.register();
+} catch {
+  // Another DOM test may already have registered the environment.
+}
+const { cleanup, fireEvent, render, waitFor } = await import(
+  "@testing-library/react"
+);
+const originalFetch = globalThis.fetch;
+const clients = new Set<QueryClient>();
+
+function participant(
+  agentId: string,
+  overrides: Partial<HandoffAgent> = {},
+): HandoffAgent {
+  return {
+    agentId,
+    driver: "sdk",
+    state: "idle",
+    config: {
+      workspaceId: "workspace-a",
+      workingDirectory: "/work/repository",
+    },
+    handoffCapabilities: {
+      capture: true,
+      receive: true,
+      ready: true,
+      reason: null,
+    },
+    ...overrides,
+  };
+}
+
+function context(): HandoffContext {
+  return {
+    taskDescription: "Finish the release checks",
+    currentPhase: "testing",
+    progressPercentage: 60,
+    startedAt: new Date(),
+    filesModified: [],
+    filesCreated: [],
+    filesDeleted: [],
+    uncommittedChanges: [],
+    decisionsMade: [],
+    conversationSummary: "Keep the stable public API.",
+    keyPoints: [],
+    userRequirements: [],
+    constraints: ["Preserve compatibility"],
+    workingMemory: {},
+    hypotheses: [],
+    todoItems: [{ task: "Run release checks", priority: 5, status: "pending" }],
+    environmentSnapshot: {
+      workingDirectory: "/work/repository",
+      gitBranch: "main",
+      gitCommit: "abc",
+      uncommittedFiles: [],
+      envVars: {},
+    },
+  };
+}
+
+function handoff(overrides: Partial<HandoffDetail> = {}): HandoffDetail {
+  return {
+    id: "handoff-1",
+    phase: "pending",
+    sourceAgentId: "source",
+    targetAgentId: "receiver",
+    projectId: "workspace-a",
+    reason: "user_requested",
+    urgency: "normal",
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    ...overrides,
+  };
+}
+
+function receipt(
+  status: HandoffDeliveryReceipt["status"] = "verified",
+): HandoffDeliveryReceipt {
+  return {
+    handoffId: "handoff-1",
+    sourceAgentId: "source",
+    targetAgentId: "receiver",
+    status,
+    contextDigest: "verified-context-digest",
+    safetyCheckpointId: "receiver-recovery-checkpoint",
+    ...(status === "verified" && { deliveredAt: new Date().toISOString() }),
+    sourcePaused: true,
+    targetPaused: status !== "verified",
+  };
+}
+
+function response(data: unknown, status = 200) {
+  return Response.json({ data }, { status });
+}
+
+interface RecordedRequest {
+  path: string;
+  method: string;
+  body?: Record<string, unknown>;
+}
+
+/** Exercise the component's actual HTTP requests and authoritative refreshes. */
+function server(
+  options: {
+    records?: HandoffDetail[];
+    participants?: HandoffAgent[];
+    uncertain?: boolean;
+    createError?: string;
+  } = {},
+) {
+  const participants = options.participants ?? [
+    participant("source"),
+    participant("receiver"),
+  ];
+  const records = options.records ?? [];
+  const contexts = new Map(records.map((record) => [record.id, context()]));
+  const requests: RecordedRequest[] = [];
+  const fetch = mock(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input), "http://gateway.test");
+      const path = url.pathname;
+      const method = init?.method ?? "GET";
+      const body = init?.body
+        ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+        : undefined;
+      requests.push({ path, method, ...(body && { body }) });
+      if (path.startsWith("/api/agents/")) {
+        const agent = participants.find(
+          (item) =>
+            item.agentId ===
+            decodeURIComponent(path.slice("/api/agents/".length)),
+        );
+        return agent
+          ? response(agent)
+          : Response.json(
+              { error: { message: "Agent unavailable" } },
+              { status: 404 },
+            );
+      }
+      if (method === "GET" && path.startsWith("/api/handoffs/source/")) {
+        const id = decodeURIComponent(
+          path.slice("/api/handoffs/source/".length),
+        );
+        return response(
+          records.filter((record) => record.sourceAgentId === id),
+        );
+      }
+      if (method === "GET" && path.startsWith("/api/handoffs/target/")) {
+        const id = decodeURIComponent(
+          path.slice("/api/handoffs/target/".length),
+        );
+        return response(
+          records.filter((record) => record.targetAgentId === id),
+        );
+      }
+      if (method === "GET" && path.startsWith("/api/handoffs/broadcast/")) {
+        return response(
+          records.filter(
+            (record) =>
+              record.targetAgentId === null && record.phase === "pending",
+          ),
+        );
+      }
+      if (method === "POST" && path === "/api/handoffs") {
+        if (options.createError)
+          return Response.json(
+            { error: { message: options.createError } },
+            { status: 409 },
+          );
+        const record = handoff({
+          id: "created-handoff",
+          sourceAgentId: String(body?.["sourceAgentId"]),
+          targetAgentId: String(body?.["targetAgentId"]),
+          projectId: String(body?.["projectId"]),
+        });
+        records.push(record);
+        contexts.set(record.id, {
+          ...context(),
+          ...(body?.["context"] as HandoffContext),
+        });
+        return response({ handoffId: record.id, phase: record.phase }, 201);
+      }
+      const match =
+        /^\/api\/handoffs\/([^/]+)(?:\/(context|accept|reject|cancel))?$/.exec(
+          path,
+        );
+      const record = records.find((item) => item.id === match?.[1]);
+      if (!record)
+        return Response.json(
+          { error: { message: `Unknown endpoint: ${path}` } },
+          { status: 404 },
+        );
+      if (method === "GET")
+        return response(
+          match?.[2] === "context"
+            ? { context: contexts.get(record.id), sizeBytes: 512 }
+            : record,
+        );
+      if (match?.[2] === "accept") {
+        record.deliveryReceipt = receipt(
+          options.uncertain ? "uncertain" : "verified",
+        );
+        record.phase = options.uncertain ? "failed" : "complete";
+        if (options.uncertain) {
+          record.error = {
+            code: "HANDOFF_DELIVERY_FAILED",
+            message:
+              "Receiver verification failed; inspect recovery checkpoint.",
+            recoverable: false,
+          };
+          return Response.json(
+            {
+              error: {
+                message: record.error.message,
+                details: { deliveryReceipt: record.deliveryReceipt },
+              },
+            },
+            { status: 409 },
+          );
+        }
+        return response({
+          handoffId: record.id,
+          phase: record.phase,
+          deliveryReceipt: record.deliveryReceipt,
+        });
+      }
+      if (match?.[2] === "reject") {
+        record.phase = "rejected";
+        record.acknowledgment = {
+          receivingAgentId: String(body?.["receivingAgentId"]),
+          status: "rejected",
+          rejectionReason: String(body?.["reason"]),
+        };
+      } else if (match?.[2] === "cancel") record.phase = "cancelled";
+      return response({ handoffId: record.id, phase: record.phase });
+    },
+  );
+  globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
+  return { requests, records, contexts, participants, fetch };
+}
+
+function renderPanel(participants: HandoffAgent[], agentId = "source") {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: 0 },
+      mutations: { retry: false },
+    },
+  });
+  clients.add(client);
+  return render(
+    <QueryClientProvider client={client}>
+      <HandoffPanel
+        agentId={agentId}
+        agents={participants}
+        onInspectAgent={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  useUiStore.getState().setMockMode(false);
+});
+afterEach(() => {
+  cleanup();
+  for (const client of clients) client.clear();
+  clients.clear();
+  globalThis.fetch = originalFetch;
+  useUiStore.getState().setMockMode(false);
+});
+
+describe("Agent handoff workflow", () => {
+  test("creates a real request payload with preserved continuation context and only compatible receivers", async () => {
+    const api = server({
+      participants: [
+        participant("source"),
+        participant("receiver"),
+        participant("other-workspace", {
+          config: {
+            workspaceId: "workspace-b",
+            workingDirectory: "/work/repository",
+          },
+        }),
+        participant("other-directory", {
+          config: {
+            workspaceId: "workspace-a",
+            workingDirectory: "/work/other",
+          },
+        }),
+        participant("unsupported", {
+          handoffCapabilities: {
+            capture: true,
+            receive: false,
+            ready: true,
+            reason: "Context import unsupported",
+          },
+        }),
+        participant("working", {
+          state: "working",
+          handoffCapabilities: {
+            capture: true,
+            receive: true,
+            ready: false,
+            reason: "Agent is busy",
+          },
+        }),
+      ],
+    });
+    const view = renderPanel(api.participants);
+    await waitFor(() =>
+      expect(
+        view.getByRole("option", { name: "receiver (sdk, idle)" }),
+      ).toBeDefined(),
+    );
+    expect(
+      view.queryByRole("option", {
+        name: /other-workspace|other-directory|unsupported|working/,
+      }),
+    ).toBeNull();
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Task to continue"), {
+      target: { value: "Finish release verification" },
+    });
+    fireEvent.change(view.getByLabelText("Conversation summary"), {
+      target: { value: "We chose a backwards-compatible migration." },
+    });
+    fireEvent.change(view.getByLabelText("Next steps (one per line)"), {
+      target: { value: "Run integration checks\nReview release notes" },
+    });
+    fireEvent.change(view.getByLabelText("Constraints (one per line)"), {
+      target: { value: "Preserve API compatibility" },
+    });
+    fireEvent.change(view.getByLabelText("Progress (%)"), {
+      target: { value: "65" },
+    });
+    fireEvent.change(view.getByLabelText("Bead ID (optional)"), {
+      target: { value: "bd-release" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Request handoff" }));
+    await waitFor(() =>
+      expect(view.getByText(/Handoff requested\./)).toBeDefined(),
+    );
+    const created = api.requests.find((request) => request.method === "POST");
+    expect(created?.path).toBe("/api/handoffs");
+    expect(created?.body).toMatchObject({
+      sourceAgentId: "source",
+      targetAgentId: "receiver",
+      projectId: "workspace-a",
+      beadId: "bd-release",
+      context: {
+        taskDescription: "Finish release verification",
+        conversationSummary: "We chose a backwards-compatible migration.",
+        progressPercentage: 65,
+        todoItems: [
+          { task: "Run integration checks", priority: 5, status: "pending" },
+          { task: "Review release notes", priority: 5, status: "pending" },
+        ],
+        constraints: ["Preserve API compatibility"],
+        environmentSnapshot: { workingDirectory: "/work/repository" },
+      },
+      preferences: {
+        requireAcknowledgment: true,
+        allowPartialTransfer: false,
+        timeoutMs: 300_000,
+      },
+    });
+    expect(
+      api.requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+  });
+
+  test("uses the working directory as the workspace for agent eligibility and handoff requests", async () => {
+    const api = server({
+      participants: [
+        participant("source", {
+          config: { workingDirectory: "/work/standalone" },
+        }),
+        participant("receiver", {
+          config: { workingDirectory: "/work/standalone" },
+        }),
+        participant("different-directory", {
+          config: { workingDirectory: "/work/different" },
+        }),
+      ],
+    });
+    const view = renderPanel(api.participants);
+    await waitFor(() =>
+      expect(
+        view.getByRole("option", { name: "receiver (sdk, idle)" }),
+      ).toBeDefined(),
+    );
+    expect(
+      view.queryByRole("option", { name: /different-directory/ }),
+    ).toBeNull();
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Task to continue"), {
+      target: { value: "Continue the directory-scoped task" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Request handoff" }));
+    await waitFor(() =>
+      expect(view.getByText(/Handoff requested\./)).toBeDefined(),
+    );
+    expect(
+      api.requests.find((request) => request.method === "POST")?.body,
+    ).toMatchObject({
+      sourceAgentId: "source",
+      targetAgentId: "receiver",
+      projectId: "/work/standalone",
+      context: {
+        environmentSnapshot: { workingDirectory: "/work/standalone" },
+      },
+    });
+  });
+
+  test("retains the complete draft and API error after a failed request and refresh", async () => {
+    const api = server({
+      createError: "Source is already reserved by another handoff.",
+    });
+    const view = renderPanel(api.participants);
+    await waitFor(() =>
+      expect(
+        view.getByRole("option", { name: "receiver (sdk, idle)" }),
+      ).toBeDefined(),
+    );
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Task to continue"), {
+      target: { value: "Do not lose this task" },
+    });
+    fireEvent.change(view.getByLabelText("Conversation summary"), {
+      target: { value: "Keep this detailed summary" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Request handoff" }));
+    await waitFor(() =>
+      expect(
+        view.getByText("Source is already reserved by another handoff."),
+      ).toBeDefined(),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Refresh handoffs" }));
+    await waitFor(() =>
+      expect(
+        (view.getByLabelText("Task to continue") as HTMLTextAreaElement).value,
+      ).toBe("Do not lose this task"),
+    );
+    expect(
+      (view.getByLabelText("Conversation summary") as HTMLTextAreaElement)
+        .value,
+    ).toBe("Keep this detailed summary");
+    expect(
+      view.getByText("Source is already reserved by another handoff."),
+    ).toBeDefined();
+  });
+
+  test("accepts as the selected receiver and shows verified delivery plus the recovery checkpoint", async () => {
+    const api = server({ records: [handoff()] });
+    const view = renderPanel(api.participants, "receiver");
+    await waitFor(() =>
+      expect(
+        (
+          view.getByRole("button", {
+            name: "Accept handoff",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
+    fireEvent.change(
+      view.getByLabelText("Response note (required to reject)"),
+      { target: { value: "Ready to continue" } },
+    );
+    fireEvent.click(view.getByRole("button", { name: "Accept handoff" }));
+    await waitFor(() =>
+      expect(view.getByText("Context delivery verified")).toBeDefined(),
+    );
+    expect(
+      view.getByText("Handoff completed with verified context delivery."),
+    ).toBeDefined();
+    expect(view.getByText("receiver-recovery-checkpoint")).toBeDefined();
+    expect(api.requests.find((request) => request.method === "POST")).toEqual({
+      path: "/api/handoffs/handoff-1/accept",
+      method: "POST",
+      body: {
+        receivingAgentId: "receiver",
+        receiverNotes: "Ready to continue",
+      },
+    });
+  });
+
+  test("preserves uncertain receipt evidence without presenting a successful transfer", async () => {
+    const api = server({ records: [handoff()], uncertain: true });
+    const view = renderPanel(api.participants, "receiver");
+    await waitFor(() =>
+      expect(
+        (
+          view.getByRole("button", {
+            name: "Accept handoff",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Accept handoff" }));
+    await waitFor(() =>
+      expect(view.getByText("Context delivery is uncertain")).toBeDefined(),
+    );
+    expect(view.getByText("receiver-recovery-checkpoint")).toBeDefined();
+    expect(view.queryByText("Context delivery verified")).toBeNull();
+    expect(
+      view.queryByText("Handoff completed with verified context delivery."),
+    ).toBeNull();
+    expect(view.queryByRole("button", { name: "Accept handoff" })).toBeNull();
+    expect(
+      api.requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+  });
+
+  test("requires a rejection reason and sends the selected receiver identity", async () => {
+    const api = server({ records: [handoff()] });
+    const view = renderPanel(api.participants, "receiver");
+    await waitFor(() =>
+      expect(
+        view.getByRole("button", { name: "Reject handoff" }),
+      ).toBeDefined(),
+    );
+    expect(
+      (
+        view.getByRole("button", {
+          name: "Reject handoff",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    fireEvent.change(
+      view.getByLabelText("Response note (required to reject)"),
+      { target: { value: "I am assigned to another task." } },
+    );
+    fireEvent.click(view.getByRole("button", { name: "Reject handoff" }));
+    await waitFor(() =>
+      expect(view.getByText("Handoff rejected.")).toBeDefined(),
+    );
+    expect(
+      api.requests.find((request) => request.method === "POST")?.body,
+    ).toEqual({
+      receivingAgentId: "receiver",
+      reason: "I am assigned to another task.",
+    });
+  });
+
+  test("cancels an outgoing request using the source identity", async () => {
+    const api = server({ records: [handoff()] });
+    const view = renderPanel(api.participants);
+    await waitFor(() =>
+      expect(
+        view.getByRole("button", { name: "Cancel handoff" }),
+      ).toBeDefined(),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Cancel handoff" }));
+    await waitFor(() =>
+      expect(view.getByText("Handoff cancelled.")).toBeDefined(),
+    );
+    expect(api.requests.find((request) => request.method === "POST")).toEqual({
+      path: "/api/handoffs/handoff-1/cancel",
+      method: "POST",
+      body: {
+        agentId: "source",
+        reason: "Cancelled by the source agent's operator",
+      },
+    });
+  });
+
+  test("does not fetch or mutate live handoffs in demo mode", async () => {
+    const api = server();
+    useUiStore.getState().setMockMode(true);
+    const view = renderPanel(api.participants);
+    expect(
+      view.getByText(
+        "Turn off demo mode to create or respond to live handoffs.",
+      ),
+    ).toBeDefined();
+    expect(
+      (
+        view.getByRole("button", {
+          name: "Request handoff",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(api.fetch).not.toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,818 @@
+import type {
+  HandoffReason,
+  HandoffUrgency,
+  TaskPhase,
+} from "@flywheel/shared/types";
+import { useEffect, useRef, useState } from "react";
+import {
+  type HandoffAgent,
+  type HandoffAgentSummary,
+  type HandoffDeliveryReceipt,
+  HandoffRequestError,
+  useHandoffs,
+} from "../../hooks/useHandoffs";
+import { StatusPill, type Tone } from "../ui/StatusPill";
+
+const reasons: Record<HandoffReason, string> = {
+  user_requested: "Manual transfer",
+  session_limit: "Context limit",
+  specialization_needed: "Different expertise needed",
+  agent_unavailable: "Source becoming unavailable",
+  load_balancing: "Balance work",
+  error_recovery: "Recover interrupted work",
+};
+const phases: TaskPhase[] = [
+  "not_started",
+  "planning",
+  "implementing",
+  "testing",
+  "reviewing",
+  "completing",
+];
+const tones: Record<string, Tone> = {
+  pending: "warning",
+  transfer: "info",
+  complete: "positive",
+  failed: "danger",
+  rejected: "muted",
+  cancelled: "muted",
+};
+const fieldStyle = { display: "grid", gap: 6 };
+
+function time(value: string | undefined): string {
+  if (!value) return "Not recorded";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+function lines(value: string): string[] {
+  return value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function sameWorkspace(source: HandoffAgent, target: HandoffAgent): boolean {
+  return (
+    source.config.workspaceId === target.config.workspaceId &&
+    source.config.workingDirectory === target.config.workingDirectory
+  );
+}
+
+function DeliveryReceipt({ receipt }: { receipt: HandoffDeliveryReceipt }) {
+  return (
+    <div
+      style={{
+        padding: 12,
+        border: "1px solid var(--border)",
+        borderRadius: 8,
+      }}
+    >
+      <output style={{ fontWeight: 600 }}>
+        {receipt.status === "verified"
+          ? "Context delivery verified"
+          : receipt.status === "uncertain"
+            ? "Context delivery is uncertain"
+            : "Context was not applied"}
+      </output>
+      {receipt.status === "uncertain" && (
+        <p>
+          Inspect the receiving agent and recovery checkpoint before continuing.
+          Retrying may duplicate context that was already imported.
+        </p>
+      )}
+      {receipt.status === "verified" && (
+        <p>
+          The receiving agent has the handoff context. Send its next prompt when
+          ready to continue.
+        </p>
+      )}
+      <p className="muted">
+        Source {receipt.sourcePaused ? "paused" : "not paused"} · Receiver{" "}
+        {receipt.targetPaused ? "paused" : "not paused"}
+        {receipt.deliveredAt ? ` · Verified ${time(receipt.deliveredAt)}` : ""}
+      </p>
+      {receipt.safetyCheckpointId && (
+        <p>
+          Receiver recovery checkpoint:{" "}
+          <code>{receipt.safetyCheckpointId}</code>
+        </p>
+      )}
+      <details>
+        <summary>Delivery evidence</summary>
+        <pre
+          style={{
+            overflow: "auto",
+            whiteSpace: "pre-wrap",
+            overflowWrap: "anywhere",
+          }}
+        >
+          {JSON.stringify(receipt, null, 2)}
+        </pre>
+      </details>
+    </div>
+  );
+}
+
+export function HandoffPanel({
+  agentId,
+  agents,
+  onInspectAgent,
+}: {
+  agentId: string;
+  agents: HandoffAgentSummary[];
+  onInspectAgent: (agentId: string) => void;
+}) {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const handoffs = useHandoffs(agentId, agents, selectedId);
+  const [receiverId, setReceiverId] = useState("");
+  const [task, setTask] = useState("");
+  const [summary, setSummary] = useState("");
+  const [todos, setTodos] = useState("");
+  const [constraints, setConstraints] = useState("");
+  const [beadId, setBeadId] = useState("");
+  const [reason, setReason] = useState<HandoffReason>("user_requested");
+  const [urgency, setUrgency] = useState<HandoffUrgency>("normal");
+  const [phase, setPhase] = useState<TaskPhase>("implementing");
+  const [progress, setProgress] = useState("0");
+  const [expiresMinutes, setExpiresMinutes] = useState("5");
+  const [responseNote, setResponseNote] = useState("");
+  const [actionError, setActionError] = useState<Error | null>(null);
+  const [outcome, setOutcome] = useState<string | null>(null);
+  const [actionReceipt, setActionReceipt] = useState<
+    HandoffDeliveryReceipt | undefined
+  >();
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const history = handoffs.history.data ?? [];
+  useEffect(() => {
+    if (!selectedId && history[0]) setSelectedId(history[0].id);
+  }, [history, selectedId]);
+  const source = handoffs.source;
+  const participants = handoffs.participants.data?.agents ?? [];
+  const availableReceivers = source
+    ? participants.filter(
+        (agent) =>
+          agent.agentId !== agentId &&
+          agent.handoffCapabilities?.receive &&
+          agent.handoffCapabilities.ready &&
+          sameWorkspace(source, agent),
+      )
+    : [];
+  const receiver = availableReceivers.find(
+    (agent) => agent.agentId === receiverId,
+  );
+  const sourceReady = Boolean(
+    source?.handoffCapabilities?.capture && source.handoffCapabilities.ready,
+  );
+  const busy = handoffs.action.isPending;
+  const detail = handoffs.detail.data;
+  const detailSource = participants.find(
+    (agent) => agent.agentId === detail?.sourceAgentId,
+  );
+  const receiving = Boolean(
+    detail &&
+      detail.sourceAgentId !== agentId &&
+      (detail.targetAgentId === null || detail.targetAgentId === agentId),
+  );
+  const expired = detail ? Date.parse(detail.expiresAt) <= Date.now() : false;
+  const canAccept = Boolean(
+    receiving &&
+      source?.handoffCapabilities?.receive &&
+      source.handoffCapabilities.ready &&
+      detailSource?.handoffCapabilities?.capture &&
+      detailSource.handoffCapabilities.ready &&
+      sameWorkspace(source, detailSource) &&
+      detail?.projectId === source.config.workspaceId &&
+      !expired,
+  );
+  const receipt =
+    actionReceipt?.handoffId === selectedId
+      ? actionReceipt
+      : detail?.deliveryReceipt;
+  const context = handoffs.context.data?.context;
+  const sourceError = handoffs.participants.data?.errors.find(
+    (error) => error.agentId === agentId,
+  )?.message;
+
+  function selectHandoff(id: string) {
+    setSelectedId(id);
+    setResponseNote("");
+    setActionError(null);
+    setOutcome(null);
+    setActionReceipt(undefined);
+  }
+
+  async function perform(
+    input: Parameters<typeof handoffs.action.mutateAsync>[0],
+  ) {
+    setActionError(null);
+    setOutcome(null);
+    setActionReceipt(undefined);
+    try {
+      const result = await handoffs.action.mutateAsync(input);
+      if (!mounted.current) return;
+      setActionReceipt(result.deliveryReceipt);
+      if (input.action === "create") {
+        setSelectedId(result.handoffId);
+        setOutcome(
+          "Handoff requested. The receiving agent must accept before context and resources transfer.",
+        );
+      } else if (input.action === "accept") {
+        setOutcome(
+          result.phase === "complete" &&
+            result.deliveryReceipt?.status === "verified"
+            ? "Handoff completed with verified context delivery."
+            : "Acceptance returned without confirmed completion. Review the current handoff and delivery evidence.",
+        );
+      } else {
+        setOutcome(
+          input.action === "reject"
+            ? "Handoff rejected."
+            : "Handoff cancelled.",
+        );
+      }
+    } catch (error) {
+      if (!mounted.current) return;
+      setActionError(
+        error instanceof Error ? error : new Error("Handoff action failed."),
+      );
+      if (error instanceof HandoffRequestError)
+        setActionReceipt(error.deliveryReceipt);
+    }
+  }
+
+  function createHandoff() {
+    if (!source || !sourceReady || !receiver) {
+      setActionError(
+        new Error(
+          "Choose an available receiving agent in the same workspace. Both agents must be ready for handoff.",
+        ),
+      );
+      return;
+    }
+    if (!task.trim()) {
+      setActionError(
+        new Error(
+          "Describe the task that the receiving agent should continue.",
+        ),
+      );
+      return;
+    }
+    const progressPercentage = Number(progress);
+    const minutes = Number(expiresMinutes);
+    if (
+      !progress.trim() ||
+      !Number.isFinite(progressPercentage) ||
+      progressPercentage < 0 ||
+      progressPercentage > 100
+    ) {
+      setActionError(new Error("Progress must be a number from 0 to 100."));
+      return;
+    }
+    if (
+      !expiresMinutes.trim() ||
+      !Number.isFinite(minutes) ||
+      minutes < 1 ||
+      minutes > 30
+    ) {
+      setActionError(
+        new Error("Choose an expiration between 1 and 30 minutes."),
+      );
+      return;
+    }
+    void perform({
+      action: "create",
+      input: {
+        sourceAgentId: agentId,
+        targetAgentId: receiver.agentId,
+        projectId: source.config.workspaceId,
+        ...(beadId.trim() && { beadId: beadId.trim() }),
+        reason,
+        urgency,
+        context: {
+          taskDescription: task.trim(),
+          conversationSummary: summary.trim(),
+          currentPhase: phase,
+          progressPercentage,
+          todoItems: lines(todos).map((item) => ({
+            task: item,
+            priority: 5,
+            status: "pending",
+          })),
+          constraints: lines(constraints),
+          environmentSnapshot: {
+            workingDirectory: source.config.workingDirectory,
+            gitBranch: "",
+            gitCommit: "",
+            uncommittedFiles: [],
+            envVars: {},
+          },
+        },
+        preferences: {
+          requireAcknowledgment: true,
+          allowPartialTransfer: false,
+          timeoutMs: Math.round(minutes * 60_000),
+          fallbackBehavior: "escalate",
+        },
+      },
+    });
+  }
+
+  return (
+    <section
+      className="card"
+      style={{ marginTop: 16 }}
+      aria-label="Agent handoffs"
+    >
+      <div className="card__header">
+        <h3>Agent handoffs</h3>
+        <button
+          type="button"
+          disabled={busy || handoffs.mockMode || !agentId}
+          onClick={() => {
+            void handoffs.refresh();
+          }}
+        >
+          Refresh handoffs
+        </button>
+      </div>
+      <p className="muted">
+        Transfer a task, its context, and owned resources to another agent.
+        Acceptance imports the context; send the next prompt when you are ready
+        to continue.
+      </p>
+      {!agentId && <p>Select an agent to view handoffs.</p>}
+      {handoffs.mockMode && (
+        <p>Turn off demo mode to create or respond to live handoffs.</p>
+      )}
+      {source && (
+        <p className="muted">
+          Source <code>{agentId}</code> · Workspace{" "}
+          <code>{source.config.workspaceId}</code> ·{" "}
+          <code>{source.config.workingDirectory}</code>
+        </p>
+      )}
+      {sourceError && <p role="alert">Agent details: {sourceError}</p>}
+      {handoffs.history.error && (
+        <p role="alert">
+          Could not load handoffs: {handoffs.history.error.message}
+        </p>
+      )}
+      {actionError && <p role="alert">{actionError.message}</p>}
+      {outcome && (
+        <output style={{ display: "block", marginBottom: 12 }}>
+          {outcome}
+        </output>
+      )}
+
+      <details open={history.length === 0}>
+        <summary>Request a handoff</summary>
+        {!sourceReady && !handoffs.mockMode && agentId && (
+          <p className="muted">
+            {source?.handoffCapabilities?.reason ??
+              (handoffs.participants.isLoading
+                ? "Checking agent handoff support…"
+                : "This agent does not report ready, verified handoff support.")}
+          </p>
+        )}
+        {sourceReady && availableReceivers.length === 0 && (
+          <p>
+            No compatible receiving agents are ready in this workspace. Start an
+            agent in the same working directory, then refresh.
+          </p>
+        )}
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            createHandoff();
+          }}
+        >
+          <fieldset
+            disabled={busy || handoffs.mockMode || !sourceReady}
+            style={{ border: 0, padding: 0, display: "grid", gap: 12 }}
+          >
+            <label style={fieldStyle}>
+              Receiving agent
+              <select
+                value={receiverId}
+                onChange={(event) => setReceiverId(event.target.value)}
+                required
+              >
+                <option value="">Choose a receiving agent</option>
+                {availableReceivers.map((agent) => (
+                  <option key={agent.agentId} value={agent.agentId}>
+                    {agent.agentId} ({agent.driver}, {agent.state})
+                  </option>
+                ))}
+              </select>
+            </label>
+            {receiverId && !receiver && (
+              <output>
+                The selected receiver is no longer ready. Choose another agent
+                or refresh.
+              </output>
+            )}
+            <label style={fieldStyle}>
+              Task to continue
+              <textarea
+                value={task}
+                onChange={(event) => setTask(event.target.value)}
+                rows={3}
+                required
+                placeholder="Describe the work and the intended outcome."
+              />
+            </label>
+            <label style={fieldStyle}>
+              Conversation summary
+              <textarea
+                value={summary}
+                onChange={(event) => setSummary(event.target.value)}
+                rows={3}
+                placeholder="Preserve the decisions and context the receiver needs."
+              />
+            </label>
+            <div className="grid grid--2">
+              <label style={fieldStyle}>
+                Next steps (one per line)
+                <textarea
+                  value={todos}
+                  onChange={(event) => setTodos(event.target.value)}
+                  rows={3}
+                />
+              </label>
+              <label style={fieldStyle}>
+                Constraints (one per line)
+                <textarea
+                  value={constraints}
+                  onChange={(event) => setConstraints(event.target.value)}
+                  rows={3}
+                />
+              </label>
+              <label style={fieldStyle}>
+                Reason
+                <select
+                  value={reason}
+                  onChange={(event) =>
+                    setReason(event.target.value as HandoffReason)
+                  }
+                >
+                  {Object.entries(reasons).map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={fieldStyle}>
+                Urgency
+                <select
+                  value={urgency}
+                  onChange={(event) =>
+                    setUrgency(event.target.value as HandoffUrgency)
+                  }
+                >
+                  {["low", "normal", "high", "critical"].map((value) => (
+                    <option key={value} value={value}>
+                      {value}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={fieldStyle}>
+                Current task phase
+                <select
+                  value={phase}
+                  onChange={(event) =>
+                    setPhase(event.target.value as TaskPhase)
+                  }
+                >
+                  {phases.map((value) => (
+                    <option key={value} value={value}>
+                      {value.replaceAll("_", " ")}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={fieldStyle}>
+                Progress (%)
+                <input
+                  type="number"
+                  value={progress}
+                  min={0}
+                  max={100}
+                  step="any"
+                  onChange={(event) => setProgress(event.target.value)}
+                  required
+                />
+              </label>
+              <label style={fieldStyle}>
+                Bead ID (optional)
+                <input
+                  value={beadId}
+                  onChange={(event) => setBeadId(event.target.value)}
+                />
+              </label>
+              <label style={fieldStyle}>
+                Expires in minutes
+                <input
+                  type="number"
+                  value={expiresMinutes}
+                  min={1}
+                  max={30}
+                  step="any"
+                  onChange={(event) => setExpiresMinutes(event.target.value)}
+                  required
+                />
+              </label>
+            </div>
+            <p className="muted">
+              The gateway includes the source agent’s reservations and
+              checkpoints. The receiver must accept, and all requested resources
+              must transfer.
+            </p>
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={!receiver || !task.trim()}
+            >
+              {busy ? "Submitting…" : "Request handoff"}
+            </button>
+          </fieldset>
+        </form>
+      </details>
+
+      <div className="grid grid--2" style={{ marginTop: 16 }}>
+        <div>
+          <h4>Recent handoffs</h4>
+          {handoffs.history.isLoading && <p>Loading handoffs…</p>}
+          {!handoffs.history.isLoading && history.length === 0 && (
+            <p className="muted">No handoffs found for this agent.</p>
+          )}
+          <ul
+            style={{ listStyle: "none", padding: 0, display: "grid", gap: 8 }}
+          >
+            {history.map((handoff) => (
+              <li key={handoff.id}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-pressed={selectedId === handoff.id}
+                  onClick={() => selectHandoff(handoff.id)}
+                  style={{
+                    width: "100%",
+                    textAlign: "left",
+                    display: "grid",
+                    gap: 6,
+                  }}
+                >
+                  <span>
+                    {handoff.sourceAgentId === agentId
+                      ? "Outgoing"
+                      : handoff.targetAgentId === null
+                        ? "Workspace request"
+                        : "Incoming"}
+                    : <code>{handoff.id}</code>
+                  </span>
+                  <span>
+                    {handoff.sourceAgentId} →{" "}
+                    {handoff.targetAgentId ?? "Any available agent"}
+                  </span>
+                  <span>
+                    <StatusPill tone={tones[handoff.phase] ?? "muted"}>
+                      {handoff.phase}
+                    </StatusPill>{" "}
+                    {reasons[handoff.reason]} · {time(handoff.createdAt)}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+        {selectedId && (
+          <section aria-label="Selected handoff">
+            <h4>Handoff details</h4>
+            {handoffs.detail.isLoading && <p>Loading handoff details…</p>}
+            {handoffs.detail.error && (
+              <p role="alert">{handoffs.detail.error.message}</p>
+            )}
+            {detail && (
+              <>
+                <p>
+                  <code>{detail.id}</code> ·{" "}
+                  <StatusPill tone={tones[detail.phase] ?? "muted"}>
+                    {detail.phase}
+                  </StatusPill>{" "}
+                  · {detail.urgency} urgency
+                </p>
+                <p>
+                  {detail.sourceAgentId} →{" "}
+                  {detail.acknowledgment?.receivingAgentId ??
+                    detail.targetAgentId ??
+                    "Any available agent"}
+                </p>
+                <p className="muted">
+                  Requested {time(detail.createdAt)} ·{" "}
+                  {expired ? "Expired" : "Expires"} {time(detail.expiresAt)}
+                </p>
+                {context && (
+                  <>
+                    <strong>{context.taskDescription}</strong>
+                    {context.conversationSummary && (
+                      <p style={{ whiteSpace: "pre-wrap" }}>
+                        {context.conversationSummary}
+                      </p>
+                    )}
+                    <p>
+                      {context.currentPhase.replaceAll("_", " ")} ·{" "}
+                      {context.progressPercentage}% complete
+                      {detail.beadId ? ` · Bead ${detail.beadId}` : ""}
+                    </p>
+                    {context.todoItems.length > 0 && (
+                      <ul>
+                        {context.todoItems.map((item, index) => (
+                          <li key={`${index}:${item.task}`}>
+                            {item.task} ({item.status.replaceAll("_", " ")})
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <details>
+                      <summary>Full handoff context</summary>
+                      <pre
+                        style={{
+                          overflow: "auto",
+                          whiteSpace: "pre-wrap",
+                          overflowWrap: "anywhere",
+                        }}
+                      >
+                        {JSON.stringify(context, null, 2)}
+                      </pre>
+                    </details>
+                  </>
+                )}
+                {handoffs.context.error && (
+                  <p role="alert">
+                    Could not load context: {handoffs.context.error.message}
+                  </p>
+                )}
+                {detail.transferProgress && (
+                  <p>
+                    Transferred {detail.transferProgress.transferredResources}{" "}
+                    of {detail.transferProgress.totalResources} resources
+                    {detail.transferProgress.currentResource
+                      ? ` · ${detail.transferProgress.currentResource}`
+                      : ""}
+                    .
+                  </p>
+                )}
+                {detail.error && (
+                  <p role="alert">
+                    {detail.error.code}: {detail.error.message}
+                  </p>
+                )}
+                {detail.acknowledgment?.rejectionReason && (
+                  <p>
+                    Rejection reason: {detail.acknowledgment.rejectionReason}
+                  </p>
+                )}
+                {detail.acknowledgment?.receiverNotes && (
+                  <p>Receiver notes: {detail.acknowledgment.receiverNotes}</p>
+                )}
+                {receipt ? (
+                  <DeliveryReceipt receipt={receipt} />
+                ) : (
+                  detail.phase === "complete" && (
+                    <output>
+                      This record has no verified context delivery receipt.
+                      Inspect the receiving agent before continuing.
+                    </output>
+                  )
+                )}
+                {detail.phase === "pending" && receiving && (
+                  <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
+                    {!canAccept && (
+                      <p className="muted">
+                        {expired
+                          ? "This request has expired."
+                          : "Both agents must be ready for verified context transfer in this workspace. Refresh their status before accepting."}
+                      </p>
+                    )}
+                    <label style={fieldStyle}>
+                      Response note (required to reject)
+                      <textarea
+                        value={responseNote}
+                        rows={2}
+                        disabled={busy}
+                        onChange={(event) =>
+                          setResponseNote(event.target.value)
+                        }
+                      />
+                    </label>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="primary-button"
+                        disabled={busy || handoffs.mockMode || !canAccept}
+                        onClick={() => {
+                          void perform({
+                            action: "accept",
+                            handoffId: detail.id,
+                            receivingAgentId: agentId,
+                            receiverNotes: responseNote.trim(),
+                          });
+                        }}
+                      >
+                        Accept handoff
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          busy ||
+                          handoffs.mockMode ||
+                          !responseNote.trim() ||
+                          expired
+                        }
+                        onClick={() => {
+                          void perform({
+                            action: "reject",
+                            handoffId: detail.id,
+                            receivingAgentId: agentId,
+                            reason: responseNote.trim(),
+                          });
+                        }}
+                      >
+                        Reject handoff
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {detail.sourceAgentId === agentId &&
+                  ["initiate", "pending", "transfer"].includes(
+                    detail.phase,
+                  ) && (
+                    <button
+                      type="button"
+                      disabled={busy || handoffs.mockMode}
+                      onClick={() => {
+                        void perform({
+                          action: "cancel",
+                          handoffId: detail.id,
+                          agentId,
+                          reason: "Cancelled by the source agent's operator",
+                        });
+                      }}
+                      style={{ marginTop: 12 }}
+                    >
+                      Cancel handoff
+                    </button>
+                  )}
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 8,
+                    flexWrap: "wrap",
+                    marginTop: 12,
+                  }}
+                >
+                  {detail.sourceAgentId !== agentId && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onInspectAgent(detail.sourceAgentId)}
+                    >
+                      Inspect source
+                    </button>
+                  )}
+                  {(detail.acknowledgment?.receivingAgentId ??
+                    detail.targetAgentId) &&
+                    (detail.acknowledgment?.receivingAgentId ??
+                      detail.targetAgentId) !== agentId && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          onInspectAgent(
+                            (detail.acknowledgment?.receivingAgentId ??
+                              detail.targetAgentId)!,
+                          )
+                        }
+                      >
+                        Inspect receiver
+                      </button>
+                    )}
+                </div>
+              </>
+            )}
+          </section>
+        )}
+      </div>
+    </section>
+  );
+}

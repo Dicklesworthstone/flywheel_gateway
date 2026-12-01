@@ -1,0 +1,85 @@
+# Handing work to another agent
+
+Use **Agents → select an agent → Handoffs** to pass a task, its context, and its
+associated resources to another live agent. The source and receiver must share
+the same workspace and working directory. Both must be idle, without a pending
+tool request or another operation that owns their context.
+
+The dashboard checks the drivers' actual capabilities. A source must support
+capturing live state; a receiver must also support importing and verifying the
+context. If an agent cannot participate, the panel explains why. An explicit
+workspace ID is used when configured; otherwise the working directory identifies
+the workspace.
+
+## Request a handoff
+
+1. Select the source agent and open **Request a handoff**.
+2. Choose a compatible receiving agent. Busy agents and agents in another
+   workspace are excluded.
+3. Describe the task, conversation summary, next steps, and constraints. Set the
+   reason, urgency, current phase, progress, and expiration as needed.
+4. Submit the request. The receiver must accept before the transfer begins.
+
+Select the receiver to review an incoming request and its context. Accept it,
+reject it with a reason, or let the source cancel it. An unsuccessful action
+keeps the form and error visible so the operator can correct the problem.
+
+## What acceptance does
+
+The Gateway holds both agent context locks, captures their live state, and saves
+a verified recovery checkpoint for the receiver. It transfers the requested
+resources and appends the handoff context to the receiver's existing
+conversation. It then reads back the resulting state and verifies that the full
+context arrived while preserving the receiver's configuration, tool state, and
+lifetime usage accounting.
+
+Resource transfer currently covers Gateway file reservations and checkpoint
+ownership. Requests requiring unsupported Agent Mail message or subscription
+transfers fail explicitly.
+
+A handoff becomes **complete** only after verified context delivery and a
+successful resource transfer. The source stays paused. The receiver is released
+from the pause introduced by the handoff; a pause that existed beforehand is
+preserved. Acceptance does not send a prompt. Inspect the receiver and send its
+next instruction when ready to continue.
+
+## Read the delivery receipt
+
+The handoff details include a delivery receipt and, when available, the
+receiver's recovery checkpoint ID. The receipt distinguishes these outcomes:
+
+| Delivery status | Meaning | Next step |
+| --- | --- | --- |
+| `verified` | The imported context was read back and verified. | Check that the handoff phase is `complete`, then continue with the receiver. |
+| `not_applied` | Context import did not begin. | Read the error, check whether resource compensation and pause restoration succeeded, and correct the reported condition. |
+| `uncertain` | Import began, but its final outcome could not be proven. | Inspect the receiver and recovery checkpoint before resuming either agent. Do not blindly repeat acceptance. |
+
+An uncertain import or resource compensation keeps the affected agents paused
+for operator review. A cancellation that races an import can therefore leave a
+cancelled handoff with an uncertain delivery receipt. The phase alone is not
+enough to decide whether context reached the receiver.
+
+Handoff records and receipts survive Gateway restarts. An interrupted transfer
+whose local owner has exited is marked failed for review; the Gateway does not
+automatically repeat its external operations. Transfers owned by another live
+or remote process are not taken over automatically.
+
+## API access
+
+The dashboard uses the existing authenticated handoff API:
+
+| Operation | Endpoint |
+| --- | --- |
+| Request a handoff | `POST /handoffs` |
+| Inspect its phase and receipt | `GET /handoffs/:handoffId` |
+| Review the packaged context | `GET /handoffs/:handoffId/context` |
+| Review its audit trail | `GET /handoffs/:handoffId/audit` |
+| Accept as the receiver | `POST /handoffs/:handoffId/accept` |
+| Reject as the receiver | `POST /handoffs/:handoffId/reject` |
+| Cancel as an authorized participant | `POST /handoffs/:handoffId/cancel` |
+
+`GET /agents/:agentId` reports `handoffCapabilities` so clients can check capture,
+receive, and readiness support. The Gateway repeats these checks under the
+context locks before performing the transfer. Failed acceptance responses can
+include `error.details.deliveryReceipt`; inspect the current handoff record as
+well as the error message.

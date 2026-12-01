@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { AgentOutputSearch } from "../components/AgentOutputSearch";
 import { AgentContextPanel } from "../components/agents/AgentContextPanel";
+import { HandoffPanel } from "../components/agents/HandoffPanel";
 import {
   buildNewSessionConfig,
   createNewSessionOptions,
@@ -986,6 +987,16 @@ export function AgentsPage() {
         key={contextAgentId}
         agentId={contextAgentId}
         isLive={agentsList.some((agent) => agent.agentId === contextAgentId)}
+        onInspectAgent={(agentId) => {
+          setSelectedAgentId(agentId);
+          void queryClient.invalidateQueries({ queryKey: ["agents", "list"] });
+        }}
+      />
+
+      <HandoffPanel
+        key={activeAgentId}
+        agentId={activeAgentId}
+        agents={agentsList}
         onInspectAgent={(agentId) => {
           setSelectedAgentId(agentId);
           void queryClient.invalidateQueries({ queryKey: ["agents", "list"] });
