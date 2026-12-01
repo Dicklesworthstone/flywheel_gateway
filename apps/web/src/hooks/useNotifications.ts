@@ -969,6 +969,7 @@ export function useCreateNotification() {
 export function useNotificationSubscription(
   recipientId: string,
   onNotification?: (notification: Notification) => void,
+  onReplayGap?: () => void,
 ) {
   const { status, subscribe } = useWebSocket();
   const [lastNotification, setLastNotification] = useState<Notification | null>(
@@ -976,10 +977,12 @@ export function useNotificationSubscription(
   );
   const mockMode = useUiStore((state) => state.mockMode);
   const onNotificationRef = useRef(onNotification);
+  const onReplayGapRef = useRef(onReplayGap);
 
   useEffect(() => {
     onNotificationRef.current = onNotification;
-  }, [onNotification]);
+    onReplayGapRef.current = onReplayGap;
+  }, [onNotification, onReplayGap]);
 
   useEffect(() => {
     setLastNotification(null);
@@ -1014,18 +1017,25 @@ export function useNotificationSubscription(
 
     // Share the application's reconnecting connection. Callback changes must
     // not tear down the subscription or lose notifications during a reconnect.
-    return subscribe(`user:notifications:${recipientId}`, (payload) => {
-      if (!payload || typeof payload !== "object") return;
-      const notification = payload as Notification;
-      if (
-        typeof notification.id !== "string" ||
-        notification.recipientId !== recipientId
-      ) {
-        return;
-      }
-      setLastNotification(notification);
-      onNotificationRef.current?.(notification);
-    });
+    return subscribe(
+      `user:notifications:${recipientId}`,
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        const notification = payload as Notification;
+        if (
+          typeof notification.id !== "string" ||
+          notification.recipientId !== recipientId
+        ) {
+          return;
+        }
+        setLastNotification(notification);
+        onNotificationRef.current?.(notification);
+      },
+      () => {
+        setLastNotification(null);
+        onReplayGapRef.current?.();
+      },
+    );
   }, [mockMode, recipientId, subscribe]);
 
   return {

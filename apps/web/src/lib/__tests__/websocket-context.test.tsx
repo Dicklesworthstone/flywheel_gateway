@@ -17,6 +17,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import "@testing-library/jest-dom";
+import { NotificationCenter } from "../../components/notifications/NotificationCenter";
 import type { OutputLine } from "../../components/VirtualizedOutput";
 import {
   type Notification,
@@ -68,6 +69,10 @@ class MockWebSocket {
   open(): void {
     this.readyState = MockWebSocket.OPEN;
     this.onopen?.();
+  }
+
+  receive(frame: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(frame) });
   }
 
   deliver(channel: string, payload: unknown): void {
@@ -179,6 +184,100 @@ describe("WebSocketProvider", () => {
 
     expect(ws2.sent.map((m) => JSON.parse(m))).toContainEqual({ type: "ping" });
     unmount();
+  });
+
+  it("recovers a retention gap once per catch-up while preserving replay and socket guards", () => {
+    let api!: ReturnType<typeof useWebSocket>;
+    function Probe() {
+      api = useWebSocket();
+      return null;
+    }
+    const view = render(
+      <WebSocketProvider
+        url="ws://example.test/ws"
+        __testCreateWebSocket={createWebSocket}
+      >
+        <Probe />
+      </WebSocketProvider>,
+    );
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    const onMessage = mock((_payload: unknown) => {});
+    const recover = mock(() => {});
+    const recoverOther = mock(() => {});
+    const channel = "agent:output:agent-one";
+    const stop = api.subscribe(channel, onMessage, recover);
+    api.subscribe(
+      channel,
+      () => {},
+      () => {
+        throw new Error("Consumer failed");
+      },
+    );
+    api.subscribe(channel, () => {}, recoverOther);
+
+    socket.receive({ type: "subscribed", channel, cursor: "before" });
+    socket.receive({
+      type: "subscribed",
+      channel: "unknown",
+      cursorExpired: true,
+    });
+    expect(recover).not.toHaveBeenCalled();
+    socket.receive({
+      type: "replay_continuation",
+      channel,
+      cursor: "page-1",
+      cursorExpired: true,
+    });
+    socket.receive({
+      type: "replay_continuation",
+      channel,
+      cursor: "page-2",
+      cursorExpired: true,
+    });
+    socket.deliver(channel, "retained output");
+    socket.receive({
+      type: "subscribed",
+      channel,
+      cursor: "head",
+      cursorExpired: true,
+    });
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(recoverOther).toHaveBeenCalledTimes(1);
+    expect(onMessage.mock.calls).toEqual([["retained output"]]);
+    expect(socket.sent.map((frame) => JSON.parse(frame))).toContainEqual({
+      type: "subscribe",
+      channel,
+      cursor: "page-2",
+    });
+
+    // A new gap on the same connection still needs its own replacement snapshot.
+    stop();
+    socket.receive({
+      type: "subscribed",
+      channel,
+      cursor: "new-head",
+      cursorExpired: true,
+    });
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(recoverOther).toHaveBeenCalledTimes(2);
+    act(() => api.reconnect());
+    socket.receive({
+      type: "subscribed",
+      channel,
+      cursor: "stale",
+      cursorExpired: true,
+    });
+    expect(recoverOther).toHaveBeenCalledTimes(2);
+    const nextSocket = MockWebSocket.instances[1]!;
+    act(() => nextSocket.open());
+    expect(nextSocket.sent.map((frame) => JSON.parse(frame))).toEqual([
+      { type: "subscribe", channel, cursor: "new-head" },
+    ]);
+    api.unsubscribeAll();
+    nextSocket.receive({ type: "subscribed", channel, cursorExpired: true });
+    expect(recoverOther).toHaveBeenCalledTimes(2);
+    view.unmount();
   });
 
   it("routes hub messages and batches acknowledgements before the next catch-up page", async () => {
@@ -475,6 +574,97 @@ describe("notification subscriptions", () => {
   });
 });
 
+describe("notification snapshot recovery", () => {
+  let originalFetch: typeof fetch;
+  let notifications: Notification[];
+  let requests: string[];
+
+  beforeEach(() => {
+    useUiStore.getState().setMockMode(false);
+    MockWebSocket.instances = [];
+    originalFetch = globalThis.fetch;
+    notifications = [];
+    requests = [];
+    globalThis.fetch = mock((input: RequestInfo | URL) => {
+      requests.push(String(input));
+      return Promise.resolve(
+        Response.json({
+          data: notifications,
+          total: notifications.length,
+          unreadCount: notifications.length,
+          hasMore: false,
+        }),
+      );
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    cleanup();
+    globalThis.fetch = originalFetch;
+  });
+
+  it("reloads the notification list and unread count when retained events cannot fill the gap", async () => {
+    const view = render(
+      <WebSocketProvider
+        url="ws://example.test/ws"
+        __testCreateWebSocket={createTestWebSocket}
+      >
+        <NotificationCenter userId="operator" />
+      </WebSocketProvider>,
+    );
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    fireEvent.click(view.getByRole("button", { name: "Notifications" }));
+    await waitFor(() =>
+      expect(view.getByText("You're all caught up!")).toBeTruthy(),
+    );
+    const listRequests = requests.filter((url) =>
+      url.includes("limit=20"),
+    ).length;
+    const countRequests = requests.filter(
+      (url) => url.includes("limit=1&") || url.endsWith("limit=1"),
+    ).length;
+    notifications = [
+      {
+        id: "missed-notification",
+        type: "system.info",
+        category: "system",
+        priority: "high",
+        title: "Recovered missed notification",
+        body: "This notification is no longer present in WebSocket retention.",
+        recipientId: "operator",
+        source: { type: "system" },
+        status: "sent",
+        channels: ["in_app"],
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    ];
+    act(() =>
+      socket.receive({
+        type: "subscribed",
+        channel: "user:notifications:operator",
+        cursor: "notification-head",
+        cursorExpired: true,
+      }),
+    );
+    await waitFor(() =>
+      expect(view.getByText("Recovered missed notification")).toBeTruthy(),
+    );
+    expect(
+      view.getByRole("button", { name: "Notifications (panel open)" }),
+    ).toHaveTextContent("1");
+    expect(requests.filter((url) => url.includes("limit=20"))).toHaveLength(
+      listRequests + 1,
+    );
+    expect(
+      requests.filter(
+        (url) => url.includes("limit=1&") || url.endsWith("limit=1"),
+      ),
+    ).toHaveLength(countRequests + 1);
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+});
+
 describe("live agent console", () => {
   let originalFetch: typeof globalThis.fetch;
   let queryClient: QueryClient;
@@ -492,6 +682,7 @@ describe("live agent console", () => {
     createdAt: "2026-01-01T00:00:00.000Z",
     lastActivityAt: "2026-01-01T00:00:00.000Z",
   }));
+  let agentSnapshot = agents;
 
   beforeEach(() => {
     useUiStore.getState().setMockMode(false);
@@ -501,6 +692,7 @@ describe("live agent console", () => {
     output = [];
     deferOutput = false;
     resolveOutput = undefined;
+    agentSnapshot = agents.map((agent) => ({ ...agent }));
     queryClient = new QueryClient({
       defaultOptions: {
         queries: { retry: false, gcTime: 0 },
@@ -511,7 +703,7 @@ describe("live agent console", () => {
       const url = String(input);
       requests.push(url);
       if (url === "/api/agents")
-        return Promise.resolve(Response.json({ data: agents }));
+        return Promise.resolve(Response.json({ data: agentSnapshot }));
       if (url.includes("/output?")) {
         if (deferOutput) {
           return new Promise<Response>((resolve) => {
@@ -657,6 +849,83 @@ describe("live agent console", () => {
         false,
       ]),
     ).toHaveLength(3);
+  });
+
+  it("replaces pre-gap output and state while preserving new chunks received during recovery", async () => {
+    output = [{ sequence: 1, content: "Old cached fragment" }];
+    const view = renderAgents();
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    await waitFor(() =>
+      expect(view.getByText("Old cached fragment")).toBeTruthy(),
+    );
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    const queryKey = ["agents", "output", "agent-one", false];
+
+    // A snapshot requested before the gap must not overwrite its replacement.
+    deferOutput = true;
+    act(() => {
+      void queryClient.invalidateQueries({ queryKey, exact: true });
+    });
+    await waitFor(() => expect(resolveOutput).toBeDefined());
+    const staleSnapshot = resolveOutput;
+    agentSnapshot = [{ ...agents[0]!, state: "failed" }, agents[1]!];
+    act(() => {
+      socket.deliver("agent:output:agent-one", {
+        sequence: 2,
+        content: "Pre-gap queued fragment",
+      });
+      socket.receive({
+        type: "subscribed",
+        channel: "agent:output:agent-one",
+        cursor: "output-head",
+        cursorExpired: true,
+      });
+      socket.receive({
+        type: "replay_continuation",
+        channel: "agent:state:agent-one",
+        cursor: "state-page",
+        cursorExpired: true,
+      });
+      socket.receive({
+        type: "subscribed",
+        channel: "agent:state:agent-one",
+        cursor: "state-head",
+      });
+    });
+    await waitFor(() => expect(resolveOutput).not.toBe(staleSnapshot));
+    await waitFor(() =>
+      expect(view.queryByText("Old cached fragment")).toBeNull(),
+    );
+    act(() =>
+      socket.deliver("agent:output:agent-one", {
+        sequence: 4,
+        content: "Live after gap",
+      }),
+    );
+    await waitFor(() => expect(view.getByText("Live after gap")).toBeTruthy());
+    await act(async () => {
+      resolveOutput?.(
+        Response.json({
+          data: [{ sequence: 3, content: "Recovered snapshot" }],
+        }),
+      );
+      staleSnapshot?.(
+        Response.json({
+          data: [{ sequence: 1, content: "Stale in-flight snapshot" }],
+        }),
+      );
+    });
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(view.getByText("Recovered snapshot")).toBeTruthy();
+    expect(view.getByText("Live after gap")).toBeTruthy();
+    expect(view.getByText("failed")).toBeTruthy();
+    expect(
+      queryClient.getQueryData<OutputLine[]>(queryKey)?.map((line) => line.id),
+    ).toEqual(["3", "4"]);
+    expect(view.queryByText("Pre-gap queued fragment")).toBeNull();
+    expect(view.queryByText("Stale in-flight snapshot")).toBeNull();
+    expect(MockWebSocket.instances).toHaveLength(1);
   });
 
   it("unsubscribes when selection changes and bounds the retained stream", async () => {

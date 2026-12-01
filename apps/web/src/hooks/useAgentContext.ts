@@ -254,18 +254,28 @@ export function useAgentContext(agentId: string) {
   useEffect(() => {
     if (!enabled) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const unsubscribe = subscribe(`session:health:${agentId}`, () => {
-      if (timer !== undefined) return;
-      timer = setTimeout(() => {
+    const unsubscribe = subscribe(
+      `session:health:${agentId}`,
+      () => {
+        if (timer !== undefined) return;
+        timer = setTimeout(() => {
+          timer = undefined;
+          void refresh();
+        }, 150);
+      },
+      () => {
+        // A pre-gap snapshot may already be in flight. Replace it with a fresh
+        // request instead of coalescing recovery into the ordinary event refresh.
+        if (timer !== undefined) clearTimeout(timer);
         timer = undefined;
-        void refresh();
-      }, 150);
-    });
+        void queryClient.invalidateQueries({ queryKey: queryPrefix(agentId) });
+      },
+    );
     return () => {
       unsubscribe();
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [agentId, enabled, refresh, subscribe]);
+  }, [agentId, enabled, queryClient, refresh, subscribe]);
 
   useEffect(() => {
     if (enabled && connection.lastConnectedAt !== null) void refresh();

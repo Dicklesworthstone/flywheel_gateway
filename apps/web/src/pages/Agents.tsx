@@ -331,28 +331,36 @@ export function AgentsPage() {
   useEffect(() => {
     if (mockMode) return;
     const unsubscribers = (JSON.parse(agentIds) as string[]).map((agentId) =>
-      subscribe(`agent:state:${agentId}`, (payload) => {
-        if (!payload || typeof payload !== "object") return;
-        const event = payload as {
-          currentState?: string;
-          timestamp?: string;
-        };
-        if (typeof event.currentState !== "string") return;
-        const state = event.currentState;
-        queryClient.setQueryData<LiveAgentItem[]>(
-          ["agents", "list", false],
-          (previous) =>
-            previous?.map((agent) =>
-              agent.agentId === agentId
-                ? {
-                    ...agent,
-                    state,
-                    lastActivityAt: event.timestamp ?? agent.lastActivityAt,
-                  }
-                : agent,
-            ),
-        );
-      }),
+      subscribe(
+        `agent:state:${agentId}`,
+        (payload) => {
+          if (!payload || typeof payload !== "object") return;
+          const event = payload as {
+            currentState?: string;
+            timestamp?: string;
+          };
+          if (typeof event.currentState !== "string") return;
+          const state = event.currentState;
+          queryClient.setQueryData<LiveAgentItem[]>(
+            ["agents", "list", false],
+            (previous) =>
+              previous?.map((agent) =>
+                agent.agentId === agentId
+                  ? {
+                      ...agent,
+                      state,
+                      lastActivityAt: event.timestamp ?? agent.lastActivityAt,
+                    }
+                  : agent,
+              ),
+          );
+        },
+        () => {
+          void queryClient.invalidateQueries({
+            queryKey: ["agents", "list", false],
+          });
+        },
+      ),
     );
     return () => {
       for (const unsubscribe of unsubscribers) unsubscribe();
@@ -516,6 +524,18 @@ export function AgentsPage() {
         // Batch token bursts into a single cache update without issuing an HTTP
         // request for every chunk or rendering once per token.
         timer = setTimeout(flushOutput, OUTPUT_BATCH_MS);
+      },
+      () => {
+        // Retained fragments no longer describe a complete stream. Discard
+        // both the queued batch and old cache before loading its replacement;
+        // chunks received during that fetch are still merged by queryFn.
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        pending = [];
+        void queryClient.resetQueries({
+          queryKey: ["agents", "output", activeAgentId, false],
+          exact: true,
+        });
       },
     );
     return () => {

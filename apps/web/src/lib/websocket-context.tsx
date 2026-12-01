@@ -33,8 +33,12 @@ interface WebSocketContextValue {
   status: ConnectionStatus;
   /** Send a message over the WebSocket (queued if not connected) */
   send: (message: unknown) => void;
-  /** Subscribe to a channel, returns unsubscribe function */
-  subscribe: (channel: string, handler: (data: unknown) => void) => () => void;
+  /** Subscribe to events; reload authoritative state when replay has a gap. */
+  subscribe: (
+    channel: string,
+    handler: (data: unknown) => void,
+    onReplayGap?: () => void,
+  ) => () => void;
   /** Manually trigger reconnection (after failed state) */
   reconnect: () => void;
   /** Unsubscribe from all channels (useful for cleanup) */
@@ -44,6 +48,16 @@ interface WebSocketContextValue {
 interface QueuedMessage {
   message: unknown;
   timestamp: number;
+}
+
+interface ChannelSubscription {
+  onMessage: (data: unknown) => void;
+  onReplayGap?: () => void;
+}
+
+interface ChannelListeners {
+  handlers: Set<ChannelSubscription>;
+  replayGapDetected: boolean;
 }
 
 // ============================================================================
@@ -98,9 +112,7 @@ export function WebSocketProvider({
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
-  const subscriptionsRef = useRef<Map<string, Set<(data: unknown) => void>>>(
-    new Map(),
-  );
+  const subscriptionsRef = useRef(new Map<string, ChannelListeners>());
   const cursorsRef = useRef(new Map<string, string>());
   const messageQueueRef = useRef<QueuedMessage[]>(__testMessageQueue ?? []);
 
@@ -177,7 +189,8 @@ export function WebSocketProvider({
   const resubscribeAll = useCallback(() => {
     if (wsRef.current?.readyState !== WS_READY_STATE_OPEN) return;
 
-    for (const channel of subscriptionsRef.current.keys()) {
+    for (const [channel, listeners] of subscriptionsRef.current) {
+      listeners.replayGapDetected = false;
       try {
         wsRef.current.send(
           JSON.stringify({
@@ -224,6 +237,20 @@ export function WebSocketProvider({
 
       const pendingAcks = new Set<string>();
       let ackTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const recoverReplayGap = (listeners: ChannelListeners) => {
+        // A paginated replay may report the same missing prefix more than once.
+        // Reload once while allowing the retained suffix to continue streaming.
+        if (listeners.replayGapDetected) return;
+        listeners.replayGapDetected = true;
+        listeners.handlers.forEach(({ onReplayGap }) => {
+          try {
+            onReplayGap?.();
+          } catch {
+            // One consumer must not prevent other consumers from recovering.
+          }
+        });
+      };
 
       const flushAcks = () => {
         clearTimeout(ackTimer);
@@ -311,6 +338,7 @@ export function WebSocketProvider({
             const listeners = subscriptionsRef.current.get(channel);
             if (!listeners) return;
             cursorsRef.current.set(channel, cursor);
+            if (data.cursorExpired === true) recoverReplayGap(listeners);
             const resume = () => {
               if (
                 wsRef.current === ws &&
@@ -334,16 +362,17 @@ export function WebSocketProvider({
 
           if (data.type === "subscribed") {
             flushAcks();
-            if (
-              typeof data.channel === "string" &&
-              subscriptionsRef.current.has(data.channel)
-            ) {
+            if (typeof data.channel === "string") {
+              const listeners = subscriptionsRef.current.get(data.channel);
+              if (!listeners) return;
               // The gateway sends missed messages before this confirmation.
               // An empty channel has no head yet; "0" replays its first events.
               cursorsRef.current.set(
                 data.channel,
                 typeof data.cursor === "string" ? data.cursor : "0",
               );
+              if (data.cursorExpired === true) recoverReplayGap(listeners);
+              listeners.replayGapDetected = false;
             }
             return;
           }
@@ -365,9 +394,9 @@ export function WebSocketProvider({
                 cursorsRef.current.set(channel, hubMessage.cursor);
               }
               const handlers = subscriptionsRef.current.get(channel);
-              handlers?.forEach((handler) => {
+              handlers?.handlers.forEach(({ onMessage }) => {
                 try {
-                  handler(hubMessage.payload ?? hubMessage);
+                  onMessage(hubMessage.payload ?? hubMessage);
                 } catch {
                   // Handler error, don't propagate
                 }
@@ -390,9 +419,9 @@ export function WebSocketProvider({
             subscriptionsRef.current.has(data.channel)
           ) {
             const handlers = subscriptionsRef.current.get(data.channel);
-            handlers?.forEach((handler) => {
+            handlers?.handlers.forEach(({ onMessage }) => {
               try {
-                handler(data.payload ?? data);
+                onMessage(data.payload ?? data);
               } catch {
                 // Handler error, don't propagate
               }
@@ -491,13 +520,24 @@ export function WebSocketProvider({
 
   // Subscribe to channel
   const subscribe = useCallback(
-    (channel: string, handler: (data: unknown) => void) => {
+    (
+      channel: string,
+      handler: (data: unknown) => void,
+      onReplayGap?: () => void,
+    ) => {
       // Add to subscriptions
       const firstSubscriber = !subscriptionsRef.current.has(channel);
       if (firstSubscriber) {
-        subscriptionsRef.current.set(channel, new Set());
+        subscriptionsRef.current.set(channel, {
+          handlers: new Set(),
+          replayGapDetected: false,
+        });
       }
-      subscriptionsRef.current.get(channel)?.add(handler);
+      const subscription: ChannelSubscription = {
+        onMessage: handler,
+        ...(onReplayGap && { onReplayGap }),
+      };
+      subscriptionsRef.current.get(channel)?.handlers.add(subscription);
 
       // Send subscribe message if connected
       if (
@@ -513,11 +553,11 @@ export function WebSocketProvider({
 
       // Return unsubscribe function
       return () => {
-        const handlers = subscriptionsRef.current.get(channel);
-        handlers?.delete(handler);
+        const listeners = subscriptionsRef.current.get(channel);
+        listeners?.handlers.delete(subscription);
 
         // Unsubscribe from channel if no more handlers
-        if (handlers?.size === 0) {
+        if (listeners?.handlers.size === 0) {
           subscriptionsRef.current.delete(channel);
           cursorsRef.current.delete(channel);
           if (wsRef.current?.readyState === WS_READY_STATE_OPEN) {

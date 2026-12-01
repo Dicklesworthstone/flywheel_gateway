@@ -76,7 +76,8 @@ export function NotificationCenter({
   });
 
   // Unread badge count hook & create notification hook
-  const { count: liveUnreadCount } = useUnreadCount(userId);
+  const { count: liveUnreadCount, refetch: refetchUnreadCount } =
+    useUnreadCount(userId);
   const { createNotification, loading: creatingNotif } =
     useCreateNotification();
 
@@ -95,6 +96,10 @@ export function NotificationCenter({
       },
       [refetch],
     ),
+    useCallback(() => {
+      void refetch();
+      void refetchUnreadCount();
+    }, [refetch, refetchUnreadCount]),
   );
   const wasConnectedRef = useRef(connected);
 
