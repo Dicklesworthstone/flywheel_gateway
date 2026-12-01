@@ -283,11 +283,25 @@ export const VALID_HANDOFF_TRANSITIONS: Record<HandoffPhase, HandoffPhase[]> = {
 /**
  * Handoff record with full state.
  */
+export interface HandoffDeliveryReceipt {
+  handoffId: string;
+  sourceAgentId: string;
+  targetAgentId: string;
+  status: "not_applied" | "uncertain" | "verified";
+  contextDigest: string;
+  safetyCheckpointId?: string;
+  deliveredAt?: string;
+  sourcePaused: boolean;
+  targetPaused: boolean;
+}
+
 export interface HandoffRecord {
   id: string;
   phase: HandoffPhase;
   request: HandoffRequest;
   acknowledgment?: HandoffAcknowledgment;
+  deliveryReceipt?: HandoffDeliveryReceipt;
+  transferReceipts?: ResourceTransferReceipt[];
   transferProgress?: {
     totalResources: number;
     transferredResources: number;
@@ -339,11 +353,20 @@ export interface RespondHandoffResult {
 /**
  * Result of transferring resources.
  */
+export interface ResourceTransferReceipt {
+  resourceId: string;
+  resourceType: string;
+  success: boolean;
+  error?: string;
+  rolledBack?: boolean;
+}
+
 export interface TransferResult {
   success: boolean;
   transferredResources: number;
   failedResources: string[];
   error?: string;
+  transfers?: ResourceTransferReceipt[];
 }
 
 /**

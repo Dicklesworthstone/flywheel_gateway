@@ -15,6 +15,7 @@ import { handoffs } from "../routes/handoffs";
 import { createCheckpoint, getCheckpoint } from "../services/checkpoint";
 import {
   _clearAllHandoffs,
+  _getHandoffStore,
   acceptHandoff,
   cancelHandoff,
   completeHandoff,
@@ -117,6 +118,22 @@ function createMockResourceManifest(): ResourceManifest {
     checkpoints: [],
     pendingMessages: [],
     activeSubscriptions: [],
+  };
+}
+
+/** State-machine fixture; real driver delivery is covered by the SDK integration suite. */
+function seedVerifiedDelivery(handoffId: string): void {
+  const record = getHandoff(handoffId)!;
+  record.deliveryReceipt = {
+    handoffId,
+    sourceAgentId: record.request.sourceAgentId,
+    targetAgentId: record.acknowledgment!.receivingAgentId,
+    status: "verified",
+    contextDigest: "a".repeat(64),
+    safetyCheckpointId: "verified-test-checkpoint",
+    deliveredAt: new Date().toISOString(),
+    sourcePaused: true,
+    targetPaused: true,
   };
 }
 
@@ -468,6 +485,7 @@ describe("Handoff Service", () => {
         handoffId,
         receivingAgentId: "agent-2",
       });
+      seedVerifiedDelivery(handoffId);
       await completeHandoff({
         handoffId,
         transferSummary: {
@@ -491,7 +509,99 @@ describe("Handoff Service", () => {
   });
 
   describe("completeHandoff", () => {
-    test("should complete a handoff in transfer phase", async () => {
+    test("a concurrent durable cancellation cannot be reported as completed", async () => {
+      const initiated = await initiateHandoff({
+        sourceAgentId: "agent-1",
+        targetAgentId: "agent-2",
+        projectId: "project-1",
+        reason: "user_requested",
+        context: createMockContext(),
+        resourceManifest: createMockResourceManifest(),
+      });
+      const handoffId = initiated.handoffId!;
+      await acceptHandoff({ handoffId, receivingAgentId: "agent-2" });
+      seedVerifiedDelivery(handoffId);
+      const cancelled = structuredClone(getHandoff(handoffId)!);
+      cancelled.phase = "cancelled";
+      cancelled.completedAt = new Date();
+      const now = Date.now();
+      let cancelledAtBoundary = false;
+      // Inject another gateway's committed cancellation at the expiry check,
+      // after completion has read its initial transfer-phase snapshot.
+      const clock = spyOn(Date, "now").mockImplementation(() => {
+        if (!cancelledAtBoundary) {
+          cancelledAtBoundary = true;
+          sqlite
+            .query(
+              "UPDATE handoff_records SET phase = 'cancelled', record_json = ?, revision = revision + 1 WHERE id = ?",
+            )
+            .run(JSON.stringify(cancelled), handoffId);
+        }
+        return now;
+      });
+      try {
+        const result = await completeHandoff({
+          handoffId,
+          transferSummary: {
+            filesModified: 1,
+            reservationsTransferred: 0,
+            checkpointsTransferred: 0,
+            messagesForwarded: 0,
+          },
+        });
+        expect(cancelledAtBoundary).toBe(true);
+        expect(result.success).toBe(false);
+        expect(getHandoff(handoffId)?.phase).toBe("cancelled");
+        expect(
+          getHandoff(handoffId)?.auditTrail.map((entry) => entry.event),
+        ).not.toContain("handoff_completed");
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    test("a failed SQLite completion write leaves GET at the last durable phase", async () => {
+      const initiated = await initiateHandoff({
+        sourceAgentId: "agent-1",
+        targetAgentId: "agent-2",
+        projectId: "project-1",
+        reason: "user_requested",
+        context: createMockContext(),
+        resourceManifest: createMockResourceManifest(),
+      });
+      const handoffId = initiated.handoffId!;
+      await acceptHandoff({ handoffId, receivingAgentId: "agent-2" });
+      seedVerifiedDelivery(handoffId);
+      // Connection-local fault injection, scoped to this generated handoff ID.
+      sqlite.exec(`CREATE TEMP TRIGGER reject_completion_${handoffId}
+        BEFORE UPDATE OF phase ON handoff_records
+        WHEN NEW.id = '${handoffId}' AND NEW.phase = 'complete'
+        BEGIN SELECT RAISE(FAIL, 'Simulated handoff storage failure'); END;`);
+      await expect(
+        completeHandoff({
+          handoffId,
+          transferSummary: {
+            filesModified: 1,
+            reservationsTransferred: 0,
+            checkpointsTransferred: 0,
+            messagesForwarded: 0,
+          },
+        }),
+      ).rejects.toThrow("Simulated handoff storage failure");
+      expect(getHandoff(handoffId)?.phase).toBe("transfer");
+      const response = await handoffs.request(`/${handoffId}`);
+      expect(response.status).toBe(200);
+      expect((await response.json()).data.phase).toBe("transfer");
+      expect(
+        (
+          sqlite
+            .query("SELECT phase FROM handoff_records WHERE id = ?")
+            .get(handoffId) as { phase: string }
+        ).phase,
+      ).toBe("transfer");
+    });
+
+    test("requires verified context before completing a handoff in transfer phase", async () => {
       const initResult = await initiateHandoff({
         sourceAgentId: "agent-1",
         targetAgentId: "agent-2",
@@ -509,6 +619,21 @@ describe("Handoff Service", () => {
         receivingAgentId: "agent-2",
       });
 
+      const withoutDelivery = await completeHandoff({
+        handoffId,
+        transferSummary: {
+          filesModified: 5,
+          reservationsTransferred: 2,
+          checkpointsTransferred: 1,
+          messagesForwarded: 3,
+        },
+      });
+      expect(withoutDelivery.success).toBe(false);
+      expect(withoutDelivery.error).toContain(
+        "verified context delivery receipt",
+      );
+      expect(getHandoff(handoffId)?.phase).toBe("transfer");
+      seedVerifiedDelivery(handoffId);
       const completeResult = await completeHandoff({
         handoffId,
         transferSummary: {
@@ -593,6 +718,24 @@ describe("Handoff Service", () => {
   });
 
   describe("listing handoffs", () => {
+    test("broadcast discovery includes durable requests outside the current gateway cache", async () => {
+      const created = await initiateHandoff({
+        sourceAgentId: "external-source",
+        targetAgentId: null,
+        projectId: "project-1",
+        reason: "load_balancing",
+        context: createMockContext(),
+        resourceManifest: createMockResourceManifest(),
+      });
+      const handoffId = created.handoffId!;
+      _getHandoffStore().delete(handoffId);
+      expect(listBroadcastHandoffs("another-project")).toHaveLength(0);
+      expect(
+        listBroadcastHandoffs("project-1").map((record) => record.id),
+      ).toEqual([handoffId]);
+      expect(getHandoff(handoffId)?.request.expiresAt).toBeInstanceOf(Date);
+    });
+
     test("should list handoffs for source agent", async () => {
       await initiateHandoff({
         sourceAgentId: "agent-1",
@@ -715,6 +858,7 @@ describe("Handoff Service", () => {
         receivingAgentId: "agent-2",
       });
 
+      seedVerifiedDelivery(handoffId1);
       await completeHandoff({
         handoffId: handoffId1,
         transferSummary: {
@@ -781,6 +925,7 @@ describe("Handoff Service", () => {
         receivingAgentId: "agent-2",
       });
 
+      seedVerifiedDelivery(handoffId);
       await completeHandoff({
         handoffId,
         transferSummary: {
@@ -1064,10 +1209,39 @@ describe("Handoff resource transfer integration", () => {
     expect(result.success).toBe(false);
     expect(result.phase).toBe("cancelled");
     expect(handoff.phase).toBe("cancelled");
-    expect(listHandoffsForSource("source")).toHaveLength(0);
+    expect(listHandoffsForSource("source", { phase: "pending" })).toHaveLength(
+      0,
+    );
+    expect(listHandoffsForSource("source")[0]?.phase).toBe("cancelled");
   });
 
-  test("accept route returns completed state only after actual transfer", async () => {
+  test("accept route returns a conflict when its durable receiver claim loses", async () => {
+    const created = await initiateHandoff({
+      sourceAgentId: "source",
+      targetAgentId: "receiver",
+      projectId: "project-1",
+      reason: "user_requested",
+      context: createMockContext(),
+      resourceManifest: createMockResourceManifest(),
+    });
+    const handoffId = created.handoffId!;
+    // A lost compare-and-swap affects no rows; inject that SQLite outcome.
+    sqlite.exec(`CREATE TEMP TRIGGER reject_receiver_claim_${handoffId}
+      BEFORE UPDATE OF phase ON handoff_records
+      WHEN NEW.id = '${handoffId}' AND NEW.phase = 'transfer'
+      BEGIN SELECT RAISE(IGNORE); END;`);
+    const response = await handoffs.request(`/${handoffId}/accept`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ receivingAgentId: "receiver" }),
+    });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error.code).toBe("HANDOFF_STATE_CONFLICT");
+    expect(getHandoff(handoffId)?.phase).toBe("pending");
+    expect(getHandoff(handoffId)?.deliveryReceipt).toBeUndefined();
+  });
+
+  test("accept route rejects unmanaged agents before transferring resources", async () => {
     const reservation = await reserve();
     const response = await handoffs.request("/", {
       method: "POST",
@@ -1077,11 +1251,17 @@ describe("Handoff resource transfer integration", () => {
         targetAgentId: "receiver",
         projectId: "project-1",
         reason: "session_limit",
-        context: { taskDescription: "Complete the API" },
+        context: {
+          taskDescription: "Complete the API",
+          conversationSummary: "Keep this operator summary",
+        },
       }),
     });
     expect(response.status).toBe(201);
     const created = await response.json();
+    expect(
+      getHandoff(created.data.handoffId)?.request.context.conversationSummary,
+    ).toBe("Keep this operator summary");
     const accepted = await handoffs.request(
       `/${created.data.handoffId}/accept`,
       {
@@ -1090,15 +1270,15 @@ describe("Handoff resource transfer integration", () => {
         body: JSON.stringify({ receivingAgentId: "receiver" }),
       },
     );
-    expect(accepted.status).toBe(200);
-    expect((await accepted.json()).data).toMatchObject({
-      accepted: true,
-      phase: "complete",
+    expect(accepted.status).toBe(409);
+    expect((await accepted.json()).error).toMatchObject({
+      code: "AGENT_NOT_FOUND",
+      details: { phase: "failed", deliveryReceipt: { status: "not_applied" } },
     });
-    expect((await getReservation(reservation.id))?.agentId).toBe("receiver");
+    expect((await getReservation(reservation.id))?.agentId).toBe("source");
   });
 
-  test("accept route reports transfer failure and leaves original leases intact", async () => {
+  test("a missing resource is reported and leaves original leases intact", async () => {
     const reservation = structuredClone(await reserve());
     const manifest = await buildResourceManifest("project-1", "source");
     manifest.fileReservations.push({
@@ -1115,14 +1295,14 @@ describe("Handoff resource transfer integration", () => {
       context: createMockContext(),
       resourceManifest: manifest,
     });
-    const response = await handoffs.request(`/${initiated.handoffId}/accept`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ receivingAgentId: "receiver" }),
+    await acceptHandoff({
+      handoffId: initiated.handoffId!,
+      receivingAgentId: "receiver",
     });
-    expect(response.status).toBe(409);
-    expect((await response.json()).error.code).toBe("HANDOFF_TRANSFER_FAILED");
-    expect(getHandoff(initiated.handoffId!)?.phase).toBe("failed");
+    const result = await transferResources(getHandoff(initiated.handoffId!)!);
+    expect(result.success).toBe(false);
+    expect(result.failedResources).toContain("missing");
+    expect(result.transferredResources).toBe(0);
     expect(await getReservation(reservation.id)).toEqual(reservation);
   });
 });

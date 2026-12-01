@@ -10,6 +10,7 @@
 import type {
   HandoffRecord,
   ResourceManifest,
+  ResourceTransferReceipt,
   TransferResult,
 } from "@flywheel/shared/types";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
@@ -43,19 +44,13 @@ export interface TransferOptions {
   allowPartial?: boolean;
   /** Timeout for individual transfers in ms */
   timeoutMs?: number;
+  /** Recheck live agent ownership and handoff authorization before each move. */
+  assertCurrent?: () => void;
 }
 
 /**
  * Result of transferring a single resource.
  */
-interface SingleTransferResult {
-  resourceId: string;
-  resourceType: string;
-  success: boolean;
-  error?: string;
-  rolledBack?: boolean;
-}
-
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -111,7 +106,8 @@ export async function transferResources(
   }
 
   const manifest = handoff.request.resourceManifest;
-  const results: SingleTransferResult[] = [];
+  const results: ResourceTransferReceipt[] = [];
+  handoff.transferReceipts = results;
   const allowPartial =
     options?.allowPartial ?? handoff.request.preferences.allowPartialTransfer;
 
@@ -153,6 +149,7 @@ export async function transferResources(
       : startedAt.getTime() + options.timeoutMs,
   );
   const ensureTransferActive = () => {
+    options?.assertCurrent?.();
     if (handoff.phase !== "transfer") {
       throw new Error(`Handoff is no longer transferring (${handoff.phase})`);
     }
@@ -288,7 +285,7 @@ export async function transferResources(
         targetAgentId,
       );
 
-      const transferResult: SingleTransferResult = {
+      const transferResult: ResourceTransferReceipt = {
         resourceId: checkpoint.checkpointId,
         resourceType: "checkpoint",
         success: result.success,
@@ -329,7 +326,7 @@ export async function transferResources(
       ensureTransferActive();
       const result = await forwardMessage(message.messageId, targetAgentId);
 
-      const transferResult: SingleTransferResult = {
+      const transferResult: ResourceTransferReceipt = {
         resourceId: message.messageId,
         resourceType: "message",
         success: result.success,
@@ -374,7 +371,7 @@ export async function transferResources(
         targetAgentId,
       );
 
-      const transferResult: SingleTransferResult = {
+      const transferResult: ResourceTransferReceipt = {
         resourceId: subscription.subscriptionId,
         resourceType: "subscription",
         success: result.success,
@@ -449,6 +446,7 @@ export async function transferResources(
     success,
     transferredResources: transferredCount,
     failedResources,
+    transfers: results,
   };
   if (!success) {
     result.error = `${failedResources.length} resources failed to transfer`;
@@ -460,7 +458,7 @@ export async function transferResources(
  * Build failure result from partial results.
  */
 function buildFailureResult(
-  results: SingleTransferResult[],
+  results: ResourceTransferReceipt[],
   error: string,
 ): TransferResult {
   const transferred = results.filter((r) => r.success && !r.rolledBack).length;
@@ -472,6 +470,7 @@ function buildFailureResult(
     success: false,
     transferredResources: transferred,
     failedResources: failed,
+    transfers: results,
     error,
   };
 }
@@ -570,7 +569,7 @@ async function transferSubscription(
  */
 export async function rollbackTransfer(
   handoff: HandoffRecord,
-  completedTransfers: SingleTransferResult[],
+  completedTransfers: ResourceTransferReceipt[],
 ): Promise<string[]> {
   const log = getLogger().child({
     handoffId: handoff.id,

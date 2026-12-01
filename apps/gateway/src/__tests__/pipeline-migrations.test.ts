@@ -43,9 +43,23 @@ function expectBothFeatures(sqlite: Database): void {
     "run_id",
     "received_at",
   ]);
+  expect(columns(sqlite, "handoff_records")).toEqual([
+    "id",
+    "phase",
+    "source_agent_id",
+    "target_agent_id",
+    "project_id",
+    "record_json",
+    "revision",
+    "owner_id",
+    "owner_pid",
+    "owner_hostname",
+    "created_at",
+    "updated_at",
+  ]);
 }
 
-test("fresh databases include cache pricing, pipeline snapshots and trigger receipts", () => {
+test("fresh databases include pricing, pipeline snapshots and durable delivery records", () => {
   const sqlite = new Database(":memory:");
   try {
     migrate(drizzle(sqlite), { migrationsFolder });

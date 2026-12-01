@@ -24,7 +24,10 @@ import {
   type AgentRoutingOptions,
   AgentRoutingOptionsSchema,
 } from "@flywheel/shared/schemas";
-import type { HandoffContext } from "@flywheel/shared/types";
+import type {
+  HandoffContext,
+  HandoffDeliveryReceipt,
+} from "@flywheel/shared/types";
 import { eq, notInArray } from "drizzle-orm";
 import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db, sqlite } from "../db";
@@ -1119,25 +1122,60 @@ function assertNoContextRotationConsumer(agentId: string): void {
   }
 }
 
-export interface ManagedHandoffDeliveryReceipt {
-  handoffId: string;
-  sourceAgentId: string;
-  targetAgentId: string;
-  status: "not_applied" | "uncertain" | "verified";
-  contextDigest: string;
-  safetyCheckpointId?: string;
-  deliveredAt?: string;
-  sourcePaused: boolean;
-  targetPaused: boolean;
+/** Informational only: handoff execution rechecks ownership and live state. */
+export async function getAgentHandoffCapabilities(agentId: string): Promise<{
+  capture: boolean;
+  receive: boolean;
+  ready: boolean;
+  reason: string | null;
+}> {
+  try {
+    const agent = await getManagedAgent(agentId);
+    const driver = getAgentDriver(agentId);
+    const capture =
+      typeof driver.captureCheckpointState === "function" ||
+      (driver.getCapabilities().checkpoint &&
+        typeof driver.createCheckpoint === "function" &&
+        typeof driver.getCheckpoint === "function");
+    const receive = capture && typeof driver.applyCheckpoint === "function";
+    const lifecycle = getAgentState(agentId)?.currentState;
+    const blocker = getAgentContextRotationBlocker(agentId);
+    let reason: string | null = null;
+    if (!capture) reason = "The owning driver cannot capture live context";
+    else if (
+      lifecycle &&
+      (isTerminalState(lifecycle) || lifecycle === LifecycleState.TERMINATING)
+    ) {
+      reason = "The managed session is no longer available";
+    } else if (
+      activeRecoveries.has(agentId) ||
+      activeContextCompactions.has(agentId)
+    ) {
+      reason = "Context maintenance or recovery is already in progress";
+    } else if (blocker)
+      reason = `An active consumer owns this session: ${blocker}`;
+    else if (agent.activityState !== "idle") {
+      reason = "The agent must be idle with no pending tool request";
+    }
+    return { capture, receive, ready: reason === null, reason };
+  } catch (error) {
+    return {
+      capture: false,
+      receive: false,
+      ready: false,
+      reason:
+        error instanceof Error ? error.message : "Managed session unavailable",
+    };
+  }
 }
 
 export interface ManagedHandoffControls {
   safetyCheckpointId: string;
-  readonly deliveryReceipt: ManagedHandoffDeliveryReceipt;
+  readonly deliveryReceipt: HandoffDeliveryReceipt;
   assertCurrent(): void;
   /** Keep admission closed if resource transfer or its rollback is uncertain. */
   retainPauses(): void;
-  deliverContext(): Promise<ManagedHandoffDeliveryReceipt>;
+  deliverContext(): Promise<HandoffDeliveryReceipt>;
 }
 
 /**
@@ -1154,6 +1192,8 @@ export async function withManagedHandoff<T>(
     context: HandoffContext;
     /** Synchronous authorization/expiry check before every live mutation. */
     canProceed?: () => boolean;
+    /** Persist each receipt before mutation, including uncertain import intent. */
+    onDeliveryReceipt?: (receipt: HandoffDeliveryReceipt) => void;
   },
   operation: (controls: ManagedHandoffControls) => Promise<T>,
 ): Promise<T> {
@@ -1163,7 +1203,7 @@ export async function withManagedHandoff<T>(
     sourceAgentId,
     params.context,
   );
-  const receipt: ManagedHandoffDeliveryReceipt = {
+  const receipt: HandoffDeliveryReceipt = {
     handoffId,
     sourceAgentId,
     targetAgentId,
@@ -1171,6 +1211,9 @@ export async function withManagedHandoff<T>(
     status: "not_applied",
     sourcePaused: pausedAgents.has(sourceAgentId),
     targetPaused: pausedAgents.has(targetAgentId),
+  };
+  const recordReceipt = () => {
+    params.onDeliveryReceipt?.(structuredClone(receipt));
   };
   const fail = (error: unknown): ManagedHandoffDeliveryError =>
     error instanceof ManagedHandoffDeliveryError
@@ -1189,6 +1232,7 @@ export async function withManagedHandoff<T>(
     );
   }
   try {
+    recordReceipt();
     return await withAgentContextMutation(sourceAgentId, async (checkSource) =>
       withAgentContextMutation(targetAgentId, async (checkTarget) => {
         const originallyPaused = new Set(
@@ -1261,6 +1305,25 @@ export async function withManagedHandoff<T>(
               "Handoffs require live state capture and verified context import on the receiving driver",
             );
           }
+          const assertLiveConfiguration = async () => {
+            const [liveSource, liveTarget] = await Promise.all([
+              sourceDriver.getState(sourceAgentId),
+              targetDriver.getState(targetAgentId),
+            ]);
+            assertCurrent();
+            assertHandoffIdle(liveSource);
+            assertHandoffIdle(liveTarget);
+            if (
+              !isDeepStrictEqual(liveSource.config, source.config) ||
+              !isDeepStrictEqual(liveTarget.config, target.config)
+            ) {
+              throw new AgentError(
+                "HANDOFF_CONTEXT_CONFLICT",
+                "An owning driver changed the leased agent configuration; review the session before transferring work",
+              );
+            }
+          };
+          await assertLiveConfiguration();
           const sourceBefore = await captureAgentCheckpointState(
             sourceAgentId,
             {
@@ -1297,6 +1360,7 @@ export async function withManagedHandoff<T>(
             compress: true,
           });
           receipt.safetyCheckpointId = safety.id;
+          recordReceipt();
           const saved = await restoreCheckpoint(safety.id, { verify: true });
           assertCurrent();
           if (
@@ -1313,10 +1377,14 @@ export async function withManagedHandoff<T>(
           for (const id of [sourceAgentId, targetAgentId]) {
             if (!originallyPaused.has(id)) ownedPauses.add(id);
             await persistAgentPause(id);
+            receipt.sourcePaused = pausedAgents.has(sourceAgentId);
+            receipt.targetPaused = pausedAgents.has(targetAgentId);
+            recordReceipt();
             assertCurrent();
           }
           receipt.sourcePaused = true;
           receipt.targetPaused = true;
+          await assertLiveConfiguration();
           const result = await operation({
             safetyCheckpointId: safety.id,
             get deliveryReceipt() {
@@ -1357,6 +1425,7 @@ export async function withManagedHandoff<T>(
                   "An agent changed while the handoff was being prepared",
                 );
               }
+              await assertLiveConfiguration();
               const history = [
                 ...saved.conversationHistory,
                 { role: "user", content: rendered, timestamp: new Date() },
@@ -1364,6 +1433,7 @@ export async function withManagedHandoff<T>(
               // Persisted intent belongs to the caller. From this point any
               // failure is uncertain until the full resulting state is read.
               receipt.status = "uncertain";
+              recordReceipt();
               await targetDriver.applyCheckpoint!(
                 targetAgentId,
                 { ...saved, conversationHistory: history },
@@ -1410,6 +1480,7 @@ export async function withManagedHandoff<T>(
               }
               receipt.status = "verified";
               receipt.deliveredAt = new Date().toISOString();
+              recordReceipt();
               await getManagedAgent(targetAgentId);
               return structuredClone(receipt);
             },
@@ -1424,6 +1495,7 @@ export async function withManagedHandoff<T>(
           if (ownedPauses.has(targetAgentId) && !retainPauses) {
             await releaseAgentPause(targetAgentId, assertCurrent);
             receipt.targetPaused = false;
+            recordReceipt();
           }
           return result;
         } catch (error) {
@@ -1444,6 +1516,14 @@ export async function withManagedHandoff<T>(
           }
           receipt.sourcePaused = pausedAgents.has(sourceAgentId);
           receipt.targetPaused = pausedAgents.has(targetAgentId);
+          try {
+            recordReceipt();
+          } catch (journalError) {
+            getLogger().error(
+              { handoffId, journalError },
+              "Could not persist the final handoff recovery receipt",
+            );
+          }
           throw fail(error);
         }
       }),
@@ -3366,7 +3446,7 @@ export class ManagedHandoffDeliveryError extends AgentError {
   constructor(
     code: string,
     message: string,
-    public readonly deliveryReceipt: ManagedHandoffDeliveryReceipt,
+    public readonly deliveryReceipt: HandoffDeliveryReceipt,
   ) {
     super(code, message);
     this.name = "ManagedHandoffDeliveryError";

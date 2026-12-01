@@ -15,6 +15,7 @@ import {
   AgentError,
   AgentRecoveryError,
   getAgent,
+  getAgentHandoffCapabilities,
   getAgentOutput,
   interruptAgent,
   listAgents,
@@ -304,9 +305,18 @@ agents.get("/:agentId", async (c) => {
 
     const ctx = getLinkContext(c);
 
-    return sendResource(c, "agent", result, 200, {
-      links: agentLinks({ agentId }, ctx),
-    });
+    return sendResource(
+      c,
+      "agent",
+      {
+        ...result,
+        handoffCapabilities: await getAgentHandoffCapabilities(agentId),
+      },
+      200,
+      {
+        links: agentLinks({ agentId }, ctx),
+      },
+    );
   } catch (error) {
     return handleAgentError(error, c);
   }

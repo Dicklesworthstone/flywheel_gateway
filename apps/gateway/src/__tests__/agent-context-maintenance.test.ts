@@ -1,14 +1,30 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Use the real SDK checkpoint/CAS implementation and real durable SQLite. */
-async function runContextScenario(scenario: string): Promise<void> {
+async function runContextScenario(
+  scenario: string,
+  options: { databasePath?: string; afterExit?: string } = {},
+): Promise<void> {
   const agentUrl = new URL("../services/agent.ts", import.meta.url).href;
   const checkpointUrl = new URL("../services/checkpoint.ts", import.meta.url)
     .href;
   const dbUrl = new URL("../db/index.ts", import.meta.url).href;
   const handoffContextUrl = new URL(
     "../services/handoff-context.service.ts",
+    import.meta.url,
+  ).href;
+  const handoffRouteUrl = new URL("../routes/handoffs.ts", import.meta.url)
+    .href;
+  const handoffServiceUrl = new URL(
+    "../services/handoff.service.ts",
+    import.meta.url,
+  ).href;
+  const reservationServiceUrl = new URL(
+    "../services/reservation.service.ts",
     import.meta.url,
   ).href;
   const child = Bun.spawn(
@@ -24,9 +40,10 @@ async function runContextScenario(scenario: string): Promise<void> {
         captureAgentCheckpointState, getManagedAgent, getAgent, getAgentDriver,
         recoverAgent, resumeAgent, sendMessage, withAgentContextMutation, rotateAgentContext,
         spawnAgent, terminateAgent, getAgentContextRotationBlocker, releaseAgentContextRotationBlocker,
-        withManagedHandoff, _clearAgentsForTest } = lifecycle;
+        withManagedHandoff, getAgentHandoffCapabilities, _clearAgentsForTest } = lifecycle;
       const { createMinimalContext } = await import(${JSON.stringify(handoffContextUrl)});
-      const { restoreCheckpoint } = await import(${JSON.stringify(checkpointUrl)});
+      const { createCheckpoint, getCheckpoint, restoreCheckpoint } = await import(${JSON.stringify(checkpointUrl)});
+      const handoffRouteUrl = ${JSON.stringify(handoffRouteUrl)};
       const { db, agents, checkpoints, sqlite } = await import(${JSON.stringify(dbUrl)});
       const driver = new ClaudeSDKDriver({
         ...createDriverOptions("sdk", { driverId: "context-owner" }), stallThresholdMs: 0,
@@ -86,6 +103,38 @@ async function runContextScenario(scenario: string): Promise<void> {
       };
       const handoffParams = () => ({ handoffId: "handoff-verified", sourceAgentId: "source", targetAgentId: "receiver",
         projectId: "context-workspace", context: createMinimalContext("Finish the schema migration", "The API schema is complete; preserve all indexes.") });
+      const createHttpHandoffFixture = async () => {
+        const { handoffs } = await import(handoffRouteUrl);
+        const { cancelHandoff, getHandoff } = await import(${JSON.stringify(handoffServiceUrl)});
+        const { createReservation, getReservation } = await import(${JSON.stringify(reservationServiceUrl)});
+        const reserved = await createReservation({ projectId: "context-workspace", agentId: "source",
+          patterns: ["src/database.ts"], mode: "exclusive", ttl: 300, reason: "Continue the migration" });
+        assert.equal(reserved.granted, true);
+        const reservation = structuredClone(reserved.reservation);
+        const checkpoint = await createCheckpoint("source", await capture(), { description: "Source handoff state" });
+        const create = async (overrides = {}) => {
+          const response = await handoffs.request("/", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sourceAgentId: "source", targetAgentId: "receiver", projectId: "context-workspace",
+              reason: "session_limit", context: { taskDescription: "Finish the schema migration",
+                userRequirements: ["Never delete production data"], keyPoints: ["Preserve all indexes"],
+                todoItems: [{ task: "Verify the migration", priority: 0, status: "pending" }] }, ...overrides }),
+          });
+          const body = await response.json();
+          assert.equal(response.status, 201, JSON.stringify(body));
+          return body.data.handoffId;
+        };
+        const accept = (handoffId, receivingAgentId = "receiver") => handoffs.request("/" + handoffId + "/accept", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ receivingAgentId }),
+        });
+        const inspect = async handoffId => {
+          const response = await handoffs.request("/" + handoffId);
+          assert.equal(response.status, 200);
+          return (await response.json()).data;
+        };
+        return { handoffs, create, accept, inspect, cancelHandoff, getHandoff, getReservation, reservation, checkpoint };
+      };
       try {
         ${scenario}
         assert.equal(promptExecutions, 0);
@@ -102,7 +151,7 @@ async function runContextScenario(scenario: string): Promise<void> {
         ...process.env,
         NODE_ENV: "test",
         LOG_LEVEL: "silent",
-        DB_FILE_NAME: ":memory:",
+        DB_FILE_NAME: options.databasePath ?? ":memory:",
       },
       stdout: "pipe",
       stderr: "pipe",
@@ -122,6 +171,49 @@ async function runContextScenario(scenario: string): Promise<void> {
     });
   } finally {
     clearTimeout(watchdog);
+  }
+  if (options.afterExit) {
+    const restarted = Bun.spawn(
+      [
+        process.execPath,
+        "--smol",
+        "--eval",
+        `
+        import assert from "node:assert/strict";
+        const { handoffs } = await import(${JSON.stringify(handoffRouteUrl)});
+        const { sqlite } = await import(${JSON.stringify(dbUrl)});
+        ${options.afterExit}
+        console.log("restart-ok");
+        process.exit(0);
+        `,
+      ],
+      {
+        cwd: fileURLToPath(new URL("../../../../", import.meta.url)),
+        env: {
+          ...process.env,
+          NODE_ENV: "test",
+          LOG_LEVEL: "silent",
+          DB_FILE_NAME: options.databasePath ?? ":memory:",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const restartWatchdog = setTimeout(() => restarted.kill(), 7000);
+    try {
+      const [code, stdout, stderr] = await Promise.all([
+        restarted.exited,
+        new Response(restarted.stdout).text(),
+        new Response(restarted.stderr).text(),
+      ]);
+      expect({ code, stdout, stderr }).toEqual({
+        code: 0,
+        stdout: "restart-ok\n",
+        stderr: "",
+      });
+    } finally {
+      clearTimeout(restartWatchdog);
+    }
   }
 }
 
@@ -674,4 +766,313 @@ test("handoff cancellation after import exposes uncertainty inside the resource 
     assert.equal((await getAgent("source")).state, "paused");
     assert.equal((await getAgent("receiver")).state, "paused");
   `);
+});
+
+test("handoff HTTP acceptance verifies real context, transfers resources, and survives a process restart", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "flywheel-handoff-context-"));
+  await runContextScenario(
+    `
+    const before = await createHandoffTarget();
+    const sourceBefore = await capture();
+    const targetConfig = (await getManagedAgent("receiver")).config;
+    assert.deepEqual(await getAgentHandoffCapabilities("receiver"), {
+      capture: true, receive: true, ready: true, reason: null,
+    });
+    const fixture = await createHttpHandoffFixture();
+    const handoffId = await fixture.create();
+    const response = await fixture.accept(handoffId);
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(body.data.accepted, true);
+    assert.equal(body.data.phase, "complete");
+    const receipt = body.data.deliveryReceipt;
+    assert.equal(receipt.status, "verified");
+    assert.equal(receipt.handoffId, handoffId);
+    assert.equal(receipt.sourceAgentId, "source");
+    assert.equal(receipt.targetAgentId, "receiver");
+    assert.equal(receipt.sourcePaused, true);
+    assert.equal(receipt.targetPaused, false);
+    assert.match(receipt.contextDigest, /^[a-f0-9]{64}$/);
+    assert.ok(Number.isFinite(Date.parse(receipt.deliveredAt)));
+    const safety = await restoreCheckpoint(receipt.safetyCheckpointId, { verify: true });
+    assert.deepEqual(safety.conversationHistory, JSON.parse(JSON.stringify(before.conversationHistory)));
+    assert.deepEqual(safety.toolState, before.toolState);
+    assert.deepEqual(safety.tokenUsage, before.tokenUsage);
+    const after = await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true });
+    assert.deepEqual(after.conversationHistory.slice(0, -1), before.conversationHistory);
+    assert.ok(after.conversationHistory.at(-1).content.includes("Finish the schema migration"));
+    assert.ok(after.conversationHistory.at(-1).content.includes("Never delete production data"));
+    assert.ok(after.conversationHistory.at(-1).content.includes("Verify the migration"));
+    assert.deepEqual(after.toolState, before.toolState);
+    assert.deepEqual(after.tokenUsage, before.tokenUsage);
+    assert.deepEqual((await getManagedAgent("receiver")).config, targetConfig);
+    assert.deepEqual(await capture(), sourceBefore);
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await getAgent("receiver")).state, "idle");
+    assert.equal((await fixture.getReservation(fixture.reservation.id)).agentId, "receiver");
+    assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "receiver");
+    const current = await fixture.inspect(handoffId);
+    assert.equal(current.phase, "complete");
+    assert.deepEqual(current.deliveryReceipt, receipt);
+  `,
+    {
+      databasePath: join(directory, "handoffs.db"),
+      afterExit: `
+        const rows = sqlite.query("SELECT id FROM handoff_records").all();
+        assert.equal(rows.length, 1);
+        const response = await handoffs.request("/" + rows[0].id);
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body));
+        assert.equal(body.data.phase, "complete");
+        assert.equal(body.data.deliveryReceipt.status, "verified");
+        assert.equal(body.data.deliveryReceipt.sourceAgentId, "source");
+        assert.equal(body.data.deliveryReceipt.targetAgentId, "receiver");
+        assert.equal(body.data.deliveryReceipt.sourcePaused, true);
+        assert.equal(body.data.deliveryReceipt.targetPaused, false);
+        assert.ok(body.data.deliveryReceipt.safetyCheckpointId);
+        assert.ok(Number.isFinite(Date.parse(body.data.deliveryReceipt.deliveredAt)));
+        assert.match(body.data.deliveryReceipt.contextDigest, /^[a-f0-9]{64}$/);
+        assert.ok(body.data.auditTrailCount >= 4);
+        assert.equal(sqlite.query("SELECT agent_id FROM file_reservations").get().agent_id, "receiver");
+        assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints WHERE agent_id = 'receiver'").get().count, 2);
+      `,
+    },
+  );
+});
+
+test.each([
+  "missing",
+  "busy",
+  "unsupported",
+  "workspace",
+])("handoff HTTP rejects receiver before import without moving resources: %s", async (failure) => {
+  await runContextScenario(`
+    const failure = ${JSON.stringify(failure)};
+    const before = await createHandoffTarget(failure === "workspace" ? { workspaceId: "other-workspace" } : {});
+    const sourceBefore = await capture();
+    const fixture = await createHttpHandoffFixture();
+    const originalGetState = driver.getState.bind(driver);
+    const originalImport = driver.applyCheckpoint.bind(driver);
+    let imports = 0;
+    driver.getState = async id => {
+      const state = await originalGetState(id);
+      if (id === "receiver" && failure === "busy") return { ...state, activityState: "waiting_input" };
+      return state;
+    };
+    driver.applyCheckpoint = failure === "unsupported" ? undefined : async (...args) => {
+      imports++;
+      return originalImport(...args);
+    };
+    const target = failure === "missing" ? "missing" : "receiver";
+    const handoffId = await fixture.create({ targetAgentId: target });
+    const response = await fixture.accept(handoffId, target);
+    const body = await response.json();
+    assert.equal(response.status, 409, JSON.stringify({ failure, body }));
+    assert.equal(body.error.details.deliveryReceipt.status, "not_applied", JSON.stringify({ failure, body }));
+    assert.equal(body.error.details.deliveryReceipt.sourcePaused, false);
+    assert.equal(body.error.details.deliveryReceipt.targetPaused, false);
+    const saved = await fixture.inspect(handoffId);
+    assert.notEqual(saved.phase, "complete");
+    assert.equal(saved.deliveryReceipt.status, "not_applied");
+    assert.equal((await fixture.getReservation(fixture.reservation.id)).agentId, "source");
+    assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "source");
+    driver.getState = originalGetState;
+    driver.applyCheckpoint = originalImport;
+    assert.equal(imports, 0);
+    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints").get().count, 1);
+    assert.deepEqual(await capture(), sourceBefore);
+    assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), before);
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal((await getAgent("receiver")).state, "idle");
+  `);
+});
+
+test("handoff HTTP rejects live driver configuration drift before moving resources", async () => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    const sourceBefore = await capture();
+    const fixture = await createHttpHandoffFixture();
+    const handoffId = await fixture.create();
+    const originalGetState = driver.getState.bind(driver);
+    const originalImport = driver.applyCheckpoint.bind(driver);
+    let imports = 0;
+    driver.getState = async id => {
+      const state = await originalGetState(id);
+      return id === "receiver"
+        ? { ...state, config: { ...state.config, workspaceId: "other-workspace" } }
+        : state;
+    };
+    driver.applyCheckpoint = async (...args) => { imports++; return originalImport(...args); };
+    const response = await fixture.accept(handoffId);
+    const body = await response.json();
+    assert.equal(response.status, 409, JSON.stringify(body));
+    assert.equal(body.error.details.deliveryReceipt.status, "not_applied", JSON.stringify(body));
+    assert.equal(imports, 0);
+    assert.deepEqual(await fixture.getReservation(fixture.reservation.id), fixture.reservation);
+    assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "source");
+    driver.getState = originalGetState;
+    driver.applyCheckpoint = originalImport;
+    assert.deepEqual(await capture(), sourceBefore);
+    assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), before);
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal((await getAgent("receiver")).state, "idle");
+    const saved = await fixture.inspect(handoffId);
+    assert.notEqual(saved.phase, "complete");
+    assert.equal(saved.deliveryReceipt.status, "not_applied");
+    assert.equal(saved.deliveryReceipt.sourcePaused, false);
+    assert.equal(saved.deliveryReceipt.targetPaused, false);
+  `);
+});
+
+test.each([
+  "conflict",
+  "cancelled",
+])("handoff HTTP compensates transferred resources and restores original pauses before import: %s", async (failure) => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    await recoverAgent("receiver", "pause");
+    const fixture = await createHttpHandoffFixture();
+    const handoffId = await fixture.create();
+    const originalCapture = driver.captureCheckpointState.bind(driver);
+    const originalImport = driver.applyCheckpoint.bind(driver);
+    let injected = false;
+    driver.captureCheckpointState = async id => {
+      if (id === "source" && !injected && (await fixture.getReservation(fixture.reservation.id)).agentId === "receiver") {
+        injected = true;
+        if (${JSON.stringify(failure)} === "conflict") {
+          await originalImport(id, { ...initial, ...await originalCapture(id), toolState: { concurrentChange: "must survive" } });
+        } else {
+          const cancelled = await fixture.cancelHandoff({ handoffId, agentId: "source", reason: "Operator cancelled before import" });
+          assert.equal(cancelled.success, true);
+        }
+      }
+      return originalCapture(id);
+    };
+    const response = await fixture.accept(handoffId);
+    const body = await response.json();
+    assert.equal(injected, true);
+    assert.equal(response.status, 409, JSON.stringify(body));
+    assert.equal(body.error.details.deliveryReceipt.status, "not_applied");
+    assert.equal(body.error.details.deliveryReceipt.sourcePaused, false);
+    assert.equal(body.error.details.deliveryReceipt.targetPaused, true);
+    assert.deepEqual(await fixture.getReservation(fixture.reservation.id), fixture.reservation);
+    assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "source");
+    assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), before);
+    assert.equal((await getAgent("source")).state, "idle");
+    assert.equal((await getAgent("receiver")).state, "paused");
+    const saved = await fixture.inspect(handoffId);
+    assert.notEqual(saved.phase, "complete");
+    assert.equal(saved.deliveryReceipt.status, "not_applied");
+    assert.equal(saved.deliveryReceipt.sourcePaused, false);
+    assert.equal(saved.deliveryReceipt.targetPaused, true);
+    assert.equal(saved.transferProgress.transferredResources, 0);
+    if (${JSON.stringify(failure)} === "conflict") {
+      assert.deepEqual((await capture()).toolState, { concurrentChange: "must survive" });
+    }
+  `);
+});
+
+test.each([
+  "partial-import",
+  "cancelled",
+])("handoff HTTP retains both paused sessions and uncertain receipts after import: %s", async (failure) => {
+  await runContextScenario(`
+    const before = await createHandoffTarget();
+    const sourceBefore = await capture();
+    const fixture = await createHttpHandoffFixture();
+    const handoffId = await fixture.create();
+    const originalImport = driver.applyCheckpoint.bind(driver);
+    let imports = 0;
+    driver.applyCheckpoint = async (...args) => {
+      imports++;
+      await originalImport(...args);
+      if (${JSON.stringify(failure)} === "partial-import") throw new Error("Connection lost after the receiver imported context");
+      const cancelled = await fixture.cancelHandoff({ handoffId, agentId: "source", reason: "Operator cancelled after import" });
+      assert.equal(cancelled.success, true);
+    };
+    const response = await fixture.accept(handoffId);
+    const body = await response.json();
+    assert.equal(response.status, 409, JSON.stringify(body));
+    const receipt = body.error.details.deliveryReceipt;
+    assert.equal(receipt.status, "uncertain");
+    assert.equal(receipt.sourcePaused, true);
+    assert.equal(receipt.targetPaused, true);
+    assert.equal(imports, 1);
+    assert.equal((await getAgent("source")).state, "paused");
+    assert.equal((await getAgent("receiver")).state, "paused");
+    const safety = await restoreCheckpoint(receipt.safetyCheckpointId, { verify: true });
+    assert.deepEqual(safety.conversationHistory, JSON.parse(JSON.stringify(before.conversationHistory)));
+    assert.deepEqual(safety.toolState, before.toolState);
+    assert.deepEqual(safety.tokenUsage, before.tokenUsage);
+    const after = await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true });
+    assert.deepEqual(after.conversationHistory.slice(0, -1), before.conversationHistory);
+    assert.deepEqual(after.toolState, before.toolState);
+    assert.deepEqual(after.tokenUsage, before.tokenUsage);
+    assert.deepEqual(await capture(), sourceBefore);
+    const saved = await fixture.inspect(handoffId);
+    assert.notEqual(saved.phase, "complete");
+    assert.deepEqual(saved.deliveryReceipt, receipt);
+    assert.equal((await fixture.getReservation(fixture.reservation.id)).agentId, "receiver");
+    assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "receiver");
+    await assert.rejects(sendMessage("receiver", "user", "Never replay uncertain import"), error => error.code === "AGENT_PAUSED");
+  `);
+});
+
+test("handoff HTTP interrupted delivery retains uncertainty and refuses replay after restart", async () => {
+  const directory = mkdtempSync(
+    join(tmpdir(), "flywheel-handoff-interrupted-"),
+  );
+  await runContextScenario(
+    `
+    await createHandoffTarget();
+    const fixture = await createHttpHandoffFixture();
+    const handoffId = await fixture.create();
+    driver.applyCheckpoint = async () => {
+      const persisted = JSON.parse(sqlite.query("SELECT record_json FROM handoff_records WHERE id = ?").get(handoffId).record_json);
+      assert.equal(persisted.phase, "transfer");
+      assert.equal(persisted.deliveryReceipt.status, "uncertain");
+      assert.equal(persisted.deliveryReceipt.sourcePaused, true);
+      assert.equal(persisted.deliveryReceipt.targetPaused, true);
+      assert.equal((await fixture.getReservation(fixture.reservation.id)).agentId, "receiver");
+      assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "receiver");
+      assert.equal(promptExecutions, 0);
+      assert.equal(billableEvents, 0);
+      console.log("context-ok");
+      process.exit(0);
+    };
+    await fixture.accept(handoffId);
+    assert.fail("The fixture must exit at the persisted import-intent boundary");
+  `,
+    {
+      databasePath: join(directory, "handoffs.db"),
+      afterExit: `
+        const rows = sqlite.query("SELECT id, phase, owner_id FROM handoff_records").all();
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].phase, "transfer");
+        assert.ok(rows[0].owner_id);
+        const response = await handoffs.request("/" + rows[0].id);
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body));
+        assert.equal(body.data.phase, "failed");
+        assert.equal(body.data.error.code, "HANDOFF_INTERRUPTED");
+        assert.equal(body.data.deliveryReceipt.status, "uncertain");
+        assert.equal(body.data.deliveryReceipt.sourcePaused, true);
+        assert.equal(body.data.deliveryReceipt.targetPaused, true);
+        assert.ok(body.data.deliveryReceipt.safetyCheckpointId);
+        assert.equal(sqlite.query("SELECT agent_id FROM file_reservations").get().agent_id, "receiver");
+        assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints WHERE agent_id = 'receiver'").get().count, 2);
+        for (const id of ["source", "receiver"]) {
+          assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(id).status, "paused");
+        }
+        const repeated = await handoffs.request("/" + rows[0].id + "/accept", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ receivingAgentId: "receiver" }),
+        });
+        assert.equal(repeated.status, 409, JSON.stringify(await repeated.json()));
+        const final = await (await handoffs.request("/" + rows[0].id)).json();
+        assert.equal(final.data.phase, "failed");
+        assert.deepEqual(final.data.deliveryReceipt, body.data.deliveryReceipt);
+      `,
+    },
+  );
 });

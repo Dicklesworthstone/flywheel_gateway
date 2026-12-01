@@ -2073,3 +2073,26 @@ export const httpIdempotency = sqliteTable(
   },
   (table) => [index("http_idempotency_expiry_idx").on(table.expiresAt)],
 );
+
+/** Durable handoff state and delivery evidence, including uncertain imports. */
+export const handoffRecords = sqliteTable(
+  "handoff_records",
+  {
+    id: text("id").primaryKey(),
+    phase: text("phase").notNull(),
+    sourceAgentId: text("source_agent_id").notNull(),
+    targetAgentId: text("target_agent_id"),
+    projectId: text("project_id").notNull(),
+    recordJson: text("record_json").notNull(),
+    revision: integer("revision").notNull().default(1),
+    ownerId: text("owner_id"),
+    ownerPid: integer("owner_pid"),
+    ownerHostname: text("owner_hostname"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    index("handoff_records_source_idx").on(table.sourceAgentId, table.phase),
+    index("handoff_records_target_idx").on(table.targetAgentId, table.phase),
+  ],
+);
