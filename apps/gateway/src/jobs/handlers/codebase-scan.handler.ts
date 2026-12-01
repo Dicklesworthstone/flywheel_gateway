@@ -6,7 +6,8 @@
  */
 
 import { readdir, stat } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { basename, join, relative, sep } from "node:path";
+import { Glob } from "bun";
 import type {
   JobContext,
   JobHandler,
@@ -41,18 +42,61 @@ interface ScanCheckpoint {
   totalSize: number;
 }
 
+interface ScanPattern {
+  glob: Glob;
+  basenameOnly: boolean;
+}
+
 export class CodebaseScanHandler
   implements JobHandler<CodebaseScanInput, CodebaseScanOutput>
 {
   async validate(input: CodebaseScanInput): Promise<ValidationResult> {
     const errors: string[] = [];
 
-    if (!input.path) {
-      errors.push("path is required");
+    if (
+      typeof input?.path !== "string" ||
+      input.path.trim().length === 0 ||
+      input.path.includes("\0")
+    ) {
+      errors.push("path must be a non-empty directory path");
+    } else {
+      try {
+        if (!(await stat(input.path)).isDirectory()) {
+          errors.push("path must refer to a directory");
+        }
+      } catch {
+        errors.push("path must refer to an accessible directory");
+      }
     }
 
-    if (input.maxFiles !== undefined && input.maxFiles < 1) {
-      errors.push("maxFiles must be at least 1");
+    if (
+      input?.maxFiles !== undefined &&
+      (!Number.isSafeInteger(input.maxFiles) || input.maxFiles < 1)
+    ) {
+      errors.push("maxFiles must be a positive safe integer");
+    }
+
+    for (const key of ["patterns", "excludePatterns"] as const) {
+      const patterns = input?.[key];
+      if (
+        patterns !== undefined &&
+        (!Array.isArray(patterns) ||
+          patterns.some(
+            (pattern) =>
+              typeof pattern !== "string" ||
+              pattern.length === 0 ||
+              pattern.includes("\0"),
+          ))
+      ) {
+        errors.push(`${key} must be an array of non-empty glob patterns`);
+      }
+    }
+
+    if (
+      input?.includeStats !== undefined &&
+      typeof input.includeStats !== "boolean"
+    ) {
+      errors.push("includeStats must be a boolean");
     }
 
     return {
@@ -66,6 +110,10 @@ export class CodebaseScanHandler
   ): Promise<CodebaseScanOutput> {
     const { input } = context;
     const maxFiles = input.maxFiles ?? 10000;
+    const patterns = this.compilePatterns(
+      input.patterns?.length ? input.patterns : ["*"],
+    );
+    const excludePatterns = this.compilePatterns(input.excludePatterns ?? []);
 
     context.log("info", "Starting codebase scan", { path: input.path });
     await context.setStage("initializing");
@@ -81,12 +129,14 @@ export class CodebaseScanHandler
     // Get all directories to scan
     const dirsToScan = await this.getDirectories(
       input.path,
-      input.excludePatterns ?? [],
+      excludePatterns,
+      context,
     );
 
     for (let i = 0; i < dirsToScan.length; i++) {
       // Check for cancellation
       context.throwIfCancelled();
+      if (files.length >= maxFiles) break;
 
       const dir = dirsToScan[i];
       if (!dir) continue;
@@ -107,9 +157,11 @@ export class CodebaseScanHandler
       const dirFiles = await this.scanDirectory(
         dir,
         input.path,
-        input.patterns ?? ["*"],
-        input.excludePatterns ?? [],
+        patterns,
+        excludePatterns,
         input.includeStats ?? false,
+        maxFiles - files.length,
+        context,
       );
 
       for (const file of dirFiles) {
@@ -165,38 +217,33 @@ export class CodebaseScanHandler
 
   private async getDirectories(
     basePath: string,
-    excludePatterns: string[],
+    excludePatterns: ScanPattern[],
+    context: JobContext<CodebaseScanInput>,
   ): Promise<string[]> {
     const dirs: string[] = [basePath];
-    const queue: string[] = [basePath];
 
-    while (queue.length > 0) {
-      const current = queue.shift()!;
+    for (let index = 0; index < dirs.length; index++) {
+      context.throwIfCancelled();
+      const current = dirs[index]!;
+      // Propagate inaccessible/missing paths instead of reporting a successful
+      // empty or incomplete scan. Symlink directories are never traversed.
+      const entries = await readdir(current, { withFileTypes: true });
 
-      try {
-        const entries = await readdir(current, { withFileTypes: true });
+      for (const entry of entries) {
+        context.throwIfCancelled();
+        if (entry.isDirectory()) {
+          const dirPath = join(current, entry.name);
+          const relativePath = relative(basePath, dirPath);
 
-        for (const entry of entries) {
-          if (entry.isDirectory()) {
-            const dirPath = join(current, entry.name);
-            const relativePath = relative(basePath, dirPath);
-
-            // Skip excluded patterns
-            if (this.matchesAny(relativePath, excludePatterns)) {
-              continue;
-            }
-
-            // Skip common ignored directories
-            if (this.isIgnoredDirectory(entry.name)) {
-              continue;
-            }
-
-            dirs.push(dirPath);
-            queue.push(dirPath);
+          if (
+            this.isIgnoredDirectory(entry.name) ||
+            this.matchesAny(relativePath, excludePatterns, true)
+          ) {
+            continue;
           }
+
+          dirs.push(dirPath);
         }
-      } catch {
-        // Directory may not be accessible
       }
     }
 
@@ -206,68 +253,67 @@ export class CodebaseScanHandler
   private async scanDirectory(
     dirPath: string,
     basePath: string,
-    patterns: string[],
-    excludePatterns: string[],
+    patterns: ScanPattern[],
+    excludePatterns: ScanPattern[],
     includeStats: boolean,
+    maxFiles: number,
+    context: JobContext<CodebaseScanInput>,
   ): Promise<ScanResult[]> {
     const results: ScanResult[] = [];
+    const entries = await readdir(dirPath, { withFileTypes: true });
 
-    try {
-      const entries = await readdir(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      context.throwIfCancelled();
+      if (results.length >= maxFiles) break;
+      if (entry.isFile()) {
+        const filePath = join(dirPath, entry.name);
+        const relativePath = relative(basePath, filePath);
 
-      for (const entry of entries) {
-        if (entry.isFile()) {
-          const filePath = join(dirPath, entry.name);
-          const relativePath = relative(basePath, filePath);
-
-          // Check patterns
-          if (!this.matchesAny(entry.name, patterns)) {
-            continue;
-          }
-
-          // Check exclude patterns
-          if (this.matchesAny(relativePath, excludePatterns)) {
-            continue;
-          }
-
-          const result: ScanResult = {
-            path: filePath,
-            relativePath,
-          };
-
-          if (includeStats) {
-            try {
-              const stats = await stat(filePath);
-              result.size = stats.size;
-              result.modifiedAt = stats.mtime.toISOString();
-            } catch {
-              // Stats may not be available
-            }
-          }
-
-          results.push(result);
+        if (
+          !this.matchesAny(relativePath, patterns) ||
+          this.matchesAny(relativePath, excludePatterns)
+        ) {
+          continue;
         }
+
+        const result: ScanResult = {
+          path: filePath,
+          relativePath,
+        };
+
+        if (includeStats) {
+          const stats = await stat(filePath);
+          result.size = stats.size;
+          result.modifiedAt = stats.mtime.toISOString();
+        }
+
+        results.push(result);
       }
-    } catch {
-      // Directory may not be accessible
     }
 
     return results;
   }
 
-  private matchesAny(name: string, patterns: string[]): boolean {
-    if (patterns.length === 0 || patterns.includes("*")) {
-      return true;
-    }
+  private compilePatterns(patterns: string[]): ScanPattern[] {
+    return patterns.map((pattern) => ({
+      glob: new Glob(pattern.replace(/^\.\//, "")),
+      basenameOnly: !pattern.replace(/^\.\//, "").includes("/"),
+    }));
+  }
 
-    return patterns.some((pattern) => {
-      if (pattern.startsWith("*.")) {
-        return name.endsWith(pattern.slice(1));
-      }
-      if (pattern.endsWith("*")) {
-        return name.startsWith(pattern.slice(0, -1));
-      }
-      return name === pattern || name.includes(pattern);
+  private matchesAny(
+    path: string,
+    patterns: ScanPattern[],
+    directory = false,
+  ): boolean {
+    const normalizedPath = path.split(sep).join("/");
+    return patterns.some(({ glob, basenameOnly }) => {
+      const candidate = basenameOnly ? basename(path) : normalizedPath;
+      // A directory subtree glob such as "src/generated/**" must also prune
+      // the directory itself, before discovering its children.
+      return (
+        glob.match(candidate) || (directory && glob.match(`${candidate}/`))
+      );
     });
   }
 
