@@ -3,11 +3,20 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { BrIssue } from "@flywheel/flywheel-clients";
 import type { BeadEventTriggerConfig, PipelineRun } from "../models/pipeline";
 import { type BrMutationEvent, onBrMutation } from "./br.service";
+import {
+  admitBeadDelivery,
+  existingBeadAdmission,
+  journalBrMutationEvent,
+  matchesBeadEvent,
+  pendingBeadDeliveries,
+  retryBeadDelivery,
+  skipBeadDelivery,
+} from "./br-event-outbox.service";
 import { logger } from "./logger";
 import { getMaintenanceState } from "./maintenance.service";
 import {
   admitTriggeredPipelineRun,
-  listPipelineTriggerDefinitions,
+  getRun,
   PipelineTriggerError,
   parsePipelinePayloadPath,
 } from "./pipeline.service";
@@ -185,51 +194,66 @@ export async function triggerWebhookPipeline(
 
 export function matchesPipelineBeadEvent(
   config: BeadEventTriggerConfig,
-  event: { type: BrMutationEvent["type"]; bead: BrIssue },
+  event: { type: BrMutationEvent["type"]; bead: BrIssue; projectRoot?: string },
 ): boolean {
-  return (
-    config.events.includes(event.type) &&
-    (!config.beadType?.length ||
-      (event.bead.issue_type !== undefined &&
-        config.beadType.includes(event.bead.issue_type))) &&
-    (!config.beadPriority?.length ||
-      (event.bead.priority !== undefined &&
-        config.beadPriority.includes(event.bead.priority))) &&
-    (!config.beadLabels?.length ||
-      config.beadLabels.every((label) => event.bead.labels?.includes(label)))
-  );
+  return matchesBeadEvent(config, event);
 }
 
-/** Gateway BR mutations are delivered live; CLI changes outside Gateway are not observed. */
+/** Capture before admission. A maintenance pause retains this delivery for later. */
 export async function dispatchPipelineBeadEvent(
   event: BrMutationEvent,
 ): Promise<PipelineTriggerResult[]> {
-  requireAdmission();
   validateDeliveryId(event.id);
-  const hash = payloadHash({
-    type: event.type,
-    bead: event.bead,
-    projectRoot: event.projectRoot,
-  });
+  journalBrMutationEvent(event);
+  return drainPendingBeadDeliveries({ eventId: event.id });
+}
+
+/** Durable receipts make competing drains and a crash after admission safe to retry. */
+export async function drainPendingBeadDeliveries(
+  options: {
+    eventId?: string;
+    limit?: number;
+    canContinue?: () => boolean;
+  } = {},
+): Promise<PipelineTriggerResult[]> {
+  if (getMaintenanceState().mode !== "running") return [];
   const results: PipelineTriggerResult[] = [];
-  for (const pipeline of listPipelineTriggerDefinitions()) {
+  for (const delivery of pendingBeadDeliveries(options)) {
     if (
-      pipeline.trigger.config.type !== "bead_event" ||
-      !matchesPipelineBeadEvent(pipeline.trigger.config.config, event)
+      getMaintenanceState().mode !== "running" ||
+      options.canContinue?.() === false
     )
-      continue;
+      break;
+    const event = delivery.event;
     try {
-      const result = admitTriggeredPipelineRun(pipeline.id, {
+      // Reconcile an admission that committed before the outbox acknowledgment,
+      // including after the operator changed or disabled its definition.
+      const existingRunId = existingBeadAdmission(delivery);
+      if (existingRunId) {
+        const run = getRun(existingRunId);
+        if (!run)
+          throw new Error("The admitted bead pipeline run is unavailable");
+        admitBeadDelivery(delivery, existingRunId);
+        results.push({ run, duplicate: true });
+        continue;
+      }
+      const result = admitTriggeredPipelineRun(delivery.pipelineId, {
         type: "bead_event",
         deliveryId: event.id,
-        payloadHash: hash,
+        payloadHash: delivery.payloadHash,
         prepare: (current) => {
           requireAdmission();
           if (
+            current.version !== delivery.pipelineVersion ||
             current.trigger.config.type !== "bead_event" ||
             !matchesPipelineBeadEvent(current.trigger.config.config, event)
-          )
-            return { skip: true };
+          ) {
+            throw new PipelineTriggerError(
+              "BEAD_TRIGGER_CHANGED",
+              "The pipeline definition changed after this bead mutation was prepared; the old delivery was skipped",
+              409,
+            );
+          }
           return {
             params: {
               bead: structuredClone(event.bead),
@@ -239,12 +263,38 @@ export async function dispatchPipelineBeadEvent(
           };
         },
       });
-      if (result) results.push(result);
+      if (result) {
+        admitBeadDelivery(delivery, result.run.id);
+        results.push(result);
+      }
     } catch (error) {
-      // One disabled or invalid workflow must not suppress other subscribers.
+      if (
+        error instanceof PipelineTriggerError &&
+        [
+          "PIPELINE_NOT_FOUND",
+          "TRIGGER_DISABLED",
+          "TRIGGER_TYPE_MISMATCH",
+          "BEAD_TRIGGER_CHANGED",
+        ].includes(error.code)
+      ) {
+        skipBeadDelivery(delivery, error.message);
+        continue;
+      }
+      try {
+        retryBeadDelivery(delivery, error);
+      } catch (captureError) {
+        logger.error(
+          {
+            error: captureError,
+            eventId: event.id,
+            pipelineId: delivery.pipelineId,
+          },
+          "Could not record bead delivery retry; its durable pending entry is retained",
+        );
+      }
       logger.warn(
-        { error, pipelineId: pipeline.id, eventId: event.id },
-        "Pipeline bead trigger was not admitted",
+        { error, pipelineId: delivery.pipelineId, eventId: event.id },
+        "Pipeline bead trigger remains pending for retry",
       );
     }
   }
@@ -255,26 +305,53 @@ let generation = 0;
 let running = false;
 let unsubscribeBeads: (() => void) | undefined;
 const beadDeliveries = new Set<Promise<unknown>>();
+let drainTimer: ReturnType<typeof setInterval> | undefined;
+let currentDrain: Promise<void> | undefined;
 
-/** Register event-driven bead delivery; the pipeline scheduler owns all timers. */
+function wakeBeadDrain(): Promise<void> {
+  if (!running) return Promise.resolve();
+  if (currentDrain) return currentDrain.then(() => wakeBeadDrain());
+  const currentGeneration = generation;
+  const work = drainPendingBeadDeliveries({
+    canContinue: () => running && generation === currentGeneration,
+  }).then(() => undefined);
+  const tracked = work.finally(() => {
+    if (currentDrain === tracked) currentDrain = undefined;
+  });
+  currentDrain = tracked;
+  return tracked;
+}
+
+/** Replay pending bead deliveries at startup and retry independently of scheduled runs. */
 export function startPipelineTriggers(): void {
   if (running) return;
   running = true;
   const currentGeneration = ++generation;
-  unsubscribeBeads = onBrMutation((event) => {
+  unsubscribeBeads = onBrMutation(() => {
     if (!running || generation !== currentGeneration) return Promise.resolve();
-    const delivery = dispatchPipelineBeadEvent(event).finally(() =>
+    const delivery = wakeBeadDrain().finally(() =>
       beadDeliveries.delete(delivery),
     );
     beadDeliveries.add(delivery);
     return delivery.then(() => undefined);
   });
+  const drain = () => {
+    void wakeBeadDrain().catch((error) =>
+      logger.error({ error }, "Durable bead delivery drain failed"),
+    );
+  };
+  drainTimer = setInterval(drain, 1000);
+  drainTimer.unref();
+  drain();
 }
 
 export async function stopPipelineTriggers(): Promise<void> {
   running = false;
   generation++;
+  if (drainTimer) clearInterval(drainTimer);
+  drainTimer = undefined;
   unsubscribeBeads?.();
   unsubscribeBeads = undefined;
   await Promise.allSettled([...beadDeliveries]);
+  if (currentDrain) await Promise.allSettled([currentDrain]);
 }

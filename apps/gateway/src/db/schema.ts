@@ -2125,3 +2125,65 @@ export const gatewayNotifications = sqliteTable(
     ),
   ],
 );
+
+/** Written before invoking the external CLI; unresolved commands are never replayed automatically. */
+export const brMutationIntents = sqliteTable(
+  "br_mutation_intents",
+  {
+    id: text("id").primaryKey(),
+    operation: text("operation").notNull(),
+    sourceKey: text("source_key").notNull(),
+    projectRoot: text("project_root").notNull(),
+    dbPath: text("db_path"),
+    inputJson: text("input_json").notNull(),
+    targetsJson: text("targets_json").notNull(),
+    phase: text("phase").notNull(),
+    error: text("error"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    index("br_mutation_intents_phase_idx").on(table.phase, table.createdAt),
+  ],
+);
+
+/** Immutable bead snapshots captured from successful Gateway CLI commands. */
+export const brMutationEvents = sqliteTable("br_mutation_events", {
+  id: text("id").primaryKey(),
+  mutationId: text("mutation_id").notNull(),
+  sourceKey: text("source_key").notNull(),
+  projectRoot: text("project_root").notNull(),
+  beadId: text("bead_id").notNull(),
+  eventType: text("event_type").notNull(),
+  payloadJson: text("payload_json").notNull(),
+  payloadHash: text("payload_hash").notNull(),
+  capturedAt: integer("captured_at").notNull(),
+});
+
+/** Subscriber identity and revision are frozen before the CLI mutation starts. */
+export const pipelineBeadDeliveries = sqliteTable(
+  "pipeline_bead_deliveries",
+  {
+    eventId: text("event_id").notNull(),
+    pipelineId: text("pipeline_id").notNull(),
+    pipelineVersion: integer("pipeline_version").notNull(),
+    status: text("status").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: integer("next_attempt_at"),
+    lastError: text("last_error"),
+    runId: text("run_id"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.eventId, table.pipelineId] }),
+    index("pipeline_bead_deliveries_pending_idx").on(
+      table.status,
+      table.nextAttemptAt,
+    ),
+    index("pipeline_bead_deliveries_pipeline_idx").on(
+      table.pipelineId,
+      table.createdAt,
+    ),
+  ],
+);

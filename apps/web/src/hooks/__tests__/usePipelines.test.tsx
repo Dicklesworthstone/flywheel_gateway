@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createRequire } from "node:module";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactElement } from "react";
 import type { CreatePipelineInput } from "../../../../gateway/src/models/pipeline";
 import { pipelines } from "../../../../gateway/src/routes/pipelines";
 import {
@@ -24,11 +26,19 @@ try {
 }
 
 // Register the DOM before initializing React's input event handling.
-const { act, cleanup, fireEvent, render, renderHook, waitFor, within } =
-  await import("@testing-library/react");
+const {
+  act,
+  cleanup,
+  fireEvent,
+  render: renderWithoutProviders,
+  renderHook,
+  waitFor,
+  within,
+} = await import("@testing-library/react");
 
 const originalFetch = globalThis.fetch;
 let actor = "alice";
+let queryClient: QueryClient;
 // Use the gateway's declared Hono dependency for this cross-workspace test.
 const gatewayRequire = createRequire(
   new URL("../../../../gateway/package.json", import.meta.url),
@@ -45,15 +55,27 @@ app.route("/api/pipelines", pipelines);
 
 beforeEach(async () => {
   actor = "alice";
+  queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: Number.POSITIVE_INFINITY },
+    },
+  });
   useUiStore.getState().setMockMode(false);
   await clearAll();
 });
 
 afterEach(async () => {
   cleanup();
+  queryClient.clear();
   globalThis.fetch = originalFetch;
   await clearAll();
 });
+
+function render(ui: ReactElement) {
+  return renderWithoutProviders(
+    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>,
+  );
+}
 
 function replaceFetch(
   handler: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
@@ -179,6 +201,79 @@ describe("pipeline query lifecycle", () => {
 });
 
 describe("pipeline UI with real gateway routes", () => {
+  test("round-trips a bead project selector through both editors and can explicitly return to all projects", async () => {
+    const input = definition([gate("review", "Review bead work")]);
+    input.trigger = {
+      type: "bead_event",
+      config: {
+        type: "bead_event",
+        config: {
+          events: ["created", "closed"],
+          projectRoot: "/projects/original",
+          beadLabels: ["backend"],
+        },
+      },
+    };
+    const saved = createPipeline(input);
+    const fetch = connectToRoutes();
+    const view = render(<PipelinesPage />);
+    fireEvent.click(
+      await view.findByRole("button", { name: /Review release/ }),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Edit" }));
+    const project = view.getByLabelText(
+      /Project directory/,
+    ) as HTMLInputElement;
+    expect(project.value).toBe("/projects/original");
+    fireEvent.change(project, { target: { value: "/projects/selected" } });
+    fireEvent.click(view.getByRole("button", { name: "Definition JSON" }));
+    const json = view.getByLabelText(
+      "Pipeline definition JSON",
+    ) as HTMLTextAreaElement;
+    const edited = JSON.parse(json.value);
+    expect(edited.trigger.config.config.projectRoot).toBe("/projects/selected");
+    edited.description = "Scope this workflow to one project";
+    fireEvent.change(json, { target: { value: JSON.stringify(edited) } });
+    fireEvent.click(view.getByRole("button", { name: "Use form editor" }));
+    expect(
+      (view.getByLabelText(/Project directory/) as HTMLInputElement).value,
+    ).toBe("/projects/selected");
+    fireEvent.click(view.getByRole("button", { name: "Save Pipeline" }));
+    await waitFor(() => expect(getPipeline(saved.id)?.version).toBe(2));
+    expect(getPipeline(saved.id)?.trigger.config).toEqual({
+      type: "bead_event",
+      config: {
+        events: ["created", "closed"],
+        projectRoot: "/projects/selected",
+        beadLabels: ["backend"],
+      },
+    });
+    expect(getPipeline(saved.id)?.description).toBe(
+      "Scope this workflow to one project",
+    );
+    await waitFor(() =>
+      expect(view.queryByRole("button", { name: "Save Pipeline" })).toBeNull(),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Edit" }));
+    fireEvent.change(view.getByLabelText(/Project directory/), {
+      target: { value: "" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Save Pipeline" }));
+    await waitFor(() => expect(getPipeline(saved.id)?.version).toBe(3));
+    expect(getPipeline(saved.id)?.trigger.config).toEqual({
+      type: "bead_event",
+      config: { events: ["created", "closed"], beadLabels: ["backend"] },
+    });
+    const updates = fetch.mock.calls.filter(
+      ([, init]) => init?.method === "PUT",
+    );
+    expect(updates).toHaveLength(2);
+    expect(
+      JSON.parse(String(updates[1]?.[1]?.body)).trigger.config.config
+        .projectRoot,
+    ).toBeUndefined();
+  });
+
   test("edits rich definitions without dropping complex steps, retry policies or hidden webhook credentials", async () => {
     const input: CreatePipelineInput = {
       ...definition([

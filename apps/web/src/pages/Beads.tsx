@@ -18,6 +18,11 @@ type Bead = {
   issue_type?: string;
   assignee?: string;
   blocked_by?: string[];
+  eventCapture?: {
+    mutationId: string;
+    status: "recorded" | "uncertain";
+    error?: string;
+  };
 };
 
 type WorkView = "all" | "ready" | "blocked";
@@ -164,6 +169,7 @@ export function BeadsPage() {
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [captureWarning, setCaptureWarning] = useState<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createTitle, setCreateTitle] = useState("");
@@ -228,7 +234,14 @@ export function BeadsPage() {
 
   const applyBeadUpdate = useCallback(
     (updated: Bead) => {
-      if (!mockMode) return loadBeads();
+      if (!mockMode) {
+        setCaptureWarning(
+          updated.eventCapture?.status === "uncertain"
+            ? `Your change to ${updated.id} was saved, but its pipeline event was not confirmed. Review mutation ${updated.eventCapture.mutationId} before repeating the command.`
+            : null,
+        );
+        return loadBeads();
+      }
       setDemoBeads((prev) => {
         const found = prev.some((bead) => bead.id === updated.id);
         if (!found) return [updated, ...prev];
@@ -490,6 +503,15 @@ export function BeadsPage() {
 
         {error && (
           <p style={{ color: "var(--color-danger)", marginTop: 8 }}>{error}</p>
+        )}
+        {captureWarning && !mockMode && (
+          <p
+            role="alert"
+            style={{ color: "var(--color-warning)", marginTop: 8 }}
+          >
+            {captureWarning}{" "}
+            <a href="/pipelines#bead-deliveries">Review pipeline deliveries</a>
+          </p>
         )}
         {actionError && (
           <p style={{ color: "var(--color-warning)", marginTop: 8 }}>

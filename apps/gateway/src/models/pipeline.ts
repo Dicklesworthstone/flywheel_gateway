@@ -355,6 +355,8 @@ export interface WebhookTriggerConfig {
 export interface BeadEventTriggerConfig {
   /** Bead event types to trigger on */
   events: Array<"created" | "updated" | "closed" | "assigned">;
+  /** Absolute project directory; omitted means events from every project. */
+  projectRoot?: string;
   /** Filter by bead type */
   beadType?: string[];
   /** Filter by bead priority */

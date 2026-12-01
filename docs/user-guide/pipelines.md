@@ -97,15 +97,98 @@ empty secret or an empty expected-headers object to explicitly clear that settin
 
 ## Bead events
 
-Bead-event triggers listen for successful create, update, close, and assignment
-operations performed through the running Gateway. Filters can restrict issue types,
+Bead-event triggers respond to successful create, update, close, and assignment
+operations performed through the Gateway. Filters can restrict issue types,
 priorities, and labels. Every configured label must be present; type and priority
-lists match any listed value. The run receives `bead`, `beadEvent`, and `projectRoot`
-in its context. Accepted event identities are deduplicated durably.
+lists match any listed value. The run receives the captured `bead`, `beadEvent`,
+and `projectRoot` in its context. A dry-run creation never emits a mutation event.
 
-This is a live Gateway mutation subscription. It does not observe independent `br`
-CLI writes or recover bead events that happened while Gateway was stopped. It does
-not provide a durable event outbox between the external CLI mutation and dispatch.
+### Choose the project
+
+In the trigger editor, set **Project directory (optional)** to the absolute
+directory used for that project's Gateway BR commands. The API field is
+`trigger.config.config.projectRoot`. Paths are normalized before comparison, so
+`/work/repository/.` and `/work/repository` select the same directory. Relative
+paths are rejected. Leaving the field empty accepts matching Gateway events from
+every project; it does not select the working directory of an agent step.
+
+For example, this trigger responds to a task closing in one project:
+
+```json
+{
+  "type": "bead_event",
+  "config": {
+    "type": "bead_event",
+    "config": {
+      "events": ["closed"],
+      "projectRoot": "/work/repository",
+      "beadType": ["task"]
+    }
+  },
+  "enabled": true
+}
+```
+
+### Durable capture and delivery
+
+Before starting a Gateway BR mutation, the Gateway records a durable intent and
+the IDs, versions, and filters of the enabled bead-trigger pipelines. If this
+initial write fails, the CLI command does not start. After the command succeeds,
+the Gateway stores the immutable event and matching subscriber deliveries in one
+transaction. Capture works even when the delivery worker is stopped.
+
+Each subscriber is processed independently. A transient admission failure leaves
+that delivery pending; other subscribers can proceed. The worker checks pending
+deliveries once per second and backs off failed attempts from one second up to
+60 seconds. Maintenance suspends admission without discarding captured events.
+Startup drains the saved backlog. An existing run receipt prevents a duplicate
+run if the Gateway stopped after admission but before acknowledging delivery.
+
+The subscriber list is fixed before the CLI command starts. A newly created or
+newly enabled pipeline does not receive an earlier mutation. Any saved pipeline
+edit changes its version; an undelivered event for the older version is skipped.
+Disabling or deleting a subscriber also skips its pending delivery. If a run was
+already admitted, its original receipt is retained and its immutable definition
+continues to govern that run.
+
+### Inspect delivery and uncertainty
+
+Open **Pipelines → Bead event delivery** to see pending, admitted, and skipped
+counts. Expand **Recent delivery details** for pipeline versions, run IDs, and
+errors. The panel refreshes every ten seconds; **Refresh deliveries** requests an
+immediate update. The corresponding API is:
+
+```text
+GET /pipelines/bead-deliveries?limit=50
+GET /pipelines/bead-deliveries?pipelineId=<pipeline-id>&limit=50
+```
+
+`limit` accepts 1–200. The response includes `summary`, `deliveries`, and
+`mutations`. Delivery status has these meanings:
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | The event is saved and admission will be retried when eligible. Check `lastError`, `attempts`, and `nextAttemptAt` for failures. |
+| `admitted` | A durable pipeline run exists. Inspect that run to determine whether its work completed. |
+| `skipped` | This subscriber was not admitted because its definition changed, it was disabled/deleted, or its saved configuration was invalid. The reason remains available. |
+
+Successful bead mutation responses include `data.eventCapture` and an
+`X-Bead-Event-Capture` header. `recorded` means that event capture succeeded; it
+does not mean that every pipeline finished. `uncertain` means the bead command
+succeeded but the Gateway could not confirm durable capture. The bead action
+remains successful, and the Beads page shows a warning linked to delivery review.
+
+The external BR database and Gateway database are separate. A process can stop
+after BR commits but before Gateway captures its result. The pre-command intent
+then remains `prepared` or `uncertain`, and the delivery panel reports an
+unconfirmed mutation. A `prepared` command may also still be running. Inspect the
+bead, mutation ID, and run history before repeating a command or starting work
+manually. The Gateway never automatically replays an unconfirmed BR command.
+
+This capture path covers Gateway-issued mutations. It does not observe independent
+`br` CLI writes, and it cannot reconstruct external changes made while Gateway
+was stopped. Saved Gateway events are replayable; an unconfirmed intent is recovery
+evidence, not proof that its event was captured.
 
 ## Restart, maintenance, and recovery
 

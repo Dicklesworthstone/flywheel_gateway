@@ -5,7 +5,6 @@
  * Provides typed CRUD wrappers + ready/list/show/close/update/sync.
  */
 
-import { createHash } from "node:crypto";
 import path from "node:path";
 import type {
   BrClient,
@@ -28,6 +27,14 @@ import {
   logCliCommand,
   logCliWarning,
 } from "../utils/cli-logging";
+import {
+  type BrMutationCaptureReceipt,
+  type BrMutationIntent,
+  beginBrMutationIntent,
+  makeBrMutationEvent,
+  markBrMutationUncertain,
+  recordBrMutationEvents,
+} from "./br-event-outbox.service";
 import { logger } from "./logger";
 
 // ============================================================================
@@ -47,6 +54,14 @@ export interface BrMutationEvent {
 const mutationListeners = new Set<
   (event: BrMutationEvent) => void | Promise<void>
 >();
+const mutationReceipts = new WeakMap<object, BrMutationCaptureReceipt>();
+
+/** Route callers can report capture uncertainty without repeating a completed CLI command. */
+export function getBrMutationCaptureReceipt(
+  result: object,
+): BrMutationCaptureReceipt | undefined {
+  return mutationReceipts.get(result);
+}
 
 /** Notifications describe completed Gateway mutations, not unobserved external CLI writes. */
 export function onBrMutation(
@@ -56,38 +71,7 @@ export function onBrMutation(
   return () => mutationListeners.delete(listener);
 }
 
-async function emitMutation(
-  type: BrMutationEvent["type"],
-  bead: BrIssue,
-  options?: BrCommandOptions,
-): Promise<void> {
-  if (mutationListeners.size === 0) return;
-  const projectRoot = path.resolve(options?.cwd ?? getBrProjectRoot());
-  const revision =
-    bead.updated_at ??
-    (type === "closed"
-      ? bead.closed_at
-      : type === "created"
-        ? bead.created_at
-        : undefined) ??
-    crypto.randomUUID();
-  const id = createHash("sha256")
-    .update(
-      JSON.stringify([
-        projectRoot,
-        options?.db ?? null,
-        type,
-        bead.id,
-        revision,
-      ]),
-    )
-    .digest("hex");
-  const event: BrMutationEvent = {
-    id,
-    type,
-    bead: structuredClone(bead),
-    projectRoot,
-  };
+async function emitMutation(event: BrMutationEvent): Promise<void> {
   const outcomes = await Promise.allSettled(
     [...mutationListeners].map((listener) =>
       Promise.resolve().then(() => listener(event)),
@@ -98,11 +82,48 @@ async function emitMutation(
       // The CLI mutation already committed; report downstream failure honestly
       // without making clients retry and repeat that successful mutation.
       logger.warn(
-        { error: outcome.reason, eventId: id, beadId: bead.id },
+        { error: outcome.reason, eventId: event.id, beadId: event.bead.id },
         "Bead mutation subscriber failed",
       );
     }
   }
+}
+
+function prepareMutation(
+  operation: string,
+  command: unknown,
+  options?: BrCommandOptions,
+): BrMutationIntent {
+  return beginBrMutationIntent({
+    operation,
+    command,
+    projectRoot: options?.cwd ?? getBrProjectRoot(),
+    ...(options?.db !== undefined && { db: options.db }),
+    ...(options?.noDb !== undefined && { noDb: options.noDb }),
+  });
+}
+
+async function captureMutation(
+  intent: BrMutationIntent,
+  type: BrMutationEvent["type"],
+  issues: BrIssue[],
+  result: object,
+): Promise<void> {
+  let events: BrMutationEvent[];
+  try {
+    events = issues.map((issue) => makeBrMutationEvent(intent, type, issue));
+    const receipt = recordBrMutationEvents(intent, events);
+    mutationReceipts.set(result, receipt);
+  } catch (error) {
+    const receipt = markBrMutationUncertain(intent, error);
+    mutationReceipts.set(result, receipt);
+    logger.error(
+      { error, mutationId: intent.id, projectRoot: intent.projectRoot },
+      "Bead command completed but event capture is uncertain; inspect the durable mutation intent before retrying",
+    );
+    return;
+  }
+  for (const event of events) await emitMutation(event);
 }
 
 // ============================================================================
@@ -324,13 +345,22 @@ export async function createBrIssue(
   options?: BrCommandOptions,
 ): Promise<BrIssue> {
   const start = performance.now();
-  const issue = await getBrClient().create(input, options);
+  const intent = input.dryRun
+    ? undefined
+    : prepareMutation("create", input, options);
+  let issue: BrIssue;
+  try {
+    issue = await getBrClient().create(input, options);
+  } catch (error) {
+    if (intent) markBrMutationUncertain(intent, error);
+    throw error;
+  }
   const latencyMs = Math.round(performance.now() - start);
   brLogger.result("br create", latencyMs, "br issue created", {
     id: issue.id,
     title: input.title,
   });
-  await emitMutation("created", issue, options);
+  if (intent) await captureMutation(intent, "created", [issue], issue);
   return issue;
 }
 
@@ -343,7 +373,14 @@ export async function updateBrIssues(
   options?: BrCommandOptions,
 ): Promise<BrIssue[]> {
   const start = performance.now();
-  const issues = await getBrClient().update(ids, input, options);
+  const intent = prepareMutation("update", { ids, input }, options);
+  let issues: BrIssue[];
+  try {
+    issues = await getBrClient().update(ids, input, options);
+  } catch (error) {
+    markBrMutationUncertain(intent, error);
+    throw error;
+  }
   const latencyMs = Math.round(performance.now() - start);
   brLogger.result("br update", latencyMs, "br issues updated", {
     ids: Array.isArray(ids) ? ids : [ids],
@@ -355,7 +392,7 @@ export async function updateBrIssues(
       : input.claim || input.assignee !== undefined
         ? "assigned"
         : "updated";
-  for (const issue of issues) await emitMutation(eventType, issue, options);
+  await captureMutation(intent, eventType, issues, issues);
   return issues;
 }
 
@@ -367,13 +404,24 @@ export async function closeBrIssues(
   options?: BrCloseOptions,
 ): Promise<BrIssue[]> {
   const start = performance.now();
-  const issues = await getBrClient().close(ids, options);
+  const intent = prepareMutation(
+    "close",
+    { ids, reason: options?.reason },
+    options,
+  );
+  let issues: BrIssue[];
+  try {
+    issues = await getBrClient().close(ids, options);
+  } catch (error) {
+    markBrMutationUncertain(intent, error);
+    throw error;
+  }
   const latencyMs = Math.round(performance.now() - start);
   brLogger.result("br close", latencyMs, "br issues closed", {
     ids: Array.isArray(ids) ? ids : [ids],
     count: issues.length,
   });
-  for (const issue of issues) await emitMutation("closed", issue, options);
+  await captureMutation(intent, "closed", issues, issues);
   return issues;
 }
 

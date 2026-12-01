@@ -709,6 +709,20 @@ function TriggerFields({
       )}
       {trigger.type === "bead_event" && (
         <>
+          <label>
+            Project directory (optional)
+            <input
+              value={(config["projectRoot"] as string) ?? ""}
+              placeholder="/work/my-project"
+              onChange={(event) =>
+                set("projectRoot", event.target.value || undefined)
+              }
+            />
+            <span className="muted">
+              Use an absolute directory to watch one project. Leave empty to
+              accept matching events from every project.
+            </span>
+          </label>
           <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
             {["created", "updated", "closed", "assigned"].map((event) => (
               <label key={event}>

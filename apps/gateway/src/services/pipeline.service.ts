@@ -11,6 +11,7 @@
 
 import { timingSafeEqual } from "node:crypto";
 import { hostname } from "node:os";
+import { isAbsolute } from "node:path";
 import type { AgentEvent, OutputLine } from "@flywheel/agent-drivers";
 import { sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
@@ -439,6 +440,16 @@ export function validatePipelineTrigger(
       );
     }
   } else if (config.type === "bead_event") {
+    if (
+      config.config.projectRoot !== undefined &&
+      (!isAbsolute(config.config.projectRoot) ||
+        config.config.projectRoot.includes("\0"))
+    ) {
+      throw new PipelineTriggerError(
+        "INVALID_TRIGGER_PROJECT",
+        "The bead trigger project directory must be an absolute path",
+      );
+    }
     if (
       config.config.events.length === 0 ||
       config.config.events.some(

@@ -69,6 +69,42 @@ function expectBothFeatures(sqlite: Database): void {
     "value_json",
     "updated_at",
   ]);
+  expect(columns(sqlite, "br_mutation_intents")).toEqual([
+    "id",
+    "operation",
+    "source_key",
+    "project_root",
+    "db_path",
+    "input_json",
+    "targets_json",
+    "phase",
+    "error",
+    "created_at",
+    "updated_at",
+  ]);
+  expect(columns(sqlite, "br_mutation_events")).toEqual([
+    "id",
+    "mutation_id",
+    "source_key",
+    "project_root",
+    "bead_id",
+    "event_type",
+    "payload_json",
+    "payload_hash",
+    "captured_at",
+  ]);
+  expect(columns(sqlite, "pipeline_bead_deliveries")).toEqual([
+    "event_id",
+    "pipeline_id",
+    "pipeline_version",
+    "status",
+    "attempts",
+    "next_attempt_at",
+    "last_error",
+    "run_id",
+    "created_at",
+    "updated_at",
+  ]);
 }
 
 test("fresh databases include pricing, pipeline snapshots and durable delivery records", () => {

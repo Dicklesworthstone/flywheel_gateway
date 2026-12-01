@@ -25,6 +25,7 @@ import {
   type BeadsService,
   createBeadsService,
 } from "../services/beads.service";
+import { getBrMutationCaptureReceipt } from "../services/br.service";
 import { beadLinks, beadThreadingHints, getLinkContext } from "../utils/links";
 import {
   sendError,
@@ -32,6 +33,14 @@ import {
   sendValidationError,
 } from "../utils/response";
 import { transformZodError } from "../utils/validation";
+
+/** A successful CLI write remains successful even if event capture needs review. */
+function mutationCapture(c: Context, result: object) {
+  const receipt = getBrMutationCaptureReceipt(result);
+  if (!receipt) return {};
+  c.header("X-Bead-Event-Capture", receipt.status);
+  return { eventCapture: receipt };
+}
 
 // ============================================================================
 // Request Body Schemas
@@ -757,6 +766,7 @@ function createBeadsRoutes(service?: BeadsService) {
         "bead",
         {
           ...bead,
+          ...mutationCapture(c, bead),
           links: beadLinks({ id: bead.id }, ctx),
           threading: beadThreadingHints({ id: bead.id }),
         },
@@ -799,6 +809,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const bead = beads[0]!;
       return sendResource(c, "bead", {
         ...bead,
+        ...mutationCapture(c, beads),
         links: beadLinks({ id: bead.id }, ctx),
         threading: beadThreadingHints({ id: bead.id }),
       });
@@ -858,6 +869,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const bead = beads[0]!;
       return sendResource(c, "bead", {
         ...bead,
+        ...mutationCapture(c, beads),
         links: beadLinks({ id: bead.id }, ctx),
         threading: beadThreadingHints({ id: bead.id }),
       });
@@ -898,6 +910,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const bead = beads[0]!;
       return sendResource(c, "bead", {
         ...bead,
+        ...mutationCapture(c, beads),
         links: beadLinks({ id: bead.id }, ctx),
         threading: beadThreadingHints({ id: bead.id }),
       });
@@ -932,6 +945,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const bead = beads[0]!;
       return sendResource(c, "bead", {
         ...bead,
+        ...mutationCapture(c, beads),
         links: beadLinks({ id: bead.id }, ctx),
         threading: beadThreadingHints({ id: bead.id }),
       });

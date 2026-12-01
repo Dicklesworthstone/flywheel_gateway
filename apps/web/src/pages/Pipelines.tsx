@@ -8,6 +8,7 @@
  * - Run execution controls (run, pause, resume, cancel)
  */
 
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
   Calendar,
@@ -119,6 +120,143 @@ function getSuccessRate(stats: Pipeline["stats"]): number {
 // ============================================================================
 // Components
 // ============================================================================
+
+interface BeadDeliveryStatus {
+  summary: {
+    pending: number;
+    admitted: number;
+    skipped: number;
+    unconfirmedMutations: number;
+  };
+  deliveries: Array<{
+    eventId: string;
+    pipelineId: string;
+    pipelineVersion: number;
+    status: "pending" | "admitted" | "skipped";
+    beadId: string;
+    eventType: string;
+    lastError: string | null;
+    attempts: number;
+    runId: string | null;
+  }>;
+  mutations: Array<{
+    mutationId: string;
+    operation: string;
+    projectRoot: string;
+    phase: "prepared" | "recorded" | "uncertain";
+    error: string | null;
+  }>;
+}
+
+function BeadDeliveryOverview({ enabled }: { enabled: boolean }) {
+  const query = useQuery({
+    queryKey: ["pipelines", "bead-deliveries"],
+    enabled,
+    retry: false,
+    staleTime: 5_000,
+    refetchInterval: enabled ? 10_000 : false,
+    queryFn: async ({ signal }): Promise<BeadDeliveryStatus> => {
+      const response = await fetch("/api/pipelines/bead-deliveries?limit=30", {
+        signal,
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok)
+        throw new Error(
+          body.error?.message ?? "Could not load bead deliveries.",
+        );
+      const value = body.data as BeadDeliveryStatus;
+      if (
+        !value?.summary ||
+        !Array.isArray(value.deliveries) ||
+        !Array.isArray(value.mutations)
+      ) {
+        throw new Error("The gateway returned invalid bead delivery status.");
+      }
+      return value;
+    },
+  });
+  if (!enabled) return null;
+  const data = query.data;
+  return (
+    <section
+      id="bead-deliveries"
+      aria-label="Bead event delivery"
+      className="card"
+      style={{ marginBottom: 16 }}
+    >
+      <div className="card__header">
+        <h3>Bead event delivery</h3>
+        <button
+          type="button"
+          disabled={query.isFetching}
+          onClick={() => void query.refetch()}
+        >
+          Refresh deliveries
+        </button>
+      </div>
+      {query.isLoading && <p role="status">Loading bead deliveries…</p>}
+      {query.error && (
+        <p role="alert" className="error-text">
+          {query.error.message}
+        </p>
+      )}
+      {data && (
+        <>
+          <p>
+            {data.summary.pending} pending · {data.summary.admitted} admitted ·{" "}
+            {data.summary.skipped} skipped
+          </p>
+          {data.summary.unconfirmedMutations > 0 && (
+            <p role="alert">
+              {data.summary.unconfirmedMutations} bead mutations need review. A
+              command may still be running, or may have completed before its
+              event was saved. Check the bead and run history before repeating a
+              command or starting work manually.
+            </p>
+          )}
+          <details>
+            <summary>Recent delivery details</summary>
+            {data.deliveries.length === 0 && (
+              <p>No captured bead events have targeted a pipeline yet.</p>
+            )}
+            <ul>
+              {data.deliveries.map((delivery) => (
+                <li key={`${delivery.eventId}:${delivery.pipelineId}`}>
+                  <strong>
+                    {delivery.beadId} · {delivery.eventType}
+                  </strong>{" "}
+                  → <code>{delivery.pipelineId}</code> version{" "}
+                  {delivery.pipelineVersion}: {delivery.status}.
+                  {delivery.runId && (
+                    <>
+                      {" "}
+                      Run <code>{delivery.runId}</code>.
+                    </>
+                  )}
+                  {delivery.lastError && <p>{delivery.lastError}</p>}
+                </li>
+              ))}
+            </ul>
+            <ul>
+              {data.mutations
+                .filter((mutation) => mutation.phase !== "recorded")
+                .map((mutation) => (
+                  <li key={mutation.mutationId}>
+                    <code>{mutation.mutationId}</code> · {mutation.operation} ·{" "}
+                    {mutation.phase}
+                    <p>
+                      Project: <code>{mutation.projectRoot}</code>
+                    </p>
+                    {mutation.error && <p>{mutation.error}</p>}
+                  </li>
+                ))}
+            </ul>
+          </details>
+        </>
+      )}
+    </section>
+  );
+}
 
 interface PipelineCardProps {
   pipeline: Pipeline;
@@ -856,6 +994,7 @@ export function PipelinesPage() {
       {usingMockData && (
         <MockDataBanner message="Showing example pipelines. Changes and executions are disabled." />
       )}
+      <BeadDeliveryOverview enabled={!readOnly} />
       {actionError && (
         <p className="error-text" role="alert">
           {actionError}

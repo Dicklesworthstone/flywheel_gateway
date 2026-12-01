@@ -20,6 +20,7 @@ import {
   serializeRun,
   type UpdatePipelineInput,
 } from "../models/pipeline";
+import { getBrEventDeliveryStatus } from "../services/br-event-outbox.service";
 import {
   cancelRun,
   createPipeline,
@@ -338,6 +339,7 @@ const TriggerConfigSchema = z.discriminatedUnion("type", [
       events: z
         .array(z.enum(["created", "updated", "closed", "assigned"]))
         .min(1),
+      projectRoot: z.string().trim().min(1).optional(),
       beadType: z.array(z.string()).optional(),
       beadPriority: z.array(z.number()).optional(),
       beadLabels: z.array(z.string()).optional(),
@@ -625,6 +627,28 @@ pipelines.post("/", async (c) => {
     const pipeline = createPipeline(parsed.data as CreatePipelineInput);
 
     return sendResource(c, "pipeline", serializePipeline(pipeline), 201);
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+/** Durable bead admission and any mutations that need operator reconciliation. */
+pipelines.get("/bead-deliveries", (c) => {
+  try {
+    const query = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(200).default(50),
+        pipelineId: z.string().min(1).optional(),
+      })
+      .parse(c.req.query());
+    return sendResource(
+      c,
+      "bead_deliveries",
+      getBrEventDeliveryStatus({
+        limit: query.limit,
+        ...(query.pipelineId && { pipelineId: query.pipelineId }),
+      }),
+    );
   } catch (error) {
     return handleError(error, c);
   }
