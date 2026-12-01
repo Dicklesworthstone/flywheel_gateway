@@ -66,9 +66,13 @@ createInterface({input:process.stdin}).on("line", async (line) => {
   }
   if(method === "session/prompt") {
     active=message; turns++;
-    if(["hang","ignore-cancel","cancel-permission","late-permission","slow-exit"].includes(scenario)) {
+    if(["hang","ignore-cancel","cancel-permission","late-permission","slow-exit","cancel-completes"].includes(scenario)) {
       if(scenario === "cancel-permission") permission();
       return;
+    }
+    if(scenario.startsWith("stop-") && turns === 1) {
+      update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"partial response"}});
+      return finish(scenario.slice(5));
     }
     if(scenario === "bad-json") return process.stdout.write("not-json\n");
     if(scenario === "bad-utf8") return process.stdout.write(Buffer.from([0xff,0x0a]));
@@ -115,7 +119,7 @@ createInterface({input:process.stdin}).on("line", async (line) => {
     if(scenario === "ignore-cancel") return;
     if(scenario === "late-permission") permission(78);
     update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"cancelled cleanly"}});
-    return finish("cancelled");
+    return finish(scenario === "cancel-completes" ? "end_turn" : "cancelled");
   }
   if(!method && id === 77) {
     if(scenario === "cancel-permission") return;
@@ -375,6 +379,111 @@ describe("ACP v1 subprocess client", () => {
       contextHealth: "warning",
       tokenUsage: { totalTokens: 0 },
     });
+  });
+
+  it.each([
+    "max_tokens",
+    "max_turn_requests",
+    "refusal",
+    "cancelled",
+  ])("reports %s before idle and keeps the session available for an explicit follow-up", async (stopReason) => {
+    const peer = await fixture(`stop-${stopReason}`);
+    await peer.spawn();
+    const observed = collect(peer.driver, peer.config.id);
+    try {
+      await peer.driver.send(peer.config.id, "run");
+      await eventually(async () =>
+        observed.events.some(
+          (event) => event.type === "state_change" && event.newState === "idle",
+        ),
+      );
+      const diagnosticIndex = observed.events.findIndex(
+        (event) => event.type === "output" && event.output.type === "error",
+      );
+      const interruptIndex = observed.events.findIndex(
+        (event) => event.type === "interrupt",
+      );
+      const idleIndex = observed.events.findIndex(
+        (event) => event.type === "state_change" && event.newState === "idle",
+      );
+      expect(diagnosticIndex).toBeGreaterThan(-1);
+      expect(interruptIndex).toBeGreaterThan(diagnosticIndex);
+      expect(idleIndex).toBeGreaterThan(interruptIndex);
+      expect(observed.events[interruptIndex]).toMatchObject({
+        type: "interrupt",
+        reason: stopReason === "max_tokens" ? "context_limit" : "system",
+      });
+      expect(
+        observed.events.filter((event) => event.type === "error"),
+      ).toHaveLength(0);
+      expect(
+        (await peer.driver.getOutput(peer.config.id)).at(-1),
+      ).toMatchObject({
+        type: "error",
+        content: `ACP prompt stopped before completing: ${stopReason}`,
+        metadata: {
+          code: `ACP_PROMPT_${stopReason.toUpperCase()}`,
+          acpStopReason: stopReason,
+        },
+      });
+
+      await peer.driver.send(peer.config.id, "explicit follow-up");
+      await settled(peer.driver, peer.config.id);
+      const messages = await peer.messages();
+      expect(
+        messages.filter((message) => message.method === "session/new"),
+      ).toHaveLength(1);
+      const prompts = messages.filter(
+        (message) => message.method === "session/prompt",
+      );
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]?.params.sessionId).toBe("adapter-session");
+      expect(
+        JSON.parse(
+          (await peer.driver.getOutput(peer.config.id)).at(-1)!.content,
+        ),
+      ).toMatchObject({
+        turns: 2,
+        prompt: [{ type: "text", text: "explicit follow-up" }],
+      });
+    } finally {
+      await observed.stop();
+    }
+  });
+
+  it.each([
+    "hang",
+    "cancel-completes",
+  ])("publishes a user interrupt before idle even when cancellation races completion: %s", async (scenario) => {
+    const peer = await fixture(scenario);
+    await peer.spawn();
+    const observed = collect(peer.driver, peer.config.id);
+    try {
+      await peer.driver.send(peer.config.id, "run");
+      await peer.driver.interrupt(peer.config.id);
+      await eventually(async () =>
+        observed.events.some(
+          (event) => event.type === "state_change" && event.newState === "idle",
+        ),
+      );
+      const interruptIndex = observed.events.findIndex(
+        (event) => event.type === "interrupt",
+      );
+      const idleIndex = observed.events.findIndex(
+        (event) => event.type === "state_change" && event.newState === "idle",
+      );
+      expect(interruptIndex).toBeGreaterThan(-1);
+      expect(idleIndex).toBeGreaterThan(interruptIndex);
+      expect(
+        observed.events.filter((event) => event.type === "interrupt"),
+      ).toHaveLength(1);
+      expect(observed.events[interruptIndex]).toMatchObject({ reason: "user" });
+      expect(
+        observed.events.filter((event) => event.type === "error"),
+      ).toHaveLength(0);
+    } finally {
+      await observed.stop();
+    }
   });
 
   it("denies permission by default and never promotes an approval to allow_always", async () => {

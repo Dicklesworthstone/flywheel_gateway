@@ -281,7 +281,9 @@ export class AcpDriver extends BaseDriver {
     this.checkFrameSize(JSON.stringify(params));
     session.tools.clear();
     session.turnBytes = 0;
-    session.turnController = new AbortController();
+    const controller = new AbortController();
+    session.turnController = controller;
+    let stopReason: string | undefined;
     const pending = this.call(
       session,
       "session/prompt",
@@ -291,9 +293,8 @@ export class AcpDriver extends BaseDriver {
     session.firstPrompt = false;
     const turn = pending
       .then((result) => {
-        if (
-          !STOP_REASONS.has(string(result["stopReason"], "prompt stop reason"))
-        ) {
+        stopReason = string(result["stopReason"], "prompt stop reason");
+        if (!STOP_REASONS.has(stopReason)) {
           throw new Error("Unknown ACP prompt stop reason");
         }
       })
@@ -301,13 +302,36 @@ export class AcpDriver extends BaseDriver {
         if (!session.closing) this.fail(session, error);
       })
       .finally(() => {
+        const interrupted = controller.signal.aborted;
         this.cancelPermissions(session);
         session.turnController = undefined;
         if (session.turn === turn) session.turn = undefined;
-        // The response, not an output chunk or cancellation request, ends a turn.
-        if (!session.closing && !session.failure) {
-          this.updateState(agentId, { activityState: "idle" });
+        if (session.closing || session.failure || interrupted || !stopReason) {
+          // BaseDriver.interrupt publishes the interrupt before returning idle.
+          // Publishing idle here first would let pipeline consumers report success.
+          return;
         }
+        if (stopReason !== "end_turn") {
+          // A valid response can still be an unsuccessful task. Retain its
+          // diagnostic and interrupt consumers without failing the live session.
+          this.addOutput(agentId, {
+            timestamp: new Date(),
+            type: "error",
+            content: `ACP prompt stopped before completing: ${stopReason}`,
+            metadata: {
+              code: `ACP_PROMPT_${stopReason.toUpperCase()}`,
+              acpStopReason: stopReason,
+            },
+          });
+          this.emitEvent(agentId, {
+            type: "interrupt",
+            agentId,
+            timestamp: new Date(),
+            reason: stopReason === "max_tokens" ? "context_limit" : "system",
+          });
+        }
+        // The response, not an output chunk or cancellation request, ends a turn.
+        this.updateState(agentId, { activityState: "idle" });
       });
     session.turn = turn;
     return { messageId: generateSecureId("msg"), queued: false };

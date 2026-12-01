@@ -1440,7 +1440,10 @@ async function collectAgentTaskOutput(
     } else if (event.type === "error") {
       throw event.error;
     } else if (event.type === "interrupt") {
-      throw new Error(`Agent task interrupted: ${event.reason}`);
+      throw new PipelineExecutionError(
+        "AGENT_TASK_INTERRUPTED",
+        `Agent task interrupted: ${event.reason}`,
+      );
     } else if (event.type === "terminated") {
       throw new Error(
         `Agent terminated before completing the task: ${event.reason}`,
@@ -3460,6 +3463,7 @@ async function executeStep(
     if (
       error instanceof PipelineExecutionError &&
       (APPROVAL_FAILURE_CODES.has(error.code) ||
+        error.code === "AGENT_TASK_INTERRUPTED" ||
         error.code === "WEBHOOK_WAIT_TIMEOUT" ||
         error.code === "INVALID_WEBHOOK_WAIT" ||
         error.code === "RUN_CLEANUP_FAILED")
