@@ -1,9 +1,13 @@
 import {
   AgentMailClientError,
+  type AgentMailResourceReader,
   type AgentMailToolCaller,
+  type AgentMailToolCallOptions,
 } from "@flywheel/flywheel-clients";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   recordFailure,
   recordSuccess,
@@ -12,123 +16,33 @@ import {
 import { createChildLogger } from "./logger";
 
 export interface McpAgentMailConfig {
-  command: string;
-  args: string[];
+  command?: string;
+  args?: string[];
+  url?: string;
+  bearerToken?: string;
   clientName: string;
   clientVersion: string;
 }
 
-export interface QueuedAgentMailMessage {
-  id: string;
-  input: Record<string, unknown>;
-  queuedAt: Date;
-}
-
-const MAX_OFFLINE_QUEUE_SIZE = 500;
-const offlineMessageQueue: QueuedAgentMailMessage[] = [];
-let flushingOfflineQueue = false;
-
-/**
- * Get a snapshot of messages queued while the Agent Mail circuit breaker was OPEN.
- */
-export function getAgentMailOfflineQueue(): QueuedAgentMailMessage[] {
-  return [...offlineMessageQueue];
+export interface McpAgentMailTransport {
+  callTool: AgentMailToolCaller;
+  readResource: AgentMailResourceReader;
+  close: () => Promise<void>;
 }
 
 /**
- * Clear the Agent Mail offline message queue (used in tests).
- */
-export function clearAgentMailOfflineQueue(): void {
-  offlineMessageQueue.length = 0;
-}
-
-/**
- * Flush queued offline messages through the underlying AgentMailToolCaller.
- * Returns the number of messages successfully flushed.
- */
-export async function flushAgentMailOfflineQueue(
-  caller: AgentMailToolCaller,
-): Promise<number> {
-  if (flushingOfflineQueue || offlineMessageQueue.length === 0) {
-    return 0;
-  }
-
-  flushingOfflineQueue = true;
-  const log = createChildLogger({ component: "agentmail-offline-queue" });
-  let flushed = 0;
-
-  try {
-    while (offlineMessageQueue.length > 0) {
-      const next = offlineMessageQueue[0];
-      if (!next) break;
-      try {
-        await caller("send_message", next.input);
-        offlineMessageQueue.shift();
-        flushed++;
-        recordSuccess("agentmail");
-      } catch (err) {
-        log.warn(
-          { error: String(err), remaining: offlineMessageQueue.length },
-          "Failed to flush offline Agent Mail message; stopping flush",
-        );
-        break;
-      }
-    }
-    if (flushed > 0) {
-      log.info(
-        { flushed, remaining: offlineMessageQueue.length },
-        "Flushed queued Agent Mail messages after circuit recovery",
-      );
-    }
-  } finally {
-    flushingOfflineQueue = false;
-  }
-
-  return flushed;
-}
-
-/**
- * Wrap an AgentMailToolCaller with the "agentmail" circuit breaker, offline
- * message queue fallback when OPEN, and automatic queue flush upon recovery.
+ * A failed send may already have committed on the server. Never queue or replay
+ * it implicitly, and never turn an unavailable inbox into a successful empty one.
  */
 export function withAgentMailCircuitBreaker(
   rawCaller: AgentMailToolCaller,
 ): AgentMailToolCaller {
-  const log = createChildLogger({ component: "agentmail-circuit-breaker" });
-
   return async (toolName, input, options) => {
     if (!shouldCheck("agentmail")) {
-      if (toolName === "send_message") {
-        if (offlineMessageQueue.length >= MAX_OFFLINE_QUEUE_SIZE) {
-          offlineMessageQueue.shift();
-        }
-        const entry: QueuedAgentMailMessage = {
-          id: `offline_${Date.now()}_${offlineMessageQueue.length + 1}`,
-          input: (input as Record<string, unknown>) ?? {},
-          queuedAt: new Date(),
-        };
-        offlineMessageQueue.push(entry);
-        log.warn(
-          { queueDepth: offlineMessageQueue.length, entryId: entry.id },
-          "Agent Mail circuit OPEN — queued send_message for delivery on recovery",
-        );
-        return {
-          deliveries: [],
-          count: 0,
-          queuedOffline: true,
-          queueId: entry.id,
-        };
-      }
-
-      if (toolName === "fetch_inbox") {
-        log.debug("Agent Mail circuit OPEN — returning empty inbox fallback");
-        return [];
-      }
-
       throw new AgentMailClientError(
         "transport",
-        "Agent Mail circuit breaker is OPEN (degraded mode)",
-        { tool: toolName },
+        "Agent Mail is temporarily unavailable; the request was not sent",
+        { tool: toolName, outcome: "not_started" },
       );
     }
 
@@ -136,36 +50,15 @@ export function withAgentMailCircuitBreaker(
       const result = await rawCaller(toolName, input, options);
       recordSuccess("agentmail");
 
-      if (offlineMessageQueue.length > 0 && !flushingOfflineQueue) {
-        await flushAgentMailOfflineQueue(rawCaller);
-      }
-
       return result;
     } catch (error) {
-      recordFailure("agentmail");
-      // If this was a send_message call and the circuit just opened (or transport failed),
-      // queue it for later delivery if the caller opted into circuit breaker protection.
-      if (toolName === "send_message" && !shouldCheck("agentmail")) {
-        if (offlineMessageQueue.length >= MAX_OFFLINE_QUEUE_SIZE) {
-          offlineMessageQueue.shift();
-        }
-        const entry: QueuedAgentMailMessage = {
-          id: `offline_${Date.now()}_${offlineMessageQueue.length + 1}`,
-          input: (input as Record<string, unknown>) ?? {},
-          queuedAt: new Date(),
-        };
-        offlineMessageQueue.push(entry);
-        log.warn(
-          { queueDepth: offlineMessageQueue.length, entryId: entry.id },
-          "Agent Mail circuit opened on failure — queued send_message for recovery",
-        );
-        return {
-          deliveries: [],
-          count: 0,
-          queuedOffline: true,
-          queueId: entry.id,
-        };
-      }
+      // A tool-level rejection still proves that the transport is reachable.
+      if (
+        error instanceof AgentMailClientError &&
+        error.kind === "tool_error"
+      ) {
+        recordSuccess("agentmail");
+      } else recordFailure("agentmail");
       throw error;
     }
   };
@@ -177,29 +70,40 @@ function parseArgs(value: string): string[] {
   if (trimmed.startsWith("[")) {
     try {
       const parsed = JSON.parse(trimmed);
-      return Array.isArray(parsed) ? parsed.map((entry) => String(entry)) : [];
-    } catch (error) {
-      // Create a temporary logger since we don't have the context logger yet
-      const log = createChildLogger({ component: "agentmail-mcp-config" });
-      log.warn(
-        { error, value },
-        "Failed to parse AGENT_MAIL_MCP_ARGS as JSON, falling back to empty args",
+      if (
+        !Array.isArray(parsed) ||
+        parsed.some((entry) => typeof entry !== "string")
+      )
+        throw new Error("Invalid argument array");
+      return parsed;
+    } catch {
+      // Command arguments may contain credentials. Never include them in logs.
+      throw new Error(
+        "AGENT_MAIL_MCP_ARGS must be a valid JSON array of strings",
       );
-      return [];
     }
   }
   return trimmed.split(/\s+/).filter(Boolean);
 }
 
-function getAgentMailConfigFromEnv(): McpAgentMailConfig | undefined {
-  const enabled =
-    process.env["AGENT_MAIL_MCP_ENABLED"] === "true" ||
-    process.env["AGENT_MAIL_MCP_COMMAND"];
-
-  if (!enabled) return undefined;
-
-  const command = process.env["AGENT_MAIL_MCP_COMMAND"] ?? "mcp-agent-mail";
-  const args = parseArgs(process.env["AGENT_MAIL_MCP_ARGS"] ?? "serve");
+export function getAgentMailConfigFromEnv(): McpAgentMailConfig | undefined {
+  const url = process.env["AGENT_MAIL_MCP_URL"]?.trim();
+  const command = process.env["AGENT_MAIL_MCP_COMMAND"]?.trim();
+  if (!url && !command) {
+    if (process.env["AGENT_MAIL_MCP_ENABLED"] === "true") {
+      throw new Error(
+        "AGENT_MAIL_MCP_ENABLED requires an explicit AGENT_MAIL_MCP_URL or AGENT_MAIL_MCP_COMMAND with AGENT_MAIL_MCP_ARGS",
+      );
+    }
+    return undefined;
+  }
+  const argsRaw = process.env["AGENT_MAIL_MCP_ARGS"];
+  if (command && argsRaw === undefined) {
+    throw new Error(
+      "AGENT_MAIL_MCP_COMMAND requires explicit AGENT_MAIL_MCP_ARGS; use [] for a command that needs no arguments",
+    );
+  }
+  const args = command ? parseArgs(argsRaw!) : [];
   const clientName =
     process.env["AGENT_MAIL_MCP_CLIENT_NAME"] ?? "flywheel-gateway";
 
@@ -207,155 +111,210 @@ function getAgentMailConfigFromEnv(): McpAgentMailConfig | undefined {
     process.env["AGENT_MAIL_MCP_CLIENT_VERSION"] ??
     process.env["GATEWAY_VERSION"];
 
-  if (!envVersion) {
-    const log = createChildLogger({ component: "agentmail-mcp-config" });
-    log.debug(
-      "No client version specified in env (AGENT_MAIL_MCP_CLIENT_VERSION or GATEWAY_VERSION), using default 0.1.0",
-    );
-  }
-
   const clientVersion = envVersion ?? "0.1.0";
 
-  return { command, args, clientName, clientVersion };
+  const config: McpAgentMailConfig = {
+    clientName,
+    clientVersion,
+    ...(command && { command, args }),
+    ...(url && { url }),
+    ...(process.env["AGENT_MAIL_MCP_TOKEN"] && {
+      bearerToken: process.env["AGENT_MAIL_MCP_TOKEN"],
+    }),
+  };
+  validateTransportConfig(config);
+  return config;
 }
 
-function normalizeToolResult(result: unknown): unknown {
+function validateTransportConfig(config: McpAgentMailConfig): URL | undefined {
+  if (Boolean(config.url) === Boolean(config.command?.trim())) {
+    throw new Error(
+      "Configure exactly one Agent Mail MCP URL or subprocess command",
+    );
+  }
+  if (!config.url) return undefined;
+  let url: URL;
+  try {
+    url = new URL(config.url);
+  } catch {
+    throw new Error(
+      "Agent Mail MCP URL must be a valid HTTP(S) URL without URL credentials",
+    );
+  }
+  if (
+    !["http:", "https:"].includes(url.protocol) ||
+    url.username ||
+    url.password
+  ) {
+    throw new Error(
+      "Agent Mail MCP URL must use HTTP(S) without URL credentials",
+    );
+  }
+  return url;
+}
+
+function normalizeToolResult(result: unknown, tool: string): unknown {
   if (!result || typeof result !== "object") {
     return result;
   }
 
-  // We do NOT check isError here because if the tool failed, we want to return
-  // the error details (which are in the content) to the agent so it can handle it.
-
-  const content = (result as { content?: unknown }).content;
-  if (!Array.isArray(content) || content.length === 0) {
-    return result;
-  }
-
-  const first = content[0] as
-    | { type?: string; text?: string; json?: unknown }
-    | undefined;
-  if (!first) return result;
-
-  if (first.type === "json" && "json" in first) {
-    return first.json;
-  }
-
-  if (first.type === "text" && typeof first.text === "string") {
-    const text = first.text.trim();
-    // Only attempt to parse if it looks like a JSON object or array
-    if (
-      (text.startsWith("{") && text.endsWith("}")) ||
-      (text.startsWith("[") && text.endsWith("]"))
-    ) {
-      try {
-        return JSON.parse(text);
-      } catch {
-        return first.text;
-      }
+  const envelope = result as {
+    content?: unknown;
+    structuredContent?: unknown;
+    isError?: boolean;
+  };
+  const content = Array.isArray(envelope.content) ? envelope.content : [];
+  const text = content
+    .filter(
+      (item) =>
+        item &&
+        typeof item === "object" &&
+        item.type === "text" &&
+        typeof item.text === "string",
+    )
+    .map((item) => item.text as string)
+    .join("\n");
+  let payload = envelope.structuredContent;
+  if (payload === undefined && text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = text;
     }
-    return first.text;
   }
-
-  return result;
-}
-
-export function createMcpAgentMailToolCaller(
-  config: McpAgentMailConfig,
-): AgentMailToolCaller {
-  if (!config.command || config.command.trim() === "") {
-    throw new Error(
-      "Invalid Agent Mail configuration: command must be a non-empty string",
+  if (envelope.isError) {
+    const body =
+      payload && typeof payload === "object"
+        ? (payload as Record<string, unknown>)
+        : {};
+    const error =
+      body["error"] && typeof body["error"] === "object"
+        ? (body["error"] as Record<string, unknown>)
+        : body;
+    const message =
+      typeof error["message"] === "string" ? error["message"] : text;
+    const code = error["type"] ?? error["code"];
+    throw new AgentMailClientError(
+      "tool_error",
+      message || `Agent Mail rejected ${tool}`,
+      {
+        tool,
+        outcome: "unknown",
+        ...(typeof code === "string" && { remoteCode: code }),
+      },
     );
   }
+  // FastMCP wraps typed non-object outputs in structuredContent.result.
+  // Agent Mail's list tools return arrays; unwrap only that documented shape,
+  // never an arbitrary object or a mutation receipt with a "result" field.
+  if (
+    ["fetch_inbox", "search_messages"].some((name) => tool.endsWith(name)) &&
+    payload &&
+    typeof payload === "object" &&
+    Object.keys(payload).length === 1 &&
+    "result" in payload &&
+    Array.isArray(payload.result)
+  )
+    return payload.result;
+  return payload ?? result;
+}
+
+export function createMcpAgentMailTransport(
+  config: McpAgentMailConfig,
+): McpAgentMailTransport {
+  const url = validateTransportConfig(config);
 
   const log = createChildLogger({
     component: "agentmail-mcp",
-    command: config.command,
+    transport: url ? "http" : "stdio",
   });
   let clientPromise: Promise<Client> | null = null;
+  let closed = false;
 
   const getClient = async () => {
+    if (closed) throw new Error("Agent Mail transport is closed");
     if (!clientPromise) {
       clientPromise = (async () => {
-        const transport = new StdioClientTransport({
-          command: config.command,
-          args: config.args,
-        });
+        const transport = url
+          ? new StreamableHTTPClientTransport(url, {
+              ...(config.bearerToken && {
+                requestInit: {
+                  headers: { Authorization: `Bearer ${config.bearerToken}` },
+                },
+              }),
+              reconnectionOptions: {
+                maxRetries: 0,
+                maxReconnectionDelay: 1000,
+                initialReconnectionDelay: 1000,
+                reconnectionDelayGrowFactor: 1,
+              },
+            })
+          : new StdioClientTransport({
+              command: config.command!,
+              args: config.args ?? [],
+            });
         const client = new Client({
           name: config.clientName,
           version: config.clientVersion,
         });
-        await client.connect(transport);
-        log.info({ args: config.args }, "Agent Mail MCP client connected");
+        try {
+          // SDK 1.26's HTTP sessionId getter includes undefined while Transport
+          // declares an optional string; both are the SDK's own transports.
+          await client.connect(transport as Transport, { timeout: 10000 });
+        } catch (error) {
+          await client.close().catch(() => undefined);
+          throw error;
+        }
+        client.onclose = () => {
+          clientPromise = null;
+        };
+        log.info("Agent Mail MCP client connected");
         return client;
       })().catch((error) => {
         clientPromise = null;
-        log.error({ error }, "Failed to connect Agent Mail MCP client");
+        log.error("Failed to connect Agent Mail MCP client");
         throw error;
       });
     }
     return clientPromise;
   };
 
-  const rawCaller: AgentMailToolCaller = async (toolName, input, options) => {
+  const requestOptions = (options?: AgentMailToolCallOptions) => ({
+    ...(options?.signal && { signal: options.signal }),
+    timeout: options?.timeoutMs ?? 30000,
+  });
+
+  const invoke = async (
+    toolName: string,
+    options: AgentMailToolCallOptions | undefined,
+    operation: (client: Client) => Promise<unknown>,
+  ) => {
     if (options?.signal?.aborted) {
       throw new AgentMailClientError("transport", "Tool call aborted", {
         tool: toolName,
+        outcome: "not_started",
       });
     }
 
-    const client = await getClient();
     const start = performance.now();
-
-    const callPromise = client.callTool({
-      name: toolName,
-      arguments: input as Record<string, unknown> | undefined,
-    });
-
-    const timeoutMs = options?.timeoutMs;
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise =
-      timeoutMs && timeoutMs > 0
-        ? new Promise((_, reject) => {
-            timeoutId = setTimeout(
-              () => reject(new Error("Tool call timed out")),
-              timeoutMs,
-            );
-          })
-        : null;
-
-    const abortPromise = options?.signal
-      ? new Promise((_, reject) => {
-          options.signal?.addEventListener(
-            "abort",
-            () => reject(new Error("Tool call aborted")),
-            {
-              once: true,
-            },
-          );
-        })
-      : null;
-
-    let result: unknown;
+    let attempted = false;
     try {
-      result = (await Promise.race(
-        [callPromise, timeoutPromise, abortPromise].filter(
-          Boolean,
-        ) as Promise<unknown>[],
-      )) as unknown;
+      const client = await getClient();
+      if (options?.signal?.aborted) throw new Error("Tool call aborted");
+      attempted = true;
+      return await operation(client);
     } catch (error) {
-      // Invalidate client on error to force reconnection next time
-      clientPromise = null;
-      log.error(
-        { toolName, correlationId: options?.correlationId, error },
-        "Agent Mail MCP tool call failed",
+      if (error instanceof AgentMailClientError) throw error;
+      throw new AgentMailClientError(
+        "transport",
+        `Agent Mail ${toolName} failed; ${attempted ? "the remote outcome is unknown" : "the request was not sent"}`,
+        {
+          tool: toolName,
+          outcome: attempted ? "unknown" : "not_started",
+          cause: error,
+        },
       );
-      throw error;
     } finally {
-      if (timeoutId !== undefined) {
-        clearTimeout(timeoutId);
-      }
       log.debug(
         {
           toolName,
@@ -365,11 +324,54 @@ export function createMcpAgentMailToolCaller(
         "Agent Mail MCP tool call completed",
       );
     }
-
-    return normalizeToolResult(result);
   };
 
-  return withAgentMailCircuitBreaker(rawCaller);
+  const callTool = withAgentMailCircuitBreaker((tool, input, options) =>
+    invoke(tool, options, async (client) => {
+      const result = await client.callTool(
+        { name: tool, arguments: input as Record<string, unknown> },
+        undefined,
+        requestOptions(options),
+      );
+      return normalizeToolResult(result, tool);
+    }),
+  );
+  const resourceCall = withAgentMailCircuitBreaker((_tool, input, options) =>
+    invoke("resources/read", options, async (client) => {
+      const result = await client.readResource(
+        { uri: String(input) },
+        requestOptions(options),
+      );
+      const contents = result.contents;
+      if (contents.length !== 1 || !contents[0] || !("text" in contents[0])) {
+        throw new AgentMailClientError(
+          "response_validation",
+          "Agent Mail returned an invalid resource response",
+          { tool: "resources/read" },
+        );
+      }
+      try {
+        return JSON.parse(contents[0].text);
+      } catch {
+        throw new AgentMailClientError(
+          "response_validation",
+          "Agent Mail resource is not valid JSON",
+          { tool: "resources/read" },
+        );
+      }
+    }),
+  );
+  return {
+    callTool,
+    readResource: (uri, options) =>
+      resourceCall("resources/read", uri, options),
+    close: async () => {
+      closed = true;
+      const client = await clientPromise?.catch(() => null);
+      clientPromise = null;
+      await client?.close();
+    },
+  };
 }
 
 export function registerAgentMailToolCallerFromEnv(): boolean {
@@ -378,9 +380,11 @@ export function registerAgentMailToolCallerFromEnv(): boolean {
     return false;
   }
 
+  const transport = createMcpAgentMailTransport(config);
   registerGlobalToolCaller(
     "agentMailCallTool",
-    createMcpAgentMailToolCaller(config),
+    transport.callTool,
+    transport.readResource,
   );
 
   return true;
@@ -389,12 +393,15 @@ export function registerAgentMailToolCallerFromEnv(): boolean {
 export function registerGlobalToolCaller(
   _key: "agentMailCallTool",
   caller: AgentMailToolCaller,
+  readResource?: AgentMailResourceReader,
 ): void {
   const globalAny = globalThis as {
     agentMailCallTool?: AgentMailToolCaller;
+    agentMailReadResource?: AgentMailResourceReader;
   };
 
   if (!globalAny.agentMailCallTool) {
     globalAny.agentMailCallTool = caller;
+    if (readResource) globalAny.agentMailReadResource = readResource;
   }
 }

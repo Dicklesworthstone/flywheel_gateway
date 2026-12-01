@@ -6,7 +6,10 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { NtmClient } from "@flywheel/flywheel-clients";
+import {
+  AgentMailClientError,
+  type NtmClient,
+} from "@flywheel/flywheel-clients";
 import { Hono } from "hono";
 import { health } from "../routes/health";
 
@@ -21,21 +24,15 @@ import {
   shouldCheck,
   withCircuitBreaker,
 } from "../services/circuit-breaker.service";
-import {
-  clearAgentMailOfflineQueue,
-  getAgentMailOfflineQueue,
-  withAgentMailCircuitBreaker,
-} from "../services/mcp-agentmail";
+import { withAgentMailCircuitBreaker } from "../services/mcp-agentmail";
 import { NtmIngestService } from "../services/ntm-ingest.service";
 
 beforeEach(() => {
   _clearAllBreakers();
-  clearAgentMailOfflineQueue();
 });
 
 afterEach(() => {
   _clearAllBreakers();
-  clearAgentMailOfflineQueue();
 });
 
 describe("Circuit Breaker State Machine", () => {
@@ -391,55 +388,48 @@ describe("Graceful degradation integrations (NTM + Agent Mail)", () => {
     expect(ingest.getStatus().degradedMode).toBe(false);
   });
 
-  test("withAgentMailCircuitBreaker queues send_message when OPEN and flushes on recovery", async () => {
+  test("Agent Mail never replays a committed message after a lost response", async () => {
     configureBreaker("agentmail", {
       failureThreshold: 1,
-      resetTimeoutMs: 5,
+      resetTimeoutMs: 50,
+      successThreshold: 1,
     });
 
     const delivered: Array<Record<string, unknown>> = [];
-    let shouldFail = true;
-
     const wrappedCaller = withAgentMailCircuitBreaker(
       async (toolName, input) => {
-        if (shouldFail) {
-          throw new Error("MCP transport disconnected");
-        }
         if (toolName === "send_message") {
           delivered.push((input as Record<string, unknown>) ?? {});
-          return { deliveries: [{ to: "AgentB" }], count: 1 };
+          // The server committed, but its response never reached the client.
+          throw new AgentMailClientError(
+            "transport",
+            "MCP transport disconnected",
+            { outcome: "unknown" },
+          );
         }
-        return { ok: true };
+        return { status: "ok" };
       },
     );
 
-    // First send_message fails, opens circuit, and queues the message for offline delivery
-    const firstResult = (await wrappedCaller("send_message", {
-      subject: "msg-1",
-    })) as { queuedOffline?: boolean };
-    expect(firstResult.queuedOffline).toBe(true);
+    await expect(
+      wrappedCaller("send_message", { subject: "msg-1" }),
+    ).rejects.toMatchObject({
+      details: { outcome: "unknown" },
+    });
     expect(getBreakerStatus("agentmail").state).toBe("OPEN");
-    expect(getAgentMailOfflineQueue().length).toBe(1);
+    await expect(
+      wrappedCaller("send_message", { subject: "msg-2" }),
+    ).rejects.toMatchObject({
+      details: { outcome: "not_started" },
+    });
+    await expect(wrappedCaller("fetch_inbox", {})).rejects.toMatchObject({
+      details: { outcome: "not_started" },
+    });
 
-    // Second send_message while OPEN is immediately queued offline without calling transport
-    const secondResult = (await wrappedCaller("send_message", {
-      subject: "msg-2",
-    })) as { queuedOffline?: boolean };
-    expect(secondResult.queuedOffline).toBe(true);
-    expect(getAgentMailOfflineQueue().length).toBe(2);
-
-    // fetch_inbox while OPEN returns empty array fallback
-    const inboxFallback = await wrappedCaller("fetch_inbox", {});
-    expect(inboxFallback).toEqual([]);
-
-    // Wait for HALF_OPEN window, restore transport, and make a call — offline queue flushes!
-    await Bun.sleep(10);
-    shouldFail = false;
-
-    await wrappedCaller("whois", { agent_name: "AgentA" });
+    await Bun.sleep(60);
+    await wrappedCaller("health_check", {});
 
     expect(getBreakerStatus("agentmail").state).toBe("CLOSED");
-    expect(getAgentMailOfflineQueue().length).toBe(0);
-    expect(delivered.map((d) => d["subject"])).toEqual(["msg-1", "msg-2"]);
+    expect(delivered.map((d) => d["subject"])).toEqual(["msg-1"]);
   });
 });

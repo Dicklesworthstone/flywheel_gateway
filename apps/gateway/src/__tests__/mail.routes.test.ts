@@ -1,572 +1,506 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  AgentMailClientError,
+  type AgentMailToolCaller,
+} from "@flywheel/flywheel-clients";
 import { Hono } from "hono";
+import type { AuthContext } from "../middleware/auth";
 import { createMailRoutes } from "../routes/mail";
 import { createAgentMailService } from "../services/agentmail";
-import { createReservationConflictEngine } from "../services/reservation-conflicts";
+import {
+  fixtureProject,
+  fixtureRecipient,
+  fixtureSender,
+  NativeAgentMailFixture,
+} from "./fixtures/agentmail-mcp.fixture";
 
-type ToolCall = { tool: string; input: unknown };
+const savedAuth = new Map<string, string | undefined>();
+beforeEach(() => {
+  for (const key of ["GATEWAY_ADMIN_KEY", "JWT_SECRET"]) {
+    savedAuth.set(key, process.env[key]);
+    delete process.env[key];
+  }
+});
+afterEach(() => {
+  for (const [key, value] of savedAuth) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  savedAuth.clear();
+});
 
-function createMockService() {
-  const calls: ToolCall[] = [];
-  const callTool = async (tool: string, input: unknown) => {
-    calls.push({ tool, input });
-    switch (tool) {
-      case "agentmail_ensure_project":
-        return { projectId: "proj-1", created: true };
-      case "agentmail_register_agent":
-        return { registered: true, mailboxId: "mb-1" };
-      case "agentmail_send_message":
-        return { messageId: "msg-1", delivered: true };
-      case "agentmail_reply":
-        return { replyId: "reply-1", delivered: true };
-      case "agentmail_fetch_inbox":
-        return { messages: [], hasMore: false };
-      case "agentmail_request_file_reservation":
-        return { reservationId: "res-1", granted: true };
-      case "agentmail_health":
-        return { status: "ok", timestamp: "2025-01-01T00:00:00.000Z" };
-      case "agentmail_summarize_thread":
-        return {
-          thread_id: "thread-1",
-          summary: { participants: [], key_points: [], action_items: [] },
-        };
-      default:
-        throw new Error(`Unexpected tool: ${tool}`);
-    }
-  };
+const sendInput = {
+  project_key: fixtureProject,
+  sender_name: fixtureSender,
+  to: [fixtureRecipient],
+  subject: "Checkpoint ready",
+  body_md: "Ready to continue.",
+  ack_required: true,
+};
+const leaseInput = {
+  project_key: fixtureProject,
+  agent_name: fixtureSender,
+  paths: ["src/**"],
+  exclusive: true,
+};
+const projectQuery = "project_key=" + encodeURIComponent(fixtureProject);
+const inboxUrl =
+  "/mail/messages/inbox?" + projectQuery + "&agent_name=" + fixtureRecipient;
 
-  return {
-    calls,
-    service: createAgentMailService({ callTool }),
-  };
-}
-
-function createTestApp() {
-  const { service, calls } = createMockService();
+function createTestApp(
+  fixture = new NativeAgentMailFixture(),
+  callTool: AgentMailToolCaller = fixture.callTool,
+) {
   const app = new Hono();
-  app.route("/mail", createMailRoutes(service));
-  return { app, calls };
+  app.route(
+    "/mail",
+    createMailRoutes(
+      createAgentMailService({ callTool, readResource: fixture.readResource }),
+    ),
+  );
+  const post = (path: string, body: unknown) =>
+    app.request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  return { app, post, fixture };
 }
 
-describe("mail routes", () => {
-  test("POST /mail/projects creates project", async () => {
-    const { app } = createTestApp();
-    const res = await app.request("/mail/projects", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ projectId: "proj-1", name: "Project One" }),
+describe("native Agent Mail routes", () => {
+  test("ensure/register/session return actual native identities and project tokens", async () => {
+    const { app, post, fixture } = createTestApp();
+    const ensured = await post("/mail/projects", { human_key: fixtureProject });
+    expect(ensured.status).toBe(200);
+    expect((await ensured.json()).data).toMatchObject({
+      id: 1,
+      slug: "workspace-example",
+      human_key: fixtureProject,
     });
-
-    expect(res.status).toBe(201);
-    const data = await res.json();
-    // Canonical envelope format
-    expect(data.object).toBe("project");
-    expect(data.data.projectId).toBe("proj-1");
-    expect(data.data.created).toBe(true);
-    expect(data.requestId).toBeDefined();
+    const session = await post("/mail/sessions", {
+      human_key: fixtureProject,
+      program: "codex",
+      model: "test-model",
+      name: "GreenHill",
+    });
+    expect(session.status).toBe(201);
+    const result = await session.json();
+    expect(result.data.agent.name).toBe("GreenHill");
+    expect(result.links.self).toContain("/mail/agents/GreenHill/whois?");
+    expect(fixture.calls.at(-1)).toMatchObject({
+      tool: "register_agent",
+      input: { project_key: fixtureProject, project_token: "project-token" },
+    });
+    const directory = await app.request("/mail/agents?" + projectQuery);
+    expect(directory.status).toBe(200);
+    expect(
+      (await directory.json()).data.map(
+        (agent: { name: string }) => agent.name,
+      ),
+    ).toContain("GreenHill");
   });
 
-  test("POST /mail/messages sends message", async () => {
-    const { app, calls } = createTestApp();
-    const res = await app.request("/mail/messages", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        to: "agent-2",
-        subject: "Hello",
-        body: { ok: true },
-      }),
-    });
-
-    expect(res.status).toBe(201);
-    const data = await res.json();
-    // Canonical envelope format
-    expect(data.object).toBe("message");
-    expect(data.data.messageId).toBe("msg-1");
-    expect(data.requestId).toBeDefined();
-    expect(calls[0]?.tool).toBe("agentmail_send_message");
-  });
-
-  test("GET /mail/messages/inbox returns inbox", async () => {
-    const { app } = createTestApp();
-    const res = await app.request(
-      "/mail/messages/inbox?projectId=proj-1&agentId=agent-1",
+  test("send, inbox, detail, read, acknowledge and reply form a working conversation", async () => {
+    const { app, post, fixture } = createTestApp();
+    const sent = await post("/mail/messages", sendInput);
+    expect(sent.status).toBe(201);
+    const delivery = await sent.json();
+    expect(delivery.object).toBe("message_delivery");
+    expect(delivery.data.count).toBe(1);
+    const id = delivery.data.deliveries[0].payload.id;
+    const inbox = await app.request(
+      inboxUrl + "&include_bodies=true&unread_only=false&urgent_only=false",
+      {
+        headers: { "X-Agent-Mail-Registration-Token": "blue-token" },
+      },
     );
-
-    expect(res.status).toBe(200);
-    const data = await res.json();
-    // Canonical envelope format - list response
-    expect(data.object).toBe("list");
-    // The result contains the inbox object(s), not raw messages
-    expect(data.data).toEqual([{ messages: [], hasMore: false }]);
-    expect(data.requestId).toBeDefined();
-  });
-
-  test("POST /mail/reservations requests reservations", async () => {
-    const { app } = createTestApp();
-    const res = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**"],
-        exclusive: true,
-      }),
+    expect(inbox.status).toBe(200);
+    const rows = (await inbox.json()).data;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].body_md).toBe(sendInput.body_md);
+    expect(rows[0].read_at).toBeNull();
+    expect(rows[0].links.self).not.toContain("blue-token");
+    const detail = await app.request(rows[0].links.self, {
+      headers: { "X-Agent-Mail-Registration-Token": "blue-token" },
     });
+    expect((await detail.json()).data.id).toBe(id);
+    expect(
+      new URL(fixture.resourceUris.at(-1)!).searchParams.get("agent_token"),
+    ).toBe("blue-token");
 
-    expect(res.status).toBe(201);
-    const data = await res.json();
-    // Canonical envelope format
-    expect(data.object).toBe("reservation");
-    expect(data.data.reservationId).toBe("res-1");
-    expect(data.requestId).toBeDefined();
-  });
-
-  test("POST /mail/sessions composes ensure/register", async () => {
-    const { app, calls } = createTestApp();
-    const res = await app.request("/mail/sessions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        name: "Project One",
-        agentId: "agent-1",
-      }),
+    const read = await post("/mail/messages/" + id + "/read", {
+      project_key: fixtureProject,
+      agent_name: fixtureRecipient,
     });
+    expect(read.status).toBe(200);
+    expect((await read.json()).data.read).toBe(true);
+    const ack = await post("/mail/messages/" + id + "/acknowledge", {
+      project_key: fixtureProject,
+      agent_name: fixtureRecipient,
+    });
+    expect(ack.status).toBe(200);
+    expect((await ack.json()).data.acknowledged).toBe(true);
+    const unread = await app.request(inboxUrl + "&unread_only=true");
+    expect((await unread.json()).data).toEqual([]);
 
-    expect(res.status).toBe(201);
-    const data = await res.json();
-    // Canonical envelope format
-    expect(data.object).toBe("session");
-    expect(data.data.project.projectId).toBe("proj-1");
-    expect(data.data.agent.mailboxId).toBe("mb-1");
-    expect(data.requestId).toBeDefined();
-    expect(calls.map((call) => call.tool)).toEqual([
-      "agentmail_ensure_project",
-      "agentmail_register_agent",
-    ]);
+    const reply = await post("/mail/messages/" + id + "/reply", {
+      project_key: fixtureProject,
+      sender_name: fixtureRecipient,
+      body_md: "Taking over.",
+    });
+    expect(reply.status).toBe(201);
+    const replied = (await reply.json()).data;
+    expect(replied.reply_to).toBe(id);
+    expect(replied.thread_id).toBe(String(id));
+    expect(replied.to).toEqual([fixtureSender]);
+    expect(
+      fixture.calls.find((call) => call.tool === "fetch_inbox")?.input,
+    ).toMatchObject({
+      include_bodies: true,
+      unread_only: false,
+      urgent_only: false,
+      registration_token: "blue-token",
+    });
   });
 
-  test("GET /mail/health proxies to MCP health tool", async () => {
-    const { app, calls } = createTestApp();
-    const res = await app.request("/mail/health?probe=liveness");
-
-    expect(res.status).toBe(200);
-    const data = await res.json();
-    // Canonical envelope format
-    expect(data.object).toBe("health");
-    expect(data.data.status).toBe("ok");
-    expect(data.requestId).toBeDefined();
-    expect(calls[0]?.tool).toBe("agentmail_health");
+  test("rejects senderless or malformed requests before any remote mutation", async () => {
+    const { app, post, fixture } = createTestApp();
+    expect(
+      (await post("/mail/messages", { ...sendInput, sender_name: "" })).status,
+    ).toBe(400);
+    expect(
+      (
+        await app.request("/mail/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{",
+        })
+      ).status,
+    ).toBe(400);
+    expect(fixture.calls).toEqual([]);
   });
 
-  test("GET /mail/threads/:threadId/summary parses boolean query params safely", async () => {
-    const { app, calls } = createTestApp();
-
-    const res = await app.request(
-      "/mail/threads/thread-1/summary?project_key=proj-1&include_examples=false&llm_mode=false",
-    );
-
-    expect(res.status).toBe(200);
-    expect(calls[0]?.tool).toBe("agentmail_summarize_thread");
-
-    const input = calls[0]?.input as any;
-    expect(input.project_key).toBe("proj-1");
-    expect(input.thread_id).toBe("thread-1");
-    expect(input.include_examples).toBe(false);
-    expect(input.llm_mode).toBe(false);
+  test("preserves partial delivery receipts with HTTP 207", async () => {
+    const fixture = new NativeAgentMailFixture();
+    const { post } = createTestApp(fixture, async (tool, input) => ({
+      ...((await fixture.callTool(tool, input)) as Record<string, unknown>),
+      delivery_errors: [
+        {
+          project: "/other",
+          error: { type: "RECIPIENT_NOT_FOUND", message: "No recipient" },
+        },
+      ],
+    }));
+    const response = await post("/mail/messages", sendInput);
+    expect(response.status).toBe(207);
+    const result = (await response.json()).data;
+    expect(result.count).toBe(1);
+    expect(result.delivery_errors).toHaveLength(1);
+    expect(result).not.toHaveProperty("delivered");
   });
 
-  test("transport errors map to SYSTEM_UNAVAILABLE", async () => {
-    const callTool = async () => {
-      throw new Error("down");
+  test("does not turn zero native deliveries into a delivered message", async () => {
+    const { post } = createTestApp(new NativeAgentMailFixture(), async () => ({
+      deliveries: [],
+      count: 0,
+    }));
+    const response = await post("/mail/messages", sendInput);
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toEqual({ deliveries: [], count: 0 });
+  });
+
+  test("respects redacted server receipts instead of copying private contents from the request", async () => {
+    const receipt = {
+      receipt_mode: "redacted",
+      project: fixtureProject,
+      message_id: 42,
+      target_outcomes: [
+        { recipient: fixtureRecipient, kind: "to", outcome: "delivered" },
+      ],
     };
-    const service = createAgentMailService({ callTool });
-    const app = new Hono();
-    app.route("/mail", createMailRoutes(service));
-
-    const res = await app.request("/mail/messages", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        to: "agent-2",
-        subject: "Hello",
-        body: "hi",
-      }),
-    });
-
-    expect(res.status).toBe(503);
-    const data = await res.json();
-    expect(data.error.code).toBe("SYSTEM_UNAVAILABLE");
+    const { post } = createTestApp(
+      new NativeAgentMailFixture(),
+      async () => receipt,
+    );
+    const response = await post("/mail/messages", sendInput);
+    expect(response.status).toBe(201);
+    expect((await response.json()).data).toEqual(receipt);
   });
 
-  test("invalid request payload returns 400", async () => {
-    const { app } = createTestApp();
-    const res = await app.request("/mail/messages", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        to: "agent-2",
-      }),
+  test("returns pending acknowledgements as HTTP 202", async () => {
+    const { post } = createTestApp(new NativeAgentMailFixture(), async () => ({
+      message_id: 1,
+      acknowledged: false,
+      acknowledged_at: null,
+      read_at: null,
+      queued: true,
+    }));
+    const response = await post("/mail/messages/1/acknowledge", {
+      project_key: fixtureProject,
+      agent_name: fixtureRecipient,
     });
+    expect(response.status).toBe(202);
+    expect((await response.json()).data.acknowledged).toBe(false);
+  });
 
-    expect(res.status).toBe(400);
-    const data = await res.json();
-    expect(data.error.code).toBe("VALIDATION_FAILED");
+  test("strict numeric path IDs prevent accidental mutations of a different message", async () => {
+    const { app, post, fixture } = createTestApp();
+    for (const id of ["1junk", "0", "-1", "1.5", "9007199254740992"]) {
+      for (const action of ["reply", "read", "acknowledge"]) {
+        const response = await post("/mail/messages/" + id + "/" + action, {
+          project_key: fixtureProject,
+          sender_name: fixtureSender,
+          agent_name: fixtureRecipient,
+          body_md: "reply",
+        });
+        expect(response.status).toBe(400);
+      }
+      expect(
+        (await app.request("/mail/messages/" + id + "?" + projectQuery)).status,
+      ).toBe(400);
+    }
+    expect(fixture.calls).toEqual([]);
+  });
+
+  test("unavailable transport returns its uncertain outcome without claiming queued delivery", async () => {
+    const { post } = createTestApp(new NativeAgentMailFixture(), async () => {
+      throw new AgentMailClientError("transport", "Response lost", {
+        tool: "send_message",
+        outcome: "unknown",
+      });
+    });
+    const response = await post("/mail/messages", sendInput);
+    expect(response.status).toBe(503);
+    const result = await response.json();
+    expect(result.error.code).toBe("SYSTEM_UNAVAILABLE");
+    expect(result.error.details).toMatchObject({
+      tool: "send_message",
+      outcome: "unknown",
+    });
+    expect(JSON.stringify(result)).not.toContain("queuedOffline");
+  });
+
+  test("search and thread summary preserve native filters and route precedence", async () => {
+    const { app, post, fixture } = createTestApp();
+    await post("/mail/messages", sendInput);
+    const search = await app.request(
+      "/mail/messages/search?" +
+        projectQuery +
+        "&query=checkpoint&limit=5&agent_name=BlueLake",
+      { headers: { "X-Agent-Mail-Registration-Token": "blue-token" } },
+    );
+    expect(search.status).toBe(200);
+    expect((await search.json()).data).toHaveLength(1);
+    expect(fixture.calls.at(-1)).toMatchObject({
+      tool: "search_messages",
+      input: {
+        limit: 5,
+        agent_name: "BlueLake",
+        registration_token: "blue-token",
+      },
+    });
+    const summary = await app.request(
+      "/mail/threads/1/summary?" +
+        projectQuery +
+        "&include_examples=false&llm_mode=false",
+    );
+    expect(summary.status).toBe(200);
+    expect(fixture.calls.at(-1)?.input).toMatchObject({
+      include_examples: false,
+      llm_mode: false,
+    });
+    expect((await app.request(inboxUrl + "&limit=2bad")).status).toBe(400);
+    expect((await app.request(inboxUrl + "&urgent_only=wrong")).status).toBe(
+      400,
+    );
+  });
+
+  test("native health status drives the existing dashboard healthy flag", async () => {
+    const { app, fixture } = createTestApp();
+    const response = await app.request("/mail/health");
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toMatchObject({
+      status: "ok",
+      healthy: true,
+    });
+    expect(fixture.calls).toEqual([{ tool: "health_check", input: {} }]);
+  });
+
+  test("admin authorization still applies before transport", async () => {
+    process.env["GATEWAY_ADMIN_KEY"] = "fixture-admin-key";
+    const { app, fixture } = createTestApp();
+    expect((await app.request(inboxUrl)).status).toBe(401);
+    const member = new Hono<{ Variables: { auth: AuthContext } }>();
+    member.use("*", async (c, next) => {
+      c.set("auth", { userId: "member", workspaceIds: [], isAdmin: false });
+      await next();
+    });
+    member.route(
+      "/mail",
+      createMailRoutes(
+        createAgentMailService({
+          callTool: fixture.callTool,
+          readResource: fixture.readResource,
+        }),
+      ),
+    );
+    expect((await member.request(inboxUrl)).status).toBe(403);
+    expect(fixture.calls).toEqual([]);
   });
 });
 
-describe("mail routes - conflict engine integration", () => {
-  function createTestAppWithConflictEngine() {
-    const { service, calls } = createMockService();
-    const conflictEngine = createReservationConflictEngine();
-    const app = new Hono();
-    app.route("/mail", createMailRoutes(service, conflictEngine));
-    return { app, calls, conflictEngine };
-  }
-
-  test("POST /mail/reservations detects conflicts with exclusive reservations", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    // First reservation should succeed
-    const res1 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
+describe("authoritative Agent Mail reservations", () => {
+  test("reservations created outside this route instance are visible and actually released", async () => {
+    const fixture = new NativeAgentMailFixture();
+    const first = createTestApp(fixture);
+    const second = createTestApp(fixture);
+    const created = await first.post("/mail/reservations", leaseInput);
+    expect(created.status).toBe(201);
+    const granted = (await created.json()).data.granted;
+    const listing = await second.app.request(
+      "/mail/reservations?" + projectQuery,
+    );
+    expect((await listing.json()).data).toEqual(granted);
+    const response = await second.app.request(
+      "/mail/reservations/" +
+        granted[0].id +
+        "?" +
+        projectQuery +
+        "&agent_name=" +
+        fixtureSender,
+      {
+        method: "DELETE",
+        headers: { "X-Agent-Mail-Registration-Token": "red-token" },
+      },
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.released).toBe(1);
+    expect(fixture.calls.at(-1)).toMatchObject({
+      tool: "release_file_reservations",
+      input: {
+        file_reservation_ids: [granted[0].id],
+        agent_name: fixtureSender,
+        registration_token: "red-token",
+      },
     });
-    expect(res1.status).toBe(201);
+    const after = await first.app.request("/mail/reservations?" + projectQuery);
+    expect((await after.json()).data).toEqual([]);
+    const history = await first.app.request(
+      "/mail/reservations?" + projectQuery + "&active_only=false",
+    );
+    expect((await history.json()).data[0].released_ts).not.toBeNull();
+  });
 
-    // Second conflicting reservation should fail with 409
-    const res2 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-2",
-        patterns: ["src/index.ts"],
-        exclusive: true,
-      }),
+  test("server advisory conflicts coexist with actual grants", async () => {
+    const { post, fixture } = createTestApp();
+    await post("/mail/reservations", leaseInput);
+    const response = await post("/mail/reservations", {
+      ...leaseInput,
+      agent_name: fixtureRecipient,
     });
-    expect(res2.status).toBe(409);
+    expect(response.status).toBe(200);
+    const result = (await response.json()).data;
+    expect(result.granted).toHaveLength(1);
+    expect(result.conflicts).toHaveLength(1);
+    expect(fixture.reservations).toHaveLength(2);
+    expect(fixture.calls.map((call) => call.tool)).toEqual([
+      "file_reservation_paths",
+      "file_reservation_paths",
+    ]);
+  });
 
-    const data = await res2.json();
-    expect(data.error.code).toBe("RESERVATION_CONFLICT");
-    expect(data.error.details.conflicts).toHaveLength(1);
+  test("conflict advice reads current server leases including orphaned owners", async () => {
+    const { app, post, fixture } = createTestApp();
+    await post("/mail/reservations", leaseInput);
+    fixture.reservations[0]!.agent = null;
+    const conflictUrl =
+      "/mail/reservations/conflicts?" +
+      projectQuery +
+      "&agent_name=" +
+      fixtureRecipient +
+      "&path=src/index.ts&path=docs/plan.md";
+    const response = await app.request(conflictUrl);
+    expect(response.status).toBe(200);
+    const result = (await response.json()).data;
+    expect(result.advisory).toBe(true);
+    expect(result.hasConflicts).toBe(true);
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.conflicts[0].holders[0].agent).toBeNull();
+    fixture.reservations[0]!.expires_ts = "2020-01-01T00:00:00";
+    const expired = await app.request(conflictUrl);
+    expect((await expired.json()).data.hasConflicts).toBe(false);
+    expect(fixture.resourceUris).toHaveLength(2);
+  });
+
+  test("failed external release cannot remove a lease from the dashboard", async () => {
+    const { app, post, fixture } = createTestApp();
+    await post("/mail/reservations", leaseInput);
+    fixture.failRelease = true;
+    const response = await app.request(
+      "/mail/reservations/1?" + projectQuery + "&agent_name=" + fixtureSender,
+      { method: "DELETE" },
+    );
+    expect(response.status).toBe(503);
+    expect((await response.json()).error.details.outcome).toBe("unknown");
+    const listing = await app.request("/mail/reservations?" + projectQuery);
+    expect((await listing.json()).data).toHaveLength(1);
+    expect(fixture.reservations[0]?.released_ts).toBeNull();
+  });
+
+  test("release no-op remains a native zero count rather than fabricated success", async () => {
+    const { app } = createTestApp();
+    const response = await app.request(
+      "/mail/reservations/123?" + projectQuery + "&agent_name=" + fixtureSender,
+      { method: "DELETE" },
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.released).toBe(0);
+  });
+
+  test("missing owner and invalid lease IDs cannot release every reservation", async () => {
+    const { app, fixture } = createTestApp();
     expect(
-      data.error.details.conflicts[0].existingReservation.requesterId,
-    ).toBe("agent-1");
+      (
+        await app.request("/mail/reservations/1?" + projectQuery, {
+          method: "DELETE",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await app.request(
+          "/mail/reservations/1junk?" +
+            projectQuery +
+            "&agent_name=" +
+            fixtureSender,
+          { method: "DELETE" },
+        )
+      ).status,
+    ).toBe(400);
+    expect((await app.request("/mail/reservations")).status).toBe(400);
+    expect(
+      (await app.request("/mail/reservations/conflicts?" + projectQuery))
+        .status,
+    ).toBe(400);
+    expect(fixture.calls).toEqual([]);
   });
 
-  test("POST /mail/reservations returns one conflict per existing reservation", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    // Existing broad reservation
-    const res1 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
+  test("renewal and bulk release use native server operations", async () => {
+    const { post } = createTestApp();
+    await post("/mail/reservations", leaseInput);
+    const renewal = await post("/mail/reservations/renew", {
+      project_key: fixtureProject,
+      agent_name: fixtureSender,
+      extend_seconds: 600,
     });
-    expect(res1.status).toBe(201);
-
-    // Two requested patterns overlap the same existing reservation; conflicts should not duplicate.
-    const res2 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-2",
-        patterns: ["src/index.ts", "src/other.ts"],
-        exclusive: true,
-      }),
+    expect(renewal.status).toBe(200);
+    expect((await renewal.json()).data.renewed).toBe(1);
+    const release = await post("/mail/reservations/release", {
+      project_key: fixtureProject,
+      agent_name: fixtureSender,
+      paths: ["src/**"],
     });
-    expect(res2.status).toBe(409);
-
-    const data = await res2.json();
-    expect(data.error.code).toBe("RESERVATION_CONFLICT");
-    expect(data.error.details.conflicts).toHaveLength(1);
-  });
-
-  test("POST /mail/reservations allows non-overlapping patterns", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    const res1 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
-    });
-    expect(res1.status).toBe(201);
-
-    // Different directory should not conflict
-    const res2 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-2",
-        patterns: ["tests/**/*.ts"],
-        exclusive: true,
-      }),
-    });
-    expect(res2.status).toBe(201);
-  });
-
-  test("POST /mail/reservations allows same agent to extend reservations", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    const res1 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
-    });
-    expect(res1.status).toBe(201);
-
-    // Same agent can extend to overlapping patterns
-    const res2 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/index.ts"],
-        exclusive: true,
-      }),
-    });
-    expect(res2.status).toBe(201);
-  });
-
-  test("POST /mail/reservations allows shared access when neither is exclusive", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    const res1 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: false,
-      }),
-    });
-    expect(res1.status).toBe(201);
-
-    // Non-exclusive can coexist with non-exclusive
-    const res2 = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-2",
-        patterns: ["src/index.ts"],
-        exclusive: false,
-      }),
-    });
-    expect(res2.status).toBe(201);
-  });
-
-  test("GET /mail/reservations lists active reservations", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    // Create a reservation
-    await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
-    });
-
-    // List reservations
-    const res = await app.request("/mail/reservations?projectId=proj-1");
-    expect(res.status).toBe(200);
-
-    const data = await res.json();
-    expect(data.object).toBe("list");
-    expect(data.data).toHaveLength(1);
-    expect(data.data[0].requesterId).toBe("agent-1");
-    expect(data.data[0].patterns).toEqual(["src/**/*.ts"]);
-    expect(data.data[0].exclusive).toBe(true);
-  });
-
-  test("GET /mail/reservations requires projectId", async () => {
-    const { app } = createTestAppWithConflictEngine();
-    const res = await app.request("/mail/reservations");
-    expect(res.status).toBe(400);
-    const data = await res.json();
-    expect(data.error.code).toBe("MISSING_PARAMETERS");
-  });
-
-  test("GET /mail/reservations/conflicts checks potential conflicts", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    // Create a reservation
-    await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
-    });
-
-    // Check for conflicts before creating another
-    const res = await app.request(
-      "/mail/reservations/conflicts?projectId=proj-1&requesterId=agent-2&patterns=src/index.ts&exclusive=true",
-    );
-    expect(res.status).toBe(200);
-
-    const data = await res.json();
-    expect(data.object).toBe("conflict_check");
-    expect(data.data.hasConflicts).toBe(true);
-    expect(data.data.canProceed).toBe(false);
-    expect(data.data.conflicts).toHaveLength(1);
-  });
-
-  test("GET /mail/reservations/conflicts shows no conflicts for non-overlapping", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    // Create a reservation
-    await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
-    });
-
-    // Check for non-overlapping patterns
-    const res = await app.request(
-      "/mail/reservations/conflicts?projectId=proj-1&requesterId=agent-2&patterns=tests/**/*.ts&exclusive=true",
-    );
-    expect(res.status).toBe(200);
-
-    const data = await res.json();
-    expect(data.data.hasConflicts).toBe(false);
-    expect(data.data.canProceed).toBe(true);
-    expect(data.data.conflicts).toHaveLength(0);
-  });
-
-  test("GET /mail/reservations/conflicts requires parameters", async () => {
-    const { app } = createTestAppWithConflictEngine();
-    const res = await app.request("/mail/reservations/conflicts");
-    expect(res.status).toBe(400);
-    const data = await res.json();
-    expect(data.error.code).toBe("MISSING_PARAMETERS");
-  });
-
-  test("GET /mail/reservations/conflicts trims whitespace from patterns", async () => {
-    const { app } = createTestAppWithConflictEngine();
-
-    // Create a reservation
-    await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
-    });
-
-    // Check with whitespace-padded patterns - should still detect conflict
-    const res = await app.request(
-      "/mail/reservations/conflicts?projectId=proj-1&requesterId=agent-2&patterns= src/index.ts , tests/foo.ts &exclusive=true",
-    );
-    expect(res.status).toBe(200);
-
-    const data = await res.json();
-    // Should detect the conflict despite leading/trailing whitespace in pattern
-    expect(data.data.hasConflicts).toBe(true);
-  });
-
-  test("DELETE /mail/reservations/:id releases reservation", async () => {
-    const { app, conflictEngine } = createTestAppWithConflictEngine();
-
-    // Create a reservation
-    const createRes = await app.request("/mail/reservations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: "proj-1",
-        requesterId: "agent-1",
-        patterns: ["src/**/*.ts"],
-        exclusive: true,
-      }),
-    });
-    expect(createRes.status).toBe(201);
-    const createData = await createRes.json();
-    const reservationId = createData.data.reservationId;
-
-    // Verify it's registered
-    expect(conflictEngine.getActiveReservations("proj-1")).toHaveLength(1);
-
-    // Delete it
-    const deleteRes = await app.request(
-      `/mail/reservations/${reservationId}?projectId=proj-1`,
-      {
-        method: "DELETE",
-      },
-    );
-    expect(deleteRes.status).toBe(200);
-
-    const deleteData = await deleteRes.json();
-    expect(deleteData.object).toBe("reservation");
-    expect(deleteData.data.released).toBe(true);
-
-    // Verify it's removed
-    expect(conflictEngine.getActiveReservations("proj-1")).toHaveLength(0);
-  });
-
-  test("DELETE /mail/reservations/:id returns 404 for unknown id", async () => {
-    const { app } = createTestAppWithConflictEngine();
-    const res = await app.request(
-      "/mail/reservations/unknown-id?projectId=proj-1",
-      {
-        method: "DELETE",
-      },
-    );
-    expect(res.status).toBe(404);
-  });
-
-  test("DELETE /mail/reservations/:id requires projectId", async () => {
-    const { app } = createTestAppWithConflictEngine();
-    const res = await app.request("/mail/reservations/res-1", {
-      method: "DELETE",
-    });
-    expect(res.status).toBe(400);
-    const data = await res.json();
-    expect(data.error.code).toBe("MISSING_PARAMETERS");
+    expect(release.status).toBe(200);
+    expect((await release.json()).data.released).toBe(1);
   });
 });

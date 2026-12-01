@@ -6,6 +6,7 @@
  */
 
 import { execSync } from "node:child_process";
+import { getAgentMailConfigFromEnv } from "./mcp-agentmail";
 
 // ============================================================================
 // Types
@@ -98,11 +99,12 @@ function computeBuildInfo(): BuildInfo {
  * Compute available capabilities based on environment.
  */
 function computeCapabilities(): Capabilities {
-  const agentMailEnabled =
-    process.env["AGENT_MAIL_MCP_ENABLED"] === "true" ||
-    Boolean(process.env["AGENT_MAIL_MCP_COMMAND"]) ||
-    // Legacy env var (kept for backward compatibility)
-    Boolean(process.env["AGENTMAIL_URL"]);
+  let agentMailEnabled = false;
+  try {
+    agentMailEnabled = getAgentMailConfigFromEnv() !== undefined;
+  } catch {
+    // Configuration presence does not make an invalid transport available.
+  }
 
   return {
     websocket: true,

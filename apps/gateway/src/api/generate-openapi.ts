@@ -6,7 +6,10 @@
  */
 
 import { OpenApiGeneratorV31 } from "@asteasolutions/zod-to-openapi";
-import { BrAddDependencyInputSchema } from "@flywheel/flywheel-clients";
+import {
+  AgentMailSchemas,
+  BrAddDependencyInputSchema,
+} from "@flywheel/flywheel-clients";
 import { z } from "zod";
 import {
   AgentListResponseSchema,
@@ -2910,6 +2913,29 @@ registry.registerPath({
 // Mail Routes
 // ============================================================================
 
+const mailBody = (schema: z.ZodType) => ({
+  required: true,
+  content: { "application/json": { schema } },
+});
+const mailProjectQuery = z.object({ project_key: z.string().min(1) });
+const mailIdentityQuery = mailProjectQuery.extend({
+  agent_name: z.string().min(1),
+});
+const mailMessageParams = z.object({
+  messageId: z.string().regex(/^[1-9]\d*$/),
+});
+const mailRegistrationHeaders = z.object({
+  "X-Agent-Mail-Registration-Token": z.string().optional().openapi({
+    description:
+      "Agent registration credential for identity-protected reads or releases. Never put this credential in a URL.",
+  }),
+});
+const mailBooleanQuery = z.enum(["true", "false", "1", "0"]).optional();
+const mailLimitQuery = z
+  .string()
+  .regex(/^[1-9]\d*$/)
+  .optional();
+
 registry.registerPath({
   method: "post",
   path: "/mail/projects",
@@ -2917,9 +2943,9 @@ registry.registerPath({
   description:
     "Idempotently create or ensure a project exists for agent coordination.",
   tags: ["Mail"],
+  request: { body: mailBody(AgentMailSchemas.EnsureProjectInputSchema) },
   responses: {
     200: { description: "Project ensured" },
-    201: { description: "Project created" },
   },
 });
 
@@ -2929,9 +2955,23 @@ registry.registerPath({
   summary: "Register agent",
   description: "Register an agent identity within a project.",
   tags: ["Mail"],
+  request: { body: mailBody(AgentMailSchemas.RegisterAgentInputSchema) },
   responses: {
-    200: { description: "Agent registered" },
+    201: {
+      description:
+        "Agent registered; retain any returned registration credential",
+    },
   },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/mail/agents",
+  summary: "List project agents",
+  description: "Read the Agent Mail server's project directory.",
+  tags: ["Mail"],
+  request: { query: mailProjectQuery },
+  responses: { 200: { description: "Registered agents" } },
 });
 
 registry.registerPath({
@@ -2939,10 +2979,18 @@ registry.registerPath({
   path: "/mail/messages",
   summary: "Send message",
   description:
-    "Send a message to one or more agent recipients with priority and TTL.",
+    "Send through native Agent Mail. Preserve full or redacted delivery receipts and partial recipient outcomes. Failed calls are never automatically queued or replayed; a transport failure after submission has an unknown remote outcome.",
   tags: ["Mail"],
+  request: { body: mailBody(AgentMailSchemas.SendMessageInputSchema) },
   responses: {
-    201: { description: "Message sent" },
+    200: {
+      description: "Validated response with no committed delivery receipts",
+    },
+    201: { description: "Committed full or redacted delivery receipt" },
+    207: {
+      description:
+        "Partial delivery; inspect delivery_errors and individual receipts",
+    },
   },
 });
 
@@ -2952,8 +3000,18 @@ registry.registerPath({
   summary: "Reply to message",
   description: "Reply to an existing message, preserving thread context.",
   tags: ["Mail"],
+  request: {
+    params: mailMessageParams,
+    body: mailBody(
+      AgentMailSchemas.ReplyInputSchema.omit({ message_id: true }),
+    ),
+  },
   responses: {
-    201: { description: "Reply sent" },
+    200: {
+      description: "Validated response with no committed delivery receipts",
+    },
+    201: { description: "Committed reply receipt" },
+    207: { description: "Partial reply delivery; inspect recipient outcomes" },
   },
 });
 
@@ -2962,11 +3020,37 @@ registry.registerPath({
   path: "/mail/messages/inbox",
   summary: "Fetch inbox",
   description:
-    "Retrieve recent messages for an agent with optional filters (limit, since, priority).",
+    "Retrieve the server's actual message array. An unavailable server returns an error, not an empty successful inbox.",
   tags: ["Mail"],
+  request: {
+    headers: mailRegistrationHeaders,
+    query: mailIdentityQuery.extend({
+      limit: mailLimitQuery,
+      since_ts: z.string().optional(),
+      urgent_only: mailBooleanQuery,
+      unread_only: mailBooleanQuery,
+      include_bodies: mailBooleanQuery,
+      topic: z.string().optional(),
+    }),
+  },
   responses: {
     200: { description: "Inbox messages" },
   },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/mail/messages/{messageId}",
+  summary: "Read a message",
+  description:
+    "Read an individual message resource using the viewing agent's identity when required by the server.",
+  tags: ["Mail"],
+  request: {
+    params: mailMessageParams,
+    headers: mailRegistrationHeaders,
+    query: mailProjectQuery.extend({ agent: z.string().min(1).optional() }),
+  },
+  responses: { 200: { description: "Message resource" } },
 });
 
 registry.registerPath({
@@ -2975,6 +3059,12 @@ registry.registerPath({
   summary: "Mark message read",
   description: "Mark a message as read for the specified agent.",
   tags: ["Mail"],
+  request: {
+    params: mailMessageParams,
+    body: mailBody(
+      AgentMailSchemas.MarkReadInputSchema.omit({ message_id: true }),
+    ),
+  },
   responses: {
     200: { description: "Message marked as read" },
   },
@@ -2986,8 +3076,15 @@ registry.registerPath({
   summary: "Acknowledge message",
   description: "Acknowledge receipt of a message (also marks as read).",
   tags: ["Mail"],
+  request: {
+    params: mailMessageParams,
+    body: mailBody(
+      AgentMailSchemas.AcknowledgeInputSchema.omit({ message_id: true }),
+    ),
+  },
   responses: {
     200: { description: "Message acknowledged" },
+    202: { description: "Server response reports acknowledgement pending" },
   },
 });
 
@@ -2998,6 +3095,14 @@ registry.registerPath({
   description:
     "Full-text search over message subjects and bodies using FTS5 syntax.",
   tags: ["Mail"],
+  request: {
+    headers: mailRegistrationHeaders,
+    query: mailProjectQuery.extend({
+      query: z.string().min(1),
+      limit: mailLimitQuery,
+      agent_name: z.string().min(1).optional(),
+    }),
+  },
   responses: {
     200: { description: "Search results" },
   },
@@ -3010,6 +3115,13 @@ registry.registerPath({
   description:
     "Extract participants, key points, and action items from a thread.",
   tags: ["Mail"],
+  request: {
+    params: z.object({ threadId: z.string().min(1) }),
+    query: mailProjectQuery.extend({
+      include_examples: mailBooleanQuery,
+      llm_mode: mailBooleanQuery,
+    }),
+  },
   responses: {
     200: { description: "Thread summary" },
   },
@@ -3020,11 +3132,17 @@ registry.registerPath({
   path: "/mail/reservations",
   summary: "Request file reservation",
   description:
-    "Request advisory file reservations on project-relative paths or globs.",
+    "Request advisory leases from Agent Mail. Return the server's granted leases and conflicts together; conflicts do not imply an all-or-nothing rejection.",
   tags: ["Mail"],
+  request: {
+    body: mailBody(AgentMailSchemas.RequestFileReservationInputSchema),
+  },
   responses: {
-    201: { description: "Reservation granted" },
-    409: { description: "Reservation conflict" },
+    200: {
+      description:
+        "Native reservation result containing conflicts or no grants",
+    },
+    201: { description: "Reservations granted with no conflicts" },
   },
 });
 
@@ -3032,11 +3150,51 @@ registry.registerPath({
   method: "get",
   path: "/mail/reservations",
   summary: "List reservations",
-  description: "List active file reservations for a project.",
+  description:
+    "Read current reservations from the server, including those created by other Gateway instances or CLI agents.",
   tags: ["Mail"],
+  request: {
+    query: mailProjectQuery.extend({ active_only: mailBooleanQuery }),
+  },
   responses: {
     200: { description: "Active reservations" },
   },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/mail/reservations/conflicts",
+  summary: "Check current reservation conflicts",
+  description:
+    "Advisory overlap check over current server leases, including orphaned owners. This does not acquire a reservation.",
+  tags: ["Mail"],
+  request: {
+    query: mailIdentityQuery.extend({
+      path: z.array(z.string().min(1)).min(1).openapi({
+        description:
+          "Repeat the path query parameter for each requested path or pattern.",
+      }),
+      exclusive: mailBooleanQuery,
+    }),
+  },
+  responses: {
+    200: { description: "Advisory conflict result with current lease holders" },
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/mail/reservations/{reservationId}",
+  summary: "Release one reservation",
+  description:
+    "Call Agent Mail's release operation and return its actual released count.",
+  tags: ["Mail"],
+  request: {
+    params: z.object({ reservationId: z.string().regex(/^[1-9]\d*$/) }),
+    query: mailIdentityQuery,
+    headers: mailRegistrationHeaders,
+  },
+  responses: { 200: { description: "Server release result" } },
 });
 
 registry.registerPath({
@@ -3045,6 +3203,7 @@ registry.registerPath({
   summary: "Release reservations",
   description: "Release active file reservations held by an agent.",
   tags: ["Mail"],
+  request: { body: mailBody(AgentMailSchemas.ReleaseReservationsInputSchema) },
   responses: {
     200: { description: "Reservations released" },
   },
@@ -3057,6 +3216,7 @@ registry.registerPath({
   description:
     "Extend expiry for active file reservations without reissuing them.",
   tags: ["Mail"],
+  request: { body: mailBody(AgentMailSchemas.RenewReservationsInputSchema) },
   responses: {
     200: { description: "Reservations renewed" },
   },
@@ -3069,6 +3229,13 @@ registry.registerPath({
   description:
     "Return enriched profile details for an agent, optionally including recent commits.",
   tags: ["Mail"],
+  request: {
+    params: z.object({ agentName: z.string().min(1) }),
+    query: mailProjectQuery.extend({
+      include_recent_commits: mailBooleanQuery,
+      commit_limit: mailLimitQuery,
+    }),
+  },
   responses: {
     200: { description: "Agent profile" },
   },
@@ -3080,6 +3247,15 @@ registry.registerPath({
   summary: "Start session",
   description: "Macro: ensure project + register agent in one call.",
   tags: ["Mail"],
+  request: {
+    body: mailBody(
+      AgentMailSchemas.RegisterAgentInputSchema.omit({
+        project_key: true,
+      }).extend({
+        human_key: z.string().min(1),
+      }),
+    ),
+  },
   responses: {
     201: { description: "Session started" },
   },

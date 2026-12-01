@@ -17,6 +17,7 @@ Welcome to the Flywheel Gateway User Guide. This documentation covers how to use
 10. [Pipelines](./pipelines.md) - Multi-step workflows, schedules, webhooks, and bead triggers
 11. [Agent Handoffs](./handoffs.md) - Transfer work with verified context delivery and recovery receipts
 12. [Context Packs](./context-packs.md) - Build, review, and attach project context to an agent's next prompt
+13. [Agent Mail](./agent-mail.md) - Connect native MCP messaging, inboxes, and shared file reservations
 
 ## Quick Links
 

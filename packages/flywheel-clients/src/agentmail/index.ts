@@ -12,10 +12,17 @@ export interface AgentMailClientErrorDetails {
   tool?: string;
   issues?: z.ZodIssue[];
   cause?: unknown;
+  /** A failed transport response is not proof that a mutation did not commit. */
+  outcome?: "not_started" | "unknown";
+  remoteCode?: string;
 }
 
 export class AgentMailClientError extends Error {
-  readonly kind: "input_validation" | "response_validation" | "transport";
+  readonly kind:
+    | "input_validation"
+    | "response_validation"
+    | "transport"
+    | "tool_error";
   readonly details?: AgentMailClientErrorDetails;
 
   constructor(
@@ -45,102 +52,170 @@ export type AgentMailToolCaller = (
   options?: AgentMailToolCallOptions,
 ) => Promise<unknown>;
 
+export type AgentMailResourceReader = (
+  uri: string,
+  options?: AgentMailToolCallOptions,
+) => Promise<unknown>;
+
 export interface AgentMailClientOptions {
   callTool: AgentMailToolCaller;
+  readResource?: AgentMailResourceReader;
   toolPrefix?: string;
+  /** Default lease duration. Messages do not have a native TTL argument. */
   defaultTtlSeconds?: number;
 }
 
 const PrioritySchema = z.enum(["low", "normal", "high", "urgent"]);
 
-const MetadataSchema = z.record(z.string(), z.unknown());
-
-const TimestampSchema = z.preprocess(
-  (value) => (value instanceof Date ? value.toISOString() : value),
-  z.string().datetime(),
-);
-
-const AgentIdentitySchema = z.object({
-  agentId: z.string().min(1),
-});
+const IdentifierSchema = z.number().int().positive().safe();
+const NameSchema = z.string().trim().min(1);
+const IdempotencyKeySchema = z.string().min(1).max(255).optional();
+const TimestampSchema = z.string().min(1);
 
 const MessageSchema = z
   .object({
-    id: z.string(),
-    projectId: z.string(),
-    from: AgentIdentitySchema,
-    to: AgentIdentitySchema,
+    id: IdentifierSchema,
+    project_id: IdentifierSchema.optional(),
+    sender_id: IdentifierSchema.optional(),
+    from: NameSchema,
     subject: z.string(),
-    body: z.unknown(),
-    replyTo: z.string().optional(),
-    priority: PrioritySchema,
-    ttl: z.number().int().positive(),
-    metadata: MetadataSchema.optional(),
-    createdAt: z.string().datetime(),
-    expiresAt: z.string().datetime(),
+    importance: PrioritySchema,
+    ack_required: z.boolean(),
+    created_ts: TimestampSchema.nullable(),
+    thread_id: z.string().nullable().optional(),
+    body_md: z.string().optional(),
+    read_at: z.string().nullable().optional(),
+    read_ts: z.string().nullable().optional(),
+    ack_ts: z.string().nullable().optional(),
   })
   .passthrough();
 
 const EnsureProjectInputSchema = z.object({
-  projectId: z.string().min(1),
-  name: z.string().min(1),
-  metadata: MetadataSchema.optional(),
+  human_key: NameSchema,
+  identity_mode: z.string().optional(),
+  project_token: z.string().optional(),
+  registration_token: z.string().optional(),
 });
 
 const EnsureProjectOutputSchema = z
   .object({
-    projectId: z.string(),
-    created: z.boolean(),
+    id: IdentifierSchema,
+    slug: NameSchema,
+    human_key: NameSchema,
+    project_token: z.string().optional(),
   })
   .passthrough();
 
 const RegisterAgentInputSchema = z.object({
-  projectId: z.string().min(1),
-  agentId: z.string().min(1),
-  capabilities: z.array(z.string()).default([]),
-  metadata: MetadataSchema.optional(),
+  project_key: NameSchema,
+  program: NameSchema,
+  model: NameSchema,
+  name: NameSchema.optional(),
+  task_description: z.string().optional(),
+  attachments_policy: z.enum(["auto", "inline", "file"]).optional(),
+  project_token: z.string().optional(),
+  registration_token: z.string().optional(),
 });
 
 const RegisterAgentOutputSchema = z
   .object({
-    registered: z.boolean(),
-    mailboxId: z.string(),
+    id: IdentifierSchema,
+    name: NameSchema,
+    program: NameSchema,
+    model: NameSchema,
+    registration_token: z.string().optional(),
   })
   .passthrough();
 
 const SendMessageInputSchema = z.object({
-  projectId: z.string().min(1),
-  to: z.string().min(1),
-  subject: z.string().min(1),
-  body: z.unknown(),
-  priority: PrioritySchema.optional(),
-  ttl: z.number().int().positive().optional(),
+  project_key: NameSchema,
+  sender_name: NameSchema,
+  to: z.array(NameSchema),
+  subject: NameSchema,
+  body_md: z.string(),
+  cc: z.array(NameSchema).optional(),
+  bcc: z.array(NameSchema).optional(),
+  importance: PrioritySchema.optional(),
+  ack_required: z.boolean().optional(),
+  thread_id: NameSchema.optional(),
+  topic: NameSchema.optional(),
+  attachment_paths: z.array(z.string()).optional(),
+  convert_images: z.boolean().optional(),
+  broadcast: z.boolean().optional(),
+  auto_contact_if_blocked: z.boolean().optional(),
+  sender_token: z.string().optional(),
+  idempotency_key: IdempotencyKeySchema,
 });
 
-const SendMessageOutputSchema = z
+const DeliverySchema = z.object({
+  project: NameSchema,
+  payload: MessageSchema.extend({
+    body_md: z.string(),
+    to: z.array(NameSchema),
+    cc: z.array(NameSchema).optional(),
+    bcc: z.array(NameSchema).optional(),
+  }),
+});
+
+const DeliveryOutputSchema = z
   .object({
-    messageId: z.string(),
-    delivered: z.boolean(),
+    deliveries: z.array(DeliverySchema),
+    count: z.number().int().nonnegative(),
+    delivery_errors: z.array(z.unknown()).optional(),
+  })
+  .passthrough()
+  .refine((value) => value.count === value.deliveries.length, {
+    message: "Delivery count must match the actual delivery receipts",
+    path: ["count"],
+  });
+
+const RedactedDeliverySchema = z
+  .object({
+    receipt_mode: z.literal("redacted"),
+    project: NameSchema,
+    message_id: IdentifierSchema,
+    target_outcomes: z
+      .array(
+        z.object({
+          recipient: NameSchema,
+          kind: z.enum(["to", "cc", "bcc"]),
+          outcome: z.literal("delivered"),
+        }),
+      )
+      .min(1),
   })
   .passthrough();
+
+const SendMessageOutputSchema = z.union([
+  DeliveryOutputSchema,
+  RedactedDeliverySchema,
+]);
 
 const ReplyInputSchema = z.object({
-  messageId: z.string().min(1),
-  body: z.unknown(),
-  priority: PrioritySchema.optional(),
+  project_key: NameSchema,
+  message_id: IdentifierSchema,
+  sender_name: NameSchema,
+  body_md: z.string(),
+  to: z.array(NameSchema).optional(),
+  cc: z.array(NameSchema).optional(),
+  bcc: z.array(NameSchema).optional(),
+  subject_prefix: z.string().optional(),
+  importance: PrioritySchema.optional(),
+  ack_required: z.boolean().optional(),
+  sender_token: z.string().optional(),
+  idempotency_key: IdempotencyKeySchema,
 });
 
-const ReplyOutputSchema = z
-  .object({
-    replyId: z.string(),
-    delivered: z.boolean(),
-  })
-  .passthrough();
+const ReplyOutputSchema = z.union([
+  DeliveryOutputSchema,
+  RedactedDeliverySchema.extend({ reply_to: IdentifierSchema }),
+]);
 
 const MarkReadInputSchema = z.object({
   project_key: z.string().min(1),
   agent_name: z.string().min(1),
-  message_id: z.number().int(),
+  message_id: IdentifierSchema,
+  registration_token: z.string().optional(),
 });
 
 const MarkReadOutputSchema = z
@@ -154,7 +229,9 @@ const MarkReadOutputSchema = z
 const AcknowledgeInputSchema = z.object({
   project_key: z.string().min(1),
   agent_name: z.string().min(1),
-  message_id: z.number().int(),
+  message_id: IdentifierSchema,
+  registration_token: z.string().optional(),
+  idempotency_key: IdempotencyKeySchema,
 });
 
 const AcknowledgeOutputSchema = z
@@ -170,6 +247,8 @@ const SearchMessagesInputSchema = z.object({
   project_key: z.string().min(1),
   query: z.string().min(1),
   limit: z.number().int().positive().optional(),
+  agent_name: NameSchema.optional(),
+  registration_token: z.string().optional(),
 });
 
 const SearchMessagesOutputSchema = z.array(
@@ -210,7 +289,9 @@ const ReleaseReservationsInputSchema = z.object({
   project_key: z.string().min(1),
   agent_name: z.string().min(1),
   paths: z.array(z.string()).optional(),
-  file_reservation_ids: z.array(z.number()).optional(),
+  file_reservation_ids: z.array(IdentifierSchema).optional(),
+  registration_token: z.string().optional(),
+  idempotency_key: IdempotencyKeySchema,
 });
 
 const ReleaseReservationsOutputSchema = z
@@ -225,7 +306,8 @@ const RenewReservationsInputSchema = z.object({
   agent_name: z.string().min(1),
   extend_seconds: z.number().int().min(60).optional(),
   paths: z.array(z.string()).optional(),
-  file_reservation_ids: z.array(z.number()).optional(),
+  file_reservation_ids: z.array(IdentifierSchema).optional(),
+  registration_token: z.string().optional(),
 });
 
 const RenewReservationsOutputSchema = z
@@ -261,47 +343,94 @@ const WhoisOutputSchema = z
   })
   .passthrough();
 
-const HealthInputSchema = z.object({
-  probe: z.enum(["liveness", "readiness"]).optional(),
-});
+const HealthInputSchema = z.object({});
 
 const HealthOutputSchema = z
   .object({
     status: z.string(),
-    timestamp: z.string().datetime(),
+    environment: z.string().optional(),
   })
   .passthrough();
 
 const FetchInboxInputSchema = z.object({
-  projectId: z.string().min(1),
-  agentId: z.string().min(1),
-  limit: z.number().int().positive().optional(),
-  since: TimestampSchema.optional(),
-  priority: PrioritySchema.optional(),
+  project_key: NameSchema,
+  agent_name: NameSchema,
+  limit: z.number().int().min(1).max(1000).optional(),
+  since_ts: z.string().optional(),
+  urgent_only: z.boolean().optional(),
+  unread_only: z.boolean().optional(),
+  include_bodies: z.boolean().optional(),
+  topic: z.string().optional(),
+  registration_token: z.string().optional(),
 });
 
-const FetchInboxOutputSchema = z
+const FetchInboxOutputSchema = z.array(MessageSchema);
+
+const RequestFileReservationInputSchema = z.object({
+  project_key: NameSchema,
+  agent_name: NameSchema,
+  paths: z.array(NameSchema).min(1),
+  exclusive: z.boolean().optional(),
+  ttl_seconds: z.number().int().min(60).optional(),
+  reason: z.string().optional(),
+  registration_token: z.string().optional(),
+  idempotency_key: IdempotencyKeySchema,
+});
+
+const ReservationSchema = z
   .object({
-    messages: z.array(MessageSchema),
-    hasMore: z.boolean(),
+    id: IdentifierSchema,
+    path_pattern: NameSchema,
+    exclusive: z.boolean(),
+    reason: z.string().optional(),
+    expires_ts: TimestampSchema,
+    created_ts: TimestampSchema.optional(),
+    released_ts: TimestampSchema.nullable().optional(),
+    agent: NameSchema.nullable().optional(),
   })
   .passthrough();
 
-const RequestFileReservationInputSchema = z.object({
-  projectId: z.string().min(1),
-  requesterId: z.string().min(1),
-  patterns: z.array(z.string().min(1)).min(1),
-  exclusive: z.boolean(),
-  duration: z.number().int().positive().optional(),
+const ReservationResourceSchema = ReservationSchema.extend({
+  agent: NameSchema.nullable(),
+  agent_id: IdentifierSchema.nullable().optional(),
+  created_ts: TimestampSchema,
 });
 
 const RequestFileReservationOutputSchema = z
   .object({
-    reservationId: z.string(),
-    granted: z.boolean(),
-    conflicts: z.array(z.string()).optional(),
+    granted: z.array(ReservationSchema),
+    conflicts: z.array(
+      z
+        .object({
+          path: z.string(),
+          holders: z.array(z.record(z.string(), z.unknown())),
+        })
+        .passthrough(),
+    ),
   })
   .passthrough();
+
+const ListFileReservationsInputSchema = z.object({
+  project_key: NameSchema,
+  active_only: z.boolean().optional(),
+});
+
+const AgentDirectorySchema = z
+  .object({
+    agents: z.array(
+      z
+        .object({ name: NameSchema, program: NameSchema, model: NameSchema })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
+const ReadMessageInputSchema = z.object({
+  project_key: NameSchema,
+  message_id: IdentifierSchema,
+  agent: NameSchema.optional(),
+  agent_token: z.string().optional(),
+});
 
 export interface AgentMailClient {
   ensureProject: (
@@ -328,10 +457,18 @@ export interface AgentMailClient {
     input: RequestFileReservationInput,
     options?: AgentMailToolCallOptions,
   ) => Promise<z.infer<typeof RequestFileReservationOutputSchema>>;
-  reservationCycle: (
-    input: ReservationCycleInput,
+  listFileReservations: (
+    input: ListFileReservationsInput,
     options?: AgentMailToolCallOptions,
-  ) => Promise<ReservationCycleOutput>;
+  ) => Promise<Array<z.infer<typeof ReservationResourceSchema>>>;
+  listAgents: (
+    input: { project_key: string },
+    options?: AgentMailToolCallOptions,
+  ) => Promise<z.infer<typeof AgentDirectorySchema>>;
+  readMessage: (
+    input: z.infer<typeof ReadMessageInputSchema>,
+    options?: AgentMailToolCallOptions,
+  ) => Promise<AgentMailMessage>;
   healthCheck: (
     input?: HealthCheckInput,
     options?: AgentMailToolCallOptions,
@@ -374,29 +511,18 @@ export type EnsureProjectInput = z.infer<typeof EnsureProjectInputSchema>;
 export type RegisterAgentInput = z.infer<typeof RegisterAgentInputSchema>;
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>;
 export type ReplyInput = z.infer<typeof ReplyInputSchema>;
-export type FetchInboxInput = Omit<
-  z.infer<typeof FetchInboxInputSchema>,
-  "since"
-> & {
-  since?: string | Date;
-};
+export type FetchInboxInput = z.infer<typeof FetchInboxInputSchema>;
 export type RequestFileReservationInput = z.infer<
   typeof RequestFileReservationInputSchema
 >;
 export type AgentMailMessage = z.infer<typeof MessageSchema>;
-export type ReservationCycleInput = RequestFileReservationInput;
-export type ReservationCycleOutput = z.infer<
-  typeof RequestFileReservationOutputSchema
+export type ListFileReservationsInput = z.infer<
+  typeof ListFileReservationsInputSchema
 >;
 export type HealthCheckInput = z.infer<typeof HealthInputSchema>;
 export type HealthCheckOutput = z.infer<typeof HealthOutputSchema>;
-export type StartSessionInput = {
-  projectId: string;
-  name: string;
-  projectMetadata?: Record<string, unknown>;
-  agentId: string;
-  capabilities?: string[];
-  agentMetadata?: Record<string, unknown>;
+export type StartSessionInput = Omit<RegisterAgentInput, "project_key"> & {
+  human_key: string;
 };
 export type StartSessionOutput = {
   project: z.infer<typeof EnsureProjectOutputSchema>;
@@ -435,9 +561,13 @@ function zodIssuesToFields(issues: z.ZodIssue[]): ValidationFieldError[] {
 
 export function mapAgentMailError(error: unknown) {
   if (error instanceof AgentMailClientError) {
-    const details = error.details?.tool
-      ? { tool: error.details.tool }
-      : undefined;
+    const details = {
+      ...(error.details?.tool && { tool: error.details.tool }),
+      ...(error.details?.outcome && { outcome: error.details.outcome }),
+      ...(error.details?.remoteCode && {
+        remoteCode: error.details.remoteCode,
+      }),
+    };
     if (error.kind === "input_validation") {
       const fields = error.details?.issues
         ? zodIssuesToFields(error.details.issues)
@@ -447,15 +577,11 @@ export function mapAgentMailError(error: unknown) {
       });
     }
 
-    if (error.kind === "transport") {
-      return createGatewayError(
-        "SYSTEM_UNAVAILABLE",
-        "Agent Mail tool call failed",
-        {
-          ...(details && { details }),
-          cause: error.details?.cause ?? error,
-        },
-      );
+    if (error.kind === "transport" || error.kind === "tool_error") {
+      return createGatewayError("SYSTEM_UNAVAILABLE", error.message, {
+        ...(details && { details }),
+        cause: error.details?.cause ?? error,
+      });
     }
 
     return createGatewayError(
@@ -473,6 +599,26 @@ export function mapAgentMailError(error: unknown) {
 
 function toolName(prefix: string, suffix: string): string {
   return `${prefix}${suffix}`;
+}
+
+const MUTATING_TOOLS = [
+  "send_message",
+  "reply_message",
+  "ensure_project",
+  "register_agent",
+  "file_reservation_paths",
+  "release_file_reservations",
+  "renew_file_reservations",
+  "mark_message_read",
+  "acknowledge_message",
+];
+
+function uncertainOutcome(
+  tool: string,
+): Pick<AgentMailClientErrorDetails, "outcome"> {
+  return MUTATING_TOOLS.some((name) => tool.endsWith(name))
+    ? { outcome: "unknown" }
+    : {};
 }
 
 async function callToolWithSchema<TInput, TOutput>(
@@ -499,10 +645,34 @@ async function callToolWithSchema<TInput, TOutput>(
   try {
     rawResult = await callTool(tool, parsedInputResult.data, options);
   } catch (error) {
+    if (error instanceof AgentMailClientError) throw error;
     throw new AgentMailClientError("transport", `Tool call failed: ${tool}`, {
       tool,
       cause: error,
+      ...uncertainOutcome(tool),
     });
+  }
+
+  if (
+    rawResult &&
+    typeof rawResult === "object" &&
+    "error" in rawResult &&
+    rawResult.error
+  ) {
+    const remote = rawResult.error;
+    const object =
+      typeof remote === "object" ? (remote as Record<string, unknown>) : {};
+    const code = object["type"] ?? object["code"];
+    const message = typeof remote === "string" ? remote : object["message"];
+    throw new AgentMailClientError(
+      "tool_error",
+      typeof message === "string" ? message : `Agent Mail rejected ${tool}`,
+      {
+        tool,
+        ...uncertainOutcome(tool),
+        ...(typeof code === "string" && { remoteCode: code }),
+      },
+    );
   }
 
   const parsedOutputResult = outputSchema.safeParse(rawResult);
@@ -513,6 +683,7 @@ async function callToolWithSchema<TInput, TOutput>(
       {
         tool,
         issues: parsedOutputResult.error.issues,
+        ...uncertainOutcome(tool),
       },
     );
   }
@@ -523,8 +694,36 @@ async function callToolWithSchema<TInput, TOutput>(
 export function createAgentMailClient(
   options: AgentMailClientOptions,
 ): AgentMailClient {
-  const prefix = options.toolPrefix ?? "agentmail_";
+  const prefix = options.toolPrefix ?? "";
   const defaultTtl = options.defaultTtlSeconds ?? 3600;
+
+  const read = <I, O>(
+    input: I,
+    inputSchema: z.ZodType<I>,
+    uri: (parsed: I) => string,
+    outputSchema: z.ZodType<O>,
+    callOptions?: AgentMailToolCallOptions,
+  ): Promise<O> =>
+    callToolWithSchema(
+      async (_tool, parsed, requestOptions) => {
+        if (!options.readResource) {
+          throw new AgentMailClientError(
+            "transport",
+            "Agent Mail resource reader is not configured",
+            {
+              tool: "resources/read",
+              outcome: "not_started",
+            },
+          );
+        }
+        return options.readResource(uri(parsed as I), requestOptions);
+      },
+      "resources/read",
+      input,
+      inputSchema,
+      outputSchema,
+      callOptions,
+    );
 
   return {
     ensureProject: (input, callOptions) =>
@@ -545,25 +744,19 @@ export function createAgentMailClient(
         RegisterAgentOutputSchema,
         callOptions,
       ),
-    sendMessage: (input, callOptions) => {
-      const payload = {
-        ...input,
-        priority: input.priority ?? "normal",
-        ttl: input.ttl ?? defaultTtl,
-      };
-      return callToolWithSchema(
+    sendMessage: (input, callOptions) =>
+      callToolWithSchema(
         options.callTool,
         toolName(prefix, "send_message"),
-        payload,
+        input,
         SendMessageInputSchema,
         SendMessageOutputSchema,
         callOptions,
-      );
-    },
+      ),
     reply: (input, callOptions) =>
       callToolWithSchema(
         options.callTool,
-        toolName(prefix, "reply"),
+        toolName(prefix, "reply_message"),
         input,
         ReplyInputSchema,
         ReplyOutputSchema,
@@ -574,42 +767,59 @@ export function createAgentMailClient(
         options.callTool,
         toolName(prefix, "fetch_inbox"),
         input,
-        FetchInboxInputSchema as z.ZodType<FetchInboxInput>,
+        FetchInboxInputSchema,
         FetchInboxOutputSchema,
         callOptions,
       ),
     requestFileReservation: (input, callOptions) => {
       const payload = {
         ...input,
-        duration: input.duration ?? defaultTtl,
+        ttl_seconds: input.ttl_seconds ?? defaultTtl,
       };
       return callToolWithSchema(
         options.callTool,
-        toolName(prefix, "request_file_reservation"),
+        toolName(prefix, "file_reservation_paths"),
         payload,
         RequestFileReservationInputSchema,
         RequestFileReservationOutputSchema,
         callOptions,
       );
     },
-    reservationCycle: (input, callOptions) => {
-      const payload = {
-        ...input,
-        duration: input.duration ?? defaultTtl,
-      };
-      return callToolWithSchema(
-        options.callTool,
-        toolName(prefix, "request_file_reservation"),
-        payload,
-        RequestFileReservationInputSchema,
-        RequestFileReservationOutputSchema,
+    listFileReservations: (input, callOptions) =>
+      read(
+        input,
+        ListFileReservationsInputSchema,
+        (value) =>
+          `resource://file_reservations/${encodeURIComponent(value.project_key)}?active_only=${value.active_only ?? true}`,
+        z.array(ReservationResourceSchema),
         callOptions,
-      );
-    },
+      ),
+    listAgents: (input, callOptions) =>
+      read(
+        input,
+        z.object({ project_key: NameSchema }),
+        (value) => `resource://agents/${encodeURIComponent(value.project_key)}`,
+        AgentDirectorySchema,
+        callOptions,
+      ),
+    readMessage: (input, callOptions) =>
+      read(
+        input,
+        ReadMessageInputSchema,
+        (value) => {
+          const query = new URLSearchParams({ project: value.project_key });
+          if (value.agent !== undefined) query.set("agent", value.agent);
+          if (value.agent_token !== undefined)
+            query.set("agent_token", value.agent_token);
+          return `resource://message/${value.message_id}?${query}`;
+        },
+        MessageSchema,
+        callOptions,
+      ),
     healthCheck: (input, callOptions) =>
       callToolWithSchema(
         options.callTool,
-        toolName(prefix, "health"),
+        toolName(prefix, "health_check"),
         input ?? {},
         HealthInputSchema,
         HealthOutputSchema,
@@ -620,9 +830,9 @@ export function createAgentMailClient(
         options.callTool,
         toolName(prefix, "ensure_project"),
         {
-          projectId: input.projectId,
-          name: input.name,
-          metadata: input.projectMetadata,
+          human_key: input.human_key,
+          project_token: input.project_token,
+          registration_token: input.registration_token,
         },
         EnsureProjectInputSchema,
         EnsureProjectOutputSchema,
@@ -633,10 +843,9 @@ export function createAgentMailClient(
         options.callTool,
         toolName(prefix, "register_agent"),
         {
-          projectId: input.projectId,
-          agentId: input.agentId,
-          capabilities: input.capabilities ?? [],
-          metadata: input.agentMetadata,
+          ...input,
+          project_key: input.human_key,
+          project_token: input.project_token ?? project.project_token,
         },
         RegisterAgentInputSchema,
         RegisterAgentOutputSchema,
@@ -720,6 +929,7 @@ export const AgentMailSchemas = {
   RegisterAgentOutputSchema,
   SendMessageInputSchema,
   SendMessageOutputSchema,
+  DeliveryOutputSchema,
   ReplyInputSchema,
   ReplyOutputSchema,
   HealthInputSchema,
@@ -728,6 +938,11 @@ export const AgentMailSchemas = {
   FetchInboxOutputSchema,
   RequestFileReservationInputSchema,
   RequestFileReservationOutputSchema,
+  ListFileReservationsInputSchema,
+  ReservationSchema,
+  ReservationResourceSchema,
+  AgentDirectorySchema,
+  ReadMessageInputSchema,
   MarkReadInputSchema,
   MarkReadOutputSchema,
   AcknowledgeInputSchema,

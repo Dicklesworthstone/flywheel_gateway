@@ -11,7 +11,7 @@
 
 import {
   AgentMailClientError,
-  type AgentMailPriority,
+  AgentMailSchemas,
 } from "@flywheel/flywheel-clients";
 import type { GatewayError } from "@flywheel/shared/errors";
 import { serializeGatewayError } from "@flywheel/shared/errors";
@@ -25,18 +25,13 @@ import {
   createAgentMailServiceFromEnv,
 } from "../services/agentmail";
 import { createMailEventsService } from "../services/mail-events";
+import { patternsOverlap } from "../services/reservation-conflicts";
+import { getLinkContext } from "../utils/links";
 import {
-  createReservationConflictEngine,
-  type ReservationConflictEngine,
-} from "../services/reservation-conflicts";
-import { getLinkContext, messageLinks } from "../utils/links";
-import {
-  sendConflict,
   sendCreated,
   sendError,
   sendInternalError,
   sendList,
-  sendNotFound,
   sendResource,
   sendValidationError,
 } from "../utils/response";
@@ -47,69 +42,24 @@ import { getHub } from "../ws/hub";
 // Validation Schemas
 // ============================================================================
 
-const EnsureProjectSchema = z.object({
-  projectId: z.string().min(1),
-  name: z.string().min(1),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-});
-
-const RegisterAgentSchema = z.object({
-  projectId: z.string().min(1),
-  agentId: z.string().min(1),
-  capabilities: z.array(z.string()).default([]),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-});
-
-const SendMessageSchema = z.object({
-  projectId: z.string().min(1),
-  to: z.string().min(1),
-  subject: z.string().min(1),
-  body: z.unknown(),
-  priority: z.enum(["low", "normal", "high", "urgent"]).default("normal"),
-  ttl: z.number().int().positive().optional(),
-});
-
-const ReplySchema = z.object({
-  messageId: z.string().min(1),
-  body: z.unknown(),
-  priority: z.enum(["low", "normal", "high", "urgent"]).optional(),
-});
-
-const ReserveFilesSchema = z.object({
-  projectId: z.string().min(1),
-  requesterId: z.string().min(1),
-  patterns: z.array(z.string().min(1)).min(1),
-  duration: z.number().int().positive().optional(),
-  exclusive: z.boolean(),
-});
-
-const StartSessionSchema = z.object({
-  projectId: z.string().min(1),
-  name: z.string().min(1),
-  agentId: z.string().min(1),
-  capabilities: z.array(z.string()).optional(),
-  projectMetadata: z.record(z.string(), z.unknown()).optional(),
-  agentMetadata: z.record(z.string(), z.unknown()).optional(),
-});
-
-const HealthSchema = z.object({
-  probe: z.enum(["liveness", "readiness"]).optional(),
-});
-
-const MarkReadSchema = z.object({
-  project_key: z.string().min(1),
-  agent_name: z.string().min(1),
-});
-
-const AcknowledgeSchema = z.object({
-  project_key: z.string().min(1),
-  agent_name: z.string().min(1),
-});
-
-const SearchMessagesSchema = z.object({
-  project_key: z.string().min(1),
-  query: z.string().min(1),
-  limit: z.coerce.number().int().positive().optional(),
+const EnsureProjectSchema = AgentMailSchemas.EnsureProjectInputSchema;
+const RegisterAgentSchema = AgentMailSchemas.RegisterAgentInputSchema;
+const SendMessageSchema = AgentMailSchemas.SendMessageInputSchema;
+const ReplySchema = AgentMailSchemas.ReplyInputSchema;
+const ReserveFilesSchema = AgentMailSchemas.RequestFileReservationInputSchema;
+const StartSessionSchema = RegisterAgentSchema.omit({
+  project_key: true,
+}).extend({ human_key: z.string().min(1) });
+const MarkReadSchema = AgentMailSchemas.MarkReadInputSchema;
+const AcknowledgeSchema = AgentMailSchemas.AcknowledgeInputSchema;
+const positiveId = z
+  .string()
+  .regex(/^[1-9]\d*$/)
+  .transform(Number)
+  .pipe(z.number().int().positive().safe());
+const queryLimit = positiveId.pipe(z.number().max(1000)).optional();
+const SearchMessagesSchema = AgentMailSchemas.SearchMessagesInputSchema.extend({
+  limit: queryLimit,
 });
 
 /**
@@ -118,13 +68,16 @@ const SearchMessagesSchema = z.object({
  * so "false" would incorrectly become true. This transform handles "true"/"false" strings.
  */
 const booleanQueryParam = z
-  .string()
-  .optional()
-  .transform((val) => {
-    if (val === "true" || val === "1") return true;
-    if (val === "false" || val === "0") return false;
-    return undefined;
-  });
+  .enum(["true", "false", "1", "0"])
+  .transform((value) => value === "true" || value === "1")
+  .optional();
+
+const InboxQuerySchema = AgentMailSchemas.FetchInboxInputSchema.extend({
+  limit: queryLimit,
+  urgent_only: booleanQueryParam,
+  unread_only: booleanQueryParam,
+  include_bodies: booleanQueryParam,
+});
 
 const SummarizeThreadSchema = z.object({
   project_key: z.string().min(1),
@@ -133,26 +86,15 @@ const SummarizeThreadSchema = z.object({
   llm_mode: booleanQueryParam,
 });
 
-const ReleaseReservationsSchema = z.object({
-  project_key: z.string().min(1),
-  agent_name: z.string().min(1),
-  paths: z.array(z.string()).optional(),
-  file_reservation_ids: z.array(z.number()).optional(),
-});
-
-const RenewReservationsSchema = z.object({
-  project_key: z.string().min(1),
-  agent_name: z.string().min(1),
-  extend_seconds: z.number().int().min(60).optional(),
-  paths: z.array(z.string()).optional(),
-  file_reservation_ids: z.array(z.number()).optional(),
-});
+const ReleaseReservationsSchema =
+  AgentMailSchemas.ReleaseReservationsInputSchema;
+const RenewReservationsSchema = AgentMailSchemas.RenewReservationsInputSchema;
 
 const WhoisSchema = z.object({
   project_key: z.string().min(1),
   agent_name: z.string().min(1),
   include_recent_commits: booleanQueryParam,
-  commit_limit: z.coerce.number().int().optional(),
+  commit_limit: queryLimit,
 });
 
 // ============================================================================
@@ -166,6 +108,7 @@ function respondWithGatewayError(c: Context, error: GatewayError) {
     payload.code,
     payload.message,
     payload.httpStatus as ContentfulStatusCode,
+    { ...(payload.details && { details: payload.details }) },
   );
 }
 
@@ -175,6 +118,14 @@ function handleError(error: unknown, c: Context) {
 
   if (error instanceof z.ZodError) {
     return sendValidationError(c, transformZodError(error));
+  }
+  if (error instanceof SyntaxError) {
+    return sendError(
+      c,
+      "INVALID_REQUEST",
+      "Request body must be valid JSON",
+      400,
+    );
   }
 
   if (error instanceof AgentMailClientError) {
@@ -186,6 +137,56 @@ function handleError(error: unknown, c: Context) {
   return sendInternalError(c);
 }
 
+function publishDeliveredMessages(result: unknown): void {
+  const parsed = AgentMailSchemas.DeliveryOutputSchema.safeParse(result);
+  if (!parsed.success) return; // Respect redacted receipts; never reconstruct their contents.
+  try {
+    const events = createMailEventsService(getHub());
+    for (const { project, payload } of parsed.data.deliveries) {
+      for (const recipient of new Set([
+        ...payload.to,
+        ...(payload.cc ?? []),
+        ...(payload.bcc ?? []),
+      ])) {
+        events.publishMailReceived(recipient, {
+          messageId: String(payload.id),
+          projectId: project,
+          from: { agentId: payload.from },
+          to: { agentId: recipient },
+          subject: payload.subject,
+          priority: payload.importance,
+          receivedAt: payload.created_ts ?? new Date().toISOString(),
+          ...(payload.thread_id && { threadId: payload.thread_id }),
+        });
+      }
+    }
+  } catch {
+    // A disconnected dashboard cannot undo a committed server delivery.
+  }
+}
+
+function deliveryStatus(result: unknown): ContentfulStatusCode {
+  const parsed = AgentMailSchemas.DeliveryOutputSchema.safeParse(result);
+  if (!parsed.success) return 201; // A validated redacted receipt has a committed message ID.
+  if (parsed.data.delivery_errors?.length) return 207;
+  return parsed.data.count > 0 ? 201 : 200;
+}
+
+function reservationDate(value: string): Date {
+  // Native Agent Mail timestamps without offsets are UTC.
+  const date = new Date(
+    /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`,
+  );
+  if (!Number.isFinite(date.getTime())) {
+    throw new AgentMailClientError(
+      "response_validation",
+      "Agent Mail returned an invalid reservation timestamp",
+      { tool: "resources/read" },
+    );
+  }
+  return date;
+}
+
 // ============================================================================
 // Project Routes
 // ============================================================================
@@ -193,19 +194,13 @@ function handleError(error: unknown, c: Context) {
 /**
  * POST /mail/projects - Ensure a project exists (idempotent)
  */
-function createMailRoutes(
-  service?: AgentMailService,
-  conflictEngine?: ReservationConflictEngine,
-) {
+function createMailRoutes(service?: AgentMailService) {
   const mail = new Hono<{
     Variables: {
       agentMail: AgentMailService;
-      conflictEngine: ReservationConflictEngine;
     };
   }>();
   let cachedService: AgentMailService | undefined = service;
-  let cachedConflictEngine: ReservationConflictEngine | undefined =
-    conflictEngine;
 
   mail.use("*", requireAdminMiddleware());
 
@@ -213,11 +208,7 @@ function createMailRoutes(
     if (!cachedService) {
       cachedService = createAgentMailServiceFromEnv();
     }
-    if (!cachedConflictEngine) {
-      cachedConflictEngine = createReservationConflictEngine();
-    }
     c.set("agentMail", cachedService);
-    c.set("conflictEngine", cachedConflictEngine);
     await next();
   });
 
@@ -229,16 +220,7 @@ function createMailRoutes(
 
       const result = await service.client.ensureProject(validated);
 
-      const status = result.created ? 201 : 200;
-      return sendResource(
-        c,
-        "project",
-        {
-          projectId: result.projectId,
-          created: result.created,
-        },
-        status as ContentfulStatusCode,
-      );
+      return sendResource(c, "project", result);
     } catch (error) {
       return handleError(error, c);
     }
@@ -263,8 +245,20 @@ function createMailRoutes(
         c,
         "agent",
         result,
-        `/mail/agents/${result["agentId"] || "unknown"}`,
+        `/mail/agents/${encodeURIComponent(result.name)}/whois?project_key=${encodeURIComponent(validated.project_key)}`,
       );
+    } catch (error) {
+      return handleError(error, c);
+    }
+  });
+
+  mail.get("/agents", async (c) => {
+    try {
+      const project_key = z.string().min(1).parse(c.req.query("project_key"));
+      const result = await c
+        .get("agentMail")
+        .client.listAgents({ project_key });
+      return sendList(c, result.agents);
     } catch (error) {
       return handleError(error, c);
     }
@@ -283,40 +277,13 @@ function createMailRoutes(
       const validated = SendMessageSchema.parse(body);
       const service = c.get("agentMail");
 
-      const message = await service.client.sendMessage({
-        projectId: validated.projectId,
-        to: validated.to,
-        subject: validated.subject,
-        body: validated.body,
-        priority: validated.priority as AgentMailPriority,
-        ttl: validated.ttl,
-      });
-
-      const ctx = getLinkContext(c);
-      const msgId = message.messageId || "unknown";
-      try {
-        const mailEvents = createMailEventsService(getHub());
-        mailEvents.publishMailReceived(validated.to, {
-          messageId: msgId,
-          projectId: validated.projectId,
-          from: { agentId: "sender" },
-          to: { agentId: validated.to },
-          subject: validated.subject,
-          priority: validated.priority,
-          receivedAt: new Date().toISOString(),
-        });
-      } catch {
-        // Non-fatal if WS hub is not active
-      }
-
-      return sendCreated(
+      const result = await service.client.sendMessage(validated);
+      publishDeliveredMessages(result);
+      return sendResource(
         c,
-        "message",
-        {
-          ...message,
-          links: messageLinks({ id: msgId }, ctx),
-        },
-        `/mail/messages/${msgId}`,
+        "message_delivery",
+        result,
+        deliveryStatus(result),
       );
     } catch (error) {
       return handleError(error, c);
@@ -328,23 +295,14 @@ function createMailRoutes(
    */
   mail.post("/messages/:messageId/reply", async (c) => {
     try {
-      const messageId = c.req.param("messageId");
+      const messageId = positiveId.parse(c.req.param("messageId"));
       const body = await c.req.json();
-      const validated = ReplySchema.omit({ messageId: true }).parse(body);
+      const validated = ReplySchema.parse({ ...body, message_id: messageId });
       const service = c.get("agentMail");
 
-      const result = await service.client.reply({
-        messageId,
-        body: validated.body,
-        priority: validated.priority as AgentMailPriority | undefined,
-      });
-
-      return sendCreated(
-        c,
-        "reply",
-        result,
-        `/mail/messages/${messageId}/reply`,
-      );
+      const result = await service.client.reply(validated);
+      publishDeliveredMessages(result);
+      return sendResource(c, "reply", result, deliveryStatus(result));
     } catch (error) {
       return handleError(error, c);
     }
@@ -355,50 +313,18 @@ function createMailRoutes(
    */
   mail.get("/messages/inbox", async (c) => {
     try {
-      const projectId = c.req.query("projectId");
-      const agentId = c.req.query("agentId");
-
-      if (!projectId || !agentId) {
-        return sendError(
-          c,
-          "MISSING_PARAMETERS",
-          "projectId and agentId are required",
-          400,
-        );
-      }
-
       const service = c.get("agentMail");
-      const limitStr = c.req.query("limit");
-      const parsedLimit = limitStr ? parseInt(limitStr, 10) : undefined;
-      // Ensure we don't pass NaN if limit is not a valid number
-      const limit =
-        parsedLimit !== undefined && !Number.isNaN(parsedLimit)
-          ? parsedLimit
-          : undefined;
-      const since = c.req.query("since");
-      const priority = c.req.query("priority") as AgentMailPriority | undefined;
-
-      const fetchInput: Parameters<typeof service.client.fetchInbox>[0] = {
-        projectId,
-        agentId,
-      };
-      if (limit !== undefined) fetchInput.limit = limit;
-      if (since !== undefined) fetchInput.since = since;
-      if (priority !== undefined) fetchInput.priority = priority;
-
-      const result = await service.client.fetchInbox(fetchInput);
+      const input = InboxQuerySchema.parse({
+        ...c.req.query(),
+        registration_token: c.req.header("X-Agent-Mail-Registration-Token"),
+      });
+      const result = await service.client.fetchInbox(input);
       const ctx = getLinkContext(c);
-
-      if (Array.isArray(result) && result.length === 0) {
-        return sendList(c, result);
-      }
-
-      const messages = Array.isArray(result) ? result : [result];
-      const messagesWithLinks = messages.map((msg) => ({
+      const messagesWithLinks = result.map((msg) => ({
         ...msg,
-        links: msg.messageId
-          ? { self: `${ctx.baseUrl}/mail/messages/${msg.messageId}` }
-          : undefined,
+        links: {
+          self: `${ctx.baseUrl}/mail/messages/${msg.id}?project_key=${encodeURIComponent(input.project_key)}&agent=${encodeURIComponent(input.agent_name)}`,
+        },
       }));
 
       return sendList(c, messagesWithLinks);
@@ -414,109 +340,36 @@ function createMailRoutes(
   /**
    * POST /mail/reservations - Create file reservations
    *
-   * Checks for conflicts with existing reservations before creating.
-   * Returns 409 Conflict if overlapping exclusive reservations exist.
+   * Return the server's granted leases and advisory conflicts without inventing
+   * an all-or-nothing grant from an in-process cache.
    */
   mail.post("/reservations", async (c) => {
     try {
       const body = await c.req.json();
       const validated = ReserveFilesSchema.parse(body);
       const service = c.get("agentMail");
-      const engine = c.get("conflictEngine");
-      const mailEvents = createMailEventsService(getHub());
-
-      // Check for conflicts before creating
-      const conflictCheck = engine.checkConflicts(
-        validated.projectId,
-        validated.requesterId,
-        validated.patterns,
-        validated.exclusive,
-      );
-
-      if (!conflictCheck.canProceed) {
-        for (const conflict of conflictCheck.conflicts) {
-          mailEvents.publishConflictDetected(validated.projectId, {
-            conflictId: conflict.conflictId,
-            projectId: validated.projectId,
-            pattern: conflict.overlappingPattern,
-            existingReservation: {
-              reservationId: conflict.existingReservation.id,
-              requesterId: conflict.existingReservation.requesterId,
-              expiresAt: conflict.existingReservation.expiresAt.toISOString(),
-            },
-            requestingAgent: validated.requesterId,
-            detectedAt: new Date().toISOString(),
+      const result = await service.client.requestFileReservation(validated);
+      try {
+        const events = createMailEventsService(getHub());
+        for (const reservation of result.granted) {
+          events.publishReservationAcquired(validated.project_key, {
+            reservationId: String(reservation.id),
+            projectId: validated.project_key,
+            requesterId: validated.agent_name,
+            patterns: [reservation.path_pattern],
+            exclusive: reservation.exclusive,
+            acquiredAt: reservation.created_ts ?? new Date().toISOString(),
+            expiresAt: reservation.expires_ts,
           });
         }
-        return sendConflict(
-          c,
-          "RESERVATION_CONFLICT",
-          `Conflicts detected with ${conflictCheck.conflicts.length} existing reservation(s)`,
-          {
-            details: {
-              conflicts: conflictCheck.conflicts.map((conflict) => ({
-                conflictId: conflict.conflictId,
-                overlappingPattern: conflict.overlappingPattern,
-                existingReservation: {
-                  id: conflict.existingReservation.id,
-                  requesterId: conflict.existingReservation.requesterId,
-                  expiresAt:
-                    conflict.existingReservation.expiresAt.toISOString(),
-                },
-                resolutions: conflict.resolutions,
-              })),
-            },
-            hint: "Wait for existing reservation to expire or use non-overlapping patterns",
-          },
-        );
+      } catch {
+        /* Dashboard delivery cannot undo a committed lease. */
       }
-
-      const result = await service.client.reservationCycle({
-        projectId: validated.projectId,
-        requesterId: validated.requesterId,
-        patterns: validated.patterns,
-        duration: validated.duration,
-        exclusive: validated.exclusive,
-      });
-
-      // Register the new reservation with the conflict engine
-      if (result.reservationId) {
-        const duration = validated.duration || 300; // Default 5 min
-        const acquiredAt = new Date();
-        const expiresAt = new Date(Date.now() + duration * 1000);
-        engine.registerReservation({
-          id: result.reservationId,
-          projectId: validated.projectId,
-          requesterId: validated.requesterId,
-          patterns: validated.patterns,
-          exclusive: validated.exclusive,
-          createdAt: acquiredAt,
-          expiresAt,
-        });
-        mailEvents.publishReservationAcquired(validated.projectId, {
-          reservationId: result.reservationId,
-          projectId: validated.projectId,
-          requesterId: validated.requesterId,
-          patterns: validated.patterns,
-          exclusive: validated.exclusive,
-          acquiredAt: acquiredAt.toISOString(),
-          expiresAt: expiresAt.toISOString(),
-        });
-      }
-
-      const ctx = getLinkContext(c);
-      const resId = result.reservationId || "unknown";
-      return sendCreated(
+      return sendResource(
         c,
-        "reservation",
-        {
-          ...result,
-          links: {
-            self: `${ctx.baseUrl}/mail/reservations/${resId}`,
-            release: `${ctx.baseUrl}/mail/reservations/${resId}`,
-          },
-        },
-        `/mail/reservations/${resId}`,
+        "reservations",
+        result,
+        result.granted.length > 0 && result.conflicts.length === 0 ? 201 : 200,
       );
     } catch (error) {
       return handleError(error, c);
@@ -528,28 +381,13 @@ function createMailRoutes(
    */
   mail.get("/reservations", async (c) => {
     try {
-      const projectId = c.req.query("projectId");
-      if (!projectId) {
-        return sendError(c, "MISSING_PARAMETERS", "projectId is required", 400);
-      }
-
-      const engine = c.get("conflictEngine");
-      const reservations = engine.getActiveReservations(projectId);
-      const ctx = getLinkContext(c);
-
-      return sendList(
-        c,
-        reservations.map((r) => ({
-          id: r.id,
-          projectId: r.projectId,
-          requesterId: r.requesterId,
-          patterns: r.patterns,
-          exclusive: r.exclusive,
-          createdAt: r.createdAt.toISOString(),
-          expiresAt: r.expiresAt.toISOString(),
-          links: { self: `${ctx.baseUrl}/mail/reservations/${r.id}` },
-        })),
-      );
+      const input = AgentMailSchemas.ListFileReservationsInputSchema.extend({
+        active_only: booleanQueryParam,
+      }).parse(c.req.query());
+      const result = await c
+        .get("agentMail")
+        .client.listFileReservations(input);
+      return sendList(c, result);
     } catch (error) {
       return handleError(error, c);
     }
@@ -559,54 +397,48 @@ function createMailRoutes(
    * GET /mail/reservations/conflicts - Check for potential conflicts
    *
    * Query params:
-   * - projectId: required
-   * - requesterId: required
-   * - patterns: comma-separated list of patterns
+   * - project_key: required
+   * - agent_name: required
+   * - path: repeated query parameter for each requested pattern
    * - exclusive: "true" or "false" (default: "true")
    */
   mail.get("/reservations/conflicts", async (c) => {
     try {
-      const projectId = c.req.query("projectId");
-      const requesterId = c.req.query("requesterId");
-      const patternsParam = c.req.query("patterns");
-      const exclusiveParam = c.req.query("exclusive");
-
-      if (!projectId || !requesterId || !patternsParam) {
-        return sendError(
-          c,
-          "MISSING_PARAMETERS",
-          "projectId, requesterId, and patterns are required",
-          400,
-        );
-      }
-
-      const patterns = patternsParam
-        .split(",")
-        .map((p) => p.trim())
-        .filter((p) => p);
-      const exclusive = exclusiveParam !== "false";
-
-      const engine = c.get("conflictEngine");
-      const result = engine.checkConflicts(
-        projectId,
-        requesterId,
-        patterns,
-        exclusive,
+      const input = z
+        .object({
+          project_key: z.string().min(1),
+          agent_name: z.string().min(1),
+          paths: z.array(z.string().min(1)).min(1),
+          exclusive: booleanQueryParam,
+        })
+        .parse({ ...c.req.query(), paths: c.req.queries("path") });
+      const reservations = await c
+        .get("agentMail")
+        .client.listFileReservations({
+          project_key: input.project_key,
+          active_only: true,
+        });
+      // Other gateway processes and CLI agents can change leases independently.
+      // Orphaned reservations still conflict; do not invent an owning identity.
+      const now = Date.now();
+      const holders = reservations.filter(
+        (reservation) =>
+          !reservation.released_ts &&
+          reservation.agent !== input.agent_name &&
+          reservationDate(reservation.expires_ts).getTime() > now &&
+          ((input.exclusive ?? true) || reservation.exclusive),
       );
-
+      const conflicts = input.paths.flatMap((path) => {
+        const matching = holders.filter((reservation) =>
+          patternsOverlap(path, reservation.path_pattern),
+        );
+        return matching.length ? [{ path, holders: matching }] : [];
+      });
       return sendResource(c, "conflict_check", {
-        hasConflicts: result.hasConflicts,
-        canProceed: result.canProceed,
-        conflicts: result.conflicts.map((conflict) => ({
-          conflictId: conflict.conflictId,
-          overlappingPattern: conflict.overlappingPattern,
-          existingReservation: {
-            id: conflict.existingReservation.id,
-            requesterId: conflict.existingReservation.requesterId,
-            expiresAt: conflict.existingReservation.expiresAt.toISOString(),
-          },
-          resolutions: conflict.resolutions,
-        })),
+        advisory: true,
+        hasConflicts: conflicts.length > 0,
+        canProceed: conflicts.length === 0,
+        conflicts,
       });
     } catch (error) {
       return handleError(error, c);
@@ -618,24 +450,16 @@ function createMailRoutes(
    */
   mail.delete("/reservations/:reservationId", async (c) => {
     try {
-      const reservationId = c.req.param("reservationId");
-      const projectId = c.req.query("projectId");
-
-      if (!projectId) {
-        return sendError(c, "MISSING_PARAMETERS", "projectId is required", 400);
-      }
-
-      const engine = c.get("conflictEngine");
-      const removed = engine.removeReservation(projectId, reservationId);
-
-      if (!removed) {
-        return sendNotFound(c, "reservation", reservationId);
-      }
-
-      return sendResource(c, "reservation", {
-        id: reservationId,
-        released: true,
+      const input = ReleaseReservationsSchema.parse({
+        project_key: c.req.query("project_key"),
+        agent_name: c.req.query("agent_name"),
+        file_reservation_ids: [positiveId.parse(c.req.param("reservationId"))],
+        registration_token: c.req.header("X-Agent-Mail-Registration-Token"),
       });
+      const result = await c
+        .get("agentMail")
+        .client.releaseFileReservations(input);
+      return sendResource(c, "reservations_released", result);
     } catch (error) {
       return handleError(error, c);
     }
@@ -654,19 +478,7 @@ function createMailRoutes(
       const validated = StartSessionSchema.parse(body);
       const service = c.get("agentMail");
 
-      const sessionInput: Parameters<typeof service.client.startSession>[0] = {
-        projectId: validated.projectId,
-        name: validated.name,
-        agentId: validated.agentId,
-      };
-      if (validated.capabilities !== undefined)
-        sessionInput.capabilities = validated.capabilities;
-      if (validated.projectMetadata !== undefined)
-        sessionInput.projectMetadata = validated.projectMetadata;
-      if (validated.agentMetadata !== undefined)
-        sessionInput.agentMetadata = validated.agentMetadata;
-
-      const result = await service.client.startSession(sessionInput);
+      const result = await service.client.startSession(validated);
 
       return sendCreated(
         c,
@@ -675,7 +487,7 @@ function createMailRoutes(
           project: result.project,
           agent: result.registration,
         },
-        `/mail/sessions/${result.registration?.["agentId"] || "unknown"}`,
+        `/mail/agents/${encodeURIComponent(result.registration.name)}/whois?project_key=${encodeURIComponent(validated.human_key)}`,
       );
     } catch (error) {
       return handleError(error, c);
@@ -692,22 +504,13 @@ function createMailRoutes(
   mail.post("/messages/:messageId/read", async (c) => {
     try {
       const body = await c.req.json();
-      const validated = MarkReadSchema.parse(body);
-      const messageId = parseInt(c.req.param("messageId"), 10);
-      if (Number.isNaN(messageId)) {
-        return sendError(
-          c,
-          "INVALID_PARAMETER",
-          "messageId must be a number",
-          400,
-        );
-      }
+      const validated = MarkReadSchema.parse({
+        ...body,
+        message_id: positiveId.parse(c.req.param("messageId")),
+      });
       const service = c.get("agentMail");
 
-      const result = await service.client.markMessageRead({
-        ...validated,
-        message_id: messageId,
-      });
+      const result = await service.client.markMessageRead(validated);
 
       return sendResource(c, "message_read", result);
     } catch (error) {
@@ -721,24 +524,19 @@ function createMailRoutes(
   mail.post("/messages/:messageId/acknowledge", async (c) => {
     try {
       const body = await c.req.json();
-      const validated = AcknowledgeSchema.parse(body);
-      const messageId = parseInt(c.req.param("messageId"), 10);
-      if (Number.isNaN(messageId)) {
-        return sendError(
-          c,
-          "INVALID_PARAMETER",
-          "messageId must be a number",
-          400,
-        );
-      }
+      const validated = AcknowledgeSchema.parse({
+        ...body,
+        message_id: positiveId.parse(c.req.param("messageId")),
+      });
       const service = c.get("agentMail");
 
-      const result = await service.client.acknowledgeMessage({
-        ...validated,
-        message_id: messageId,
-      });
-
-      return sendResource(c, "message_acknowledged", result);
+      const result = await service.client.acknowledgeMessage(validated);
+      return sendResource(
+        c,
+        "message_acknowledged",
+        result,
+        result.acknowledged ? 200 : 202,
+      );
     } catch (error) {
       return handleError(error, c);
     }
@@ -757,11 +555,28 @@ function createMailRoutes(
         project_key: c.req.query("project_key"),
         query: c.req.query("query"),
         limit: c.req.query("limit"),
+        agent_name: c.req.query("agent_name"),
+        registration_token: c.req.header("X-Agent-Mail-Registration-Token"),
       });
       const service = c.get("agentMail");
 
       const results = await service.client.searchMessages(validated);
       return sendList(c, results);
+    } catch (error) {
+      return handleError(error, c);
+    }
+  });
+
+  mail.get("/messages/:messageId", async (c) => {
+    try {
+      const input = AgentMailSchemas.ReadMessageInputSchema.parse({
+        project_key: c.req.query("project_key"),
+        agent: c.req.query("agent"),
+        message_id: positiveId.parse(c.req.param("messageId")),
+        agent_token: c.req.header("X-Agent-Mail-Registration-Token"),
+      });
+      const result = await c.get("agentMail").client.readMessage(input);
+      return sendResource(c, "message", result);
     } catch (error) {
       return handleError(error, c);
     }
@@ -792,7 +607,7 @@ function createMailRoutes(
   // ============================================================================
 
   /**
-   * DELETE /mail/reservations/release - Release file reservations
+   * POST /mail/reservations/release - Release file reservations
    */
   mail.post("/reservations/release", async (c) => {
     try {
@@ -857,11 +672,11 @@ function createMailRoutes(
   mail.get("/health", async (c) => {
     try {
       const service = c.get("agentMail");
-      const validated = HealthSchema.parse({
-        probe: c.req.query("probe"),
+      const result = await service.client.healthCheck();
+      return sendResource(c, "health", {
+        ...result,
+        healthy: result.status === "ok" || result.status === "healthy",
       });
-      const result = await service.client.healthCheck(validated);
-      return sendResource(c, "health", result);
     } catch (error) {
       return handleError(error, c);
     }
