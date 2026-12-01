@@ -40,6 +40,7 @@ import {
   TimelineEventTypeSchema,
   TimelineSeveritySchema,
 } from "../services/agent-timeline.service";
+import { ContextPackError } from "../services/context.service";
 import { agentLinks, agentListLinks, getLinkContext } from "../utils/links";
 import {
   sendCreated,
@@ -79,6 +80,7 @@ const SendRequestSchema = z.object({
   type: z.enum(["user", "system"]),
   content: z.string().min(1),
   stream: z.boolean().optional(),
+  contextPackId: z.string().min(1).optional(),
 });
 
 const InterruptRequestSchema = z.object({
@@ -101,6 +103,10 @@ function safeParseInt(value: string | undefined, defaultValue: number): number {
 function handleAgentError(error: unknown, c: Context) {
   const log = getLogger();
 
+  if (error instanceof ContextPackError) {
+    return sendError(c, error.code, error.message, error.status);
+  }
+
   if (error instanceof AgentError) {
     // Try to get HTTP status from error codes, fall back to 500
     let httpStatus: ContentfulStatusCode = 500;
@@ -118,6 +124,8 @@ function handleAgentError(error: unknown, c: Context) {
         "AGENT_RECOVERY_UNSUPPORTED",
         "AGENT_RECOVERY_FAILED",
         "MODEL_ROUTING_UNAVAILABLE",
+        "CONTEXT_COMPACTION_BUSY",
+        "CONTEXT_MAINTENANCE_CONFLICT",
       ].includes(error.code)
     ) {
       httpStatus = 409;
@@ -457,6 +465,7 @@ agents.post("/:agentId/send", async (c) => {
       agentId,
       validated.type,
       validated.content,
+      validated.contextPackId ? { contextPackId: validated.contextPackId } : {},
     );
 
     return sendResource(c, "message_sent", result, 202);

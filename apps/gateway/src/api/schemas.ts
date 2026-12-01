@@ -122,7 +122,8 @@ export const SpawnAgentRequestSchema = z
       default: 300000,
     }),
     maxTokens: z.number().min(1000).max(1000000).optional().openapi({
-      description: "Maximum tokens for agent responses",
+      description:
+        "Context window token budget for health checks, compaction, and context admission; independent of per-response output limits",
     }),
   })
   .openapi("SpawnAgentRequest");
@@ -140,6 +141,10 @@ export const SendMessageRequestSchema = z
     stream: z.boolean().optional().openapi({
       description: "Whether to stream the response",
       default: false,
+    }),
+    contextPackId: z.string().min(1).optional().openapi({
+      description:
+        "Saved context pack to attach to an explicit user prompt. The Gateway validates its owner, freshness, integrity, and complete prompt budget before driver admission.",
     }),
   })
   .openapi("SendMessageRequest");

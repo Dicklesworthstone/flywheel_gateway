@@ -2,6 +2,7 @@
  * Context Routes - REST API endpoints for context pack building and health monitoring.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { Hono, type Context as HonoContext } from "hono";
 import { z } from "zod";
 import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
@@ -10,6 +11,7 @@ import {
   AgentError,
   captureAgentCheckpointState,
   compactAgentContext,
+  getAgentContextPackBinding,
   getAgentContextRotationBlocker,
   getManagedAgent,
   spawnAgent,
@@ -18,8 +20,10 @@ import {
 } from "../services/agent";
 import {
   buildContextPack,
-  previewContextPack,
-  renderContextPack,
+  ContextPackError,
+  getSavedContextPack,
+  listSavedContextPacks,
+  saveContextPack,
 } from "../services/context.service";
 import {
   acknowledgeContextAutomationAttempt,
@@ -30,6 +34,7 @@ import {
   listContextAutomationSamples,
   updateContextAutomationPolicy,
 } from "../services/context-automation.service";
+import { createStrategy } from "../services/context-budget.service";
 import {
   executeRotation,
   getContextHealth,
@@ -38,7 +43,11 @@ import {
   type RotationStrategy,
   setRotationConfig,
 } from "../services/context-rotation";
-import type { ContextPackRequest } from "../types/context.types";
+import type {
+  ContextPack,
+  ContextPackBinding,
+  ContextPackRequest,
+} from "../types/context.types";
 import {
   sendCreated,
   sendError,
@@ -73,8 +82,8 @@ function removeUndefined<T extends object>(obj: T): T {
 const BudgetStrategySchema = z.object({
   fixed: z
     .object({
-      system: z.number().min(0).optional(),
-      reserved: z.number().min(0).optional(),
+      system: z.number().int().min(0).max(500000).optional(),
+      reserved: z.number().int().min(0).max(500000).optional(),
     })
     .optional(),
   proportional: z
@@ -87,10 +96,10 @@ const BudgetStrategySchema = z.object({
     .optional(),
   minimums: z
     .object({
-      triage: z.number().min(0).optional(),
-      memory: z.number().min(0).optional(),
-      search: z.number().min(0).optional(),
-      history: z.number().min(0).optional(),
+      triage: z.number().int().min(0).max(500000).optional(),
+      memory: z.number().int().min(0).max(500000).optional(),
+      search: z.number().int().min(0).max(500000).optional(),
+      history: z.number().int().min(0).max(500000).optional(),
     })
     .optional(),
   priority: z
@@ -99,32 +108,98 @@ const BudgetStrategySchema = z.object({
     .optional(),
 });
 
-const ContextBuildRequestSchema = z.object({
-  maxTokens: z.number().min(1000).max(500000).optional(),
-  strategy: BudgetStrategySchema.optional(),
-  taskContext: z.string().optional(),
-  searchQuery: z.string().optional(),
-  model: z.string().optional(),
-  triageOptions: z
-    .object({
-      maxBeads: z.number().min(1).max(100).optional(),
-      minScore: z.number().min(0).max(1).optional(),
-    })
-    .optional(),
-  searchOptions: z
-    .object({
-      maxResults: z.number().min(1).max(50).optional(),
-      minScore: z.number().min(0).max(1).optional(),
-    })
-    .optional(),
-  historyOptions: z
-    .object({
-      maxEntries: z.number().min(1).max(100).optional(),
-      maxAgeMs: z.number().min(0).optional(),
-      includeSystem: z.boolean().optional(),
-    })
-    .optional(),
-});
+const ContextBuildRequestSchema = z
+  .object({
+    maxTokens: z.number().int().min(1000).max(500000).optional(),
+    strategy: BudgetStrategySchema.optional(),
+    taskContext: z.string().max(50000).optional(),
+    searchQuery: z.string().max(10000).optional(),
+    model: z.string().optional(),
+    triageOptions: z
+      .object({
+        maxBeads: z.number().int().min(1).max(100).optional(),
+        minScore: z.number().min(0).max(1).optional(),
+      })
+      .optional(),
+    searchOptions: z
+      .object({
+        maxResults: z.number().int().min(1).max(50).optional(),
+        minScore: z.number().min(0).max(1).optional(),
+      })
+      .optional(),
+    historyOptions: z
+      .object({
+        maxEntries: z.number().int().min(1).max(100).optional(),
+        maxAgeMs: z.number().min(0).optional(),
+        includeSystem: z.boolean().optional(),
+      })
+      .optional(),
+  })
+  .strict();
+
+/** Build and finish under one owner lease, including the durable write. */
+async function buildManagedContextPack<T>(
+  sessionId: string,
+  validated: z.infer<typeof ContextBuildRequestSchema>,
+  finish: (pack: ContextPack, binding: ContextPackBinding) => T,
+): Promise<T> {
+  if (validated.strategy) {
+    try {
+      createStrategy(
+        validated.strategy as NonNullable<ContextPackRequest["strategy"]>,
+      );
+    } catch (error) {
+      throw new ContextPackError(
+        "INVALID_CONTEXT_BUDGET",
+        error instanceof Error ? error.message : "Invalid budget strategy",
+        400,
+      );
+    }
+  }
+  return withAgentContextMutation(
+    sessionId,
+    async (assertCurrent) => {
+      const binding = await getAgentContextPackBinding(sessionId);
+      assertCurrent();
+      if (validated.model !== undefined && validated.model !== binding.model) {
+        throw new ContextPackError(
+          "CONTEXT_PACK_MODEL_MISMATCH",
+          "Context packs use the managed agent's current model",
+          400,
+        );
+      }
+      const available = binding.maxTokens - (binding.contextTokens ?? 0);
+      if (available < 1000) {
+        throw new ContextPackError(
+          "CONTEXT_PACK_TOO_LARGE",
+          "This agent has too little context space left; compact it before building a pack",
+        );
+      }
+      const request = {
+        ...removeUndefined(validated),
+        sessionId,
+        model: binding.model,
+        workingDirectory: binding.workingDirectory,
+        maxTokens: Math.min(
+          validated.maxTokens ?? binding.maxTokens,
+          available,
+        ),
+      } as ContextPackRequest;
+      const pack = await buildContextPack(request);
+      assertCurrent();
+      const current = await getAgentContextPackBinding(sessionId);
+      assertCurrent();
+      if (!isDeepStrictEqual(binding, current)) {
+        throw new ContextPackError(
+          "CONTEXT_PACK_STALE",
+          "The agent changed while sources were being retrieved; build the pack again",
+        );
+      }
+      return finish(pack, binding);
+    },
+    { respectPause: true },
+  );
+}
 
 // ============================================================================
 // Error Handler
@@ -142,6 +217,10 @@ function handleContextError(error: unknown, c: HonoContext) {
   }
 
   if (error instanceof ContextAutomationError) {
+    return sendError(c, error.code, error.message, error.status);
+  }
+
+  if (error instanceof ContextPackError) {
     return sendError(c, error.code, error.message, error.status);
   }
 
@@ -166,52 +245,18 @@ function handleContextError(error: unknown, c: HonoContext) {
 context.post("/:sessionId/context/build", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json();
     const validated = ContextBuildRequestSchema.parse(body);
 
-    const request = {
+    const pack = await buildManagedContextPack(
       sessionId,
-      ...removeUndefined(validated),
-    } as ContextPackRequest;
-
-    const pack = await buildContextPack(request);
-
-    return sendCreated(
-      c,
-      "context_pack",
-      {
-        id: pack.id,
-        sessionId: pack.sessionId,
-        createdAt: pack.createdAt.toISOString(),
-        budget: pack.budget,
-        sections: {
-          triage: {
-            beadCount: pack.sections.triage.beads.length,
-            totalTokens: pack.sections.triage.totalTokens,
-            truncated: pack.sections.triage.truncated,
-          },
-          memory: {
-            ruleCount: pack.sections.memory.rules.length,
-            totalTokens: pack.sections.memory.totalTokens,
-            categories: pack.sections.memory.categories,
-          },
-          search: {
-            resultCount: pack.sections.search.results.length,
-            totalTokens: pack.sections.search.totalTokens,
-            query: pack.sections.search.query,
-          },
-          history: {
-            entryCount: pack.sections.history.entries.length,
-            totalTokens: pack.sections.history.totalTokens,
-          },
-          system: {
-            totalTokens: pack.sections.system.totalTokens,
-          },
-        },
-        metadata: pack.metadata,
-      },
-      `/sessions/${sessionId}/context/${pack.id}`,
+      validated,
+      saveContextPack,
     );
+    const location = `/sessions/${sessionId}/context/packs/${pack.id}`;
+    c.header("Location", location);
+
+    return sendCreated(c, "context_pack", pack, location);
   } catch (error) {
     return handleContextError(error, c);
   }
@@ -223,15 +268,32 @@ context.post("/:sessionId/context/build", async (c) => {
 context.post("/:sessionId/context/preview", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json();
     const validated = ContextBuildRequestSchema.parse(body);
 
-    const request = {
+    const preview = await buildManagedContextPack(
       sessionId,
-      ...removeUndefined(validated),
-    } as ContextPackRequest;
-
-    const preview = await previewContextPack(request);
+      validated,
+      (pack) => ({
+        estimatedTokens: pack.budget.used,
+        breakdown: pack.budget.breakdown,
+        warnings: Object.entries(pack.metadata.sources)
+          .filter(
+            ([, source]) =>
+              source.status === "unavailable" || source.status === "error",
+          )
+          .map(
+            ([name, source]) => `${name}: ${source.message ?? source.status}`,
+          ),
+        sectionsAvailable: Object.fromEntries(
+          Object.entries(pack.metadata.sources).map(([name, source]) => [
+            name,
+            source.status === "available" || source.status === "empty",
+          ]),
+        ),
+        sources: pack.metadata.sources,
+      }),
+    );
 
     return sendResource(c, "context_preview", {
       sessionId,
@@ -248,24 +310,48 @@ context.post("/:sessionId/context/preview", async (c) => {
 context.post("/:sessionId/context/render", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json();
     const validated = ContextBuildRequestSchema.parse(body);
 
-    const request = {
+    const pack = await buildManagedContextPack(
       sessionId,
-      ...removeUndefined(validated),
-    } as ContextPackRequest;
-
-    const pack = await buildContextPack(request);
-    const rendered = renderContextPack(pack);
+      validated,
+      saveContextPack,
+    );
 
     return sendResource(c, "context_render", {
       packId: pack.id,
-      rendered,
+      rendered: pack.rendered,
       tokensUsed: pack.budget.used,
       tokensRemaining: pack.budget.remaining,
       buildTimeMs: pack.metadata.buildTimeMs,
+      digest: pack.digest,
+      binding: pack.binding,
+      expiresAt: pack.expiresAt,
     });
+  } catch (error) {
+    return handleContextError(error, c);
+  }
+});
+
+/** Saved packs remain reviewable after a session ends or the Gateway restarts. */
+context.get("/:sessionId/context/packs", (c) => {
+  try {
+    return sendList(c, listSavedContextPacks(c.req.param("sessionId")));
+  } catch (error) {
+    return handleContextError(error, c);
+  }
+});
+
+context.get("/:sessionId/context/packs/:packId", (c) => {
+  try {
+    const pack = getSavedContextPack(
+      c.req.param("sessionId"),
+      c.req.param("packId"),
+    );
+    return pack
+      ? sendResource(c, "context_pack", pack)
+      : sendNotFound(c, "context_pack", c.req.param("packId"));
   } catch (error) {
     return handleContextError(error, c);
   }

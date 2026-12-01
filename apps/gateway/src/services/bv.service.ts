@@ -155,7 +155,10 @@ export function createBvCommandRunner(
 }
 
 let cachedClient: BvClient | undefined;
-let cachedTriage: { data: BvTriageResult; fetchedAt: number } | undefined;
+const cachedTriage = new Map<
+  string,
+  { data: BvTriageResult; fetchedAt: number }
+>();
 
 export function getBvClient(): BvClient {
   if (!cachedClient) {
@@ -168,10 +171,11 @@ export function getBvClient(): BvClient {
 }
 
 export function clearBvCache(): void {
-  cachedTriage = undefined;
+  cachedTriage.clear();
 }
 
 export async function getBvTriage(options?: {
+  cwd?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
 }): Promise<BvTriageResult> {
@@ -179,16 +183,16 @@ export async function getBvTriage(options?: {
   const ttlMs = Number(
     process.env["BV_TRIAGE_TTL_MS"] ?? DEFAULT_TRIAGE_TTL_MS,
   );
-  if (
-    cachedTriage &&
-    Date.now() - cachedTriage.fetchedAt < Math.max(0, ttlMs)
-  ) {
+  const cwd = path.resolve(options?.cwd ?? getBvProjectRoot());
+  const cached = cachedTriage.get(cwd);
+  if (cached && Date.now() - cached.fetchedAt < Math.max(0, ttlMs)) {
     log.debug({ ttlMs }, "BV triage cache hit");
-    return cachedTriage.data;
+    return cached.data;
   }
 
   const start = performance.now();
   const data = await getBvClient().getTriage({
+    cwd,
     ...(options?.timeoutMs !== undefined
       ? { timeoutMs: options.timeoutMs }
       : {}),
@@ -200,7 +204,11 @@ export async function getBvTriage(options?: {
   bvLogger.result("bv --robot-triage", latencyMs, "bv triage fetched", {
     dataHash: data.data_hash,
   });
-  cachedTriage = { data, fetchedAt: Date.now() };
+  if (cachedTriage.size >= 128 && !cachedTriage.has(cwd)) {
+    const oldest = cachedTriage.keys().next().value;
+    if (oldest !== undefined) cachedTriage.delete(oldest);
+  }
+  cachedTriage.set(cwd, { data, fetchedAt: Date.now() });
   return data;
 }
 

@@ -6,6 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   type ActivityState,
@@ -33,6 +34,10 @@ import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db, sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
 import { isTerminalState, LifecycleState } from "../models/agent-state";
+import {
+  type ContextPackBinding,
+  DEFAULT_CONTEXT_BUILDER_CONFIG,
+} from "../types/context.types";
 import { getHub } from "../ws/hub";
 import {
   authorizeAgentCost,
@@ -76,6 +81,7 @@ import {
   restoreCheckpoint,
 } from "./checkpoint";
 import { getConfig } from "./config.service";
+import { ContextPackError, composeContextPackPrompt } from "./context.service";
 import {
   type ManagedContextCompactionOptions,
   planContextCompaction,
@@ -190,6 +196,9 @@ interface AgentRecord {
   /** A consumer still owns this exact ID and cannot follow a replacement. */
   contextRotationBlocker?: string;
 }
+
+// A newly recovered owner must review old packs even when it reuses an agent ID.
+const contextPackGenerations = new WeakMap<AgentRecord, string>();
 
 function stopUsageObserver(agentId: string): void {
   usageObservers.get(agentId)?.();
@@ -627,6 +636,107 @@ export async function getManagedAgent(agentId: string): Promise<Agent> {
     delete record.agent.contextUsage;
   }
   return structuredClone(record.agent);
+}
+
+/** Resolve pack scope and freshness from the actual owner, never request JSON. */
+export async function getAgentContextPackBinding(
+  agentId: string,
+): Promise<ContextPackBinding> {
+  const record = agents.get(agentId);
+  if (!record)
+    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  const driver = getAgentDriver(agentId);
+  const state = await driver.getState(agentId);
+  if (state.activityState !== "idle") {
+    throw new AgentError(
+      "AGENT_BUSY",
+      "Build or attach context after the agent is idle with no pending tool request",
+    );
+  }
+  if (!isDeepStrictEqual(state.config, record.agent.config)) {
+    throw new ContextPackError(
+      "CONTEXT_PACK_STALE",
+      "The owning driver changed this agent's configuration; review the session before building context",
+    );
+  }
+  const blocker = getAgentContextRotationBlocker(agentId);
+  if (blocker)
+    throw new ContextPackError(
+      "CONTEXT_PACK_IN_USE",
+      "A pipeline or job currently owns this agent's next prompt",
+    );
+  const snapshot = driver.captureCheckpointState
+    ? await driver.captureCheckpointState(agentId)
+    : undefined;
+  if (agents.get(agentId) !== record || getAgentDriver(agentId) !== driver) {
+    throw new ContextPackError(
+      "CONTEXT_PACK_STALE",
+      "The agent owner changed while reading its context",
+    );
+  }
+  const configuredLimit =
+    record.agent.config.maxTokens ??
+    DEFAULT_CONTEXT_BUILDER_CONFIG.defaultMaxTokens;
+  if (!Number.isSafeInteger(configuredLimit) || configuredLimit <= 0) {
+    throw new ContextPackError(
+      "CONTEXT_PACK_UNSUPPORTED",
+      "This agent has no valid context window limit",
+    );
+  }
+  const maxTokens = Math.min(
+    configuredLimit,
+    DEFAULT_CONTEXT_BUILDER_CONFIG.modelLimits[record.agent.config.model] ??
+      configuredLimit,
+  );
+  let contextTokens = state.contextUsage?.tokens ?? null;
+  if (
+    contextTokens !== null &&
+    (!Number.isSafeInteger(contextTokens) || contextTokens < 0)
+  ) {
+    throw new ContextPackError(
+      "CONTEXT_PACK_UNSUPPORTED",
+      "The owning driver returned invalid active context usage",
+    );
+  }
+  let contextEstimated = state.contextUsage?.estimated ?? true;
+  if (snapshot) {
+    const estimated =
+      countTokens(JSON.stringify(snapshot.conversationHistory)) +
+      countTokens(record.agent.config.systemPrompt ?? "");
+    if (contextTokens === null || estimated > contextTokens) {
+      contextTokens = estimated;
+      contextEstimated = true;
+    }
+  }
+  let generation = contextPackGenerations.get(record);
+  if (!generation) {
+    generation = crypto.randomUUID();
+    contextPackGenerations.set(record, generation);
+  }
+  const hash = (value: unknown) =>
+    createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  return {
+    sessionId: agentId,
+    generation,
+    workspaceId:
+      record.agent.config.workspaceId ??
+      resolve(record.agent.config.workingDirectory),
+    workingDirectory: resolve(record.agent.config.workingDirectory),
+    model: record.agent.config.model,
+    provider: record.agent.config.provider,
+    maxTokens,
+    configDigest: hash(record.agent.config),
+    stateDigest: hash({
+      startedAt: state.startedAt,
+      lastActivityAt: state.lastActivityAt,
+      contextUsage: state.contextUsage,
+      tokenUsage: state.tokenUsage,
+      messagesReceived: record.messagesReceived,
+      snapshot,
+    }),
+    contextTokens,
+    contextEstimated,
+  };
 }
 
 /** Subscribe to the session's actual driver before starting an operation. */
@@ -2897,8 +3007,11 @@ export async function terminateAgent(
   }
 }
 
-function assertAgentAcceptsMessages(agentId: string): void {
-  if (activeContextCompactions.has(agentId)) {
+function assertAgentAcceptsMessages(
+  agentId: string,
+  ownsContextLease = false,
+): void {
+  if (activeContextCompactions.has(agentId) && !ownsContextLease) {
     throw new AgentError(
       "CONTEXT_COMPACTION_BUSY",
       "Context compaction is in progress for this agent",
@@ -2935,10 +3048,44 @@ export async function sendMessage(
   agentId: string,
   type: "user" | "system",
   content: string,
+  options: { contextPackId?: string } = {},
 ): Promise<{
   messageId: string;
   receivedAt: string;
   state: "queued" | "processing";
+  contextPackId?: string;
+  contextPackDigest?: string;
+}> {
+  if (!options.contextPackId) return sendAgentMessage(agentId, type, content);
+  if (type !== "user") {
+    throw new ContextPackError(
+      "INVALID_CONTEXT_PACK_MESSAGE",
+      "Context packs attach only to an explicit user prompt",
+      400,
+    );
+  }
+  return withAgentContextMutation(
+    agentId,
+    (assertCurrent) =>
+      sendAgentMessage(agentId, type, content, {
+        assertCurrent,
+        contextPackId: options.contextPackId!,
+      }),
+    { respectPause: true },
+  );
+}
+
+async function sendAgentMessage(
+  agentId: string,
+  type: "user" | "system",
+  content: string,
+  attachment?: { contextPackId: string; assertCurrent: () => void },
+): Promise<{
+  messageId: string;
+  receivedAt: string;
+  state: "queued" | "processing";
+  contextPackId?: string;
+  contextPackDigest?: string;
 }> {
   const log = getLogger();
   const record = agents.get(agentId);
@@ -2947,7 +3094,11 @@ export async function sendMessage(
     throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
   }
 
-  assertAgentAcceptsMessages(agentId);
+  const assertAdmission = () => {
+    attachment?.assertCurrent();
+    assertAgentAcceptsMessages(agentId, attachment !== undefined);
+  };
+  assertAdmission();
 
   if (record.agent.activityState === "error") {
     throw new AgentError(
@@ -2966,7 +3117,23 @@ export async function sendMessage(
     );
   }
   // Admission can yield while a recovery or pause claims this session.
-  assertAgentAcceptsMessages(agentId);
+  assertAdmission();
+  let messageContent = content;
+  let contextPackDigest: string | undefined;
+  if (attachment) {
+    // Cost admission can yield. Resolve the live owner and budget after it,
+    // while the same lease still excludes ordinary sends and recovery.
+    const binding = await getAgentContextPackBinding(agentId);
+    assertAdmission();
+    const composed = composeContextPackPrompt(
+      agentId,
+      attachment.contextPackId,
+      binding,
+      content,
+    );
+    messageContent = composed.content;
+    contextPackDigest = composed.pack.digest;
+  }
 
   // Transition to EXECUTING state when processing a message
   try {
@@ -2976,7 +3143,10 @@ export async function sendMessage(
   }
 
   try {
-    const result = await drv.send(agentId, content);
+    // A send may fail after the provider accepted it. Invalidate prior packs
+    // before crossing that boundary, so their attachment is never replayed.
+    contextPackGenerations.set(record, crypto.randomUUID());
+    const result = await drv.send(agentId, messageContent);
     record.messagesReceived++;
 
     // Notify auto-checkpoint system of new message
@@ -2996,13 +3166,25 @@ export async function sendMessage(
       resource: agentId,
       resourceType: "agent",
       outcome: "success",
-      metadata: { messageId: result.messageId, type },
+      metadata: {
+        messageId: result.messageId,
+        type,
+        ...(attachment && {
+          contextPackId: attachment.contextPackId,
+          contextPackDigest,
+        }),
+      },
     });
 
     return {
       messageId: result.messageId,
       receivedAt: new Date().toISOString(),
       state: result.queued ? "queued" : "processing",
+      ...(attachment &&
+        contextPackDigest && {
+          contextPackId: attachment.contextPackId,
+          contextPackDigest,
+        }),
     };
   } catch (error) {
     // Create error checkpoint before propagating the error

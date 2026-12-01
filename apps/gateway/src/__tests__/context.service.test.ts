@@ -445,6 +445,19 @@ describe("Context Pack Builder", () => {
         DEFAULT_CONTEXT_BUILDER_CONFIG.modelLimits["sonnet-4"] ?? 200000,
       );
     });
+
+    it("honors an explicit smaller budget even for a known model, including rendered overhead", async () => {
+      const pack = await buildContextPack({
+        sessionId: "test-session",
+        model: "sonnet-4",
+        maxTokens: 1000,
+      });
+      expect(pack.budget.total).toBe(1000);
+      expect(pack.budget.used).toBe(countTokens(renderContextPack(pack)));
+      expect(
+        pack.budget.used + pack.budget.breakdown.reserved,
+      ).toBeLessThanOrEqual(1000);
+    });
   });
 
   describe("previewContextPack", () => {
@@ -481,13 +494,14 @@ describe("Context Pack Builder", () => {
       expect(rendered.length).toBeGreaterThan(0);
     });
 
-    it("should include system prompt", async () => {
+    it("labels reference material without injecting Gateway-specific agent instructions", async () => {
       const pack = await buildContextPack({
         sessionId: "test-session",
       });
 
       const rendered = renderContextPack(pack);
-      expect(rendered).toContain("AI coding assistant");
+      expect(rendered).toContain("Retrieved reference material");
+      expect(rendered).not.toContain("Flywheel Gateway");
     });
   });
 

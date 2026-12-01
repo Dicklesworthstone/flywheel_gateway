@@ -223,6 +223,31 @@ export interface TruncationRecord {
   reason: string;
 }
 
+export interface ContextSourceStatus {
+  status: "available" | "empty" | "unavailable" | "error" | "disabled";
+  message?: string;
+}
+
+export type ContextSources = Record<
+  "triage" | "memory" | "search" | "history",
+  ContextSourceStatus
+>;
+
+/** The exact live session and state for which a pack was prepared. */
+export interface ContextPackBinding {
+  sessionId: string;
+  generation: string;
+  workspaceId: string;
+  workingDirectory: string;
+  model: string;
+  provider: string;
+  maxTokens: number;
+  configDigest: string;
+  stateDigest: string;
+  contextTokens: number | null;
+  contextEstimated: boolean;
+}
+
 // ============================================================================
 // Context Pack Types
 // ============================================================================
@@ -262,8 +287,23 @@ export interface ContextPack {
     buildTimeMs: number;
     sourcesQueried: string[];
     truncations: TruncationRecord[];
+    sources: ContextSources;
   };
 }
+
+/** Immutable, durable result that can be reviewed before an explicit prompt. */
+export interface SavedContextPack extends ContextPack {
+  binding: ContextPackBinding;
+  rendered: string;
+  renderedTokens: number;
+  digest: string;
+  expiresAt: string;
+}
+
+export type ContextPackSummary = Omit<
+  SavedContextPack,
+  "sections" | "rendered"
+>;
 
 // ============================================================================
 // Request/Response Types
@@ -312,6 +352,8 @@ export interface HistoryOptions {
  */
 export interface ContextPackRequest {
   sessionId: string;
+  /** Resolved by Gateway from the owning agent, never from request JSON. */
+  workingDirectory?: string;
   /** Maximum tokens for the pack */
   maxTokens?: number;
   /** Budget allocation strategy */

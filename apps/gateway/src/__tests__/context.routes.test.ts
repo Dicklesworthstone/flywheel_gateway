@@ -84,36 +84,29 @@ describe("Context Routes", () => {
   const app = new Hono().route("/sessions", context);
 
   describe("POST /sessions/:sessionId/context/build", () => {
-    test("builds context pack for session", async () => {
+    test("rejects a context build for an unmanaged session", async () => {
       const res = await app.request("/sessions/test-session/context/build", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
 
-      expect(res.status).toBe(201);
+      expect(res.status).toBe(404);
       const body = await res.json();
-      // Canonical envelope format
-      expect(body.object).toBe("context_pack");
-      expect(body.data).toBeDefined();
-      expect(body.data.budget).toBeDefined();
-      expect(body.data.sections).toBeDefined();
-      expect(body.data.metadata).toBeDefined();
+      expect(body.error.code).toBe("AGENT_NOT_FOUND");
       expect(body.requestId).toBeDefined();
     });
 
-    test("accepts maxTokens parameter", async () => {
+    test("rejects malformed JSON before looking up the session", async () => {
       const res = await app.request("/sessions/test-session/context/build", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ maxTokens: 50000 }),
+        body: "{",
       });
 
-      expect(res.status).toBe(201);
+      expect(res.status).toBe(400);
       const body = await res.json();
-      // Canonical envelope format
-      expect(body.object).toBe("context_pack");
-      expect(body.data.budget.total).toBe(50000);
+      expect(body.error.code).toBe("INVALID_REQUEST");
     });
 
     test("rejects invalid maxTokens (too low)", async () => {
@@ -140,39 +133,31 @@ describe("Context Routes", () => {
   });
 
   describe("POST /sessions/:sessionId/context/preview", () => {
-    test("previews context pack for session", async () => {
+    test("rejects preview for an unmanaged session", async () => {
       const res = await app.request("/sessions/test-session/context/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
       const body = await res.json();
-      // Canonical envelope format
-      expect(body.object).toBe("context_preview");
-      expect(body.data).toBeDefined();
-      expect(body.data.sessionId).toBe("test-session");
+      expect(body.error.code).toBe("AGENT_NOT_FOUND");
       expect(body.requestId).toBeDefined();
     });
   });
 
   describe("POST /sessions/:sessionId/context/render", () => {
-    test("renders context pack to prompt", async () => {
+    test("rejects rendering for an unmanaged session", async () => {
       const res = await app.request("/sessions/test-session/context/render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
       const body = await res.json();
-      // Canonical envelope format
-      expect(body.object).toBe("context_render");
-      expect(body.data).toBeDefined();
-      expect(typeof body.data.rendered).toBe("string");
-      expect(body.data.packId).toBeDefined();
-      expect(body.data.tokensUsed).toBeDefined();
+      expect(body.error.code).toBe("AGENT_NOT_FOUND");
       expect(body.requestId).toBeDefined();
     });
   });

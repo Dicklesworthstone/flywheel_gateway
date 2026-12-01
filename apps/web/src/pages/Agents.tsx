@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { AgentOutputSearch } from "../components/AgentOutputSearch";
 import { AgentContextPanel } from "../components/agents/AgentContextPanel";
+import { ContextPackPanel } from "../components/agents/ContextPackPanel";
 import { HandoffPanel } from "../components/agents/HandoffPanel";
 import {
   buildNewSessionConfig,
@@ -18,6 +19,7 @@ import {
   type OutputLine,
   VirtualizedOutput,
 } from "../components/VirtualizedOutput";
+import type { ContextPackSummary } from "../hooks/useContextPacks";
 import { useLogParser } from "../hooks/useLogParser";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useAllowMockFallback } from "../hooks/useMockFallback";
@@ -185,6 +187,8 @@ export function AgentsPage() {
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [contextAgentId, setContextAgentId] = useState("");
   const [promptInput, setPromptInput] = useState("");
+  const [selectedContextPack, setSelectedContextPack] =
+    useState<ContextPackSummary | null>(null);
   const [inspectorStatus, setInspectorStatus] = useState<string | null>(null);
 
   const {
@@ -321,6 +325,15 @@ export function AgentsPage() {
     agentsList.find((agent) => agent.agentId === selectedAgentId)?.agentId ??
     agentsList[0]?.agentId ??
     "";
+  const attachedContextPack =
+    selectedContextPack?.sessionId === activeAgentId && !mockMode
+      ? selectedContextPack
+      : null;
+  useEffect(() => {
+    setSelectedContextPack((current) =>
+      current?.sessionId === activeAgentId && !mockMode ? current : null,
+    );
+  }, [activeAgentId, mockMode]);
   // Keep the context source available after automatic replacement removes it
   // from live discovery. Only an explicit selection switches its history.
   useEffect(() => {
@@ -609,7 +622,12 @@ export function AgentsPage() {
   });
 
   const sendMessageMutation = useMutation({
-    mutationFn: async (params: { agentId: string; content: string }) => {
+    mutationFn: async (params: {
+      agentId: string;
+      content: string;
+      contextPackId?: string;
+    }) => {
+      if (mockMode) throw new Error("Turn off demo mode to send a prompt.");
       const res = await fetch(
         `/api/agents/${encodeURIComponent(params.agentId)}/send`,
         {
@@ -618,15 +636,34 @@ export function AgentsPage() {
           body: JSON.stringify({
             type: "user",
             content: params.content,
+            ...(params.contextPackId && {
+              contextPackId: params.contextPackId,
+            }),
           }),
         },
       );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error?.message ?? `Prompt failed (${res.status})`);
+      }
       return res.json();
     },
     onSuccess: (_body, vars) => {
-      setPromptInput("");
+      if (activeAgentId === vars.agentId) {
+        setPromptInput((current) =>
+          current.trim() === vars.content ? "" : current,
+        );
+        setSelectedContextPack((current) =>
+          current?.sessionId === vars.agentId &&
+          current.id === vars.contextPackId
+            ? null
+            : current,
+        );
+      }
       setInspectorStatus(`Sent prompt to ${vars.agentId}`);
+      void queryClient.invalidateQueries({
+        queryKey: ["agents", "context-packs", vars.agentId],
+      });
       void refetchAgentOutput();
     },
   });
@@ -952,11 +989,25 @@ export function AgentsPage() {
             autoScroll={true}
           />
         </div>
+        <ContextPackPanel
+          key={activeAgentId}
+          agentId={activeAgentId}
+          instructionDraft={promptInput}
+          selectedPack={attachedContextPack}
+          onSelect={setSelectedContextPack}
+          sending={sendMessageMutation.isPending}
+        />
+        {sendMessageMutation.error &&
+          sendMessageMutation.variables?.agentId === activeAgentId && (
+            <p role="alert" className="error-text">
+              {sendMessageMutation.error.message}
+            </p>
+          )}
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <input
             type="text"
             value={promptInput}
-            disabled={!activeAgentId}
+            disabled={!activeAgentId || sendMessageMutation.isPending}
             onChange={(e) => setPromptInput(e.target.value)}
             placeholder={`Send prompt or instruction to ${activeAgentId}...`}
             aria-label="Send prompt to agent"
@@ -975,6 +1026,9 @@ export function AgentsPage() {
               sendMessageMutation.mutate({
                 agentId: activeAgentId,
                 content: promptInput.trim(),
+                ...(attachedContextPack && {
+                  contextPackId: attachedContextPack.id,
+                }),
               })
             }
           >
@@ -984,7 +1038,7 @@ export function AgentsPage() {
       </div>
 
       <AgentContextPanel
-        key={contextAgentId}
+        key={`context-automation:${contextAgentId}`}
         agentId={contextAgentId}
         isLive={agentsList.some((agent) => agent.agentId === contextAgentId)}
         onInspectAgent={(agentId) => {
@@ -994,7 +1048,7 @@ export function AgentsPage() {
       />
 
       <HandoffPanel
-        key={activeAgentId}
+        key={`handoff:${activeAgentId}`}
         agentId={activeAgentId}
         agents={agentsList}
         onInspectAgent={(agentId) => {
