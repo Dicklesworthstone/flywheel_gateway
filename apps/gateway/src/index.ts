@@ -67,7 +67,14 @@ import {
   stopNtmWsBridge,
 } from "./services/ntm-ws-bridge.service";
 import { initTracing, shutdownTracing } from "./services/otel.service";
-import { recoverInterruptedPipelineRuns } from "./services/pipeline.service";
+import {
+  dispatchScheduledPipelines,
+  recoverInterruptedPipelineRuns,
+} from "./services/pipeline.service";
+import {
+  startPipelineScheduler,
+  stopPipelineScheduler,
+} from "./services/pipeline-scheduler.service";
 import {
   startCleanupJob as startReservationCleanupJob,
   stopCleanupJob as stopReservationCleanupJob,
@@ -163,6 +170,7 @@ export async function startGateway() {
   startAgentHealthScoreBroadcaster();
   startRunbookScheduler();
   startContextAutomationScheduler();
+  startPipelineScheduler(dispatchScheduledPipelines);
 
   // Initialize CASS service
   initCassService({ cwd: process.cwd() });
@@ -381,6 +389,7 @@ export async function startGateway() {
     startDraining({ deadlineSeconds, reason: `shutdown:${signal}` });
     const runbookStopped = stopRunbookScheduler();
     const contextAutomationStopped = stopContextAutomationScheduler();
+    const pipelineSchedulerStopped = stopPipelineScheduler();
 
     let wsActiveConnections = 0;
     try {
@@ -426,6 +435,7 @@ export async function startGateway() {
         getJobService().stop(),
         runbookStopped,
         contextAutomationStopped,
+        pipelineSchedulerStopped,
       ]),
       Bun.sleep(Math.max(0, shutdownDeadlineAt - Date.now())),
     ]);

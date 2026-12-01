@@ -136,6 +136,176 @@ describe("Durable pipeline recovery", () => {
     };
   }
 
+  test("a second process preserves live ownership and recovers the latest checkpoint only after its owner exits", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flywheel-pipeline-owner-"));
+    const databasePath = join(directory, "gateway.db");
+    const markerPath = join(directory, "executions.txt");
+    const ownerReady = join(directory, "owner-ready.json");
+    const observerReady = join(directory, "observer-ready.json");
+    const advanceOwner = join(directory, "advance-owner");
+    const ownerAdvanced = join(directory, "owner-advanced");
+    const recoverOwner = join(directory, "recover-owner");
+    const modulePath = new URL(
+      "../services/pipeline.service.ts",
+      import.meta.url,
+    ).pathname;
+    const prelude = `
+      import * as p from ${JSON.stringify(modulePath)};
+      const waitFor = async (check) => {
+        const deadline = Date.now() + 10000;
+        while (!(await check())) {
+          if (Date.now() > deadline) throw new Error("child pipeline timed out");
+          await Bun.sleep(2);
+        }
+      };
+    `;
+    const environment = {
+      ...process.env,
+      NODE_ENV: "test",
+      DB_FILE_NAME: databasePath,
+      LOG_LEVEL: "silent",
+    };
+    const secondGate = { ...approvalStep(), id: "second-gate" };
+    const definition = executionPipeline([
+      {
+        id: "write-once",
+        name: "Count real executions",
+        type: "script",
+        config: {
+          type: "script",
+          config: {
+            script: 'printf x >> "$MARKER_PATH"',
+            env: { MARKER_PATH: markerPath },
+          },
+        },
+      },
+      approvalStep(),
+      markerStep("advanced"),
+      secondGate,
+      markerStep("finished"),
+    ]);
+    const owner = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        prelude +
+          `
+          const pipeline = p.createPipeline(${JSON.stringify(definition)});
+          const run = await p.runPipeline(pipeline.id);
+          await waitFor(() => run.steps[1].approvals !== undefined);
+          await Bun.write(${JSON.stringify(ownerReady)}, JSON.stringify({runId:run.id,pipelineId:pipeline.id}));
+          await waitFor(() => Bun.file(${JSON.stringify(advanceOwner)}).exists());
+          for (const userId of ["alice","bob"]) {
+            if (!p.submitApproval(run.id,"gate",{userId,decision:"approved",timestamp:new Date()})) throw new Error("First gate vote failed");
+          }
+          await waitFor(() => run.steps[3].approvals !== undefined);
+          if (!p.submitApproval(run.id,"second-gate",{userId:"alice",decision:"approved",timestamp:new Date()})) throw new Error("Second gate vote failed");
+          await Bun.write(${JSON.stringify(ownerAdvanced)}, "ready");
+          setInterval(() => {}, 1000);
+          await new Promise(() => {});
+        `,
+      ],
+      { env: environment, stdout: "ignore", stderr: "pipe" },
+    );
+    const ownerErrors = new Response(owner.stderr).text();
+    let observer: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+    let observerOutput: Promise<string> | undefined;
+    let observerErrors: Promise<string> | undefined;
+    const waitForFile = async (path: string) => {
+      const deadline = Date.now() + 12000;
+      while (!(await Bun.file(path).exists())) {
+        if (owner.exitCode !== null) {
+          throw new Error(`Owner exited early: ${await ownerErrors}`);
+        }
+        if (observer && observer.exitCode !== null) {
+          throw new Error(`Observer exited early: ${await observerErrors}`);
+        }
+        if (Date.now() > deadline)
+          throw new Error(`Missing child signal ${path}`);
+        await Bun.sleep(5);
+      }
+    };
+    try {
+      await waitForFile(ownerReady);
+      const ids = await Bun.file(ownerReady).json();
+      observer = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          prelude +
+            `
+            const initialRecovered = p.recoverInterruptedPipelineRuns();
+            const initial = p.getRun(${JSON.stringify(ids.runId)});
+            const conflicts = [];
+            for (const mutate of [p.pauseRun,p.cancelRun]) {
+              try { mutate(initial.id); conflicts.push("allowed"); }
+              catch (error) { conflicts.push(error.code); }
+            }
+            await Bun.write(${JSON.stringify(observerReady)}, JSON.stringify({initialRecovered,status:initial.status,conflicts}));
+            await waitFor(() => Bun.file(${JSON.stringify(recoverOwner)}).exists());
+            const recovered = p.recoverInterruptedPipelineRuns();
+            const run = p.getRun(initial.id);
+            const before = {status:run.status,advanced:run.context.advanced,firstGate:run.steps[1].status,votes:run.steps[3].approvals.length};
+            await p.resumeRun(run.id);
+            await waitFor(() => run.steps[3].status === "running");
+            if (!p.submitApproval(run.id,"second-gate",{userId:"bob",decision:"approved",timestamp:new Date()})) throw new Error("Resume vote failed");
+            await waitFor(() => run.status === "completed");
+            console.log("RESULT " + JSON.stringify({recovered,before,status:run.status,finished:run.context.finished}));
+            process.exit(0);
+          `,
+        ],
+        { env: environment, stdout: "pipe", stderr: "pipe" },
+      );
+      observerOutput = new Response(observer.stdout).text();
+      observerErrors = new Response(observer.stderr).text();
+      await waitForFile(observerReady);
+      expect(await Bun.file(observerReady).json()).toEqual({
+        initialRecovered: 0,
+        status: "running",
+        conflicts: [
+          "RUN_OWNED_BY_ANOTHER_PROCESS",
+          "RUN_OWNED_BY_ANOTHER_PROCESS",
+        ],
+      });
+      await Bun.write(advanceOwner, "continue");
+      await waitForFile(ownerAdvanced);
+      owner.kill("SIGTERM");
+      await owner.exited;
+      await Bun.write(recoverOwner, "recover");
+      const exitCode = await observer.exited;
+      const stdout = await observerOutput;
+      const stderr = await observerErrors;
+      if (exitCode !== 0)
+        throw new Error(`Observer failed: ${stderr}\n${stdout}`);
+      const resultLine = stdout
+        .split("\n")
+        .find((line) => line.startsWith("RESULT "));
+      expect(resultLine).toBeDefined();
+      expect(JSON.parse(resultLine!.slice(7))).toEqual({
+        recovered: 1,
+        before: {
+          status: "paused",
+          advanced: true,
+          firstGate: "completed",
+          votes: 1,
+        },
+        status: "completed",
+        finished: true,
+      });
+      expect(readFileSync(markerPath, "utf8")).toBe("x");
+    } finally {
+      if (owner.exitCode === null) owner.kill("SIGTERM");
+      if (observer?.exitCode === null) observer.kill("SIGTERM");
+      await Promise.all([
+        owner.exited,
+        observer?.exited,
+        ownerErrors,
+        observerErrors,
+        observerOutput,
+      ]);
+    }
+  }, 30000);
+
   test("a real process restart preserves the original definition, completed work and partial quorum", async () => {
     const directory = mkdtempSync(
       join(tmpdir(), "flywheel-pipeline-recovery-"),
@@ -1311,7 +1481,7 @@ describe("Pipeline Service", () => {
     test("throws for disabled pipeline", async () => {
       const input = createTestPipelineInput();
       const pipeline = createPipeline(input);
-      pipeline.enabled = false;
+      updatePipeline(pipeline.id, { enabled: false });
 
       await expect(runPipeline(pipeline.id)).rejects.toThrow("disabled");
     });
@@ -1946,12 +2116,45 @@ describe("Pipeline agent tasks", () => {
     );
     const run = await runPipeline(createTaskPipeline().id);
     cancelRun(run.id);
-    await waitUntil(() => run.steps[0]?.result !== undefined);
+    await Bun.sleep(5);
+    expect(run.steps[0]?.result).toBeUndefined();
+    expect(
+      (
+        sqlite
+          .query(`SELECT json_extract(execution_state, '$.executionSettled') AS settled
+      FROM pipeline_run_snapshots WHERE run_id = ?`)
+          .get(run.id) as { settled: number }
+      ).settled,
+    ).toBe(0);
     finishSpawn?.(spawnResult);
     await waitUntil(() => terminate.mock.calls.length === 1);
+    await waitUntil(() => run.steps[0]?.result !== undefined);
     expect(run.status).toBe("cancelled");
     expect(send).not.toHaveBeenCalled();
     expect(terminate).toHaveBeenCalledWith(agentId, false);
+  });
+
+  test("a failed agent cleanup pauses for review without retrying or continuing", async () => {
+    terminate.mockRejectedValue(new Error("Adapter would not stop"));
+    const pipeline = createTaskPipeline();
+    updatePipeline(pipeline.id, {
+      retryPolicy: { maxRetries: 2, initialDelay: 1, maxDelay: 1 },
+      steps: pipeline.steps.map((step) => ({
+        ...step,
+        continueOnFailure: true,
+      })),
+    });
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => subscribed);
+    state("idle", "thinking");
+    output("Completed response");
+    state("working", "idle");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("paused");
+    expect(run.error?.code).toBe("RUN_CLEANUP_FAILED");
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(run.steps[1]?.status).toBe("pending");
   });
 
   test("leaves explicitly detached tasks alive after successful submission", async () => {
@@ -2048,7 +2251,7 @@ describe("Pipeline Routes", () => {
     test("filters by enabled status", async () => {
       const p1 = createPipeline(createTestPipelineInput());
       const p2 = createPipeline(createTestPipelineInput());
-      p2.enabled = false;
+      updatePipeline(p2.id, { enabled: false });
 
       const res = await app.request("/pipelines?enabled=true");
 
@@ -2260,7 +2463,7 @@ describe("Pipeline Routes", () => {
 
     test("returns 400 for disabled pipeline", async () => {
       const pipeline = createPipeline(createTestPipelineInput());
-      pipeline.enabled = false;
+      updatePipeline(pipeline.id, { enabled: false });
 
       const res = await app.request(`/pipelines/${pipeline.id}/run`, {
         method: "POST",

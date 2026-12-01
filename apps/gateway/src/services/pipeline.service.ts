@@ -10,6 +10,7 @@
  */
 
 import { timingSafeEqual } from "node:crypto";
+import { hostname } from "node:os";
 import type { AgentEvent, OutputLine } from "@flywheel/agent-drivers";
 import { sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
@@ -45,6 +46,11 @@ import {
   subscribeAgentEvents,
   terminateAgent,
 } from "./agent";
+import { getMaintenanceState } from "./maintenance.service";
+import {
+  nextPipelineSchedule,
+  validatePipelineTrigger,
+} from "./pipeline-scheduler.service";
 
 const UNSAFE_CONTEXT_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
@@ -85,6 +91,124 @@ interface RunDefinition {
 
 interface RunExecutionState {
   approvals: Record<string, { records: ApprovalRecord[]; deadline?: number }>;
+  owner?: PipelineRunOwner;
+  completionRecorded?: boolean;
+  executionSettled?: boolean;
+  cleanupError?: string;
+}
+
+interface PipelineRunOwner {
+  id: string;
+  pid: number;
+  hostname: string;
+}
+
+const pipelineRunExecutor: PipelineRunOwner = {
+  id: crypto.randomUUID(),
+  pid: process.pid,
+  hostname: hostname(),
+};
+
+/** Persist with the run snapshot before dispatching any external operation. */
+export function createPipelineRunOwner(): PipelineRunOwner {
+  return { ...pipelineRunExecutor };
+}
+
+function isPipelineRunOwner(value: unknown): value is PipelineRunOwner {
+  if (!value || typeof value !== "object") return false;
+  const owner = value as Partial<PipelineRunOwner>;
+  return (
+    typeof owner.id === "string" &&
+    owner.id.length > 0 &&
+    typeof owner.hostname === "string" &&
+    owner.hostname.length > 0 &&
+    typeof owner.pid === "number" &&
+    Number.isSafeInteger(owner.pid) &&
+    owner.pid > 0
+  );
+}
+
+function isCurrentRunOwner(owner: PipelineRunOwner): boolean {
+  return (
+    owner.id === pipelineRunExecutor.id &&
+    owner.pid === pipelineRunExecutor.pid &&
+    owner.hostname === pipelineRunExecutor.hostname
+  );
+}
+
+/** A timeout cannot prove an external command stopped. Require a dead owner. */
+function isRunOwnerGone(owner: PipelineRunOwner | undefined): boolean {
+  // Older snapshots predate ownership tracking and keep explicit paused recovery.
+  if (!owner) return true;
+  if (owner.hostname !== pipelineRunExecutor.hostname) return false;
+  if (owner.pid === pipelineRunExecutor.pid) {
+    // Our PID may have been reused after a restart; the random token cannot be.
+    return owner.id !== pipelineRunExecutor.id;
+  }
+  try {
+    process.kill(owner.pid, 0);
+    return false;
+  } catch (error) {
+    return !!(
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "ESRCH"
+    );
+  }
+}
+
+function readPersistedRunState(runId: string):
+  | {
+      status: PipelineRun["status"];
+      context: Record<string, unknown>;
+      executionState: RunExecutionState | undefined;
+    }
+  | undefined {
+  const row = sqlite
+    .query(`SELECT r.status, r.context, s.execution_state
+      FROM pipeline_runs r LEFT JOIN pipeline_run_snapshots s ON s.run_id = r.id
+      WHERE r.id = ?`)
+    .get(runId) as Record<string, unknown> | null;
+  if (!row) return undefined;
+  const state = parseJsonColumn<RunExecutionState | undefined>(
+    row["execution_state"],
+    undefined,
+  );
+  if (
+    row["execution_state"] !== null &&
+    row["execution_state"] !== undefined &&
+    (!state ||
+      !state.approvals ||
+      typeof state.approvals !== "object" ||
+      (state.owner !== undefined && !isPipelineRunOwner(state.owner)))
+  ) {
+    throw new PipelineResumeError(
+      "RUN_STATE_UNAVAILABLE",
+      "The saved run owner is invalid. Inspect the run before changing its state.",
+    );
+  }
+  if (state) {
+    for (const approval of Object.values(state.approvals)) {
+      approval.records = approval.records.map((record) => ({
+        ...record,
+        timestamp: new Date(record.timestamp),
+      }));
+    }
+  }
+  return {
+    status: String(row["status"]) as PipelineRun["status"],
+    context: parseJsonColumn<Record<string, unknown>>(row["context"], {}),
+    executionState: state,
+  };
+}
+
+function assertRunMutationOwnership(owner: PipelineRunOwner | undefined): void {
+  if (!owner || isCurrentRunOwner(owner) || isRunOwnerGone(owner)) return;
+  throw new PipelineResumeError(
+    "RUN_OWNED_BY_ANOTHER_PROCESS",
+    "This run belongs to another live or remote gateway. Send the operation to its owning gateway; its external work cannot be safely stopped or resumed here.",
+  );
 }
 
 /** Definitions never change when the editable pipeline is updated. */
@@ -102,6 +226,9 @@ const activeRunControllers = new Map<string, AbortController>();
 
 /** Execution settlement prevents an aborted attempt from racing its resume. */
 const activeRunExecutions = new Map<string, Promise<void>>();
+
+/** Rotate bounded legacy migrations so invalid old schedules cannot starve later rows. */
+let scheduleArmCursor = "";
 
 export type WebhookDeliveryResult = "accepted" | "not_pending" | "unauthorized";
 
@@ -190,6 +317,24 @@ function ensurePipelineTables(): void {
         definition BLOB NOT NULL,
         execution_state BLOB NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS pipeline_schedules (
+        id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
+        cron TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        start_date INTEGER,
+        end_date INTEGER,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        next_run_at INTEGER,
+        last_run_at INTEGER,
+        last_run_id TEXT,
+        run_count INTEGER NOT NULL DEFAULT 0,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS pipeline_schedules_next_run_idx ON pipeline_schedules(next_run_at);
+      CREATE INDEX IF NOT EXISTS pipeline_runs_pipeline_status_idx ON pipeline_runs(pipeline_id, status);
     `);
   pipelineTablesReady = true;
 }
@@ -296,13 +441,20 @@ function deletePipelineFromDb(id: string): void {
   }
 }
 
-function persistRunToDb(run: PipelineRun): void {
+function persistRunToDb(
+  run: PipelineRun,
+  snapshot?: { definition: RunDefinition; executionState: RunExecutionState },
+): void {
   try {
     ensurePipelineTables();
-    sqlite.transaction(() => {
-      sqlite
-        .query(
-          `INSERT INTO pipeline_runs (
+    sqlite
+      .transaction(() => {
+        assertRunMutationOwnership(
+          readPersistedRunState(run.id)?.executionState?.owner,
+        );
+        sqlite
+          .query(
+            `INSERT INTO pipeline_runs (
           id, pipeline_id, pipeline_version, status, current_step_index,
           executed_step_ids, context, trigger_params, triggered_by_type, triggered_by_id,
           started_at, completed_at, duration_ms, error_code, error_message, error_step_id
@@ -317,30 +469,30 @@ function persistRunToDb(run: PipelineRun): void {
           error_code = excluded.error_code,
           error_message = excluded.error_message,
           error_step_id = excluded.error_step_id`,
-        )
-        .run(
-          run.id,
-          run.pipelineId,
-          run.pipelineVersion,
-          run.status,
-          run.currentStepIndex,
-          JSON.stringify(run.executedStepIds),
-          JSON.stringify(run.context),
-          run.triggerParams ? JSON.stringify(run.triggerParams) : null,
-          run.triggeredBy.type,
-          run.triggeredBy.id ?? null,
-          run.startedAt.getTime(),
-          toEpochSeconds(run.completedAt),
-          run.durationMs ?? null,
-          run.error?.code ?? null,
-          run.error?.message ?? null,
-          run.error?.stepId ?? null,
-        );
+          )
+          .run(
+            run.id,
+            run.pipelineId,
+            run.pipelineVersion,
+            run.status,
+            run.currentStepIndex,
+            JSON.stringify(run.executedStepIds),
+            JSON.stringify(run.context),
+            run.triggerParams ? JSON.stringify(run.triggerParams) : null,
+            run.triggeredBy.type,
+            run.triggeredBy.id ?? null,
+            run.startedAt.getTime(),
+            toEpochSeconds(run.completedAt),
+            run.durationMs ?? null,
+            run.error?.code ?? null,
+            run.error?.message ?? null,
+            run.error?.stepId ?? null,
+          );
 
-      for (const step of run.steps) {
-        sqlite
-          .query(
-            `INSERT INTO pipeline_step_results (
+        for (const step of run.steps) {
+          sqlite
+            .query(
+              `INSERT INTO pipeline_step_results (
             id, run_id, step_id, step_name, step_type, status,
             success, output, error_code, error_message, error_details,
             retry_count, started_at, completed_at, duration_ms
@@ -356,44 +508,48 @@ function persistRunToDb(run: PipelineRun): void {
             started_at = excluded.started_at,
             completed_at = excluded.completed_at,
             duration_ms = excluded.duration_ms`,
-          )
-          .run(
-            `${run.id}:${step.id}`,
-            run.id,
-            step.id,
-            step.name,
-            step.type,
-            step.status,
-            step.result ? (step.result.success ? 1 : 0) : null,
-            step.result?.output !== undefined
-              ? JSON.stringify(step.result.output)
-              : null,
-            step.result?.error?.code ?? null,
-            step.result?.error?.message ?? null,
-            step.result?.error?.details
-              ? JSON.stringify(step.result.error.details)
-              : null,
-            step.result?.retryCount ?? 0,
-            toEpochSeconds(step.startedAt),
-            toEpochSeconds(step.completedAt),
-            step.result?.durationMs ?? null,
-          );
-      }
-      const definition = runDefinitions.get(run.id);
-      if (definition) {
-        sqlite
-          .query(`
+            )
+            .run(
+              `${run.id}:${step.id}`,
+              run.id,
+              step.id,
+              step.name,
+              step.type,
+              step.status,
+              step.result ? (step.result.success ? 1 : 0) : null,
+              step.result?.output !== undefined
+                ? JSON.stringify(step.result.output)
+                : null,
+              step.result?.error?.code ?? null,
+              step.result?.error?.message ?? null,
+              step.result?.error?.details
+                ? JSON.stringify(step.result.error.details)
+                : null,
+              step.result?.retryCount ?? 0,
+              toEpochSeconds(step.startedAt),
+              toEpochSeconds(step.completedAt),
+              step.result?.durationMs ?? null,
+            );
+        }
+        const definition = snapshot?.definition ?? runDefinitions.get(run.id);
+        if (definition) {
+          sqlite
+            .query(`
         INSERT INTO pipeline_run_snapshots (run_id, definition, execution_state)
         VALUES (?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET execution_state = excluded.execution_state
       `)
-          .run(
-            run.id,
-            JSON.stringify(definition),
-            JSON.stringify(runExecutionStates.get(run.id) ?? { approvals: {} }),
-          );
-      }
-    })();
+            .run(
+              run.id,
+              JSON.stringify(definition),
+              JSON.stringify(
+                snapshot?.executionState ??
+                  runExecutionStates.get(run.id) ?? { approvals: {} },
+              ),
+            );
+        }
+      })
+      .immediate();
   } catch (error) {
     getLogger().error(
       { error, runId: run.id },
@@ -401,6 +557,73 @@ function persistRunToDb(run: PipelineRun): void {
     );
     throw error;
   }
+}
+
+function pipelineFromRow(row: Record<string, unknown>): Pipeline {
+  const nextTriggerAt = fromEpochTimestamp(
+    row["next_trigger_at"] as number | null,
+  );
+  const lastTriggeredAt = fromEpochTimestamp(
+    row["last_triggered_at"] as number | null,
+  );
+  const contextDefaults = parseJsonColumn<Record<string, unknown> | undefined>(
+    row["context_defaults"],
+    undefined,
+  );
+  const retryPolicy = parseJsonColumn<RetryPolicy | undefined>(
+    row["retry_policy"],
+    undefined,
+  );
+  const tags = parseJsonColumn<string[] | undefined>(row["tags"], undefined);
+  const lastRunAt = fromEpochTimestamp(row["last_run_at"] as number | null);
+  return {
+    id: String(row["id"]),
+    name: String(row["name"]),
+    ...(typeof row["description"] === "string" && {
+      description: row["description"],
+    }),
+    version: Number(row["version"] ?? 1),
+    enabled: Boolean(row["enabled"]),
+    trigger: {
+      type: String(row["trigger_type"]) as Pipeline["trigger"]["type"],
+      config: parseJsonColumn(
+        row["trigger_config"],
+        {} as Pipeline["trigger"]["config"],
+      ),
+      enabled: Boolean(row["trigger_enabled"]),
+      ...(nextTriggerAt !== undefined && { nextTriggerAt }),
+      ...(lastTriggeredAt !== undefined && { lastTriggeredAt }),
+    },
+    steps: parseJsonColumn<PipelineStep[]>(row["steps"], []),
+    ...(contextDefaults !== undefined && { contextDefaults }),
+    ...(retryPolicy !== undefined && { retryPolicy }),
+    ...(tags !== undefined && { tags }),
+    ...(typeof row["owner_id"] === "string" && { ownerId: row["owner_id"] }),
+    createdAt: new Date(Number(row["created_at"])),
+    updatedAt: new Date(Number(row["updated_at"])),
+    ...(lastRunAt !== undefined && { lastRunAt }),
+    stats: {
+      totalRuns: Number(row["total_runs"] ?? 0),
+      successfulRuns: Number(row["successful_runs"] ?? 0),
+      failedRuns: Number(row["failed_runs"] ?? 0),
+      averageDurationMs: Number(row["average_duration_ms"] ?? 0),
+    },
+  };
+}
+
+/** Read authoritative definitions without interpreting another process's runs. */
+function refreshPipelineFromDb(id: string): Pipeline | undefined {
+  ensurePipelineTables();
+  const row = sqlite
+    .query("SELECT * FROM pipelines WHERE id = ?")
+    .get(id) as Record<string, unknown> | null;
+  if (!row) {
+    pipelines.delete(id);
+    return undefined;
+  }
+  const pipeline = pipelineFromRow(row);
+  pipelines.set(id, pipeline);
+  return pipeline;
 }
 
 function hydratePipelinesAndRunsFromDb(): number {
@@ -414,60 +637,7 @@ function hydratePipelinesAndRunsFromDb(): number {
     for (const row of pipelineRows) {
       const id = String(row["id"]);
       if (pipelines.has(id)) continue;
-      const nextTriggerAt = fromEpochTimestamp(
-        row["next_trigger_at"] as number | null,
-      );
-      const lastTriggeredAt = fromEpochTimestamp(
-        row["last_triggered_at"] as number | null,
-      );
-      const contextDefaults = parseJsonColumn<
-        Record<string, unknown> | undefined
-      >(row["context_defaults"], undefined);
-      const retryPolicy = parseJsonColumn<RetryPolicy | undefined>(
-        row["retry_policy"],
-        undefined,
-      );
-      const tags = parseJsonColumn<string[] | undefined>(
-        row["tags"],
-        undefined,
-      );
-      const lastRunAt = fromEpochTimestamp(row["last_run_at"] as number | null);
-      const pipeline: Pipeline = {
-        id,
-        name: String(row["name"]),
-        ...(typeof row["description"] === "string" && {
-          description: row["description"],
-        }),
-        version: Number(row["version"] ?? 1),
-        enabled: Boolean(row["enabled"]),
-        trigger: {
-          type: String(row["trigger_type"]) as Pipeline["trigger"]["type"],
-          config: parseJsonColumn(
-            row["trigger_config"],
-            {} as Pipeline["trigger"]["config"],
-          ),
-          enabled: Boolean(row["trigger_enabled"]),
-          ...(nextTriggerAt !== undefined && { nextTriggerAt }),
-          ...(lastTriggeredAt !== undefined && { lastTriggeredAt }),
-        },
-        steps: parseJsonColumn<PipelineStep[]>(row["steps"], []),
-        ...(contextDefaults !== undefined && { contextDefaults }),
-        ...(retryPolicy !== undefined && { retryPolicy }),
-        ...(tags !== undefined && { tags }),
-        ...(typeof row["owner_id"] === "string" && {
-          ownerId: row["owner_id"],
-        }),
-        createdAt: new Date(Number(row["created_at"])),
-        updatedAt: new Date(Number(row["updated_at"])),
-        ...(lastRunAt !== undefined && { lastRunAt }),
-        stats: {
-          totalRuns: Number(row["total_runs"] ?? 0),
-          successfulRuns: Number(row["successful_runs"] ?? 0),
-          failedRuns: Number(row["failed_runs"] ?? 0),
-          averageDurationMs: Number(row["average_duration_ms"] ?? 0),
-        },
-      };
-      pipelines.set(id, pipeline);
+      pipelines.set(id, pipelineFromRow(row));
     }
 
     const runRows = sqlite.query(`SELECT * FROM pipeline_runs`).all() as Array<
@@ -520,7 +690,8 @@ function hydratePipelinesAndRunsFromDb(): number {
           !Array.isArray(definition.steps) ||
           !state ||
           !state.approvals ||
-          typeof state.approvals !== "object"
+          typeof state.approvals !== "object" ||
+          (state.owner !== undefined && !isPipelineRunOwner(state.owner))
         ) {
           throw new Error(
             `Invalid persisted definition or checkpoint for run ${runId}`,
@@ -657,37 +828,74 @@ function hydratePipelinesAndRunsFromDb(): number {
 }
 
 function recoverOrphanedRuns(): number {
-  let recovered = 0;
-  for (const run of runs.values()) {
-    if (
-      run.status !== "running" ||
-      activeRunExecutions.has(run.id) ||
-      activeRunControllers.has(run.id)
-    )
-      continue;
+  const recoveredIds: string[] = [];
+  sqlite
+    .transaction(() => {
+      for (const run of runs.values()) {
+        if (
+          (run.status !== "running" &&
+            !(
+              run.status === "cancelled" &&
+              runExecutionStates.get(run.id)?.executionSettled === false
+            )) ||
+          activeRunExecutions.has(run.id) ||
+          activeRunControllers.has(run.id)
+        )
+          continue;
 
-    const recoveredRun = structuredClone(run);
-    recoveredRun.status = "paused";
-    recoveredRun.error = {
-      code: "RUN_INTERRUPTED",
-      message:
-        "Gateway stopped during execution. Review unfinished steps before explicitly resuming; an interrupted external operation may have taken effect.",
-    };
-    for (const step of recoveredRun.steps) {
-      if (step.status === "running") step.status = "pending";
-      step.webhookWait = undefined;
+        // Re-read under the write lock: a foreign process may have completed or
+        // resumed since this process hydrated its cache. Never rewrite its steps
+        // or checkpoint from the stale in-memory copy.
+        const saved = readPersistedRunState(run.id);
+        if (
+          !saved ||
+          (saved.status !== "running" &&
+            !(
+              saved.status === "cancelled" &&
+              saved.executionState?.executionSettled === false
+            ))
+        )
+          continue;
+        const owner = saved.executionState?.owner;
+        if (owner && !isCurrentRunOwner(owner) && !isRunOwnerGone(owner))
+          continue;
+
+        delete saved.context["__loopDepth"];
+        sqlite
+          .query(`UPDATE pipeline_runs SET status = 'paused', context = ?,
+          completed_at = NULL, duration_ms = NULL,
+          error_code = 'RUN_INTERRUPTED', error_message = ? WHERE id = ? AND status = ?`)
+          .run(
+            JSON.stringify(saved.context),
+            "Gateway stopped during execution. Review unfinished steps before explicitly resuming; an interrupted external operation may have taken effect.",
+            run.id,
+            saved.status,
+          );
+        sqlite
+          .query(`UPDATE pipeline_step_results SET status = 'pending'
+          WHERE run_id = ? AND status = 'running'`)
+          .run(run.id);
+        recoveredIds.push(run.id);
+        getLogger().warn(
+          { runId: run.id },
+          "Recovered interrupted pipeline as paused",
+        );
+      }
+    })
+    .immediate();
+
+  if (recoveredIds.length > 0) {
+    for (const runId of recoveredIds) {
+      runs.delete(runId);
+      runDefinitions.delete(runId);
+      runExecutionStates.delete(runId);
     }
-    // A process-local nesting marker is not an execution checkpoint.
-    delete recoveredRun.context["__loopDepth"];
-    persistRunToDb(recoveredRun);
-    runs.set(run.id, recoveredRun);
-    recovered++;
-    getLogger().warn(
-      { runId: run.id },
-      "Recovered interrupted pipeline as paused",
-    );
+    // Reload only the evicted runs with their latest durable results and votes.
+    // Their persisted status is now paused, so this does not recover them again.
+    pipelinesHydrated = false;
+    hydratePipelinesAndRunsFromDb();
   }
-  return recovered;
+  return recoveredIds.length;
 }
 
 /** Startup recovery never dispatches work or repeats external side effects. */
@@ -958,6 +1166,7 @@ async function withRetry<T>(
 async function executeAgentTask(
   config: AgentTaskConfig,
   context: Record<string, unknown>,
+  run: PipelineRun,
   signal?: AbortSignal,
 ): Promise<unknown> {
   const log = getLogger();
@@ -1002,7 +1211,7 @@ async function executeAgentTask(
   const eventController = new AbortController();
   const timeoutMs = config.timeout ?? 3_600_000;
   let agentId: string | undefined;
-  let finished = false;
+  let spawning: ReturnType<typeof spawnAgent> | undefined;
   let detached = false;
   let completed = false;
   let termination: Promise<void> | undefined;
@@ -1031,17 +1240,20 @@ async function executeAgentTask(
         .then(() => {})
         .catch((err: unknown) => {
           log.warn({ err, agentId }, "[PIPELINE] Failed to terminate agent");
+          const message = `Agent ${agentId} could not be stopped. Review its execution before explicitly resuming or cancelling this pipeline.`;
+          const state = runExecutionStates.get(run.id);
+          if (state) state.cleanupError = message;
+          throw new PipelineExecutionError("RUN_CLEANUP_FAILED", message);
         });
     }
     return termination;
   };
 
   try {
-    // Spawning is not cancellable in every driver. If it finishes after this
-    // task was cancelled, immediately release the otherwise orphaned agent.
-    const spawning = spawnAgent(spawnConfig).then(async (result) => {
+    // Spawning is not cancellable in every driver. Keep execution unsettled
+    // until even a late spawn has resolved and its agent has been stopped.
+    spawning = spawnAgent(spawnConfig).then((result) => {
       agentId = result.agentId;
-      if (finished) await cleanupAgent();
       return result;
     });
     const spawned = await Promise.race([spawning, stopped]);
@@ -1085,10 +1297,10 @@ async function executeAgentTask(
       output,
     };
   } finally {
-    finished = true;
     clearTimeout(timeoutId);
     signal?.removeEventListener("abort", onAbort);
     eventController.abort();
+    await spawning?.catch(() => {});
     await cleanupAgent();
   }
 }
@@ -1402,6 +1614,7 @@ async function executeScript(
   context: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  if (signal?.aborted) throw new Error("Execution cancelled");
   const log = getLogger();
 
   const isPathScript = config.isPath === true;
@@ -1446,15 +1659,48 @@ async function executeScript(
     env,
     stdout: "pipe",
     stderr: "pipe",
+    // Keep the shell and its children in one cancellable process group.
+    detached: true,
   });
 
   // Handle timeout with proper cleanup
   const timeoutMs = config.timeout ?? 300000; // 5 minute default
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let forceKillId: ReturnType<typeof setTimeout> | undefined;
+  let stopping = false;
+  const killProcessGroup = (killSignal: "SIGTERM" | "SIGKILL") => {
+    try {
+      if (
+        process.platform !== "win32" &&
+        Number.isSafeInteger(proc.pid) &&
+        proc.pid > 0
+      ) {
+        process.kill(-proc.pid, killSignal);
+      } else if (proc.exitCode === null) {
+        proc.kill(killSignal);
+      }
+    } catch (error) {
+      if (
+        !(
+          error &&
+          typeof error === "object" &&
+          "code" in error &&
+          error.code === "ESRCH"
+        )
+      )
+        throw error;
+    }
+  };
+  const stopProcess = () => {
+    if (stopping) return;
+    stopping = true;
+    killProcessGroup("SIGTERM");
+    forceKillId = setTimeout(() => killProcessGroup("SIGKILL"), 1_000);
+  };
 
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
-      proc.kill();
+      stopProcess();
       reject(new Error(`Script timeout after ${timeoutMs}ms`));
     }, timeoutMs);
   });
@@ -1463,7 +1709,7 @@ async function executeScript(
   const abortPromise = signal
     ? new Promise<never>((_, reject) => {
         const onAbort = () => {
-          proc.kill();
+          stopProcess();
           reject(new Error("Execution cancelled"));
         };
         if (signal.aborted) {
@@ -1494,6 +1740,16 @@ async function executeScript(
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
     abortCleanup?.();
+    if (stopping) {
+      try {
+        await proc.exited;
+        // A shell may exit before children that ignored the first signal.
+        killProcessGroup("SIGKILL");
+        await resultPromise.catch(() => {});
+      } finally {
+        if (forceKillId) clearTimeout(forceKillId);
+      }
+    }
   }
 }
 
@@ -3101,7 +3357,8 @@ async function executeStep(
       error instanceof PipelineExecutionError &&
       (APPROVAL_FAILURE_CODES.has(error.code) ||
         error.code === "WEBHOOK_WAIT_TIMEOUT" ||
-        error.code === "INVALID_WEBHOOK_WAIT")
+        error.code === "INVALID_WEBHOOK_WAIT" ||
+        error.code === "RUN_CLEANUP_FAILED")
     ) {
       return false;
     }
@@ -3125,7 +3382,7 @@ async function executeStep(
               type: "agent_task";
               config: AgentTaskConfig;
             };
-            return executeAgentTask(config.config, run.context, signal);
+            return executeAgentTask(config.config, run.context, run, signal);
           }
           case "conditional": {
             const config = step.config as {
@@ -3506,11 +3763,11 @@ async function executePipeline(
       }
 
       // Mark step as executed (avoid duplicates from loop iterations)
-      const approvalFailed = APPROVAL_FAILURE_CODES.has(
-        result.error?.code ?? "",
-      );
+      const requiresStop =
+        APPROVAL_FAILURE_CODES.has(result.error?.code ?? "") ||
+        result.error?.code === "RUN_CLEANUP_FAILED";
       if (
-        (result.success || (step.continueOnFailure && !approvalFailed)) &&
+        (result.success || (step.continueOnFailure && !requiresStop)) &&
         !run.executedStepIds.includes(stepId)
       ) {
         run.executedStepIds.push(stepId);
@@ -3518,7 +3775,7 @@ async function executePipeline(
       persistRunToDb(run);
 
       // Handle failure
-      if (!result.success && (!step.continueOnFailure || approvalFailed)) {
+      if (!result.success && (!step.continueOnFailure || requiresStop)) {
         throw new PipelineExecutionError(
           result.error?.code ?? "STEP_FAILED",
           `Step ${stepId} failed: ${result.error?.message}`,
@@ -3542,15 +3799,6 @@ async function executePipeline(
     run.completedAt = new Date();
     run.durationMs = run.completedAt.getTime() - run.startedAt.getTime();
 
-    // Update pipeline stats
-    pipeline.stats.totalRuns++;
-    pipeline.stats.successfulRuns++;
-    pipeline.stats.averageDurationMs =
-      (pipeline.stats.averageDurationMs * (pipeline.stats.totalRuns - 1) +
-        run.durationMs) /
-      pipeline.stats.totalRuns;
-    pipeline.lastRunAt = new Date();
-
     log.info(
       { pipelineId: pipeline.id, runId: run.id, durationMs: run.durationMs },
       "[PIPELINE] Pipeline completed successfully",
@@ -3570,11 +3818,6 @@ async function executePipeline(
         message: error instanceof Error ? error.message : String(error),
       };
 
-      // Update pipeline stats only for actual failures/cancellations
-      pipeline.stats.totalRuns++;
-      pipeline.stats.failedRuns++;
-      pipeline.lastRunAt = new Date();
-
       log.error(
         { error, pipelineId: pipeline.id, runId: run.id },
         "[PIPELINE] Pipeline failed",
@@ -3589,9 +3832,9 @@ async function executePipeline(
     throw error;
   } finally {
     try {
-      // Persist final run and pipeline stats to SQLite.
-      persistRunToDb(run);
-      persistPipelineToDb(pipeline);
+      // Completion must never overwrite an edited definition, schedule cursor,
+      // or the counters concurrently advanced by another executor.
+      persistRunCompletion(run);
     } finally {
       if (activeRunControllers.get(run.id)?.signal === signal) {
         activeRunControllers.delete(run.id);
@@ -3605,11 +3848,118 @@ async function executePipeline(
 // CRUD Operations
 // ============================================================================
 
+function persistRunCompletion(run: PipelineRun): void {
+  const definition = runDefinitions.get(run.id);
+  const state = runExecutionStates.get(run.id);
+  if (state?.cleanupError) {
+    run.status = "paused";
+    run.completedAt = undefined;
+    run.durationMs = undefined;
+    run.error = { code: "RUN_CLEANUP_FAILED", message: state.cleanupError };
+  }
+  const terminal = ["completed", "failed", "cancelled"].includes(run.status);
+  const settledState = state ? { ...state, executionSettled: true } : undefined;
+  if (!terminal || !definition || !state) {
+    persistRunToDb(
+      run,
+      definition && settledState
+        ? { definition, executionState: settledState }
+        : undefined,
+    );
+    if (settledState) runExecutionStates.set(run.id, settledState);
+    return;
+  }
+  const completionState = {
+    ...state,
+    executionSettled: true,
+    completionRecorded: true,
+  };
+  sqlite
+    .transaction(() => {
+      const row = sqlite
+        .query(
+          "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+        )
+        .get(run.id) as { execution_state: unknown } | null;
+      const persistedState = parseJsonColumn<RunExecutionState>(
+        row?.execution_state,
+        { approvals: {} },
+      );
+      persistRunToDb(run, { definition, executionState: completionState });
+      if (!persistedState.completionRecorded) {
+        sqlite
+          .query(`UPDATE pipelines SET
+        average_duration_ms = (average_duration_ms * total_runs + ?) / (total_runs + 1),
+        total_runs = total_runs + 1,
+        successful_runs = successful_runs + ?, failed_runs = failed_runs + ?, last_run_at = ?
+        WHERE id = ?`)
+          .run(
+            Math.max(0, run.durationMs ?? 0),
+            run.status === "completed" ? 1 : 0,
+            run.status === "completed" ? 0 : 1,
+            run.completedAt?.getTime() ?? Date.now(),
+            run.pipelineId,
+          );
+      }
+    })
+    .immediate();
+  runExecutionStates.set(run.id, completionState);
+  refreshPipelineFromDb(run.pipelineId);
+}
+
+/** Called in the same transaction as a definition edit. Cursor state has its
+ * own row so finishing an older run cannot restore an obsolete schedule. */
+function syncPipelineSchedule(pipeline: Pipeline, now: Date): void {
+  if (
+    pipeline.trigger.type !== "schedule" ||
+    pipeline.trigger.config.type !== "schedule"
+  ) {
+    sqlite
+      .query("DELETE FROM pipeline_schedules WHERE pipeline_id = ?")
+      .run(pipeline.id);
+    sqlite
+      .query("UPDATE pipelines SET next_trigger_at = NULL WHERE id = ?")
+      .run(pipeline.id);
+    delete pipeline.trigger.nextTriggerAt;
+    return;
+  }
+  const config = pipeline.trigger.config.config;
+  const next =
+    pipeline.enabled && pipeline.trigger.enabled
+      ? nextPipelineSchedule(config, now)
+      : undefined;
+  sqlite
+    .query(`INSERT INTO pipeline_schedules (
+    id, pipeline_id, cron, timezone, start_date, end_date, enabled, next_run_at, created_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET cron = excluded.cron, timezone = excluded.timezone,
+    start_date = excluded.start_date, end_date = excluded.end_date, enabled = excluded.enabled,
+    next_run_at = excluded.next_run_at, updated_at = excluded.updated_at`)
+    .run(
+      pipeline.id,
+      pipeline.id,
+      config.cron,
+      config.timezone ?? "UTC",
+      config.startDate ? Date.parse(config.startDate) : null,
+      config.endDate ? Date.parse(config.endDate) : null,
+      pipeline.enabled && pipeline.trigger.enabled ? 1 : 0,
+      next?.getTime() ?? null,
+      now.getTime(),
+      now.getTime(),
+    );
+  sqlite
+    .query("UPDATE pipelines SET next_trigger_at = ? WHERE id = ?")
+    .run(next?.getTime() ?? null, pipeline.id);
+  if (next) pipeline.trigger.nextTriggerAt = next;
+  else delete pipeline.trigger.nextTriggerAt;
+}
+
 /**
  * Create a new pipeline.
  */
 export function createPipeline(input: CreatePipelineInput): Pipeline {
   hydratePipelinesAndRunsFromDb();
+  validatePipelineTrigger(input.trigger);
   const log = getLogger();
   const id = generatePipelineId();
 
@@ -3651,7 +4001,12 @@ export function createPipeline(input: CreatePipelineInput): Pipeline {
     },
   };
 
-  persistPipelineToDb(pipeline);
+  sqlite
+    .transaction(() => {
+      persistPipelineToDb(pipeline);
+      syncPipelineSchedule(pipeline, pipeline.createdAt);
+    })
+    .immediate();
   pipelines.set(id, pipeline);
 
   log.info({ pipelineId: id, name: input.name }, "[PIPELINE] Created pipeline");
@@ -3664,7 +4019,7 @@ export function createPipeline(input: CreatePipelineInput): Pipeline {
  */
 export function getPipeline(id: string): Pipeline | undefined {
   hydratePipelinesAndRunsFromDb();
-  return pipelines.get(id);
+  return refreshPipelineFromDb(id);
 }
 
 /**
@@ -3675,79 +4030,91 @@ export function updatePipeline(
   input: UpdatePipelineInput,
 ): Pipeline | undefined {
   hydratePipelinesAndRunsFromDb();
-  const pipeline = pipelines.get(id);
-  if (!pipeline) {
-    return undefined;
-  }
-
-  // Update fields
-  if (input.name !== undefined) pipeline.name = input.name;
-  if (input.description !== undefined) pipeline.description = input.description;
-  if (input.enabled !== undefined) pipeline.enabled = input.enabled;
-  if (input.contextDefaults !== undefined)
-    pipeline.contextDefaults = input.contextDefaults;
-  if (input.retryPolicy !== undefined) pipeline.retryPolicy = input.retryPolicy;
-  if (input.tags !== undefined) pipeline.tags = input.tags;
-
-  // Update trigger
-  if (input.trigger) {
-    if (input.trigger.type !== undefined)
-      pipeline.trigger.type = input.trigger.type;
-    if (input.trigger.config !== undefined)
-      pipeline.trigger.config = input.trigger.config;
-    if (input.trigger.enabled !== undefined)
-      pipeline.trigger.enabled = input.trigger.enabled;
-  }
-
-  // Update steps (replace all)
-  if (input.steps) {
-    const previousSteps = new Map(
-      pipeline.steps.map((step) => [step.id, step]),
-    );
-    pipeline.steps = input.steps.map((s) => {
-      let config = s.config;
-      const previous = previousSteps.get(s.id)?.config;
-      // Responses omit the secret; an edit round-trip must not remove it.
-      // An explicit empty token clears this optional additional credential.
-      if (
-        config.type === "wait" &&
-        config.config.mode === "webhook" &&
-        config.config.webhookToken === undefined &&
-        previous?.type === "wait" &&
-        previous.config.webhookToken !== undefined
-      ) {
-        config = {
-          ...config,
-          config: {
-            ...config.config,
-            webhookToken: previous.config.webhookToken,
-          },
-        };
+  return sqlite
+    .transaction(() => {
+      const current = refreshPipelineFromDb(id);
+      if (!current) {
+        return undefined;
       }
-      return {
-        id: s.id,
-        name: s.name,
-        description: s.description,
-        type: s.type,
-        config,
-        status: "pending" as StepStatus,
-        dependsOn: s.dependsOn,
-        retryPolicy: s.retryPolicy,
-        condition: s.condition,
-        continueOnFailure: s.continueOnFailure,
-        timeout: s.timeout,
-      };
-    });
-  }
+      const pipeline = structuredClone(current);
 
-  pipeline.version++;
-  pipeline.updatedAt = new Date();
-  persistPipelineToDb(pipeline);
+      // Update fields
+      if (input.name !== undefined) pipeline.name = input.name;
+      if (input.description !== undefined)
+        pipeline.description = input.description;
+      if (input.enabled !== undefined) pipeline.enabled = input.enabled;
+      if (input.contextDefaults !== undefined)
+        pipeline.contextDefaults = input.contextDefaults;
+      if (input.retryPolicy !== undefined)
+        pipeline.retryPolicy = input.retryPolicy;
+      if (input.tags !== undefined) pipeline.tags = input.tags;
 
-  const log = getLogger();
-  log.info({ pipelineId: id }, "[PIPELINE] Updated pipeline");
+      // Update trigger
+      if (input.trigger) {
+        if (input.trigger.type !== undefined)
+          pipeline.trigger.type = input.trigger.type;
+        if (input.trigger.config !== undefined)
+          pipeline.trigger.config = input.trigger.config;
+        if (input.trigger.enabled !== undefined)
+          pipeline.trigger.enabled = input.trigger.enabled;
+      }
+      validatePipelineTrigger(pipeline.trigger);
 
-  return pipeline;
+      // Update steps (replace all)
+      if (input.steps) {
+        const previousSteps = new Map(
+          pipeline.steps.map((step) => [step.id, step]),
+        );
+        pipeline.steps = input.steps.map((s) => {
+          let config = s.config;
+          const previous = previousSteps.get(s.id)?.config;
+          // Responses omit the secret; an edit round-trip must not remove it.
+          // An explicit empty token clears this optional additional credential.
+          if (
+            config.type === "wait" &&
+            config.config.mode === "webhook" &&
+            config.config.webhookToken === undefined &&
+            previous?.type === "wait" &&
+            previous.config.webhookToken !== undefined
+          ) {
+            config = {
+              ...config,
+              config: {
+                ...config.config,
+                webhookToken: previous.config.webhookToken,
+              },
+            };
+          }
+          return {
+            id: s.id,
+            name: s.name,
+            description: s.description,
+            type: s.type,
+            config,
+            status: "pending" as StepStatus,
+            dependsOn: s.dependsOn,
+            retryPolicy: s.retryPolicy,
+            condition: s.condition,
+            continueOnFailure: s.continueOnFailure,
+            timeout: s.timeout,
+          };
+        });
+      }
+
+      pipeline.version++;
+      pipeline.updatedAt = new Date();
+      persistPipelineToDb(pipeline);
+      if (input.trigger !== undefined || input.enabled !== undefined) {
+        syncPipelineSchedule(pipeline, pipeline.updatedAt);
+      }
+      pipelines.set(id, pipeline);
+
+      const log = getLogger();
+      log.info({ pipelineId: id }, "[PIPELINE] Updated pipeline");
+
+      return pipeline;
+    })
+    .immediate();
 }
 
 /**
@@ -3779,7 +4146,11 @@ export function listPipelines(filter: PipelineFilter = {}): {
   nextCursor?: string;
 } {
   hydratePipelinesAndRunsFromDb();
-  let result = Array.from(pipelines.values());
+  let result = (
+    sqlite.query("SELECT * FROM pipelines").all() as Array<
+      Record<string, unknown>
+    >
+  ).map(pipelineFromRow);
 
   // Apply filters
   if (filter.enabled !== undefined) {
@@ -3861,33 +4232,24 @@ function startRunExecution(
   });
 }
 
-/**
- * Start a pipeline run.
- */
-export async function runPipeline(
-  id: string,
-  options: {
-    triggeredBy?: {
-      type: "user" | "schedule" | "webhook" | "bead_event" | "api";
-      id?: string;
-    };
-    params?: Record<string, unknown>;
-  } = {},
-): Promise<PipelineRun> {
-  hydratePipelinesAndRunsFromDb();
-  const log = getLogger();
-  const pipeline = pipelines.get(id);
+interface PipelineRunOptions {
+  triggeredBy?: PipelineRun["triggeredBy"];
+  params?: Record<string, unknown>;
+}
 
-  if (!pipeline) {
-    throw new Error(`Pipeline ${id} not found`);
-  }
+interface PreparedPipelineRun {
+  run: PipelineRun;
+  definition: RunDefinition;
+  executionState: RunExecutionState;
+}
 
-  if (!pipeline.enabled) {
-    throw new Error(`Pipeline ${id} is disabled`);
-  }
-
+/** Build a durable admission without launching work or mutating runtime maps. */
+function preparePipelineRun(
+  pipeline: Pipeline,
+  options: PipelineRunOptions,
+  now: Date,
+): PreparedPipelineRun {
   const runId = generateRunId();
-  const abortController = new AbortController();
   const definition: RunDefinition = {
     version: pipeline.version,
     steps: structuredClone(pipeline.steps),
@@ -3899,7 +4261,7 @@ export async function runPipeline(
   // Create run record with a deep copy of steps to isolate state
   const run: PipelineRun = {
     id: runId,
-    pipelineId: id,
+    pipelineId: pipeline.id,
     pipelineVersion: definition.version,
     status: "running",
     currentStepIndex: 0,
@@ -3910,7 +4272,7 @@ export async function runPipeline(
     }),
     triggerParams: structuredClone(options.params),
     triggeredBy: structuredClone(options.triggeredBy ?? { type: "api" }),
-    startedAt: new Date(),
+    startedAt: now,
     steps: structuredClone(definition.steps).map((s) => ({
       ...s,
       status: "pending", // Reset status for the run
@@ -3920,27 +4282,201 @@ export async function runPipeline(
     })),
   };
 
-  runDefinitions.set(runId, definition);
-  runExecutionStates.set(runId, { approvals: {} });
-  try {
-    persistRunToDb(run);
-  } catch (error) {
-    runDefinitions.delete(runId);
-    runExecutionStates.delete(runId);
-    throw error;
-  }
-  runs.set(runId, run);
-  activeRunControllers.set(runId, abortController);
+  return {
+    run,
+    definition,
+    executionState: {
+      approvals: {},
+      owner: createPipelineRunOwner(),
+      executionSettled: false,
+    },
+  };
+}
 
-  log.info(
-    { pipelineId: id, runId, triggeredBy: run.triggeredBy },
+/** Called only after the transaction containing the run snapshot commits. */
+function activatePipelineRun(
+  pipeline: Pipeline,
+  prepared: PreparedPipelineRun,
+): PipelineRun {
+  const { run, definition, executionState } = prepared;
+  const abortController = new AbortController();
+  runDefinitions.set(run.id, definition);
+  runExecutionStates.set(run.id, executionState);
+  runs.set(run.id, run);
+  activeRunControllers.set(run.id, abortController);
+  getLogger().info(
+    { pipelineId: pipeline.id, runId: run.id, triggeredBy: run.triggeredBy },
     "[PIPELINE] Starting run",
   );
-
-  // Execute pipeline in background
   startRunExecution(pipeline, run, abortController.signal);
-
   return run;
+}
+
+/** Start a manually requested run using the latest durable definition. */
+export async function runPipeline(
+  id: string,
+  options: PipelineRunOptions = {},
+): Promise<PipelineRun> {
+  hydratePipelinesAndRunsFromDb();
+  const admission = sqlite
+    .transaction(() => {
+      const pipeline = refreshPipelineFromDb(id);
+      if (!pipeline) throw new Error(`Pipeline ${id} not found`);
+      if (!pipeline.enabled) throw new Error(`Pipeline ${id} is disabled`);
+      const prepared = preparePipelineRun(pipeline, options, new Date());
+      persistRunToDb(prepared.run, prepared);
+      return { pipeline, prepared };
+    })
+    .immediate();
+  return activatePipelineRun(admission.pipeline, admission.prepared);
+}
+
+/**
+ * Atomically claim due occurrences with their immutable run snapshots. Missed
+ * ticks coalesce into one run; an active or explicitly paused run prevents
+ * automatic overlap. A crash after admission leaves one recoverable paused
+ * run, never an automatically repeated external operation.
+ */
+export async function dispatchScheduledPipelines(
+  now = new Date(),
+): Promise<PipelineRun[]> {
+  ensurePipelineTables();
+  if (getMaintenanceState().mode !== "running") return [];
+  if (!Number.isFinite(now.getTime()))
+    throw new Error("Invalid scheduler time");
+
+  // Older definitions have never had a dispatcher. Arm them from now, without
+  // manufacturing executions for the months before scheduling was supported.
+  const unarmed = sqlite
+    .query(`SELECT p.* FROM pipelines p
+    LEFT JOIN pipeline_schedules s ON s.pipeline_id = p.id
+    WHERE p.trigger_type = 'schedule' AND s.id IS NULL AND p.id > ?
+    ORDER BY p.id LIMIT 100`)
+    .all(scheduleArmCursor) as Array<Record<string, unknown>>;
+  scheduleArmCursor = unarmed.length
+    ? String(unarmed[unarmed.length - 1]!["id"])
+    : "";
+  for (const row of unarmed) {
+    try {
+      sqlite
+        .transaction(() => {
+          if (
+            sqlite
+              .query("SELECT id FROM pipeline_schedules WHERE pipeline_id = ?")
+              .get(String(row["id"]))
+          )
+            return;
+          const pipeline = refreshPipelineFromDb(String(row["id"]));
+          if (pipeline) syncPipelineSchedule(pipeline, now);
+        })
+        .immediate();
+    } catch (error) {
+      getLogger().error(
+        { error, pipelineId: row["id"] },
+        "Unable to arm persisted pipeline schedule",
+      );
+    }
+  }
+
+  const candidates = sqlite
+    .query(`SELECT s.pipeline_id FROM pipeline_schedules s
+    JOIN pipelines p ON p.id = s.pipeline_id
+    WHERE s.enabled = 1 AND p.enabled = 1 AND p.trigger_enabled = 1
+      AND p.trigger_type = 'schedule' AND s.next_run_at <= ?
+      AND NOT EXISTS (
+        SELECT 1 FROM pipeline_runs r
+        LEFT JOIN pipeline_run_snapshots snapshot ON snapshot.run_id = r.id
+        WHERE r.pipeline_id = p.id AND (r.status IN ('running', 'paused') OR
+          (r.status = 'cancelled' AND json_extract(snapshot.execution_state, '$.executionSettled') = 0))
+      )
+    ORDER BY s.next_run_at, s.pipeline_id LIMIT 100`)
+    .all(now.getTime()) as Array<{ pipeline_id: string }>;
+  const admitted: PipelineRun[] = [];
+  for (const candidate of candidates) {
+    if (getMaintenanceState().mode !== "running") break;
+    const admission = sqlite
+      .transaction(() => {
+        const pipeline = refreshPipelineFromDb(candidate.pipeline_id);
+        if (
+          !pipeline?.enabled ||
+          !pipeline.trigger.enabled ||
+          pipeline.trigger.config.type !== "schedule"
+        )
+          return undefined;
+        const schedule = sqlite
+          .query(
+            "SELECT enabled, next_run_at FROM pipeline_schedules WHERE pipeline_id = ?",
+          )
+          .get(pipeline.id) as {
+          enabled: number;
+          next_run_at: number | null;
+        } | null;
+        if (
+          !schedule?.enabled ||
+          schedule.next_run_at === null ||
+          schedule.next_run_at > now.getTime()
+        )
+          return undefined;
+        const config = pipeline.trigger.config.config;
+        if (config.endDate && now.getTime() > Date.parse(config.endDate)) {
+          sqlite
+            .query(
+              "UPDATE pipeline_schedules SET next_run_at = NULL WHERE pipeline_id = ?",
+            )
+            .run(pipeline.id);
+          sqlite
+            .query("UPDATE pipelines SET next_trigger_at = NULL WHERE id = ?")
+            .run(pipeline.id);
+          return undefined;
+        }
+        if (
+          sqlite
+            .query(`SELECT r.id FROM pipeline_runs r
+        LEFT JOIN pipeline_run_snapshots snapshot ON snapshot.run_id = r.id
+        WHERE r.pipeline_id = ? AND (r.status IN ('running', 'paused') OR
+          (r.status = 'cancelled' AND json_extract(snapshot.execution_state, '$.executionSettled') = 0))
+        LIMIT 1`)
+            .get(pipeline.id)
+        )
+          return undefined;
+        const occurrence = new Date(schedule.next_run_at);
+        const next = nextPipelineSchedule(config, now);
+        const prepared = preparePipelineRun(
+          pipeline,
+          {
+            triggeredBy: { type: "schedule", id: occurrence.toISOString() },
+            params: { scheduledAt: occurrence.toISOString() },
+          },
+          now,
+        );
+        persistRunToDb(prepared.run, prepared);
+        sqlite
+          .query(`UPDATE pipeline_schedules SET next_run_at = ?, last_run_at = ?,
+        last_run_id = ?, run_count = run_count + 1, updated_at = ? WHERE pipeline_id = ?`)
+          .run(
+            next?.getTime() ?? null,
+            occurrence.getTime(),
+            prepared.run.id,
+            now.getTime(),
+            pipeline.id,
+          );
+        sqlite
+          .query(
+            "UPDATE pipelines SET next_trigger_at = ?, last_triggered_at = ? WHERE id = ?",
+          )
+          .run(next?.getTime() ?? null, occurrence.getTime(), pipeline.id);
+        pipeline.trigger.lastTriggeredAt = occurrence;
+        if (next) pipeline.trigger.nextTriggerAt = next;
+        else delete pipeline.trigger.nextTriggerAt;
+        return { pipeline, prepared };
+      })
+      .immediate();
+    if (admission)
+      admitted.push(
+        activatePipelineRun(admission.pipeline, admission.prepared),
+      );
+  }
+  return admitted;
 }
 
 /**
@@ -3953,14 +4489,23 @@ export function pauseRun(runId: string): PipelineRun | undefined {
     return undefined;
   }
 
-  // Set status first, then abort (executePipeline checks status before overwriting)
-  run.status = "paused";
-  try {
-    persistRunToDb(run);
-  } finally {
-    // Stop side effects even if durable storage became unavailable.
-    activeRunControllers.get(runId)?.abort();
-  }
+  const paused = sqlite
+    .transaction(() => {
+      const saved = readPersistedRunState(runId);
+      if (!saved || saved.status !== "running") return false;
+      assertRunMutationOwnership(saved.executionState?.owner);
+      // Set status first, then abort (executePipeline checks it before overwriting).
+      run.status = "paused";
+      try {
+        persistRunToDb(run);
+      } finally {
+        // Stop local side effects even if durable storage became unavailable.
+        activeRunControllers.get(runId)?.abort();
+      }
+      return true;
+    })
+    .immediate();
+  if (!paused) return undefined;
 
   const log = getLogger();
   log.info({ runId }, "[PIPELINE] Run paused");
@@ -4012,16 +4557,36 @@ export async function resumeRun(
     );
   }
 
-  const previousError = run.error;
-  run.status = "running";
-  run.error = undefined;
-  try {
-    persistRunToDb(run);
-  } catch (error) {
-    run.status = "paused";
-    run.error = previousError;
-    throw error;
-  }
+  const resumed = sqlite
+    .transaction(() => {
+      const saved = readPersistedRunState(runId);
+      if (!saved || saved.status !== "paused") return false;
+      assertRunMutationOwnership(saved.executionState?.owner);
+      const previousError = run.error;
+      const previousState = runExecutionStates.get(runId);
+      // Claim the paused row and its execution owner in the same transaction.
+      // A competing gateway cannot resume the same snapshot a second time.
+      runExecutionStates.set(runId, {
+        ...(saved.executionState ?? previousState ?? { approvals: {} }),
+        owner: createPipelineRunOwner(),
+        executionSettled: false,
+      });
+      delete runExecutionStates.get(runId)!.cleanupError;
+      run.status = "running";
+      run.error = undefined;
+      try {
+        persistRunToDb(run);
+      } catch (error) {
+        run.status = "paused";
+        run.error = previousError;
+        if (previousState) runExecutionStates.set(runId, previousState);
+        else runExecutionStates.delete(runId);
+        throw error;
+      }
+      return true;
+    })
+    .immediate();
+  if (!resumed) return undefined;
   const abortController = new AbortController();
   activeRunControllers.set(runId, abortController);
 
@@ -4045,16 +4610,27 @@ export function cancelRun(runId: string): PipelineRun | undefined {
     return undefined;
   }
 
-  // Abort the run
-  const controller = activeRunControllers.get(runId);
-  if (controller) {
-    controller.abort();
-  }
-
-  run.status = "cancelled";
-  run.completedAt = new Date();
-  run.durationMs = run.completedAt.getTime() - run.startedAt.getTime();
-  persistRunToDb(run);
+  const cancelled = sqlite
+    .transaction(() => {
+      const saved = readPersistedRunState(runId);
+      if (!saved || (saved.status !== "running" && saved.status !== "paused")) {
+        return false;
+      }
+      assertRunMutationOwnership(saved.executionState?.owner);
+      activeRunControllers.get(runId)?.abort();
+      run.status = "cancelled";
+      run.completedAt = new Date();
+      run.durationMs = run.completedAt.getTime() - run.startedAt.getTime();
+      if (!activeRunExecutions.has(runId)) {
+        const state = runExecutionStates.get(runId);
+        if (state) delete state.cleanupError;
+      }
+      if (activeRunExecutions.has(runId)) persistRunToDb(run);
+      else persistRunCompletion(run);
+      return true;
+    })
+    .immediate();
+  if (!cancelled) return undefined;
 
   log.info({ runId }, "[PIPELINE] Run cancelled");
 
@@ -4177,6 +4753,7 @@ export async function clearAll(): Promise<void> {
   pendingApprovals.clear();
   activeRunControllers.clear();
   activeRunExecutions.clear();
+  scheduleArmCursor = "";
   pendingWebhooks.clear();
   pipelinesHydrated = true;
   ensurePipelineTables();
@@ -4184,6 +4761,7 @@ export async function clearAll(): Promise<void> {
     sqlite.query(`DELETE FROM pipeline_run_snapshots`).run();
     sqlite.query(`DELETE FROM pipeline_step_results`).run();
     sqlite.query(`DELETE FROM pipeline_runs`).run();
+    sqlite.query(`DELETE FROM pipeline_schedules`).run();
     sqlite.query(`DELETE FROM pipelines`).run();
   })();
 }

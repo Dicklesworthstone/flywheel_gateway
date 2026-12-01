@@ -41,6 +41,7 @@ import {
   TRANSFORM_REDUCE_ALLOWED_IDENTIFIERS,
   updatePipeline,
 } from "../services/pipeline.service";
+import { PipelineScheduleError } from "../services/pipeline-scheduler.service";
 import {
   sendError,
   sendInternalError,
@@ -428,6 +429,10 @@ function handleError(error: unknown, c: Context) {
 
   if (error instanceof PipelineResumeError) {
     return sendError(c, error.code, error.message, 409);
+  }
+
+  if (error instanceof PipelineScheduleError) {
+    return sendError(c, error.code, error.message, 400);
   }
 
   if (error instanceof z.ZodError) {
