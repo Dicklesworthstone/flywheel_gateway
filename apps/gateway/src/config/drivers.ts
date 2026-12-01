@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import {
+  type AcpPermissionRequest,
   type ClaudeToolRequest,
   createAcpDriver,
   createClaudeDriver,
@@ -22,8 +23,100 @@ import type {
   SafetyRule,
 } from "../services/safety-rules.engine";
 
+/** Route ACP's explicit permission requests through the durable approval flow. */
+export async function authorizeAcpTool(request: AcpPermissionRequest): Promise<{
+  allowed: boolean;
+  reason?: string;
+}> {
+  request.signal.throwIfAborted();
+  const { toolCall } = request;
+  const raw = toolCall["rawInput"];
+  const input: Record<string, unknown> =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? { ...(raw as Record<string, unknown>) }
+      : { value: raw };
+  const kind = toolCall["kind"];
+  const toolName =
+    kind === "read"
+      ? "Read"
+      : kind === "edit"
+        ? "Edit"
+        : kind === "execute"
+          ? "Bash"
+          : kind === "fetch"
+            ? "WebFetch"
+            : "ACP tool";
+  const operations: SafetyOperation[] = [];
+  // ACP names/titles are display text, not a trusted policy category. Check
+  // every independently described effect before creating a single approval.
+  if (typeof input["command"] === "string") {
+    operations.push({
+      type: "execution",
+      fields: { command: input["command"], tool: toolName },
+    });
+  }
+  if (typeof input["url"] === "string") {
+    operations.push({
+      type: "network",
+      fields: { url: input["url"], tool: toolName },
+    });
+  }
+  // Location metadata can add a path policy check; it never grants permission.
+  // Check every reported path, not merely the first file in a multi-file edit.
+  const locations = Array.isArray(toolCall["locations"])
+    ? toolCall["locations"]
+    : [];
+  for (const location of locations) {
+    if (
+      !location ||
+      typeof location !== "object" ||
+      !("path" in location) ||
+      typeof location.path !== "string"
+    )
+      continue;
+    operations.push({
+      type: "filesystem",
+      fields: {
+        path: resolve(request.agent.workingDirectory, location.path),
+        operation: kind === "read" ? "read" : "write",
+        tool: toolName,
+      },
+    });
+  }
+  return authorizeGatewayTool(
+    {
+      agent: request.agent,
+      toolName,
+      toolUseId:
+        typeof toolCall["toolCallId"] === "string"
+          ? toolCall["toolCallId"]
+          : "acp-tool",
+      input: { ...input, acpToolCall: toolCall },
+      signal: request.signal,
+      permissionPrompt: true,
+      reason:
+        typeof toolCall["title"] === "string"
+          ? toolCall["title"]
+          : `${toolName} requires permission`,
+    },
+    "acp",
+    operations,
+  );
+}
+
 /** Bind native SDK permission prompts to the gateway's durable approval queue. */
-export async function authorizeClaudeTool(request: ClaudeToolRequest): Promise<{
+export function authorizeClaudeTool(request: ClaudeToolRequest): Promise<{
+  allowed: boolean;
+  reason?: string;
+}> {
+  return authorizeGatewayTool(request, "sdk");
+}
+
+async function authorizeGatewayTool(
+  request: ClaudeToolRequest,
+  source: "sdk" | "acp",
+  additionalOperations: SafetyOperation[] = [],
+): Promise<{
   allowed: boolean;
   reason?: string;
 }> {
@@ -60,14 +153,17 @@ export async function authorizeClaudeTool(request: ClaudeToolRequest): Promise<{
           type: "execution",
           fields: { command: command ?? toolName, tool: toolName },
         };
-  const operations = [primaryOperation];
+  const operations = [primaryOperation, ...additionalOperations];
   if (command) {
     // Shell wrappers and chained commands can contain git operations anywhere.
     // Run git policies as well as execution policies without parsing the shell.
     operations.push({ type: "git", fields: { command, tool: toolName } });
   }
   const checks = [];
-  for (const operation of operations) {
+  const uniqueOperations = new Map(
+    operations.map((operation) => [JSON.stringify(operation), operation]),
+  );
+  for (const operation of uniqueOperations.values()) {
     const check = await preFlightCheck({
       agentId: agent.id,
       sessionId: agent.id,
@@ -97,8 +193,9 @@ export async function authorizeClaudeTool(request: ClaudeToolRequest): Promise<{
   const rule: SafetyRule = checks
     .flatMap(({ check }) => check.violations)
     .find((violation) => violation.rule.action === "approve")?.rule ?? {
-    id: "claude-sdk-permission",
-    name: "Claude SDK tool permission",
+    id: source === "acp" ? "acp-permission" : "claude-sdk-permission",
+    name:
+      source === "acp" ? "ACP tool permission" : "Claude SDK tool permission",
     description: reason,
     category: operation.type,
     conditions: [],
@@ -123,6 +220,7 @@ export async function authorizeClaudeTool(request: ClaudeToolRequest): Promise<{
         toolName,
         toolUseId,
         input,
+        source,
         nativePermissionPrompt: request.permissionPrompt,
       },
     },
@@ -160,7 +258,7 @@ export async function authorizeClaudeTool(request: ClaudeToolRequest): Promise<{
     }
     return {
       allowed: false,
-      reason: "Tool permission expired or the SDK request was cancelled",
+      reason: "Tool permission expired or the agent request was cancelled",
     };
   } finally {
     // A cancelled request never leaves a live approval capable of executing later.
@@ -168,7 +266,7 @@ export async function authorizeClaudeTool(request: ClaudeToolRequest): Promise<{
       await cancelApproval(
         approval.id,
         agent.id,
-        "SDK request cancelled or permission expired",
+        "Agent request cancelled or permission expired",
       );
     }
   }
@@ -198,7 +296,14 @@ export function registerDrivers() {
 
   const acpDriverEntry: DriverRegistryEntry = {
     type: "acp",
-    factory: createAcpDriver,
+    factory: (options) =>
+      createAcpDriver({
+        ...options,
+        authorizeTool: authorizeAcpTool,
+        ...(process.env["FLYWHEEL_ACP_BINARY"] && {
+          agentBinary: process.env["FLYWHEEL_ACP_BINARY"],
+        }),
+      }),
     description: "ACP (Agent Client Protocol) Driver",
     // The registered ACP factory uses the Claude adapter. Other providers
     // require their own configured adapter, not just a different model name.
@@ -207,12 +312,12 @@ export function registerDrivers() {
       usageAccounting: false,
       streaming: true,
       interrupt: true,
-      checkpoint: true,
+      checkpoint: false,
       fileOperations: true,
       terminalAttach: false,
       structuredEvents: true,
       toolCalls: true,
-      diffRendering: true,
+      diffRendering: false,
     },
   };
 

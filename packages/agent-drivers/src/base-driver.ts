@@ -773,8 +773,8 @@ function getDefaultCapabilities(type: AgentDriverType): DriverCapabilities {
         toolCalls: true,
         fileOperations: true,
         terminalAttach: false,
-        diffRendering: true,
-        checkpoint: true,
+        diffRendering: false,
+        checkpoint: false,
         interrupt: true,
         streaming: true,
       };

@@ -145,7 +145,9 @@ describe("BaseDriver", () => {
       const opts = createDriverOptions("acp");
 
       expect(opts.driverType).toBe("acp");
-      expect(opts.capabilities.diffRendering).toBe(true);
+      expect(opts.capabilities.diffRendering).toBe(false);
+      expect(opts.capabilities.checkpoint).toBe(false);
+      expect(opts.capabilities.usageAccounting).toBe(false);
     });
 
     it("should create default options for Claude Code WS driver", () => {
@@ -490,8 +492,12 @@ describe("BaseDriver", () => {
         promptTokens: 2000,
         totalTokens: 2000,
       });
-      expect((await driver.getState(agentConfig.id)).contextUsage).toBeUndefined();
-      expect((await driver.getState(agentConfig.id)).contextHealth).toBe("healthy");
+      expect(
+        (await driver.getState(agentConfig.id)).contextUsage,
+      ).toBeUndefined();
+      expect((await driver.getState(agentConfig.id)).contextHealth).toBe(
+        "healthy",
+      );
 
       driver.testSetContextUsage(agentConfig.id, {
         tokens: 850,
@@ -501,7 +507,9 @@ describe("BaseDriver", () => {
         promptTokens: 1000,
         totalTokens: 1000,
       });
-      expect((await driver.getState(agentConfig.id)).contextHealth).toBe("critical");
+      expect((await driver.getState(agentConfig.id)).contextHealth).toBe(
+        "critical",
+      );
 
       driver.testSetContextUsage(agentConfig.id, {
         tokens: 100,
@@ -523,15 +531,25 @@ describe("BaseDriver", () => {
         [850, "critical"],
         [950, "emergency"],
       ] as const) {
-        driver.testSetContextUsage(agentConfig.id, { tokens, estimated: false });
-        expect((await driver.getState(agentConfig.id)).contextHealth).toBe(expected);
+        driver.testSetContextUsage(agentConfig.id, {
+          tokens,
+          estimated: false,
+        });
+        expect((await driver.getState(agentConfig.id)).contextHealth).toBe(
+          expected,
+        );
       }
       for (const tokens of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
         expect(() =>
-          driver.testSetContextUsage(agentConfig.id, { tokens, estimated: false }),
+          driver.testSetContextUsage(agentConfig.id, {
+            tokens,
+            estimated: false,
+          }),
         ).toThrow("Context usage");
       }
-      expect((await driver.getState(agentConfig.id)).contextUsage?.tokens).toBe(950);
+      expect((await driver.getState(agentConfig.id)).contextUsage?.tokens).toBe(
+        950,
+      );
       await driver.terminate(agentConfig.id);
     });
 

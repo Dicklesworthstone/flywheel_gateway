@@ -57,6 +57,26 @@ OPENAI_API_KEY=""
 GOOGLE_AI_API_KEY=""
 ```
 
+### ACP agent execution
+
+The ACP driver launches an actual [ACP v1](https://agentclientprotocol.com/protocol/v1/initialization) adapter over JSON-RPC on stdio. The default adapter is [Claude Agent ACP](https://github.com/agentclientprotocol/claude-agent-acp). Install it and configure its authentication before selecting the driver:
+
+```bash
+bun install --global @agentclientprotocol/claude-agent-acp
+
+# Add to the gateway environment after configuring adapter authentication
+AGENT_DRIVER=acp
+FLYWHEEL_ACP_BINARY=claude-agent-acp
+```
+
+The binary must be an ACP adapter; a normal `claude --print` command is not compatible. `FLYWHEEL_ACP_BINARY` may also be an absolute executable path. The registered adapter supports Claude. Applications using the driver package directly can supply a different adapter, literal arguments, a per-process environment, and its provider through `createAcpDriver`.
+
+Create agents with an absolute workspace directory and the exact model ID advertised by the adapter's model configuration option. Session creation fails if the model cannot be selected and confirmed. The health probe negotiates the protocol without creating a conversation or sending a paid prompt.
+
+Text, thoughts, tool activity, file-operation metadata, and available active-context measurements stream through the existing agent events. Cancellation uses `session/cancel` and waits for the active prompt to settle. Explicit adapter permission requests enter the gateway's durable approval queue; a decision grants only one execution, and cancellation invalidates pending permission. The adapter owns execution of its tools and decides when to request permission, so its own tool policy must also be configured appropriately. Unsupported client filesystem and terminal RPCs are rejected.
+
+ACP does not provide portable checkpoint rewind or reliable billable input/output token accounting in this implementation. Those capabilities remain disabled, including for budget-based driver selection. A configured `systemPrompt` is sent once as operator-provided user context because ACP has no standard system-message override. Authentication stays with the configured adapter; this path does not activate or rotate CAAM profiles.
+
 ## Architecture
 
 ```

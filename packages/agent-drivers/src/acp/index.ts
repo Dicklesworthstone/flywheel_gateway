@@ -8,5 +8,6 @@
 export {
   AcpDriver,
   type AcpDriverOptions,
+  type AcpPermissionRequest,
   createAcpDriver,
 } from "./acp-driver";

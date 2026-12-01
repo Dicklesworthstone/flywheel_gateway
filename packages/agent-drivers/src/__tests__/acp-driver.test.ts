@@ -1,641 +1,547 @@
-/**
- * Tests for the ACP Driver.
- */
-
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdir } from "node:fs/promises";
+/** Real stdio protocol tests: the fixture is a local ACP adapter, never a paid model. */
+import { afterEach, describe, expect, it } from "bun:test";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type AcpDriver, type AcpDriverOptions, createAcpDriver } from "../acp";
-import type { AgentConfig, UsageEvent } from "../types";
+import type { AgentConfig, AgentEvent } from "../types";
 
-const testWorkspace = "/tmp/flywheel-test-workspace";
-let workspaceAvailable = false;
-let shellAvailable = false;
+const workspace = await mkdtemp(join(tmpdir(), "flywheel-acp-protocol-"));
+const running: { driver: AcpDriver; id: string }[] = [];
+let nextId = 0;
 
-try {
-  await mkdir(testWorkspace, { recursive: true });
-  workspaceAvailable = true;
-} catch {
-  workspaceAvailable = false;
+// Independent ACP peer. Request/response logs let tests assert wire semantics,
+// including permissions, cancellation, model selection, and session continuity.
+const adapterSource = String.raw`
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+const scenario = process.env.ACP_TEST_SCENARIO;
+const record = process.env.ACP_TEST_RECORD;
+if(scenario === "slow-exit") {
+  process.on("SIGTERM",()=>setTimeout(()=>process.exit(0),100));
+  process.on("exit",code=>appendFileSync(record,JSON.stringify({exited:code})+"\n"));
 }
+const sessionId = "adapter-session";
+let model = "model-a";
+let active;
+let turns = 0;
+const configs = () => [{id:"model",name:"Model",category:"model",type:"select",currentValue:model,
+  options:[{group:"Models",options:[{value:"model-a",name:"A"},{value:"model-b",name:"B"}]}]}];
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const result = (id, value) => send({jsonrpc:"2.0",id,result:value});
+const update = (value) => send({jsonrpc:"2.0",method:"session/update",params:{sessionId,update:value}});
+const finish = (reason="end_turn") => { if(active) {result(active.id,{stopReason:reason});active=undefined;} };
+const permission = (id=77) => send({jsonrpc:"2.0",id,method:"session/request_permission",params:{
+  sessionId,toolCall:{toolCallId:"tool-1",title:"Run tests",kind:"execute",rawInput:{command:"bun test"}},
+  options:scenario === "always-only" ? [{optionId:"always",name:"Always",kind:"allow_always"}] : [
+    {optionId:"always",name:"Always",kind:"allow_always"},
+    {optionId:"once",name:"Allow once",kind:"allow_once"},
+    {optionId:"deny",name:"Reject",kind:"reject_once"}]}});
+createInterface({input:process.stdin}).on("line", async (line) => {
+  const message = JSON.parse(line);
+  appendFileSync(record,JSON.stringify(message)+"\n");
+  const {id,method,params} = message;
+  if(method === "initialize") {
+    if(scenario === "init-timeout") return;
+    if(scenario === "init-null") return result(id,null);
+    if(scenario === "init-error-malformed") return send({jsonrpc:"2.0",id,error:{code:-1}});
+    const reply = () => result(id,{protocolVersion:scenario === "wrong-version" ? 9 : 1,
+      agentCapabilities:{},authMethods:[{id:"existing",name:"Existing credentials"}]});
+    if(scenario === "slow-init") return setTimeout(reply,50);
+    return reply();
+  }
+  if(method === "authenticate") return result(id,{});
+  if(method === "session/new") {
+    if(scenario === "auth-required") return send({jsonrpc:"2.0",id,error:{code:-32000,message:"Authentication required"}});
+    // Both frames in one write deliberately exercise the response/notification race.
+    process.stdout.write(JSON.stringify({jsonrpc:"2.0",id,result:{sessionId,
+      ...(scenario === "no-model-config" ? {} : {configOptions:configs()})}})+"\n"+
+      JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId,update:{
+        sessionUpdate:"config_option_update",configOptions:configs()}}})+"\n");
+    return;
+  }
+  if(method === "session/set_config_option") {
+    if(scenario !== "wrong-model") model=params.value;
+    return result(id,{configOptions:configs()});
+  }
+  if(method === "session/prompt") {
+    active=message; turns++;
+    if(["hang","ignore-cancel","cancel-permission","late-permission","slow-exit"].includes(scenario)) {
+      if(scenario === "cancel-permission") permission();
+      return;
+    }
+    if(scenario === "bad-json") return process.stdout.write("not-json\n");
+    if(scenario === "bad-utf8") return process.stdout.write(Buffer.from([0xff,0x0a]));
+    if(scenario === "oversized") return process.stdout.write("x".repeat(9000));
+    if(scenario === "truncated") { process.stdout.write('{"jsonrpc":'); return process.exit(0); }
+    if(scenario === "wrong-session") {
+      send({jsonrpc:"2.0",method:"session/update",params:{sessionId:"foreign",update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"foreign"}}}});
+      return;
+    }
+    if(scenario === "unknown-response") return result(876,{});
+    if(scenario === "bad-stop") return result(id,{stopReason:"invented"});
+    if(scenario === "model-changed") {
+      model="model-b";update({sessionUpdate:"config_option_update",configOptions:configs()});return;
+    }
+    if(scenario === "exit") return process.exit(7);
+    if(["permission","always-only"].includes(scenario)) {
+      update({sessionUpdate:"tool_call",toolCallId:"tool-1",title:"Run tests",kind:"execute",status:"pending"});
+      permission();return;
+    }
+    if(scenario === "client-fs") {
+      send({jsonrpc:"2.0",id:91,method:"fs/read_text_file",params:{sessionId,path:"/etc/passwd"}});return;
+    }
+    if(scenario === "stream") {
+      update({sessionUpdate:"agent_thought_chunk",content:{type:"text",text:"Inspecting"}});
+      const text=Buffer.from(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId,
+        update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"Hello 🌍"}}}})+"\n");
+      const split=text.indexOf(Buffer.from("🌍"))+2;
+      process.stdout.write(text.subarray(0,split));
+      await new Promise(resolve=>setTimeout(resolve,5));
+      process.stdout.write(text.subarray(split));
+      update({sessionUpdate:"tool_call",toolCallId:"read-1",title:"Read file",kind:"read",status:"in_progress",
+        rawInput:{file_path:"src/index.ts"},locations:[{path:"src/index.ts",line:1}]});
+      update({sessionUpdate:"tool_call_update",toolCallId:"read-1",status:"completed",rawOutput:"file contents"});
+      // Repeated completion must not count the same tool twice.
+      update({sessionUpdate:"tool_call_update",toolCallId:"read-1",status:"completed"});
+      update({sessionUpdate:"usage_update",used:80,size:100,cost:{amount:3,currency:"USD"}});
+      return finish();
+    }
+    update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:JSON.stringify({
+      turns,model,cwd:process.cwd(),prompt:params.prompt})}});
+    return finish();
+  }
+  if(method === "session/cancel") {
+    if(scenario === "ignore-cancel") return;
+    if(scenario === "late-permission") permission(78);
+    update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"cancelled cleanly"}});
+    return finish("cancelled");
+  }
+  if(!method && id === 77) {
+    if(scenario === "cancel-permission") return;
+    update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:JSON.stringify(message.result.outcome)}});
+    return finish();
+  }
+  if(!method && id === 91) {
+    update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:JSON.stringify(message.error)}});
+    return finish();
+  }
+});
+`;
 
-// Detect /bin/sh availability once at module level so describe.skipIf works
-try {
-  const result = await Bun.spawn(["/bin/sh", "-c", "true"], {
-    stdout: "ignore",
-    stderr: "ignore",
-  }).exited;
-  shellAvailable = workspaceAvailable && result === 0;
-} catch {
-  shellAvailable = false;
-}
-
-describe("AcpDriver", () => {
-  let driver: AcpDriver;
-
-  const createTestConfig = (
-    overrides: Partial<AgentConfig> = {},
-  ): AgentConfig => ({
-    id: `test-agent-${Date.now()}`,
+async function fixture(scenario = "normal", options: AcpDriverOptions = {}) {
+  const id = `acp-${++nextId}`;
+  const record = join(workspace, `${id}.jsonl`);
+  const driver = await createAcpDriver({
+    agentBinary: process.execPath,
+    agentArgs: ["-e", adapterSource],
+    agentEnv: { ACP_TEST_SCENARIO: scenario, ACP_TEST_RECORD: record },
+    rpcTimeoutMs: 5000,
+    promptTimeoutMs: 2000,
+    cancellationTimeoutMs: 300,
+    outputDrainTimeoutMs: 1000,
+    ...options,
+  });
+  const config: AgentConfig = {
+    id,
     provider: "claude",
-    model: "claude-opus-4",
-    workingDirectory: testWorkspace,
-    ...overrides,
-  });
+    model: "model-a",
+    workingDirectory: workspace,
+  };
+  return {
+    driver,
+    config,
+    async spawn(overrides: Partial<AgentConfig> = {}) {
+      const result = await driver.spawn({ ...config, ...overrides });
+      running.push({ driver, id: result.agent.id });
+      return result;
+    },
+    async messages() {
+      return (await readFile(record, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+    },
+  };
+}
 
-  describe("createAcpDriver", () => {
-    it("should create an ACP driver instance", async () => {
-      const driver = await createAcpDriver({
-        agentBinary: "echo", // Use echo as a safe test binary
-      });
+async function eventually(check: () => Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!(await check())) {
+    if (Date.now() >= deadline)
+      throw new Error("ACP test condition did not settle");
+    await Bun.sleep(5);
+  }
+}
 
-      expect(driver).toBeDefined();
-      expect(driver.driverType).toBe("acp");
+async function settled(driver: AcpDriver, id: string): Promise<void> {
+  await eventually(
+    async () => (await driver.getState(id)).activityState === "idle",
+  );
+}
+
+function collect(driver: AcpDriver, id: string) {
+  const controller = new AbortController();
+  const events: AgentEvent[] = [];
+  const done = (async () => {
+    for await (const event of driver.subscribe(id, controller.signal))
+      events.push(event);
+  })();
+  return {
+    events,
+    async stop() {
+      controller.abort();
+      await done;
+    },
+  };
+}
+
+afterEach(async () => {
+  for (const { driver, id } of running.splice(0))
+    await driver.terminate(id, false);
+});
+
+describe("ACP v1 subprocess client", () => {
+  it("negotiates protocol, cwd and exact model without provider CLI flags", async () => {
+    const peer = await fixture();
+    const { agent } = await peer.spawn({
+      model: "model-b",
+      systemPrompt: "Review carefully",
     });
-
-    it("should accept custom configuration", async () => {
-      const options: AcpDriverOptions = {
-        agentBinary: "custom-agent",
-        agentArgs: ["--custom", "--args"],
-        rpcTimeoutMs: 30000,
-        verboseProtocol: true,
-      };
-
-      const driver = await createAcpDriver(options);
-      expect(driver.driverType).toBe("acp");
-    });
-  });
-
-  describe("capabilities", () => {
-    beforeEach(async () => {
-      driver = await createAcpDriver({
-        agentBinary: "echo",
-      });
-    });
-
-    it("should report correct capabilities", () => {
-      const caps = driver.getCapabilities();
-
-      expect(caps.structuredEvents).toBe(true);
-      expect(caps.toolCalls).toBe(true);
-      expect(caps.fileOperations).toBe(true);
-      expect(caps.terminalAttach).toBe(false);
-      expect(caps.diffRendering).toBe(true);
-      expect(caps.checkpoint).toBe(true);
-      expect(caps.interrupt).toBe(true);
-      expect(caps.streaming).toBe(true);
-      expect(caps.usageAccounting).toBe(false);
-    });
-  });
-
-  describe("health check", () => {
-    it("should return true when agent binary exists", async () => {
-      // Use 'echo' which should exist on all systems
-      const driver = await createAcpDriver({
-        agentBinary: "echo",
-      });
-
-      const healthy = await driver.isHealthy();
-      expect(healthy).toBe(true);
-    });
-
-    it("should return false when agent binary does not exist", async () => {
-      const driver = await createAcpDriver({
-        agentBinary: "nonexistent-binary-that-should-not-exist",
-      });
-
-      const healthy = await driver.isHealthy();
-      expect(healthy).toBe(false);
-    });
-  });
-
-  describe.skipIf(!shellAvailable)("spawn", () => {
-    beforeEach(async () => {
-      driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: ["-c", "exec sleep 60"],
-      });
-    });
-
-    afterEach(async () => {
-      try {
-        for (const agentId of ["test-spawn-agent"]) {
-          await driver.terminate(agentId).catch(() => {});
-        }
-      } catch {
-        // Ignore cleanup errors
-      }
-    });
-
-    it("should spawn an agent and return initial state", async () => {
-      const config = createTestConfig({ id: "test-spawn-agent" });
-
-      try {
-        const { agent } = await driver.spawn(config);
-
-        expect(agent.id).toBe(config.id);
-        expect(agent.config).toEqual(config);
-        expect(agent.driverType).toBe("acp");
-        expect(agent.activityState).toBe("idle");
-        expect(agent.tokenUsage.totalTokens).toBe(0);
-        expect(agent.contextHealth).toBe("healthy");
-
-        await driver.terminate(agent.id);
-      } catch (err) {
-        console.log("Spawn test skipped due to environment:", String(err));
-      }
-    });
-
-    it("should reject duplicate agent IDs", async () => {
-      const config = createTestConfig({ id: "test-spawn-agent" });
-
-      try {
-        await driver.spawn(config);
-        await expect(driver.spawn(config)).rejects.toThrow("already exists");
-        await driver.terminate(config.id);
-      } catch (err) {
-        console.log(
-          "Duplicate ID test skipped due to environment:",
-          String(err),
-        );
-      }
-    });
-  });
-
-  describe.skipIf(!shellAvailable)("usage accounting", () => {
-    const start = JSON.stringify({
-      type: "message_start",
-      message: {
-        model: "claude-opus-4-20250514",
-        usage: { input_tokens: 10, output_tokens: 1 },
+    expect(agent.activityState).toBe("idle");
+    await peer.driver.send(agent.id, "first");
+    await settled(peer.driver, agent.id);
+    await peer.driver.send(agent.id, "second");
+    await settled(peer.driver, agent.id);
+    const messages = await peer.messages();
+    expect(messages[0]).toMatchObject({
+      jsonrpc: "2.0",
+      method: "initialize",
+      params: {
+        protocolVersion: 1,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
       },
     });
-    const deltas = [
-      JSON.stringify({ type: "message_delta", usage: { output_tokens: 7 } }),
-      JSON.stringify({ type: "message_delta", usage: { output_tokens: 9 } }),
-    ];
-
-    it("charges cumulative stream totals once and retains totals across requests", async () => {
-      const frames = [
-        start,
-        ...deltas,
-        JSON.stringify({ type: "message_stop" }),
-      ];
-      driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: [
-          "-c",
-          `while IFS= read -r line; do printf '%s\\n' ${frames.map((frame) => `'${frame}'`).join(" ")}; done`,
-        ],
-        usageAccounting: true,
-      });
-      expect(driver.getCapabilities().usageAccounting).toBe(true);
-      const config = createTestConfig({ id: `usage-${crypto.randomUUID()}` });
-      await driver.spawn(config);
-      const events: UsageEvent[] = [];
-      const monitor = (async () => {
-        for await (const event of driver.subscribe(config.id)) {
-          if (event.type === "usage") events.push(event);
-        }
-      })();
-      try {
-        for (let request = 1; request <= 2; request++) {
-          await driver.send(config.id, "A metered request");
-          for (let attempt = 0; attempt < 100; attempt++) {
-            if (events.length === request) break;
-            await Bun.sleep(5);
-          }
-          expect(events).toHaveLength(request);
-        }
-        expect((await driver.getState(config.id)).tokenUsage.totalTokens).toBe(
-          38,
-        );
-        expect(events[0]?.eventId).not.toBe(events[1]?.eventId);
-        for (const event of events) {
-          expect(event).toMatchObject({
-            model: "claude-opus-4-20250514",
-            success: true,
-            usage: { promptTokens: 10, completionTokens: 9, totalTokens: 19 },
-          });
-        }
-      } finally {
-        await driver.terminate(config.id, false);
-        await monitor;
-      }
-      expect(events).toHaveLength(2);
+    expect(messages.find((m) => m.method === "session/new")?.params).toEqual({
+      cwd: workspace,
+      mcpServers: [],
     });
-
-    it("preserves cached reads and writes reported separately from ordinary input", async () => {
-      const cachedStart = JSON.stringify({
-        type: "message_start",
-        message: {
-          usage: {
-            input_tokens: 10,
-            cache_read_input_tokens: 100,
-            cache_creation_input_tokens: 5,
-            cache_creation: {
-              ephemeral_5m_input_tokens: 2,
-              ephemeral_1h_input_tokens: 3,
-            },
-            output_tokens: 1,
-          },
-        },
-      });
-      const stop = JSON.stringify({ type: "message_stop" });
-      driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: [
-          "-c",
-          `IFS= read -r line; printf '%s\\n' '${cachedStart}' '${deltas[1]}' '${stop}'`,
-        ],
-      });
-      const config = createTestConfig({
-        id: `cache-usage-${crypto.randomUUID()}`,
-      });
-      await driver.spawn(config);
-      const events: UsageEvent[] = [];
-      const monitor = (async () => {
-        for await (const event of driver.subscribe(config.id)) {
-          if (event.type === "usage") events.push(event);
-        }
-      })();
-      await driver.send(config.id, "Cached request");
-      await monitor;
-      expect(events).toHaveLength(1);
-      expect(events[0]?.usage).toEqual({
-        promptTokens: 115,
-        cachedTokens: 100,
-        cacheCreationTokens: 5,
-        cacheCreation1hTokens: 3,
-        completionTokens: 9,
-        totalTokens: 124,
-      });
+    expect(
+      messages.find((m) => m.method === "session/set_config_option")?.params,
+    ).toEqual({
+      sessionId: "adapter-session",
+      configId: "model",
+      value: "model-b",
     });
-
-    it("bounds termination when a descendant holds output pipes and settles reported usage once", async () => {
-      driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: [
-          "-c",
-          `IFS= read -r line; sleep 2 & child=$!; printf '%s\\n' '${start}' '${deltas[0]}'; printf 'descendant_pid=%s\\n' "$child"`,
-        ],
-        outputDrainTimeoutMs: 10,
-        usageAccounting: true,
-      });
-      const config = createTestConfig({
-        id: `held-pipe-${crypto.randomUUID()}`,
-      });
-      await driver.spawn(config);
-      const events: UsageEvent[] = [];
-      const errors: Error[] = [];
-      const monitor = (async () => {
-        for await (const event of driver.subscribe(config.id)) {
-          if (event.type === "usage") events.push(event);
-          if (event.type === "error") errors.push(event.error);
-        }
-      })();
-      let descendantPid: number | undefined;
-      try {
-        await driver.send(config.id, "Exit while a child retains stdout");
-        for (let attempt = 0; attempt < 100; attempt++) {
-          const line = (await driver.getOutput(config.id)).find((output) =>
-            output.content.startsWith("descendant_pid="),
-          );
-          if (line) {
-            descendantPid = Number(
-              line.content.slice("descendant_pid=".length),
-            );
-            break;
-          }
-          await Bun.sleep(5);
-        }
-        expect(Number.isSafeInteger(descendantPid) && descendantPid! > 1).toBe(
-          true,
-        );
-        for (let attempt = 0; attempt < 100; attempt++) {
-          if ((await driver.getState(config.id)).activityState === "error")
-            break;
-          await Bun.sleep(5);
-        }
-        expect((await driver.getState(config.id)).activityState).toBe("error");
-        expect(errors[0]?.message).toContain("output pipes did not close");
-        await expect(driver.terminate(config.id, false)).rejects.toThrow(
-          "session retained",
-        );
-        expect((await driver.getState(config.id)).tokenUsage.totalTokens).toBe(
-          17,
-        );
-        await expect(driver.terminate(config.id, false)).rejects.toThrow(
-          "session retained",
-        );
-      } finally {
-        if (
-          descendantPid !== undefined &&
-          Number.isSafeInteger(descendantPid) &&
-          descendantPid > 1
-        ) {
-          try {
-            process.kill(descendantPid, "SIGKILL");
-          } catch {
-            /* Child already exited. */
-          }
-        }
-        await monitor;
-      }
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({
-        success: false,
-        usage: { promptTokens: 10, completionTokens: 7, totalTokens: 17 },
-      });
-      await expect(driver.getState(config.id)).rejects.toThrow("not found");
+    const prompts = messages.filter((m) => m.method === "session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]?.params.prompt).toEqual([
+      {
+        type: "text",
+        text: "Session instructions supplied by the operator:\nReview carefully",
+      },
+      { type: "text", text: "first" },
+    ]);
+    expect(prompts[1]?.params).toEqual({
+      sessionId: "adapter-session",
+      prompt: [{ type: "text", text: "second" }],
     });
-
-    it("drains final provider usage before a process exit removes the session", async () => {
-      driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: [
-          "-c",
-          `IFS= read -r line; printf '%s\\n' '${start}' '${deltas[0]}'`,
-        ],
-      });
-      const config = createTestConfig({
-        id: `exit-usage-${crypto.randomUUID()}`,
-      });
-      await driver.spawn(config);
-      const events: UsageEvent[] = [];
-      const monitor = (async () => {
-        for await (const event of driver.subscribe(config.id)) {
-          if (event.type === "usage") events.push(event);
-        }
-      })();
-      await driver.send(config.id, "Exit with partial usage");
-      await monitor;
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({
-        success: false,
-        usage: { promptTokens: 10, completionTokens: 7, totalTokens: 17 },
-      });
+    const outputs = await peer.driver.getOutput(agent.id);
+    expect(JSON.parse(outputs[1]!.content)).toMatchObject({
+      turns: 2,
+      model: "model-b",
+      cwd: workspace,
     });
   });
 
-  describe.skipIf(!shellAvailable)("checkpointing", () => {
-    beforeEach(async () => {
-      driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: ["-c", "exec sleep 60"],
-      });
+  it("health checks the protocol without creating a session or sending prompts", async () => {
+    const peer = await fixture();
+    expect(await peer.driver.isHealthy()).toBe(true);
+    expect((await peer.messages()).map((m) => m.method)).toEqual([
+      "initialize",
+    ]);
+    const ordinary = await createAcpDriver({
+      agentBinary: "echo",
+      rpcTimeoutMs: 100,
     });
-
-    it("should create and list checkpoints", async () => {
-      const config = createTestConfig({ id: "checkpoint-test-agent" });
-
-      try {
-        await driver.spawn(config);
-
-        const checkpoint = await driver.createCheckpoint(
-          config.id,
-          "Test checkpoint",
-        );
-        expect(checkpoint.id).toBeDefined();
-        expect(checkpoint.description).toBe("Test checkpoint");
-
-        const checkpoints = await driver.listCheckpoints(config.id);
-        expect(checkpoints.length).toBe(1);
-        expect(checkpoints[0]?.id).toBe(checkpoint.id);
-
-        await driver.terminate(config.id);
-      } catch (err) {
-        console.log("Checkpoint test skipped due to environment:", String(err));
-      }
+    expect(await ordinary.isHealthy()).toBe(false);
+    const absent = await createAcpDriver({
+      agentBinary: "/missing/flywheel-acp-adapter",
     });
+    expect(await absent.isHealthy()).toBe(false);
+  });
 
-    it("should get a specific checkpoint", async () => {
-      const config = createTestConfig({ id: "get-checkpoint-agent" });
+  it.each([
+    ["wrong-version", "Unsupported ACP protocol version"],
+    ["init-null", "Invalid ACP result"],
+    ["init-error-malformed", "Invalid ACP error message"],
+    ["auth-required", "Authentication required"],
+    ["no-model-config", "does not advertise a model"],
+  ])("rejects unusable setup: %s", async (scenario, message) => {
+    const peer = await fixture(scenario);
+    await expect(peer.spawn()).rejects.toThrow(message);
+  });
 
-      try {
-        await driver.spawn(config);
+  it("times out initialization and reserves capacity while setup is in flight", async () => {
+    const stalled = await fixture("init-timeout", { rpcTimeoutMs: 50 });
+    await expect(stalled.spawn()).rejects.toThrow("initialize timed out");
+    const peer = await fixture("slow-init", { maxConcurrentAgents: 1 });
+    const first = peer.spawn();
+    await expect(peer.spawn()).rejects.toThrow("already exists");
+    await expect(peer.spawn({ id: "another-agent" })).rejects.toThrow(
+      "capacity",
+    );
+    await first;
+  });
 
-        const created = await driver.createCheckpoint(config.id, "Get test");
-        const retrieved = await driver.getCheckpoint(config.id, created.id);
+  it("only invokes an explicitly requested advertised authentication method", async () => {
+    const peer = await fixture("normal", { authMethodId: "existing" });
+    await peer.spawn();
+    expect((await peer.messages()).map((m) => m.method)).toEqual([
+      "initialize",
+      "authenticate",
+      "session/new",
+    ]);
+    const unknown = await fixture("normal", { authMethodId: "unadvertised" });
+    await expect(unknown.spawn()).rejects.toThrow("not advertised");
+  });
 
-        expect(retrieved.id).toBe(created.id);
-        expect(retrieved.description).toBe("Get test");
+  it("refuses unadvertised models and adapters that ignore the requested model", async () => {
+    const unavailable = await fixture();
+    await expect(unavailable.spawn({ model: "unavailable" })).rejects.toThrow(
+      "not advertised",
+    );
+    const mismatch = await fixture("wrong-model");
+    await expect(mismatch.spawn({ model: "model-b" })).rejects.toThrow(
+      "did not confirm",
+    );
+  });
 
-        await driver.terminate(config.id);
-      } catch (err) {
-        console.log(
-          "Get checkpoint test skipped due to environment:",
-          String(err),
-        );
-      }
+  it("does not claim billing or portable checkpoint support", async () => {
+    const peer = await fixture();
+    expect(peer.driver.getCapabilities()).toMatchObject({
+      checkpoint: false,
+      usageAccounting: false,
+      streaming: true,
+      interrupt: true,
     });
+    await expect(
+      peer.spawn({ providerOptions: { conversationHistory: [] } }),
+    ).rejects.toThrow("cannot import");
+    await expect(
+      peer.spawn({ providerOptions: { toolState: {} } }),
+    ).rejects.toThrow("cannot import");
+    await expect(peer.spawn({ workingDirectory: "relative" })).rejects.toThrow(
+      "absolute",
+    );
+    await expect(peer.spawn({ provider: "codex" })).rejects.toThrow(
+      "only supports claude",
+    );
+  });
 
-    it("should restore from checkpoint", async () => {
-      const config = createTestConfig({ id: "restore-checkpoint-agent" });
-
-      try {
-        await driver.spawn(config);
-
-        const checkpoint = await driver.createCheckpoint(
-          config.id,
-          "Restore test",
-        );
-        const restored = await driver.restoreCheckpoint(
-          config.id,
-          checkpoint.id,
-        );
-
-        expect(restored.id).toBe(config.id);
-
-        await driver.terminate(config.id);
-      } catch (err) {
-        console.log(
-          "Restore checkpoint test skipped due to environment:",
-          String(err),
-        );
-      }
+  it("streams split Unicode, thoughts, merged tool results and active context without billing it", async () => {
+    const peer = await fixture("stream");
+    await peer.spawn();
+    const observed = collect(peer.driver, peer.config.id);
+    await peer.driver.send(peer.config.id, "inspect");
+    await settled(peer.driver, peer.config.id);
+    await observed.stop();
+    const output = await peer.driver.getOutput(peer.config.id);
+    expect(output.find((line) => line.type === "text")?.content).toBe(
+      "Hello 🌍",
+    );
+    expect(output.find((line) => line.type === "thinking")?.content).toBe(
+      "Inspecting",
+    );
+    const starts = observed.events.filter((e) => e.type === "tool_call_start");
+    const ends = observed.events.filter((e) => e.type === "tool_call_end");
+    expect(starts).toHaveLength(1);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({
+      toolId: "read-1",
+      toolName: "Read file",
+      output: "file contents",
+      success: true,
+    });
+    expect(observed.events.filter((e) => e.type === "file_read")).toHaveLength(
+      1,
+    );
+    expect(observed.events.filter((e) => e.type === "usage")).toHaveLength(0);
+    expect(await peer.driver.getState(peer.config.id)).toMatchObject({
+      contextUsage: { tokens: 80, estimated: false },
+      contextHealth: "warning",
+      tokenUsage: { totalTokens: 0 },
     });
   });
 
-  describe.skipIf(!shellAvailable)("conversation history pruning", () => {
-    it("should prune conversation history when it exceeds maxHistoryMessages", async () => {
-      const driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: ["-c", "cat > /dev/null"],
-        maxHistoryMessages: 5,
-      });
-
-      const config = createTestConfig({ id: "prune-test-agent" });
-
-      try {
-        await driver.spawn(config);
-
-        for (let i = 0; i < 7; i++) {
-          await driver.send(config.id, `Message ${i}`);
-        }
-
-        const checkpoint = await driver.createCheckpoint(config.id, "test");
-        const fullCheckpoint = await driver.getCheckpoint(
-          config.id,
-          checkpoint.id,
-        );
-
-        const history = fullCheckpoint.conversationHistory as unknown[];
-        expect(history.length).toBe(5);
-
-        await driver.terminate(config.id);
-      } catch (err) {
-        console.log("Prune test skipped due to environment:", String(err));
-      }
+  it("denies permission by default and never promotes an approval to allow_always", async () => {
+    const denied = await fixture("permission");
+    await denied.spawn();
+    await denied.driver.send(denied.config.id, "run");
+    await settled(denied.driver, denied.config.id);
+    expect((await denied.messages()).find((m) => m.id === 77)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "deny" },
     });
-
-    it("should preserve the first message when pruning", async () => {
-      const driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: ["-c", "cat > /dev/null"],
-        maxHistoryMessages: 3,
-      });
-
-      const config = createTestConfig({ id: "preserve-first-msg-agent" });
-
-      try {
-        await driver.spawn(config);
-
-        for (let i = 0; i < 5; i++) {
-          await driver.send(config.id, `Message ${i}`);
-        }
-
-        const checkpoint = await driver.createCheckpoint(config.id, "test");
-        const fullCheckpoint = await driver.getCheckpoint(
-          config.id,
-          checkpoint.id,
-        );
-
-        const history = fullCheckpoint.conversationHistory as Array<{
-          content: Array<{ text?: string }>;
-        }>;
-        expect(history.length).toBe(3);
-
-        const firstMsg = history[0];
-        expect(firstMsg).toBeDefined();
-        expect(firstMsg!.content[0]?.text).toBe("Message 0");
-
-        await driver.terminate(config.id);
-      } catch (err) {
-        console.log(
-          "Preserve first message test skipped due to environment:",
-          String(err),
-        );
-      }
+    const requests: unknown[] = [];
+    const allowed = await fixture("permission", {
+      authorizeTool: async (request) => {
+        requests.push(request.toolCall);
+        return { allowed: true };
+      },
     });
-
-    it("should not prune when history is under the limit", async () => {
-      const driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: ["-c", "cat > /dev/null"],
-        maxHistoryMessages: 100,
-      });
-
-      const config = createTestConfig({ id: "no-prune-agent" });
-
-      try {
-        await driver.spawn(config);
-
-        for (let i = 0; i < 3; i++) {
-          await driver.send(config.id, `Message ${i}`);
-        }
-
-        const checkpoint = await driver.createCheckpoint(config.id, "test");
-        const fullCheckpoint = await driver.getCheckpoint(
-          config.id,
-          checkpoint.id,
-        );
-
-        const history = fullCheckpoint.conversationHistory as unknown[];
-        expect(history.length).toBe(3);
-
-        await driver.terminate(config.id);
-      } catch (err) {
-        console.log("No prune test skipped due to environment:", String(err));
-      }
+    await allowed.spawn();
+    await allowed.driver.send(allowed.config.id, "run");
+    await settled(allowed.driver, allowed.config.id);
+    expect(requests[0]).toMatchObject({
+      toolCallId: "tool-1",
+      kind: "execute",
+      rawInput: { command: "bun test" },
     });
-
-    it("should not prune when history is exactly at the limit", async () => {
-      const driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: ["-c", "cat > /dev/null"],
-        maxHistoryMessages: 5,
-      });
-
-      const config = createTestConfig({ id: "at-limit-agent" });
-
-      try {
-        await driver.spawn(config);
-
-        for (let i = 0; i < 5; i++) {
-          await driver.send(config.id, `Message ${i}`);
-        }
-
-        const checkpoint = await driver.createCheckpoint(config.id, "test");
-        const fullCheckpoint = await driver.getCheckpoint(
-          config.id,
-          checkpoint.id,
-        );
-
-        const history = fullCheckpoint.conversationHistory as unknown[];
-        expect(history.length).toBe(5);
-
-        await driver.terminate(config.id);
-      } catch (err) {
-        console.log("At limit test skipped due to environment:", String(err));
-      }
+    expect((await allowed.messages()).find((m) => m.id === 77)?.result).toEqual(
+      { outcome: { outcome: "selected", optionId: "once" } },
+    );
+    const unsafeChoice = await fixture("always-only", {
+      authorizeTool: async () => ({ allowed: true }),
     });
+    await unsafeChoice.spawn();
+    await unsafeChoice.driver.send(unsafeChoice.config.id, "run");
+    await settled(unsafeChoice.driver, unsafeChoice.config.id);
+    expect(
+      (await unsafeChoice.messages()).find((m) => m.id === 77)?.result,
+    ).toEqual({ outcome: { outcome: "cancelled" } });
+  });
 
-    it("should isolate pruning between multiple sessions", async () => {
-      const driver = await createAcpDriver({
-        agentBinary: "/bin/sh",
-        agentArgs: ["-c", "cat > /dev/null"],
-        maxHistoryMessages: 4,
-      });
-
-      const config1 = createTestConfig({ id: "multi-session-1" });
-      const config2 = createTestConfig({ id: "multi-session-2" });
-
-      try {
-        await driver.spawn(config1);
-        await driver.spawn(config2);
-
-        for (let i = 0; i < 6; i++) {
-          await driver.send(config1.id, `Session1 Message ${i}`);
-        }
-
-        for (let i = 0; i < 2; i++) {
-          await driver.send(config2.id, `Session2 Message ${i}`);
-        }
-
-        const checkpoint1 = await driver.createCheckpoint(config1.id, "test");
-        const fullCheckpoint1 = await driver.getCheckpoint(
-          config1.id,
-          checkpoint1.id,
-        );
-        const history1 = fullCheckpoint1.conversationHistory as unknown[];
-        expect(history1.length).toBe(4);
-
-        const checkpoint2 = await driver.createCheckpoint(config2.id, "test");
-        const fullCheckpoint2 = await driver.getCheckpoint(
-          config2.id,
-          checkpoint2.id,
-        );
-        const history2 = fullCheckpoint2.conversationHistory as unknown[];
-        expect(history2.length).toBe(2);
-
-        await driver.terminate(config1.id);
-        await driver.terminate(config2.id);
-      } catch (err) {
-        console.log(
-          "Multi-session test skipped due to environment:",
-          String(err),
-        );
-      }
+  it("cancels pending permission and waits for the prompt response before allowing another turn", async () => {
+    let finishApproval: ((decision: { allowed: boolean }) => void) | undefined;
+    let approvalSignal: AbortSignal | undefined;
+    const peer = await fixture("cancel-permission", {
+      authorizeTool: (request) => {
+        approvalSignal = request.signal;
+        return new Promise((resolve) => {
+          finishApproval = resolve;
+        });
+      },
     });
+    await peer.spawn();
+    await peer.driver.send(peer.config.id, "run");
+    await eventually(async () => Boolean(approvalSignal));
+    await expect(peer.driver.send(peer.config.id, "overlap")).rejects.toThrow(
+      "not settled",
+    );
+    expect((await peer.driver.getState(peer.config.id)).activityState).toBe(
+      "waiting_input",
+    );
+    await peer.driver.interrupt(peer.config.id);
+    expect(approvalSignal?.aborted).toBe(true);
+    finishApproval?.({ allowed: true });
+    await settled(peer.driver, peer.config.id);
+    const messages = await peer.messages();
+    expect(messages.find((m) => m.method === "session/cancel")).toEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: "adapter-session" },
+    });
+    expect(messages.find((m) => m.id === 77)?.result).toEqual({
+      outcome: { outcome: "cancelled" },
+    });
+    expect((await peer.driver.getOutput(peer.config.id)).at(-1)?.content).toBe(
+      "cancelled cleanly",
+    );
+    await peer.driver.send(peer.config.id, "next");
+    await peer.driver.interrupt(peer.config.id);
+  });
+
+  it("rejects late permission prompts after cancellation without invoking an approver", async () => {
+    let approvals = 0;
+    const peer = await fixture("late-permission", {
+      authorizeTool: async () => {
+        approvals++;
+        return { allowed: true };
+      },
+    });
+    await peer.spawn();
+    await peer.driver.send(peer.config.id, "run");
+    await peer.driver.interrupt(peer.config.id);
+    await eventually(async () =>
+      (await peer.messages()).some((m) => m.id === 78),
+    );
+    expect(approvals).toBe(0);
+    expect((await peer.messages()).find((m) => m.id === 78)?.result).toEqual({
+      outcome: { outcome: "cancelled" },
+    });
+  });
+
+  it("fails an adapter that ignores protocol cancellation instead of claiming idle", async () => {
+    const peer = await fixture("ignore-cancel", { cancellationTimeoutMs: 50 });
+    await peer.spawn();
+    await peer.driver.send(peer.config.id, "run");
+    await expect(peer.driver.interrupt(peer.config.id)).rejects.toThrow(
+      "cancellation did not settle",
+    );
+    expect((await peer.driver.getState(peer.config.id)).activityState).toBe(
+      "error",
+    );
+  });
+
+  it("rejects unadvertised client file access with method-not-found", async () => {
+    const peer = await fixture("client-fs");
+    await peer.spawn();
+    await peer.driver.send(peer.config.id, "run");
+    await settled(peer.driver, peer.config.id);
+    expect((await peer.messages()).find((m) => m.id === 91)?.error.code).toBe(
+      -32601,
+    );
+  });
+
+  it("graceful termination cancels the active turn and waits for the child to exit", async () => {
+    const peer = await fixture("slow-exit");
+    await peer.spawn();
+    await peer.driver.send(peer.config.id, "run");
+    await peer.driver.terminate(peer.config.id);
+    running.splice(
+      running.findIndex((entry) => entry.driver === peer.driver),
+      1,
+    );
+    const messages = await peer.messages();
+    expect(
+      messages.some((message) => message.method === "session/cancel"),
+    ).toBe(true);
+    expect(messages.at(-1)).toEqual({ exited: 0 });
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow(
+      "Agent not found",
+    );
+  });
+
+  it.each([
+    "bad-json",
+    "bad-utf8",
+    "oversized",
+    "truncated",
+    "wrong-session",
+    "unknown-response",
+    "bad-stop",
+    "model-changed",
+    "exit",
+    "hang",
+  ])("fails and stops an invalid or stalled adapter: %s", async (scenario) => {
+    const peer = await fixture(scenario, {
+      maxFrameBytes: 4096,
+      promptTimeoutMs: 80,
+    });
+    await peer.spawn();
+    const observed = collect(peer.driver, peer.config.id);
+    await peer.driver.send(peer.config.id, "run");
+    await eventually(
+      async () =>
+        (await peer.driver.getState(peer.config.id)).activityState === "error",
+    );
+    await observed.stop();
+    expect(
+      observed.events.some((e) => e.type === "error" && !e.recoverable),
+    ).toBe(true);
+    await expect(peer.driver.send(peer.config.id, "retry")).rejects.toThrow();
   });
 });
