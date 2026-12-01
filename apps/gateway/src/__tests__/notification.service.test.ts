@@ -6,6 +6,10 @@
  */
 
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { sqlite } from "../db/connection";
 import type {
   CreateNotificationRequest,
   Notification,
@@ -17,6 +21,8 @@ import {
   clearNotifications,
   clearPreferences,
   createNotification,
+  executeAction,
+  getNotification,
   getNotifications,
   getPreferences,
   markAllAsRead,
@@ -30,7 +36,11 @@ import {
 // Test Setup
 // ============================================================================
 
+let previousEncryptionKey: string | undefined;
+
 beforeEach(() => {
+  previousEncryptionKey = process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
+  process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = "notification-test-key";
   clearNotifications();
   clearPreferences();
 });
@@ -38,6 +48,11 @@ beforeEach(() => {
 afterEach(() => {
   clearNotifications();
   clearPreferences();
+  if (previousEncryptionKey === undefined) {
+    delete process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
+  } else {
+    process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = previousEncryptionKey;
+  }
 });
 
 // ============================================================================
@@ -771,9 +786,7 @@ describe("Unread Count", () => {
     const result1 = getNotifications({ recipientId: "user_001" });
     expect(result1.unreadCount).toBe(1);
 
-    // Mark as actioned by updating status directly
-    notification.status = "actioned";
-    notification.actionedAt = new Date();
+    executeAction("user_001", notification.id, "approve");
 
     const result2 = getNotifications({ recipientId: "user_001" });
     expect(result2.unreadCount).toBe(0);
@@ -923,4 +936,320 @@ describe("Empty User Notifications", () => {
     const notification = markAsRead("user_001", "unknown_notif_id");
     expect(notification).toBeUndefined();
   });
+});
+
+describe("Durable notification receipts", () => {
+  const request: CreateNotificationRequest = {
+    type: "agent.needs_approval",
+    category: "agents",
+    priority: "high",
+    title: "Operator attention required",
+    body: "Review the pending operation",
+    recipientId: "operator",
+    source: { type: "agent", id: "agent-1" },
+    actions: [
+      { id: "review", label: "Review", style: "primary", action: "review" },
+    ],
+  };
+
+  test("read and action receipts survive delayed channel completion", async () => {
+    const previousFetch = globalThis.fetch;
+    const response = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    globalThis.fetch = mock(async () => {
+      started.resolve();
+      return response.promise;
+    }) as unknown as typeof fetch;
+    try {
+      updatePreferences("operator", {
+        channelConfig: {
+          webhook: { url: "https://example.com/notification-receiver" },
+        },
+      });
+      const read = await createNotification({
+        ...request,
+        forceChannels: ["webhook"],
+      });
+      const actioned = await createNotification({
+        ...request,
+        forceChannels: ["webhook"],
+      });
+      await started.promise;
+      markAsRead("operator", read.id);
+      executeAction("operator", actioned.id, "review");
+      response.resolve(new Response("ok"));
+      const deadline = Date.now() + 1000;
+      while (
+        getNotification("operator", actioned.id)?.channelStatus?.webhook !==
+        "sent"
+      ) {
+        if (Date.now() >= deadline) throw new Error("Delivery did not settle");
+        await Bun.sleep(5);
+      }
+      expect(getNotification("operator", read.id)?.status).toBe("read");
+      expect(getNotification("operator", read.id)?.readAt).toBeInstanceOf(Date);
+      expect(getNotification("operator", actioned.id)?.status).toBe("actioned");
+      expect(getNotification("operator", actioned.id)?.actionId).toBe("review");
+      expect(getNotifications({ recipientId: "operator" }).unreadCount).toBe(0);
+      expect(getNotification("other-user", read.id)).toBeUndefined();
+    } finally {
+      response.resolve(new Response("ok"));
+      globalThis.fetch = previousFetch;
+    }
+  });
+
+  test("retains the newest 500 receipts per recipient without exposing mutable stored objects", async () => {
+    const first = await createNotification(request);
+    const other = await createNotification({
+      ...request,
+      recipientId: "other-user",
+    });
+    for (let index = 0; index < 500; index++) {
+      await createNotification({ ...request, title: `Alert ${index}` });
+    }
+    const inbox = getNotifications({ recipientId: "operator", limit: 500 });
+    expect(inbox.total).toBe(500);
+    expect(inbox.notifications[0]?.title).toBe("Alert 499");
+    expect(getNotification("operator", first.id)).toBeUndefined();
+    expect(getNotification("other-user", other.id)?.id).toBe(other.id);
+    inbox.notifications[0]!.title = "Changed snapshot";
+    expect(getNotification("operator", inbox.notifications[0]!.id)?.title).toBe(
+      "Alert 499",
+    );
+    expect(markAllAsRead("operator")).toBe(500);
+    expect(markAllAsRead("operator")).toBe(0);
+    expect(getNotifications({ recipientId: "other-user" }).unreadCount).toBe(1);
+  });
+
+  test("does not publish or claim success if the inbox write fails", async () => {
+    let published = 0;
+    const unsubscribe = onNotification(() => published++);
+    sqlite.exec(`CREATE TEMP TRIGGER reject_notification_insert
+      BEFORE INSERT ON gateway_notifications BEGIN
+        SELECT RAISE(ABORT, 'inbox unavailable');
+      END;`);
+    try {
+      await expect(createNotification(request)).rejects.toThrow(
+        "inbox unavailable",
+      );
+      expect(getNotifications({ recipientId: "operator" }).total).toBe(0);
+      expect(published).toBe(0);
+    } finally {
+      sqlite.exec("DROP TRIGGER reject_notification_insert");
+      unsubscribe();
+    }
+  });
+
+  test("reports an unavailable email transport as failed rather than delivered", async () => {
+    updatePreferences("operator", {
+      channelConfig: { email: { address: "operator@example.com" } },
+    });
+    const notification = await createNotification({
+      ...request,
+      forceChannels: ["email"],
+    });
+    await Bun.sleep(0);
+    expect(
+      getNotification("operator", notification.id)?.channelStatus?.email,
+    ).toBe("failed");
+    expect(getNotification("operator", notification.id)?.status).toBe("failed");
+  });
+
+  test("keeps channel credentials encrypted and requires an operator key", () => {
+    const secret = "test-webhook-signing-secret";
+    const prefs = updatePreferences("operator", {
+      enabled: false,
+      channelConfig: {
+        webhook: { url: "https://example.com/receiver", secret },
+      },
+    });
+    const row = sqlite
+      .query(
+        "SELECT value_json FROM gateway_kv_store WHERE namespace = ? AND key = ?",
+      )
+      .get("notification_preferences", "operator") as { value_json: string };
+    expect(row.value_json).not.toContain(secret);
+    expect(row.value_json).not.toContain("https://example.com/receiver");
+    expect(getPreferences("operator").channelConfig?.webhook?.secret).toBe(
+      secret,
+    );
+    prefs.enabled = true;
+    expect(getPreferences("operator").enabled).toBe(false);
+
+    const fallbackKey = process.env["FLYWHEEL_SECRET_KEY"];
+    delete process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
+    delete process.env["FLYWHEEL_SECRET_KEY"];
+    try {
+      expect(() =>
+        updatePreferences("new-user", {
+          channelConfig: { webhook: { secret } },
+        }),
+      ).toThrow("Configure ALERT_CHANNEL_ENCRYPTION_KEY");
+    } finally {
+      process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = "notification-test-key";
+      if (fallbackKey !== undefined)
+        process.env["FLYWHEEL_SECRET_KEY"] = fallbackKey;
+    }
+    expect(getPreferences("new-user").channelConfig).toBeUndefined();
+  });
+
+  test("validates the exact selected key and preserves credentials during partial updates", () => {
+    updatePreferences("operator", {
+      channelConfig: {
+        webhook: {
+          url: "https://example.com/old",
+          secret: "preserved-signing-key",
+        },
+        slack: {
+          webhookUrl: "https://hooks.slack.com/services/example",
+          channel: "old",
+        },
+      },
+    });
+    const updated = updatePreferences("operator", {
+      channelConfig: {
+        webhook: { url: "https://example.com/new" },
+        slack: { channel: "new" },
+      },
+    });
+    expect(updated.channelConfig?.webhook).toEqual({
+      url: "https://example.com/new",
+      secret: "preserved-signing-key",
+    });
+    expect(updated.channelConfig?.slack).toEqual({
+      webhookUrl: "https://hooks.slack.com/services/example",
+      channel: "new",
+    });
+    expect(
+      updatePreferences("operator", {
+        channelConfig: { webhook: { secret: "" } },
+      }).channelConfig?.webhook,
+    ).toEqual({ url: "https://example.com/new", secret: "" });
+
+    const primaryKey = process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
+    const fallbackKey = process.env["FLYWHEEL_SECRET_KEY"];
+    try {
+      process.env["FLYWHEEL_SECRET_KEY"] = "valid-fallback-key";
+      for (const key of ["", "   "]) {
+        process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = key;
+        expect(() =>
+          updatePreferences("invalid-key", {
+            channelConfig: { webhook: { secret: "must-not-persist" } },
+          }),
+        ).toThrow("Configure ALERT_CHANNEL_ENCRYPTION_KEY");
+        expect(getPreferences("invalid-key").channelConfig).toBeUndefined();
+      }
+      delete process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
+      updatePreferences("fallback-key", {
+        channelConfig: { webhook: { secret: "fallback-secret" } },
+      });
+      expect(
+        getPreferences("fallback-key").channelConfig?.webhook?.secret,
+      ).toBe("fallback-secret");
+
+      // Reading with a different key must not silently reset saved credentials.
+      const before = sqlite
+        .query(
+          "SELECT value_json FROM gateway_kv_store WHERE namespace = ? AND key = ?",
+        )
+        .get("notification_preferences", "operator");
+      expect(() => updatePreferences("operator", { enabled: false })).toThrow();
+      expect(
+        sqlite
+          .query(
+            "SELECT value_json FROM gateway_kv_store WHERE namespace = ? AND key = ?",
+          )
+          .get("notification_preferences", "operator"),
+      ).toEqual(before);
+    } finally {
+      if (primaryKey === undefined)
+        delete process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
+      else process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = primaryKey;
+      if (fallbackKey === undefined) delete process.env["FLYWHEEL_SECRET_KEY"];
+      else process.env["FLYWHEEL_SECRET_KEY"] = fallbackKey;
+    }
+    expect(getPreferences("operator").enabled).toBe(true);
+  });
+
+  test("preserves inbox, acknowledgements and preferences across independent process restarts", async () => {
+    const directory = await mkdtemp(
+      join(tmpdir(), "flywheel-notification-restart-"),
+    );
+    const file = join(directory, "gateway.sqlite");
+    const serviceUrl = new URL(
+      "../services/notification.service.ts",
+      import.meta.url,
+    ).href;
+    const run = async (source: string) => {
+      const process = Bun.spawn(
+        [Bun.which("bun") ?? globalThis.process.execPath, "--eval", source],
+        {
+          env: {
+            ...globalThis.process.env,
+            NODE_ENV: "test",
+            LOG_LEVEL: "silent",
+            DB_FILE_NAME: file,
+            DB_AUTO_MIGRATE: "1",
+            NOTIFICATION_SERVICE_URL: serviceUrl,
+            ALERT_CHANNEL_ENCRYPTION_KEY: "restart-test-key",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [exit, output, errors] = await Promise.all([
+        process.exited,
+        new Response(process.stdout).text(),
+        new Response(process.stderr).text(),
+      ]);
+      if (exit !== 0) throw new Error(`Notification worker failed: ${errors}`);
+      return JSON.parse(output);
+    };
+    const created = await run(`
+      const service = await import(process.env.NOTIFICATION_SERVICE_URL);
+      const key = process.env.ALERT_CHANNEL_ENCRYPTION_KEY;
+      delete process.env.ALERT_CHANNEL_ENCRYPTION_KEY;
+      delete process.env.FLYWHEEL_SECRET_KEY;
+      let rejected = false;
+      try {
+        service.updatePreferences("first-invalid-update", { channelConfig: { webhook: { secret: "never-stored" } } });
+      } catch (error) {
+        if (!error.message.includes("Configure ALERT_CHANNEL_ENCRYPTION_KEY")) throw error;
+        rejected = true;
+      }
+      if (!rejected) throw new Error("Expected first preference write to reject a missing key");
+      process.env.ALERT_CHANNEL_ENCRYPTION_KEY = key;
+      if (service.getPreferences("first-invalid-update").channelConfig !== undefined) {
+        throw new Error("Failed preference write left persisted channel settings");
+      }
+      service.updatePreferences("operator", { enabled: false, channelConfig: { webhook: { secret: "durable-secret" } } });
+      const request = ${JSON.stringify(request)};
+      const read = await service.createNotification(request);
+      const actioned = await service.createNotification(request);
+      service.markAsRead("operator", read.id);
+      service.executeAction("operator", actioned.id, "review");
+      console.log(JSON.stringify({ readId: read.id, actionedId: actioned.id }));
+    `);
+    const restored = await run(`
+      const service = await import(process.env.NOTIFICATION_SERVICE_URL);
+      const inbox = service.getNotifications({recipientId: "operator"});
+      const prefs = service.getPreferences("operator");
+      console.log(JSON.stringify({ inbox, prefs, dates: inbox.notifications.every(n => n.createdAt instanceof Date && (n.readAt ?? n.actionedAt) instanceof Date) }));
+    `);
+    expect(restored.inbox.total).toBe(2);
+    expect(restored.inbox.unreadCount).toBe(0);
+    expect(restored.dates).toBe(true);
+    expect(restored.prefs.enabled).toBe(false);
+    expect(restored.prefs.channelConfig.webhook.secret).toBe("durable-secret");
+    expect(
+      restored.inbox.notifications.find(
+        (n: { id: string }) => n.id === created.readId,
+      ).status,
+    ).toBe("read");
+    expect(
+      restored.inbox.notifications.find(
+        (n: { id: string }) => n.id === created.actionedId,
+      ).actionId,
+    ).toBe("review");
+  }, 15000);
 });

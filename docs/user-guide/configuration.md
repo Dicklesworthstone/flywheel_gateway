@@ -21,7 +21,7 @@ NODE_ENV=production          # Environment mode
 LOG_LEVEL=info               # Logging verbosity
 
 # Database
-DATABASE_URL="postgresql://..." # Database connection
+DB_FILE_NAME="./data/gateway.db" # Persistent SQLite database
 
 # Security
 JWT_SECRET="..."              # JWT signing secret (32+ chars)
@@ -91,6 +91,24 @@ Access via **Settings** in the sidebar.
 | Session Error | On | Notify on session errors |
 | Account Issues | On | Notify on account problems |
 | Sound | Off | Play notification sounds |
+
+The notification inbox, read/action acknowledgements, and preferences are saved
+in the gateway's SQLite database. Each recipient retains their newest 500
+notifications. Use a persistent `DB_FILE_NAME` and run `bun db:migrate` before
+starting an upgraded production gateway; migration `0017_durable_notifications`
+adds the inbox and initializes the existing key-value store.
+
+Before saving email, Slack, or webhook settings, configure a private encryption
+key through `ALERT_CHANNEL_ENCRYPTION_KEY`. If that variable is unset,
+`FLYWHEEL_SECRET_KEY` is used instead. Keep the selected key stable across
+restarts and identical for workers sharing the database. Channel settings are
+encrypted at rest, and a missing or incorrect key never silently resets them.
+Partial updates preserve existing webhook signing secrets and Slack webhook
+URLs; an explicit empty secret clears that field.
+
+Inbox persistence does not replay interrupted external deliveries after a
+restart. Slack and webhook delivery statuses record the result of the current
+attempt. Email delivery reports failure until an email transport is implemented.
 
 ### Session Defaults
 

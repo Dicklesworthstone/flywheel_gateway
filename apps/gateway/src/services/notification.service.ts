@@ -10,6 +10,7 @@ import {
   DEFAULT_PAGINATION,
   decodeCursor,
 } from "@flywheel/shared/api/pagination";
+import { sqlite } from "../db/connection";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import {
   type CreateNotificationRequest,
@@ -29,18 +30,39 @@ import { isPrivateNetworkUrl } from "../utils/url-security";
 import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
 import type { MessageType } from "../ws/messages";
-import { listRules, routeAlert } from "./alert-channel.service";
+import {
+  decryptChannelConfig,
+  encryptChannelConfig,
+  listRules,
+  routeAlert,
+} from "./alert-channel.service";
+import { kvClearNamespace, kvGet, kvSet } from "./kv-persistence.service";
 import { logger } from "./logger";
 
 // ============================================================================
-// Storage (in-memory for now, would be database in production)
+// Durable storage
 // ============================================================================
 
-/** User notifications by recipient ID */
-const notificationsByUser = new Map<string, Notification[]>();
+const PREFERENCES_NAMESPACE = "notification_preferences";
 
-/** User preferences by user ID */
-const preferencesByUser = new Map<string, NotificationPreferences>();
+type StoredNotification = Omit<
+  Notification,
+  "createdAt" | "sentAt" | "deliveredAt" | "readAt" | "actionedAt"
+> & {
+  createdAt: string;
+  sentAt?: string;
+  deliveredAt?: string;
+  readAt?: string;
+  actionedAt?: string;
+};
+
+type StoredPreferences = Omit<
+  NotificationPreferences,
+  "updatedAt" | "channelConfig"
+> & {
+  updatedAt: string;
+  encryptedChannelConfig?: string;
+};
 
 /** Maximum notifications per user */
 const MAX_NOTIFICATIONS_PER_USER = 500;
@@ -48,6 +70,90 @@ const MAX_NOTIFICATIONS_PER_USER = 500;
 /** Notification event listeners */
 type NotificationListener = (notification: Notification) => void;
 const listeners: NotificationListener[] = [];
+
+function storedDate(value: string): Date {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) {
+    throw new Error("Invalid timestamp in persisted notification state");
+  }
+  return date;
+}
+
+function restoreNotification(payload: string): Notification {
+  const { createdAt, sentAt, deliveredAt, readAt, actionedAt, ...rest } =
+    JSON.parse(payload) as StoredNotification;
+  return {
+    ...rest,
+    createdAt: storedDate(createdAt),
+    ...(sentAt !== undefined && { sentAt: storedDate(sentAt) }),
+    ...(deliveredAt !== undefined && { deliveredAt: storedDate(deliveredAt) }),
+    ...(readAt !== undefined && { readAt: storedDate(readAt) }),
+    ...(actionedAt !== undefined && { actionedAt: storedDate(actionedAt) }),
+  };
+}
+
+function readUserNotifications(recipientId: string): Notification[] {
+  const rows = sqlite
+    .query(
+      `SELECT payload FROM gateway_notifications WHERE recipient_id = ?
+       ORDER BY created_at DESC, rowid DESC`,
+    )
+    .all(recipientId) as Array<{ payload: string }>;
+  return rows.map((row) => restoreNotification(row.payload));
+}
+
+/** Read and update the latest receipt under the same cross-process write lock. */
+function updateNotification(
+  recipientId: string,
+  notificationId: string,
+  update: (notification: Notification) => void,
+): Notification | undefined {
+  return sqlite
+    .transaction(() => {
+      const notification = getNotification(recipientId, notificationId);
+      if (!notification) return undefined;
+      update(notification);
+      sqlite
+        .query(
+          `UPDATE gateway_notifications SET payload = ?
+         WHERE id = ? AND recipient_id = ?`,
+        )
+        .run(JSON.stringify(notification), notificationId, recipientId);
+      return notification;
+    })
+    .immediate();
+}
+
+function persistPreferences(prefs: NotificationPreferences): void {
+  const { updatedAt, channelConfig, ...rest } = prefs;
+  const hasChannelConfig =
+    channelConfig && Object.keys(channelConfig).length > 0;
+  // Match the encryption helper's nullish precedence exactly. An empty primary
+  // key must not pass validation just because a fallback key is configured.
+  const encryptionKey =
+    process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] ??
+    process.env["FLYWHEEL_SECRET_KEY"];
+  if (
+    hasChannelConfig &&
+    (!encryptionKey || encryptionKey.trim().length === 0)
+  ) {
+    throw new Error(
+      "Configure ALERT_CHANNEL_ENCRYPTION_KEY or FLYWHEEL_SECRET_KEY before saving notification channel settings",
+    );
+  }
+  kvSet<StoredPreferences>(
+    PREFERENCES_NAMESPACE,
+    prefs.userId,
+    {
+      ...rest,
+      updatedAt: updatedAt.toISOString(),
+      ...(hasChannelConfig && {
+        encryptedChannelConfig: encryptChannelConfig(channelConfig),
+      }),
+    },
+    { required: true },
+  );
+}
 
 // ============================================================================
 // Helpers
@@ -198,12 +304,11 @@ async function sendEmailNotification(
     return false;
   }
 
-  // TODO: Integrate with Resend or other email provider
   log.warn(
-    { notificationId: notification.id, email, title: notification.title },
-    "[NOTIFY] Email channel: SIMULATION - would send email (provider not configured)",
+    { notificationId: notification.id },
+    "[NOTIFY] Email channel unavailable: provider not configured",
   );
-  return true;
+  return false;
 }
 
 /** Slack header block max text length */
@@ -618,16 +723,23 @@ async function deliverToChannels(
     }
   }
 
-  // Update notification with channel status
-  notification.channelStatus = channelStatus as Record<
-    NotificationChannel,
-    "pending" | "sent" | "delivered" | "read" | "actioned" | "failed"
-  >;
-  notification.sentAt = new Date();
-
-  // Update overall status
   const allFailed = Object.values(channelStatus).every((s) => s === "failed");
-  notification.status = allFailed ? "failed" : "sent";
+  const updated = updateNotification(
+    notification.recipientId,
+    notification.id,
+    (current) => {
+      current.channelStatus = channelStatus;
+      current.sentAt = new Date();
+      // A reader may acknowledge the alert while an external channel is slow.
+      // Delivery completion must not turn that acknowledgement back into unread.
+      if (current.status !== "read" && current.status !== "actioned") {
+        current.status = allFailed ? "failed" : "sent";
+      }
+    },
+  );
+  // A retained alert may have expired while delivery was in flight. Never
+  // recreate it (or overwrite another worker's newer read/action receipt).
+  if (updated) Object.assign(notification, updated);
 }
 
 // ============================================================================
@@ -659,7 +771,7 @@ export async function createNotification(
     body: request.body,
     recipientId: request.recipientId,
     source: request.source,
-    status: "pending",
+    status: channels.length > 0 ? "pending" : "sent",
     channels,
     createdAt: new Date(),
     correlationId,
@@ -670,20 +782,35 @@ export async function createNotification(
   if (request.link) notification.link = request.link;
   if (request.metadata) notification.metadata = request.metadata;
 
-  // Store notification
-  let userNotifications = notificationsByUser.get(request.recipientId);
-  if (!userNotifications) {
-    userNotifications = [];
-    notificationsByUser.set(request.recipientId, userNotifications);
-  }
-
-  // Add to beginning (most recent first)
-  userNotifications.unshift(notification);
-
-  // Trim if over limit
-  if (userNotifications.length > MAX_NOTIFICATIONS_PER_USER) {
-    userNotifications.pop();
-  }
+  // Persist before publishing or sending externally. Readers in every worker
+  // see the same bounded inbox, including alerts created just before a restart.
+  sqlite
+    .transaction(() => {
+      sqlite
+        .query(
+          `INSERT INTO gateway_notifications (id, recipient_id, created_at, payload)
+       VALUES (?, ?, ?, ?)`,
+        )
+        .run(
+          notification.id,
+          notification.recipientId,
+          notification.createdAt.getTime(),
+          JSON.stringify(notification),
+        );
+      sqlite
+        .query(
+          `DELETE FROM gateway_notifications WHERE recipient_id = ? AND id IN (
+         SELECT id FROM gateway_notifications WHERE recipient_id = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+       )`,
+        )
+        .run(
+          request.recipientId,
+          request.recipientId,
+          MAX_NOTIFICATIONS_PER_USER,
+        );
+    })
+    .immediate();
 
   publishNotificationEvent(notification);
 
@@ -708,8 +835,6 @@ export async function createNotification(
         "[NOTIFY] Delivery failed",
       );
     });
-  } else {
-    notification.status = "sent"; // No channels, but recorded
   }
 
   // Notify listeners
@@ -787,7 +912,7 @@ export function getNotifications(
     };
   }
 
-  let notifications = notificationsByUser.get(recipientId) ?? [];
+  let notifications = readUserNotifications(recipientId);
 
   // Apply filters
   if (filter.category?.length) {
@@ -884,8 +1009,12 @@ export function getNotification(
   recipientId: string,
   notificationId: string,
 ): Notification | undefined {
-  const notifications = notificationsByUser.get(recipientId);
-  return notifications?.find((n) => n.id === notificationId);
+  const row = sqlite
+    .query(
+      "SELECT payload FROM gateway_notifications WHERE id = ? AND recipient_id = ?",
+    )
+    .get(notificationId, recipientId) as { payload: string } | null;
+  return row ? restoreNotification(row.payload) : undefined;
 }
 
 /**
@@ -895,37 +1024,30 @@ export function markAsRead(
   recipientId: string,
   notificationId: string,
 ): Notification | undefined {
-  const notification = getNotification(recipientId, notificationId);
-  if (!notification) return undefined;
-
-  if (notification.status !== "read" && notification.status !== "actioned") {
-    notification.status = "read";
-    notification.readAt = new Date();
-
-    const log = getLogger();
-    log.debug({ notificationId, recipientId }, "[NOTIFY] Marked as read");
-  }
-
-  return notification;
+  return updateNotification(recipientId, notificationId, (notification) => {
+    if (notification.status !== "read" && notification.status !== "actioned") {
+      notification.status = "read";
+      notification.readAt = new Date();
+      getLogger().debug(
+        { notificationId, recipientId },
+        "[NOTIFY] Marked as read",
+      );
+    }
+  });
 }
 
 /**
  * Mark all notifications as read for a user.
  */
 export function markAllAsRead(recipientId: string): number {
-  const notifications = notificationsByUser.get(recipientId);
-  if (!notifications) return 0;
-
-  let count = 0;
   const now = new Date();
-
-  for (const notification of notifications) {
-    if (notification.status !== "read" && notification.status !== "actioned") {
-      notification.status = "read";
-      notification.readAt = now;
-      count++;
-    }
-  }
+  const count = sqlite
+    .query(
+      `UPDATE gateway_notifications
+     SET payload = json_set(payload, '$.status', 'read', '$.readAt', ?)
+     WHERE recipient_id = ? AND json_extract(payload, '$.status') NOT IN ('read', 'actioned')`,
+    )
+    .run(now.toISOString(), recipientId).changes;
 
   const log = getLogger();
   log.info({ recipientId, count }, "[NOTIFY] Marked all as read");
@@ -941,15 +1063,19 @@ export function executeAction(
   notificationId: string,
   actionId: string,
 ): { notification: Notification; action: NotificationAction } | undefined {
-  const notification = getNotification(recipientId, notificationId);
-  if (!notification) return undefined;
-
-  const action = notification.actions?.find((a) => a.id === actionId);
-  if (!action) return undefined;
-
-  notification.status = "actioned";
-  notification.actionedAt = new Date();
-  notification.actionId = actionId;
+  let action: NotificationAction | undefined;
+  const notification = updateNotification(
+    recipientId,
+    notificationId,
+    (current) => {
+      action = current.actions?.find((a) => a.id === actionId);
+      if (!action) return;
+      current.status = "actioned";
+      current.actionedAt = new Date();
+      current.actionId = actionId;
+    },
+  );
+  if (!notification || !action) return undefined;
 
   const log = getLogger();
   log.info(
@@ -1008,12 +1134,28 @@ function createDefaultPreferences(userId: string): NotificationPreferences {
  * Get user preferences, creating defaults if needed.
  */
 export function getPreferences(userId: string): NotificationPreferences {
-  let prefs = preferencesByUser.get(userId);
-  if (!prefs) {
-    prefs = createDefaultPreferences(userId);
-    preferencesByUser.set(userId, prefs);
-  }
-  return prefs;
+  return sqlite
+    .transaction(() => {
+      const stored = kvGet<StoredPreferences>(PREFERENCES_NAMESPACE, userId, {
+        required: true,
+      });
+      if (stored) {
+        const { updatedAt, encryptedChannelConfig, ...rest } = stored;
+        return {
+          ...rest,
+          updatedAt: storedDate(updatedAt),
+          ...(encryptedChannelConfig && {
+            channelConfig: decryptChannelConfig(
+              encryptedChannelConfig,
+            ) as NotificationPreferences["channelConfig"],
+          }),
+        } as NotificationPreferences;
+      }
+      const prefs = createDefaultPreferences(userId);
+      persistPreferences(prefs);
+      return prefs;
+    })
+    .immediate();
 }
 
 /**
@@ -1023,60 +1165,85 @@ export function updatePreferences(
   userId: string,
   update: PreferencesUpdateRequest,
 ): NotificationPreferences {
-  const prefs = getPreferences(userId);
+  return sqlite
+    .transaction(() => {
+      const prefs = getPreferences(userId);
 
-  // Apply updates
-  if (update.enabled !== undefined) {
-    prefs.enabled = update.enabled;
-  }
-  if (update.defaultChannels) {
-    prefs.defaultChannels = update.defaultChannels;
-  }
-  if (update.quietHours) {
-    prefs.quietHours = {
-      ...prefs.quietHours,
-      enabled: prefs.quietHours?.enabled ?? false,
-      start: prefs.quietHours?.start ?? "22:00",
-      end: prefs.quietHours?.end ?? "08:00",
-      allowUrgent: prefs.quietHours?.allowUrgent ?? true,
-      ...update.quietHours,
-    };
-  }
-  if (update.categories) {
-    for (const [category, categoryUpdate] of Object.entries(
-      update.categories,
-    )) {
-      const cat = category as NotificationCategory;
-      if (prefs.categories[cat] && categoryUpdate) {
-        prefs.categories[cat] = {
-          ...prefs.categories[cat],
-          ...categoryUpdate,
+      // Apply updates
+      if (update.enabled !== undefined) {
+        prefs.enabled = update.enabled;
+      }
+      if (update.defaultChannels) {
+        prefs.defaultChannels = update.defaultChannels;
+      }
+      if (update.quietHours) {
+        prefs.quietHours = {
+          ...prefs.quietHours,
+          enabled: prefs.quietHours?.enabled ?? false,
+          start: prefs.quietHours?.start ?? "22:00",
+          end: prefs.quietHours?.end ?? "08:00",
+          allowUrgent: prefs.quietHours?.allowUrgent ?? true,
+          ...update.quietHours,
         };
       }
-    }
-  }
-  if (update.digest) {
-    prefs.digest = {
-      ...prefs.digest,
-      enabled: prefs.digest?.enabled ?? false,
-      frequency: prefs.digest?.frequency ?? "daily",
-      timeOfDay: prefs.digest?.timeOfDay ?? "09:00",
-      ...update.digest,
-    };
-  }
-  if (update.channelConfig) {
-    prefs.channelConfig = {
-      ...prefs.channelConfig,
-      ...update.channelConfig,
-    };
-  }
+      if (update.categories) {
+        for (const [category, categoryUpdate] of Object.entries(
+          update.categories,
+        )) {
+          const cat = category as NotificationCategory;
+          if (prefs.categories[cat] && categoryUpdate) {
+            prefs.categories[cat] = {
+              ...prefs.categories[cat],
+              ...categoryUpdate,
+            };
+          }
+        }
+      }
+      if (update.digest) {
+        prefs.digest = {
+          ...prefs.digest,
+          enabled: prefs.digest?.enabled ?? false,
+          frequency: prefs.digest?.frequency ?? "daily",
+          timeOfDay: prefs.digest?.timeOfDay ?? "09:00",
+          ...update.digest,
+        };
+      }
+      if (update.channelConfig) {
+        prefs.channelConfig = {
+          ...prefs.channelConfig,
+          ...(update.channelConfig.email && {
+            email: {
+              ...prefs.channelConfig?.email,
+              ...update.channelConfig.email,
+            },
+          }),
+          ...(update.channelConfig.slack && {
+            slack: {
+              ...prefs.channelConfig?.slack,
+              ...update.channelConfig.slack,
+            },
+          }),
+          ...(update.channelConfig.webhook && {
+            webhook: {
+              ...prefs.channelConfig?.webhook,
+              ...update.channelConfig.webhook,
+            },
+          }),
+        };
+      }
 
-  prefs.updatedAt = new Date();
+      prefs.updatedAt = new Date();
+      persistPreferences(prefs);
 
-  const log = getLogger();
-  log.info({ userId, update }, "[NOTIFY] Preferences updated");
+      const log = getLogger();
+      log.info(
+        { userId, fields: Object.keys(update) },
+        "[NOTIFY] Preferences updated",
+      );
 
-  return prefs;
+      return prefs;
+    })
+    .immediate();
 }
 
 // ============================================================================
@@ -1104,14 +1271,14 @@ export function onNotification(listener: NotificationListener): () => void {
  * Clear all notifications (for testing).
  */
 export function clearNotifications(): void {
-  notificationsByUser.clear();
+  sqlite.query("DELETE FROM gateway_notifications").run();
 }
 
 /**
  * Clear all preferences (for testing).
  */
 export function clearPreferences(): void {
-  preferencesByUser.clear();
+  kvClearNamespace(PREFERENCES_NAMESPACE);
 }
 
 /**

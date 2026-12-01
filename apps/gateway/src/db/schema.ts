@@ -2096,3 +2096,32 @@ export const handoffRecords = sqliteTable(
     index("handoff_records_target_idx").on(table.targetAgentId, table.phase),
   ],
 );
+
+/** Durable control-plane values, initialized before service transactions. */
+export const gatewayKvStore = sqliteTable(
+  "gateway_kv_store",
+  {
+    namespace: text("namespace").notNull(),
+    key: text("key").notNull(),
+    valueJson: text("value_json").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.namespace, table.key] })],
+);
+
+/** Bounded per-recipient inbox, shared by all gateway workers. */
+export const gatewayNotifications = sqliteTable(
+  "gateway_notifications",
+  {
+    id: text("id").primaryKey(),
+    recipientId: text("recipient_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+    payload: text("payload").notNull(),
+  },
+  (table) => [
+    index("gateway_notifications_recipient_created_idx").on(
+      table.recipientId,
+      table.createdAt,
+    ),
+  ],
+);

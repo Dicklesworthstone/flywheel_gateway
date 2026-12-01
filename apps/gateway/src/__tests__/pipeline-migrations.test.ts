@@ -57,6 +57,18 @@ function expectBothFeatures(sqlite: Database): void {
     "created_at",
     "updated_at",
   ]);
+  expect(columns(sqlite, "gateway_notifications")).toEqual([
+    "id",
+    "recipient_id",
+    "created_at",
+    "payload",
+  ]);
+  expect(columns(sqlite, "gateway_kv_store")).toEqual([
+    "namespace",
+    "key",
+    "value_json",
+    "updated_at",
+  ]);
 }
 
 test("fresh databases include pricing, pipeline snapshots and durable delivery records", () => {
@@ -103,6 +115,16 @@ test("pipeline migration upgrades an existing cache-pricing database without los
         cache_creation_1h_cost_per_1k_tokens, effective_date, created_at
       ) VALUES ('preserved-rate', 'claude-test', 'anthropic', 300, 1500, 375, 600, 1, 1)
     `);
+    // Existing deployments initialize the control-plane KV table lazily.
+    // Promoting it into migrations must preserve those settings and secrets.
+    previous.exec(`CREATE TABLE gateway_kv_store (
+      namespace TEXT NOT NULL, key TEXT NOT NULL,
+      value_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (namespace, key)
+    )`);
+    previous
+      .query("INSERT INTO gateway_kv_store VALUES (?, ?, ?, ?)")
+      .run("config", "preserved-setting", '{"enabled":false}', 42);
   } finally {
     previous.close();
   }
@@ -122,6 +144,13 @@ test("pipeline migration upgrades an existing cache-pricing database without los
       cache_creation_cost_per_1k_tokens: 375,
       cache_creation_1h_cost_per_1k_tokens: 600,
     });
+    expect(
+      upgraded
+        .query(
+          "SELECT value_json, updated_at FROM gateway_kv_store WHERE namespace = ? AND key = ?",
+        )
+        .get("config", "preserved-setting"),
+    ).toEqual({ value_json: '{"enabled":false}', updated_at: 42 });
 
     // A second startup must not reapply the preceding ALTER TABLE migration.
     migrate(db, { migrationsFolder });

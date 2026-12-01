@@ -120,6 +120,13 @@
       "when": 1796130000000,
       "tag": "0016_durable_handoff_delivery",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1796140800000,
+      "tag": "0017_durable_notifications",
+      "breakpoints": true
     }
   ]
 }
