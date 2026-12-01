@@ -331,6 +331,10 @@ export async function startGateway() {
       open: handleWSOpen,
       message: handleWSMessage,
       close: handleWSClose,
+      drain: (ws) => {
+        // Let Bun finish its native drain callback before refilling its buffer.
+        setTimeout(() => getHub().drainConnection(ws.data.connectionId), 0);
+      },
     },
   });
 

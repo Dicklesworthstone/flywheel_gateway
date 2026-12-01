@@ -78,7 +78,7 @@ export interface PendingAck {
 export interface BackpressureConfig {
   /** Maximum queued outbound messages per connection before overflow policy triggers (default: 256) */
   maxOutboundQueueSize: number;
-  /** Policy when per-connection outbound queue is full (default: "drop-oldest") */
+  /** Policy when per-connection outbound queue is full (default: "disconnect") */
   overflowPolicy: "drop-oldest" | "drop-newest" | "disconnect";
   /** Disconnect a slow client after this many dropped events when disconnectOnSlowClient is true (default: 500) */
   slowClientDropThreshold: number;
@@ -88,7 +88,9 @@ export interface BackpressureConfig {
 
 const DEFAULT_BACKPRESSURE_CONFIG: BackpressureConfig = {
   maxOutboundQueueSize: 256,
-  overflowPolicy: "drop-oldest",
+  // Reconnect resumes from the client's received cursor. Dropping an older
+  // frame and delivering newer cursors would make the gap unrecoverable.
+  overflowPolicy: "disconnect",
   slowClientDropThreshold: 500,
   disconnectOnSlowClient: false,
 };
@@ -111,7 +113,12 @@ export interface ConnectionData {
   pendingAcks: Map<string, PendingAck>;
   activeReplays: number;
   /** Bounded per-connection outbound queue when socket is backpressured */
-  outboundQueue?: Array<{ json: string; channel: string; cursor: string }>;
+  outboundQueue?: Array<{
+    json: string;
+    channel: string;
+    cursor: string;
+    ackMessage?: HubMessage;
+  }>;
   /** Whether the socket is currently backpressured */
   backpressured?: boolean;
   /** Total events dropped for this connection due to backpressure */
@@ -455,45 +462,20 @@ export class WebSocketHub {
       for (const connId of Array.from(subs)) {
         const ws = this.connections.get(connId);
         if (ws) {
-          try {
-            if (ws.data.backpressured) {
-              this.enqueueOutbound(ws, json, channelStr, message.cursor);
-            } else {
-              const sendResult = ws.send(json);
-              if (typeof sendResult === "number" && sendResult < 0) {
-                ws.data.backpressured = true;
-                this.enqueueOutbound(ws, json, channelStr, message.cursor);
-              } else {
-                // Update the connection's cursor for this channel
-                ws.data.subscriptions.set(channelStr, message.cursor);
-              }
-            }
-
-            // Track pending ack if required (with limit enforcement)
-            if (requiresAck && this.connections.has(connId)) {
-              if (ws.data.pendingAcks.size >= MAX_PENDING_ACKS_PER_CONNECTION) {
-                logger.warn(
-                  {
-                    connectionId: connId,
-                    pendingCount: ws.data.pendingAcks.size,
-                    limit: MAX_PENDING_ACKS_PER_CONNECTION,
-                  },
-                  "Pending ack limit reached, skipping ack tracking for message",
-                );
-              } else {
-                ws.data.pendingAcks.set(message.id, {
-                  message,
-                  sentAt: new Date(),
-                  replayCount: 0,
-                });
-              }
-            }
-          } catch (err) {
-            this.sendFailureCount++;
-            logger.warn(
-              { connectionId: connId, channel: channelStr, error: err },
-              "Failed to send message to subscriber",
+          if (ws.data.backpressured) {
+            this.enqueueOutbound(
+              ws,
+              json,
+              channelStr,
+              message.cursor,
+              requiresAck ? message : undefined,
             );
+          } else if (
+            (!requiresAck || this.canTrackAck(ws, message)) &&
+            this.sendFrame(ws, json)
+          ) {
+            ws.data.subscriptions.set(channelStr, message.cursor);
+            if (requiresAck) this.trackAck(ws, message);
           }
         }
       }
@@ -512,6 +494,7 @@ export class WebSocketHub {
     json: string,
     channel: string,
     cursor: string,
+    ackMessage?: HubMessage,
   ): void {
     const connId = ws.data.connectionId;
     if (!ws.data.outboundQueue) {
@@ -519,6 +502,12 @@ export class WebSocketHub {
     }
 
     const queue = ws.data.outboundQueue;
+    const entry = {
+      json,
+      channel,
+      cursor,
+      ...(ackMessage !== undefined && { ackMessage }),
+    };
     const {
       maxOutboundQueueSize,
       overflowPolicy,
@@ -554,7 +543,7 @@ export class WebSocketHub {
 
       if (overflowPolicy === "drop-oldest") {
         queue.shift();
-        queue.push({ json, channel, cursor });
+        queue.push(entry);
       }
       // For "drop-newest", we leave the existing queue untouched and drop the new item.
 
@@ -571,7 +560,7 @@ export class WebSocketHub {
       return;
     }
 
-    queue.push({ json, channel, cursor });
+    queue.push(entry);
   }
 
   /**
@@ -589,22 +578,74 @@ export class WebSocketHub {
     let flushed = 0;
     while (queue.length > 0) {
       const next = queue[0]!;
-      try {
-        const res = ws.send(next.json);
-        if (typeof res === "number" && res < 0) {
-          ws.data.backpressured = true;
-          break;
-        }
+      if (!ws.data.subscriptions.has(next.channel)) {
         queue.shift();
-        ws.data.subscriptions.set(next.channel, next.cursor);
-        flushed++;
-      } catch {
-        this.sendFailureCount++;
-        queue.shift();
+        continue;
       }
+      if (next.ackMessage && !this.canTrackAck(ws, next.ackMessage)) break;
+      if (!this.sendFrame(ws, next.json)) break;
+
+      // Bun's -1 means accepted into its socket buffer. Remove this entry
+      // before waiting for drain, otherwise it would be transmitted twice.
+      queue.shift();
+      ws.data.subscriptions.set(next.channel, next.cursor);
+      if (next.ackMessage) this.trackAck(ws, next.ackMessage);
+      flushed++;
+      if (ws.data.backpressured) break;
     }
 
     return flushed;
+  }
+
+  /**
+   * Bun send(): positive = sent, -1 = buffered, 0 = dropped. An accepted
+   * frame must never be requeued. A dropped frame must not be followed by a
+   * newer cursor; reconnect lets the client replay from its received cursor.
+   */
+  private sendFrame(
+    ws: ServerWebSocket<ConnectionData>,
+    json: string,
+  ): boolean {
+    try {
+      const status = ws.send(json);
+      if (status !== 0) {
+        if (status === -1) ws.data.backpressured = true;
+        return true;
+      }
+    } catch (error) {
+      logger.warn(
+        { error, connectionId: ws.data.connectionId },
+        "WebSocket send failed",
+      );
+    }
+    this.sendFailureCount++;
+    this.closeConnection(ws.data.connectionId, 1013, "resume_replay");
+    return false;
+  }
+
+  private canTrackAck(
+    ws: ServerWebSocket<ConnectionData>,
+    message: HubMessage,
+  ): boolean {
+    if (
+      !ws.data.pendingAcks.has(message.id) &&
+      ws.data.pendingAcks.size >= MAX_PENDING_ACKS_PER_CONNECTION
+    ) {
+      this.closeConnection(ws.data.connectionId, 1013, "replay_ack_limit");
+      return false;
+    }
+    return true;
+  }
+
+  private trackAck(
+    ws: ServerWebSocket<ConnectionData>,
+    message: HubMessage,
+  ): void {
+    ws.data.pendingAcks.set(message.id, {
+      message,
+      sentAt: new Date(),
+      replayCount: 0,
+    });
   }
 
   /**
@@ -720,16 +761,9 @@ export class WebSocketHub {
     ws: ServerWebSocket<ConnectionData>,
     message: ServerMessage,
   ): boolean {
-    try {
-      if (!ws.data.backpressured) {
-        const status = ws.send(serializeServerMessage(message));
-        if (status !== 0 && status !== -1) return true;
-      }
-    } catch (error) {
-      logger.warn(
-        { error, connectionId: ws.data.connectionId },
-        "Replay send failed",
-      );
+    if (!this.connections.has(ws.data.connectionId)) return false;
+    if (!ws.data.backpressured) {
+      return this.sendFrame(ws, serializeServerMessage(message));
     }
     this.closeConnection(ws.data.connectionId, 1013, "resume_replay");
     return false;
@@ -746,14 +780,7 @@ export class WebSocketHub {
     let sent = 0;
     for (const message of messages) {
       const pending = ws.data.pendingAcks.get(message.id);
-      if (
-        requiresAck &&
-        !pending &&
-        ws.data.pendingAcks.size >= MAX_PENDING_ACKS_PER_CONNECTION
-      ) {
-        this.closeConnection(ws.data.connectionId, 1013, "replay_ack_limit");
-        break;
-      }
+      if (requiresAck && !this.canTrackAck(ws, message)) break;
       if (
         !this.sendReplayFrame(ws, {
           type: "message",
@@ -1232,13 +1259,7 @@ export class WebSocketHub {
     const ws = this.connections.get(connectionId);
     if (!ws) return false;
 
-    try {
-      ws.send(serializeServerMessage(message));
-      return true;
-    } catch (err) {
-      logger.warn({ connectionId, error: err }, "Failed to send to connection");
-      return false;
-    }
+    return this.sendFrame(ws, serializeServerMessage(message));
   }
 
   /**
@@ -1250,10 +1271,9 @@ export class WebSocketHub {
     let failed = 0;
 
     for (const ws of this.connections.values()) {
-      try {
-        ws.send(json);
+      if (this.sendFrame(ws, json)) {
         sent++;
-      } catch {
+      } else {
         failed++;
       }
     }

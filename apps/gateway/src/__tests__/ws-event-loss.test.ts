@@ -6,6 +6,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { resolve } from "node:path";
 import { RingBuffer } from "../ws/ring-buffer";
 
 describe("RingBuffer Drop Stats", () => {
@@ -129,10 +130,13 @@ function createControllableWs(connectionId: string): {
   ws: ServerWebSocket<ConnectionData>;
   delivered: string[];
   setBackpressured: (bp: boolean) => void;
+  setSendFailure: (failure: 0 | "throw" | undefined) => void;
   closedWith: { code?: number; reason?: string } | null;
 } {
   const delivered: string[] = [];
+  const socketBuffer: string[] = [];
   let isBackpressured = false;
+  let sendFailure: 0 | "throw" | undefined;
   let closedWith: { code?: number; reason?: string } | null = null;
 
   const auth: AuthContext = {
@@ -152,8 +156,13 @@ function createControllableWs(connectionId: string): {
       activeReplays: 0,
     },
     send(msg: string) {
+      if (sendFailure === "throw") throw new Error("Socket write failed");
+      if (sendFailure === 0) return 0;
       if (isBackpressured) {
-        return -1; // Simulate Bun socket backpressure
+        // Bun has accepted the frame; drain means these buffered bytes have
+        // been written, not that callers must submit the frame a second time.
+        socketBuffer.push(msg);
+        return -1;
       }
       delivered.push(msg);
       return msg.length;
@@ -171,6 +180,10 @@ function createControllableWs(connectionId: string): {
     delivered,
     setBackpressured(bp: boolean) {
       isBackpressured = bp;
+      if (!bp) delivered.push(...socketBuffer.splice(0));
+    },
+    setSendFailure(failure: 0 | "throw" | undefined) {
+      sendFailure = failure;
     },
     get closedWith() {
       return closedWith;
@@ -219,8 +232,8 @@ describe("WebSocketHub Slow-Client Backpressure & Replay Stress Tests", () => {
 
     expect(hub.getOutboundQueueSize("conn-slow-1")).toBe(5);
     const stats = hub.getStats();
-    // 20 backpressured events with max queue 5 => 15 dropped events
-    expect(stats.eventLoss.droppedEvents).toBe(15);
+    // Bun accepted the first frame; 19 subsequent frames compete for 5 slots.
+    expect(stats.eventLoss.droppedEvents).toBe(14);
     expect(stats.eventLoss.lastDropAt).not.toBeNull();
 
     // Reconnect from msg2.cursor recovers all 20 missed events (seq 3..22) from ring buffer!
@@ -249,7 +262,7 @@ describe("WebSocketHub Slow-Client Backpressure & Replay Stress Tests", () => {
     }
 
     expect(hub.getOutboundQueueSize("conn-slow-newest")).toBe(3);
-    expect(hub.getStats().eventLoss.droppedEvents).toBe(3);
+    expect(hub.getStats().eventLoss.droppedEvents).toBe(2);
 
     // Clear backpressure and drain queued messages
     client.setBackpressured(false);
@@ -263,8 +276,8 @@ describe("WebSocketHub Slow-Client Backpressure & Replay Stress Tests", () => {
       };
       return parsed.message.payload.seq;
     });
-    // drop-newest retains the first 3 queued messages (1, 2, 3)
-    expect(seqs).toEqual([1, 2, 3]);
+    // Bun accepted 1 and drop-newest retained the next 3 in the app queue.
+    expect(seqs).toEqual([1, 2, 3, 4]);
   });
 
   test("disconnects slow client when disconnectOnSlowClient threshold is reached", () => {
@@ -279,8 +292,8 @@ describe("WebSocketHub Slow-Client Backpressure & Replay Stress Tests", () => {
     hub.subscribe("conn-slow-disconnect", { type: "system:health" });
 
     client.setBackpressured(true);
-    // 2 queued + 3 dropped => triggers disconnect on the 5th event
-    for (let seq = 1; seq <= 5; seq++) {
+    // 1 accepted by Bun + 2 queued + 3 dropped => disconnect on the 6th event.
+    for (let seq = 1; seq <= 6; seq++) {
       hub.publish({ type: "system:health" }, "health.score", { seq });
     }
 
@@ -291,6 +304,175 @@ describe("WebSocketHub Slow-Client Backpressure & Replay Stress Tests", () => {
     expect(hub.getStats().activeConnections).toBe(0);
     expect(hub.getStats().eventLoss.slowClientDisconnects).toBe(1);
     expect(hub.getStats().eventLoss.droppedEvents).toBe(3);
+  });
+
+  test("accepted backpressured frames are delivered once and queued ACKs start at transmission", () => {
+    const hub = new WebSocketHub();
+    const client = createControllableWs("conn-accepted");
+    const channel = {
+      type: "workspace:conflicts" as const,
+      workspaceId: crypto.randomUUID(),
+    };
+    const key = `workspace:conflicts:${channel.workspaceId}`;
+    hub.addConnection(client.ws, client.ws.data.auth);
+    hub.subscribe(client.ws.data.connectionId, channel);
+
+    client.setBackpressured(true);
+    const first = hub.publish(channel, "conflict.detected", { seq: 1 });
+    const second = hub.publish(channel, "conflict.detected", { seq: 2 });
+    const third = hub.publish(channel, "conflict.detected", { seq: 3 });
+    expect(hub.getOutboundQueueSize(client.ws.data.connectionId)).toBe(2);
+    expect(client.ws.data.subscriptions.get(key)).toBe(first.cursor);
+    expect([...client.ws.data.pendingAcks.keys()]).toEqual([first.id]);
+
+    // Bun drains its accepted first frame. The next write is also buffered,
+    // and must be removed from the application queue before the next drain.
+    client.setBackpressured(false);
+    client.setBackpressured(true);
+    expect(hub.drainConnection(client.ws.data.connectionId)).toBe(1);
+    expect(hub.getOutboundQueueSize(client.ws.data.connectionId)).toBe(1);
+    expect(client.ws.data.subscriptions.get(key)).toBe(second.cursor);
+    expect([...client.ws.data.pendingAcks.keys()]).toEqual([
+      first.id,
+      second.id,
+    ]);
+
+    client.setBackpressured(false);
+    expect(hub.drainConnection(client.ws.data.connectionId)).toBe(1);
+    expect(hub.drainConnection(client.ws.data.connectionId)).toBe(0);
+    expect(client.delivered.map((raw) => JSON.parse(raw).message.id)).toEqual([
+      first.id,
+      second.id,
+      third.id,
+    ]);
+    expect(client.ws.data.subscriptions.get(key)).toBe(third.cursor);
+    expect(
+      hub.handleAck(client.ws.data.connectionId, [
+        first.id,
+        second.id,
+        third.id,
+      ]),
+    ).toMatchObject({
+      acknowledged: [first.id, second.id, third.id],
+      notFound: [],
+    });
+    expect(client.closedWith).toBeNull();
+    expect(hub.getStats().eventLoss.totalSendFailures).toBe(0);
+  });
+
+  test("default overflow disconnects before newer cursors hide a missing frame", () => {
+    const hub = new WebSocketHub({ maxOutboundQueueSize: 2 });
+    const client = createControllableWs("conn-default-overflow");
+    const channel = {
+      type: "agent:output" as const,
+      agentId: crypto.randomUUID(),
+    };
+    const key = `agent:output:${channel.agentId}`;
+    hub.addConnection(client.ws, client.ws.data.auth);
+    hub.subscribe(client.ws.data.connectionId, channel);
+    const anchor = hub.publish(channel, "output.chunk", { seq: 0 });
+    client.setBackpressured(true);
+    const buffered = hub.publish(channel, "output.chunk", { seq: 1 });
+    const queued = [
+      hub.publish(channel, "output.chunk", { seq: 2 }),
+      hub.publish(channel, "output.chunk", { seq: 3 }),
+    ];
+    const overflow = hub.publish(channel, "output.chunk", { seq: 4 });
+    const later = hub.publish(channel, "output.chunk", { seq: 5 });
+
+    expect(client.closedWith).toEqual({
+      code: 1008,
+      reason: "slow_client_backpressure",
+    });
+    expect(hub.getConnection(client.ws.data.connectionId)).toBeUndefined();
+    expect(client.ws.data.subscriptions.get(key)).toBe(buffered.cursor);
+    expect(client.delivered.map((raw) => JSON.parse(raw).message.id)).toEqual([
+      anchor.id,
+    ]);
+
+    const resumed = createControllableWs("conn-after-overflow");
+    hub.addConnection(resumed.ws, resumed.ws.data.auth);
+    hub.handleReconnect(resumed.ws.data.connectionId, { [key]: anchor.cursor });
+    expect(resumed.delivered.map((raw) => JSON.parse(raw).message.id)).toEqual([
+      buffered.id,
+      ...queued.map((message) => message.id),
+      overflow.id,
+      later.id,
+    ]);
+    expect(hub.getStats().eventLoss.slowClientDisconnects).toBe(1);
+  });
+
+  for (const failure of [0, "throw"] as const) {
+    for (const duringDrain of [false, true]) {
+      test(`replays a ${failure} send failure during ${duringDrain ? "drain" : "publication"} without advancing its cursor`, () => {
+        const hub = new WebSocketHub();
+        const client = createControllableWs(crypto.randomUUID());
+        const channel = {
+          type: "agent:output" as const,
+          agentId: crypto.randomUUID(),
+        };
+        const key = `agent:output:${channel.agentId}`;
+        hub.addConnection(client.ws, client.ws.data.auth);
+        hub.subscribe(client.ws.data.connectionId, channel);
+
+        if (duringDrain) client.setBackpressured(true);
+        const anchor = hub.publish(channel, "output.chunk", { text: "A" });
+        if (!duringDrain) client.setSendFailure(failure);
+        const missed = hub.publish(channel, "output.chunk", { text: "B" });
+        if (duringDrain) {
+          client.setBackpressured(false);
+          client.setSendFailure(failure);
+          expect(hub.drainConnection(client.ws.data.connectionId)).toBe(0);
+        }
+        const later = hub.publish(channel, "output.chunk", { text: "C" });
+
+        expect(client.closedWith).toEqual({
+          code: 1013,
+          reason: "resume_replay",
+        });
+        expect(hub.getConnection(client.ws.data.connectionId)).toBeUndefined();
+        expect(client.ws.data.subscriptions.get(key)).toBe(anchor.cursor);
+        expect(
+          client.delivered.map((raw) => JSON.parse(raw).message.id),
+        ).toEqual([anchor.id]);
+        expect(hub.getStats().eventLoss.totalSendFailures).toBe(1);
+
+        const resumed = createControllableWs(crypto.randomUUID());
+        hub.addConnection(resumed.ws, resumed.ws.data.auth);
+        hub.handleReconnect(resumed.ws.data.connectionId, {
+          [key]: anchor.cursor,
+        });
+        expect(
+          resumed.delivered.map((raw) => JSON.parse(raw).message.id),
+        ).toEqual([missed.id, later.id]);
+      });
+    }
+  }
+
+  test("disconnects before sending an ACK-required frame that cannot be tracked", () => {
+    const hub = new WebSocketHub();
+    const client = createControllableWs("conn-ack-limit");
+    const channel = {
+      type: "workspace:conflicts" as const,
+      workspaceId: crypto.randomUUID(),
+    };
+    const key = `workspace:conflicts:${channel.workspaceId}`;
+    hub.addConnection(client.ws, client.ws.data.auth);
+    hub.subscribe(client.ws.data.connectionId, channel);
+    let lastAccepted: string | undefined;
+    for (let seq = 0; seq < 1000; seq++) {
+      lastAccepted = hub.publish(channel, "conflict.detected", { seq }).cursor;
+    }
+    const missed = hub.publish(channel, "conflict.detected", { seq: 1000 });
+    expect(client.delivered).toHaveLength(1000);
+    expect(client.closedWith).toEqual({
+      code: 1013,
+      reason: "replay_ack_limit",
+    });
+    expect(client.ws.data.subscriptions.get(key)).toBe(lastAccepted);
+    expect(
+      hub.replay(channel, lastAccepted!).messages.map((message) => message.id),
+    ).toEqual([missed.id]);
   });
 
   test("GET /ws/stats exposes hub eventLoss and eventLog statistics", async () => {
@@ -356,3 +538,85 @@ describe("HTTP replay permissions", () => {
     }
   });
 });
+
+test("production WebSocket drain delivers a backpressured burst once in order", async () => {
+  const root = resolve(import.meta.dir, "../../../..");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--eval",
+      `
+        import assert from "node:assert/strict";
+        const reserved = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+        process.env.PORT = String(reserved.port);
+        await reserved.stop(true);
+        const { startGateway } = await import("./apps/gateway/src/index.ts");
+        const { getHub } = await import("./apps/gateway/src/ws/hub.ts");
+        const server = await startGateway();
+        const hub = getHub();
+        const channel = { type: "agent:output", agentId: "burst-agent" };
+        const key = "agent:output:burst-agent";
+        const expected = Array.from({ length: 96 }, (_, i) => i);
+        const received = [];
+        let connectionId;
+        let subscribed;
+        let finished;
+        const ready = new Promise((resolve) => { subscribed = resolve; });
+        const complete = new Promise((resolve) => { finished = resolve; });
+        const timeout = setTimeout(() => {
+          console.error("Output stalled: " + JSON.stringify({ received: received.length, last: received.at(-1), queued: hub.getOutboundQueueSize(connectionId), stats: hub.getStats() }));
+          process.exit(1);
+        }, 10000);
+        const client = new WebSocket("ws://127.0.0.1:" + server.port + "/ws");
+        client.onopen = () => client.send(JSON.stringify({ type: "subscribe", channel: key }));
+        client.onmessage = (event) => {
+          const frame = JSON.parse(event.data);
+          if (frame.type === "connected") connectionId = frame.connectionId;
+          if (frame.type === "subscribed") subscribed();
+          if (frame.type === "message" && frame.message.channel === key) {
+            received.push(frame.message.payload.seq);
+            if (received.length === expected.length) finished();
+          }
+        };
+        await ready;
+        const text = "output ".repeat(16384);
+        for (const seq of expected) hub.publish(channel, "output.chunk", { seq, text });
+        assert(hub.getOutboundQueueSize(connectionId) > 0, "Burst must exercise real Bun backpressure");
+        await complete;
+        assert.deepEqual(received, expected);
+        assert.equal(hub.getOutboundQueueSize(connectionId), 0);
+        assert.equal(hub.getStats().eventLoss.droppedEvents, 0);
+        clearTimeout(timeout);
+        client.close();
+        await server.stop(true);
+        console.log("stream-ok");
+        process.exit(0);
+      `,
+    ],
+    {
+      cwd: root,
+      env: {
+        ...process.env,
+        NODE_ENV: "test",
+        DB_FILE_NAME: ":memory:",
+        HOST: "127.0.0.1",
+        NTM_ENABLED: "false",
+        OTEL_ENABLED: "false",
+        WS_EVENT_LOG_ENABLED: "false",
+        GATEWAY_ADMIN_KEY: "",
+        JWT_SECRET: "",
+        LOG_LEVEL: "error",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+  expect(stdout).toBe("stream-ok\n");
+}, 20_000);

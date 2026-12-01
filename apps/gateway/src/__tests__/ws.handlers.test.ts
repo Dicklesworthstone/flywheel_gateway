@@ -1,15 +1,15 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
+import { eq } from "drizzle-orm";
+import { db, wsEventLog } from "../db";
 import {
   createGuestAuthContext,
   createInternalAuthContext,
 } from "../ws/authorization";
-import { channelToString, type Channel } from "../ws/channels";
-import { db, wsEventLog } from "../db";
-import { eq } from "drizzle-orm";
-import type { ServerMessage } from "../ws/messages";
+import { type Channel, channelToString } from "../ws/channels";
 import { handleWSMessage, handleWSOpen } from "../ws/handlers";
 import { type ConnectionData, setHub, WebSocketHub } from "../ws/hub";
+import type { ServerMessage } from "../ws/messages";
 
 function createMockWs(
   auth: ConnectionData["auth"],
@@ -192,7 +192,7 @@ describe("durable WebSocket resume", () => {
       const old = new WebSocketHub();
       const anchor = old.publish(channel, "conflict.detected", {});
       const first = old.publish(channel, "conflict.detected", {});
-      old.publish(channel, "conflict.detected", {});
+      const second = old.publish(channel, "conflict.detected", {});
       old.publish(channel, "conflict.detected", {});
       const hub = new WebSocketHub();
       setHub(hub);
@@ -202,6 +202,7 @@ describe("durable WebSocket resume", () => {
       ws.send = (data) => {
         if (++attempts === 1) return original.call(ws, data);
         if (failure === "throw") throw Error("socket closed");
+        if (failure === -1) original.call(ws, data);
         return failure;
       };
       handleWSMessage(
@@ -213,14 +214,16 @@ describe("durable WebSocket resume", () => {
         }),
       );
       expect(attempts).toBe(2);
-      expect(frames).toHaveLength(1);
+      expect(frames).toHaveLength(failure === -1 ? 2 : 1);
       expect(frames[0]).toMatchObject({
         type: "message",
         ackRequired: true,
         message: { id: first.id },
       });
       expect(ws.close).toHaveBeenCalledWith(1013, "resume_replay");
-      expect(ws.data.subscriptions.get(key)).toBe(first.cursor);
+      expect(ws.data.subscriptions.get(key)).toBe(
+        failure === -1 ? second.cursor : first.cursor,
+      );
       expect(hub.getConnection(ws.data.connectionId)).toBeUndefined();
     });
   }
