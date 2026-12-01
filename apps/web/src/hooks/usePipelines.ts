@@ -44,6 +44,14 @@ export type StepType =
 
 export type TriggerType = "manual" | "schedule" | "webhook" | "bead_event";
 
+export interface PipelineRetryPolicy {
+  maxRetries: number;
+  initialDelay: number;
+  maxDelay: number;
+  multiplier?: number;
+  retryableErrors?: string[];
+}
+
 export interface AgentTaskConfig {
   prompt: string;
   workingDirectory?: string;
@@ -82,6 +90,11 @@ export interface PipelineStep {
   type: StepType;
   status: StepStatus;
   config?: PipelineStepConfig;
+  dependsOn?: string[];
+  retryPolicy?: PipelineRetryPolicy;
+  condition?: string;
+  continueOnFailure?: boolean;
+  timeout?: number;
   approvals?: Array<{
     userId: string;
     decision: "approved" | "rejected";
@@ -115,6 +128,9 @@ export interface Pipeline {
   enabled: boolean;
   trigger: PipelineTrigger;
   steps: PipelineStep[];
+  contextDefaults?: Record<string, unknown>;
+  retryPolicy?: PipelineRetryPolicy;
+  ownerId?: string;
   tags?: string[];
   createdAt: string;
   updatedAt: string;
@@ -151,6 +167,7 @@ export interface PipelineRun {
 
 export interface CreatePipelineInput {
   name: string;
+  enabled?: boolean;
   description?: string;
   trigger: {
     type: TriggerType;
@@ -160,16 +177,24 @@ export interface CreatePipelineInput {
   steps: Array<{
     id: string;
     name: string;
+    description?: string;
     type: StepType;
     config: PipelineStepConfig;
     dependsOn?: string[];
+    retryPolicy?: PipelineRetryPolicy;
+    condition?: string;
+    continueOnFailure?: boolean;
+    timeout?: number;
   }>;
   contextDefaults?: Record<string, unknown>;
+  retryPolicy?: PipelineRetryPolicy;
   tags?: string[];
+  ownerId?: string;
 }
 
 export type UpdatePipelineInput = Partial<CreatePipelineInput> & {
   enabled?: boolean;
+  expectedVersion?: number;
 };
 
 export interface ApprovalResult {
@@ -432,9 +457,23 @@ async function fetchAPI<T>(
     const error = await response
       .json()
       .catch(() => ({ message: "Request failed" }));
-    throw new Error(
-      error.error?.message || error.message || `HTTP ${response.status}`,
-    );
+    const message =
+      error.error?.message || error.message || `HTTP ${response.status}`;
+    const details = error.error?.details;
+    const fields = Array.isArray(details?.errors)
+      ? details.errors
+      : Array.isArray(details?.fields)
+        ? details.fields
+        : Array.isArray(details)
+          ? details
+          : [];
+    const issues = fields
+      .filter((field: unknown) => field && typeof field === "object")
+      .map((field: { field?: string; path?: string; message?: string }) =>
+        [field.field ?? field.path, field.message].filter(Boolean).join(": "),
+      )
+      .filter(Boolean);
+    throw new Error([message, ...issues].join(" — "));
   }
 
   if (response.status === 204) return undefined as T;
@@ -682,7 +721,7 @@ export function useCreatePipeline(): MutationResult<
           ...input,
           id: `pipe-${Date.now()}`,
           version: 1,
-          enabled: true,
+          enabled: input.enabled ?? true,
           trigger: { ...input.trigger, enabled: input.trigger.enabled ?? true },
           steps: input.steps.map((step) => ({ ...step, status: "pending" })),
           createdAt: new Date().toISOString(),

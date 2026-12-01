@@ -30,13 +30,13 @@ import {
 import { useState } from "react";
 
 import {
-  buildNewSessionConfig,
-  createNewSessionOptions,
-  NewSessionFields,
-} from "../components/agents/NewSessionFields";
+  PipelineEditor,
+  parsePipelineParameters,
+} from "../components/pipelines/PipelineEditor";
 import { MockDataBanner } from "../components/ui/MockDataBanner";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
+  type CreatePipelineInput,
   type Pipeline,
   type PipelineRun,
   type PipelineStatus,
@@ -52,6 +52,7 @@ import {
   useRunPipeline,
   useSubmitApproval,
   useTogglePipeline,
+  useUpdatePipeline,
 } from "../hooks/usePipelines";
 import { useUiStore } from "../stores/ui";
 
@@ -123,7 +124,8 @@ interface PipelineCardProps {
   pipeline: Pipeline;
   isExpanded: boolean;
   onToggleExpand: () => void;
-  onRun: () => void;
+  onRun: (parameters: string) => void;
+  onEdit: () => void;
   onToggleEnabled: () => void;
   onDelete: () => void;
   isRunning: boolean;
@@ -137,6 +139,7 @@ function PipelineCard({
   isExpanded,
   onToggleExpand,
   onRun,
+  onEdit,
   onToggleEnabled,
   onDelete,
   isRunning,
@@ -144,6 +147,7 @@ function PipelineCard({
   isDeleting,
   readOnly,
 }: PipelineCardProps) {
+  const [runParameters, setRunParameters] = useState("{}");
   const TriggerIcon = triggerIcons[pipeline.trigger.type];
   const successRate = getSuccessRate(pipeline.stats);
 
@@ -311,6 +315,23 @@ function PipelineCard({
             </div>
           )}
 
+          <details style={{ marginBottom: "1rem" }}>
+            <summary>Run parameters</summary>
+            <p className="muted">
+              Supply a JSON object for this run. Values override the pipeline's
+              context defaults and are available to step prompts and
+              expressions.
+            </p>
+            <textarea
+              className="mono"
+              aria-label={`Run parameters for ${pipeline.name}`}
+              rows={4}
+              value={runParameters}
+              disabled={readOnly || isRunning}
+              onChange={(event) => setRunParameters(event.target.value)}
+            />
+          </details>
+
           <div
             style={{
               display: "flex",
@@ -325,6 +346,14 @@ function PipelineCard({
                 ` · Next: ${formatRelativeTime(pipeline.trigger.nextTriggerAt, true)}`}
             </div>
             <div style={{ display: "flex", gap: "0.5rem" }}>
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                onClick={onEdit}
+                disabled={readOnly}
+              >
+                Edit
+              </button>
               <button
                 type="button"
                 className="btn btn--ghost btn--sm"
@@ -363,7 +392,7 @@ function PipelineCard({
                 className="btn btn--primary btn--sm"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onRun();
+                  onRun(runParameters);
                 }}
                 disabled={!pipeline.enabled || isRunning || readOnly}
               >
@@ -706,14 +735,7 @@ export function PipelinesPage() {
   const [showRuns, setShowRuns] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "enabled" | "disabled">("all");
   const [showCreateForm, setShowCreateForm] = useState(false);
-  const [newPipelineName, setNewPipelineName] = useState("");
-  const [newPipelineDesc, setNewPipelineDesc] = useState("");
-  const [newStepPrompt, setNewStepPrompt] = useState(
-    "Run verification suite and summarize results",
-  );
-  const [newSessionOptions, setNewSessionOptions] = useState(() =>
-    createNewSessionOptions({ driver: "", model: "", workingDirectory: "" }),
-  );
+  const [editingPipeline, setEditingPipeline] = useState<Pipeline | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [runRefreshKey, setRunRefreshKey] = useState(0);
 
@@ -730,6 +752,7 @@ export function PipelinesPage() {
   const { mutate: runPipeline, isLoading: isRunning } = useRunPipeline();
   const { mutate: togglePipeline, isLoading: isToggling } = useTogglePipeline();
   const { mutate: createPipeline, isLoading: isCreating } = useCreatePipeline();
+  const { mutate: updatePipeline, isLoading: isUpdating } = useUpdatePipeline();
   const { mutate: deletePipeline, isLoading: isDeleting } = useDeletePipeline();
   const readOnly = mockMode || usingMockData;
 
@@ -746,9 +769,9 @@ export function PipelinesPage() {
     }
   };
 
-  const handleRun = async (pipelineId: string) => {
+  const handleRun = async (pipelineId: string, parameters: string) => {
     await performAction(async () => {
-      await runPipeline(pipelineId);
+      await runPipeline(pipelineId, parsePipelineParameters(parameters));
       setExpandedId(pipelineId);
       setShowRuns(pipelineId);
       setRunRefreshKey((value) => value + 1);
@@ -770,47 +793,22 @@ export function PipelinesPage() {
     });
   };
 
-  const handleCreate = async () => {
-    if (
-      !newPipelineName.trim() ||
-      !newStepPrompt.trim() ||
-      !newSessionOptions.workingDirectory.trim() ||
-      readOnly
-    )
-      return;
-    await performAction(async () => {
-      const created = await createPipeline({
-        name: newPipelineName.trim(),
-        description: newPipelineDesc.trim() || "Created from Pipelines UI",
-        trigger: {
-          type: "manual",
-          enabled: true,
-          config: { type: "manual", config: {} },
-        },
-        steps: [
-          {
-            id: "step-1",
-            name: "Agent Execution Step",
-            type: "agent_task",
-            config: {
-              type: "agent_task",
-              config: {
-                prompt: newStepPrompt.trim(),
-                ...buildNewSessionConfig(newSessionOptions, {
-                  requireWorkingDirectory: true,
-                }),
-              },
-            },
-          },
-        ],
-      });
-      setNewPipelineName("");
-      setNewPipelineDesc("");
-      setShowCreateForm(false);
-      setExpandedId(created.id);
-      setShowRuns(created.id);
-      await refetch();
-    });
+  const handleSave = async (
+    definition: CreatePipelineInput & { enabled?: boolean },
+    expectedVersion?: number,
+  ) => {
+    if (readOnly) throw new Error("Turn off demo mode to save a pipeline.");
+    const saved = editingPipeline
+      ? await updatePipeline(editingPipeline.id, {
+          ...definition,
+          ...(expectedVersion !== undefined && { expectedVersion }),
+        })
+      : await createPipeline(definition);
+    setShowCreateForm(false);
+    setEditingPipeline(null);
+    setExpandedId(saved.id);
+    setShowRuns(saved.id);
+    await refetch();
   };
 
   return (
@@ -834,8 +832,11 @@ export function PipelinesPage() {
             <button
               type="button"
               className="btn btn--primary"
-              onClick={() => setShowCreateForm((value) => !value)}
-              disabled={readOnly}
+              onClick={() => {
+                setEditingPipeline(null);
+                setShowCreateForm(true);
+              }}
+              disabled={readOnly || isCreating || isUpdating}
             >
               <Plus size={16} />
               New Pipeline
@@ -862,67 +863,17 @@ export function PipelinesPage() {
       )}
 
       {showCreateForm && (
-        <div className="card" style={{ marginBottom: "1rem" }}>
-          <div className="card__header">
-            <h4 style={{ margin: 0 }}>Create Pipeline</h4>
-          </div>
-          <div
-            className="card__body"
-            style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}
-          >
-            <input
-              type="text"
-              value={newPipelineName}
-              onChange={(event) => setNewPipelineName(event.target.value)}
-              placeholder="Pipeline name (e.g. Verification Workflow)"
-              aria-label="New pipeline name"
-            />
-            <input
-              type="text"
-              value={newPipelineDesc}
-              onChange={(event) => setNewPipelineDesc(event.target.value)}
-              placeholder="Description (optional)"
-              aria-label="New pipeline description"
-            />
-            <input
-              type="text"
-              value={newStepPrompt}
-              onChange={(event) => setNewStepPrompt(event.target.value)}
-              placeholder="Initial agent step prompt..."
-              aria-label="Initial step prompt"
-            />
-            <NewSessionFields
-              value={newSessionOptions}
-              onChange={setNewSessionOptions}
-              disabled={isCreating || readOnly}
-              allowGatewayDefaults
-              workspacePlaceholder="Workspace ID (inherits run workspace, then working directory)"
-            />
-            <div style={{ display: "flex", gap: "0.5rem" }}>
-              <button
-                type="button"
-                className="btn btn--primary btn--sm"
-                disabled={
-                  !newPipelineName.trim() ||
-                  !newStepPrompt.trim() ||
-                  !newSessionOptions.workingDirectory.trim() ||
-                  isCreating ||
-                  readOnly
-                }
-                onClick={() => void handleCreate()}
-              >
-                {isCreating ? "Creating..." : "Create Pipeline"}
-              </button>
-              <button
-                type="button"
-                className="btn btn--ghost btn--sm"
-                onClick={() => setShowCreateForm(false)}
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
+        <PipelineEditor
+          key={
+            editingPipeline
+              ? `${editingPipeline.id}:${editingPipeline.version}`
+              : "new"
+          }
+          pipeline={editingPipeline ?? undefined}
+          disabled={readOnly || isCreating || isUpdating}
+          onSave={handleSave}
+          onCancel={() => setShowCreateForm(false)}
+        />
       )}
 
       <div style={{ marginBottom: "1rem", display: "flex", gap: "0.5rem" }}>
@@ -1007,13 +958,17 @@ export function PipelinesPage() {
                   );
                   if (expandedId !== pipeline.id) setShowRuns(pipeline.id);
                 }}
-                onRun={() => void handleRun(pipeline.id)}
+                onRun={(parameters) => void handleRun(pipeline.id, parameters)}
+                onEdit={() => {
+                  setEditingPipeline(pipeline);
+                  setShowCreateForm(true);
+                }}
                 onToggleEnabled={() => void handleToggle(pipeline)}
                 onDelete={() => void handleDelete(pipeline.id)}
                 isRunning={isRunning}
                 isToggling={isToggling}
                 isDeleting={isDeleting}
-                readOnly={readOnly}
+                readOnly={readOnly || isCreating || isUpdating}
               />
               {showRuns === pipeline.id && expandedId === pipeline.id && (
                 <div style={{ marginLeft: "1.5rem", marginTop: "0.5rem" }}>

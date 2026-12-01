@@ -11,6 +11,7 @@ import {
   listPipelines,
   pauseRun,
   runPipeline,
+  updatePipeline,
 } from "../../../../gateway/src/services/pipeline.service";
 import { PipelinesPage } from "../../pages/Pipelines";
 import { useUiStore } from "../../stores/ui";
@@ -23,9 +24,8 @@ try {
 }
 
 // Register the DOM before initializing React's input event handling.
-const { act, cleanup, fireEvent, render, renderHook, waitFor } = await import(
-  "@testing-library/react"
-);
+const { act, cleanup, fireEvent, render, renderHook, waitFor, within } =
+  await import("@testing-library/react");
 
 const originalFetch = globalThis.fetch;
 let actor = "alice";
@@ -179,6 +179,321 @@ describe("pipeline query lifecycle", () => {
 });
 
 describe("pipeline UI with real gateway routes", () => {
+  test("edits rich definitions without dropping complex steps, retry policies or hidden webhook credentials", async () => {
+    const input: CreatePipelineInput = {
+      ...definition([
+        {
+          id: "parallel",
+          name: "Review lanes",
+          type: "parallel",
+          config: {
+            type: "parallel",
+            config: {
+              steps: ["wait", "transform"],
+              failFast: true,
+              maxConcurrency: 2,
+            },
+          },
+          timeout: 45_000,
+        },
+        {
+          id: "wait",
+          name: "External approval",
+          type: "wait",
+          config: {
+            type: "wait",
+            config: {
+              mode: "webhook",
+              webhookToken: "private-callback",
+              timeout: 30_000,
+            },
+          },
+          retryPolicy: {
+            maxRetries: 1,
+            initialDelay: 20,
+            maxDelay: 50,
+            multiplier: 2,
+          },
+        },
+        {
+          id: "transform",
+          name: "Release context",
+          type: "transform",
+          config: {
+            type: "transform",
+            config: {
+              operations: [{ op: "set", path: "release.ready", value: true }],
+              outputVariable: "contextCopy",
+            },
+          },
+          condition: "true",
+          continueOnFailure: true,
+        },
+      ]),
+      trigger: {
+        type: "webhook",
+        config: {
+          type: "webhook",
+          config: {
+            secret: "private-trigger",
+            expectedHeaders: { "X-Release-Key": "private-header" },
+            payloadMapping: { release: "release.name" },
+          },
+        },
+        enabled: false,
+      },
+      contextDefaults: { workspaceId: "release", nested: { preserved: true } },
+      tags: ["release", "review"],
+    };
+    const saved = createPipeline(input);
+    const before = structuredClone(saved);
+    const fetch = connectToRoutes();
+    const view = render(<PipelinesPage />);
+    fireEvent.click(
+      await view.findByRole("button", { name: /Review release/ }),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Edit" }));
+    fireEvent.click(view.getByRole("button", { name: "Definition JSON" }));
+    const textarea = view.getByLabelText(
+      "Pipeline definition JSON",
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).not.toContain("private-callback");
+    expect(textarea.value).not.toContain("private-trigger");
+    expect(textarea.value).not.toContain("private-header");
+    const edited = JSON.parse(textarea.value);
+    edited.description = "Ready for the next release";
+    fireEvent.change(textarea, { target: { value: JSON.stringify(edited) } });
+    fireEvent.click(view.getByRole("button", { name: "Use form editor" }));
+    fireEvent.change(view.getByLabelText("Pipeline name"), {
+      target: { value: "Release checks v2" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Save Pipeline" }));
+    await view.findByRole("button", { name: /Release checks v2/ });
+    const after = getPipeline(saved.id)!;
+    expect(after.version).toBe(2);
+    expect(after.description).toBe("Ready for the next release");
+    expect(after.steps).toEqual(before.steps);
+    expect(after.trigger.config).toEqual(before.trigger.config);
+    expect(after.contextDefaults).toEqual(before.contextDefaults);
+    expect(after.retryPolicy).toEqual(before.retryPolicy);
+    expect(after.tags).toEqual(before.tags);
+    const payload = JSON.parse(
+      String(
+        fetch.mock.calls.find(([, init]) => init?.method === "PUT")?.[1]?.body,
+      ),
+    );
+    expect(payload.expectedVersion).toBe(1);
+    expect(payload.steps[1].config.config.webhookToken).toBeUndefined();
+    expect(payload.trigger.config.config.secret).toBeUndefined();
+  });
+
+  test("reports malformed definitions locally and exact field errors from the API without creating a pipeline", async () => {
+    const fetch = connectToRoutes();
+    const view = render(<PipelinesPage />);
+    await view.findByText("No pipelines yet");
+    fireEvent.click(view.getByRole("button", { name: "New Pipeline" }));
+    fireEvent.click(view.getByRole("button", { name: "Definition JSON" }));
+    fireEvent.change(view.getByLabelText("Pipeline definition JSON"), {
+      target: { value: "{" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Create Pipeline" }));
+    await view.findByRole("alert");
+    expect(
+      fetch.mock.calls.filter(([, init]) => init?.method === "POST"),
+    ).toHaveLength(0);
+    const invalid = definition([
+      gate("duplicate", "First"),
+      gate("duplicate", "Second"),
+    ]);
+    fireEvent.change(view.getByLabelText("Pipeline definition JSON"), {
+      target: { value: JSON.stringify(invalid) },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Create Pipeline" }));
+    await view.findByText('Step ID "duplicate" is duplicated.');
+    expect(
+      fetch.mock.calls.filter(([, init]) => init?.method === "POST"),
+    ).toHaveLength(0);
+    const apiInvalid = definition([gate("review", "Review")]);
+    apiInvalid.retryPolicy = { maxRetries: -1, initialDelay: 1, maxDelay: 1 };
+    fireEvent.change(view.getByLabelText("Pipeline definition JSON"), {
+      target: { value: JSON.stringify(apiInvalid) },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Create Pipeline" }));
+    await waitFor(() =>
+      expect(view.getByRole("alert").textContent).toContain(
+        "retryPolicy.maxRetries",
+      ),
+    );
+    expect(listPipelines().total).toBe(0);
+  });
+
+  test("runs with parameters entered on the pipeline card and rejects non-object JSON", async () => {
+    const saved = createPipeline(
+      definition([
+        {
+          id: "mark",
+          name: "Mark complete",
+          type: "transform",
+          config: {
+            type: "transform",
+            config: {
+              operations: [{ op: "set", path: "done", value: true }],
+              outputVariable: "result",
+            },
+          },
+        },
+      ]),
+    );
+    const fetch = connectToRoutes();
+    const view = render(<PipelinesPage />);
+    fireEvent.click(
+      await view.findByRole("button", { name: /Review release/ }),
+    );
+    fireEvent.change(view.getByLabelText("Run parameters for Review release"), {
+      target: { value: "[]" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Run" }));
+    await view.findByText("Run parameters must be a JSON object.");
+    expect(
+      fetch.mock.calls.filter(([, init]) => init?.method === "POST"),
+    ).toHaveLength(0);
+    fireEvent.change(view.getByLabelText("Run parameters for Review release"), {
+      target: { value: '{"release":"v9","workspaceId":"release"}' },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Run" }));
+    await waitFor(() =>
+      expect(
+        fetch.mock.calls.filter(([, init]) => init?.method === "POST"),
+      ).toHaveLength(1),
+    );
+    const request = fetch.mock.calls.find(
+      ([, init]) => init?.method === "POST",
+    )!;
+    expect(JSON.parse(String(request[1]?.body))).toEqual({
+      params: { release: "v9", workspaceId: "release" },
+    });
+    await waitFor(() => expect(getPipeline(saved.id)?.stats.totalRuns).toBe(1));
+  });
+
+  test("creates ordered agent, approval, script and wait steps with a real scheduled trigger", async () => {
+    connectToRoutes();
+    const view = render(<PipelinesPage />);
+    await view.findByText("No pipelines yet");
+    fireEvent.click(view.getByRole("button", { name: "New Pipeline" }));
+    fireEvent.change(view.getByLabelText("New pipeline name"), {
+      target: { value: "Daily release checks" },
+    });
+    fireEvent.change(view.getByLabelText("Working directory"), {
+      target: { value: "/projects/release" },
+    });
+    fireEvent.change(view.getByLabelText("Trigger type"), {
+      target: { value: "schedule" },
+    });
+    fireEvent.change(view.getByLabelText("Cron schedule"), {
+      target: { value: "15 10 * * 1-5" },
+    });
+    fireEvent.change(view.getByLabelText("Schedule timezone"), {
+      target: { value: "America/New_York" },
+    });
+    fireEvent.click(view.getByLabelText("Trigger enabled"));
+    fireEvent.change(view.getByLabelText("New step type"), {
+      target: { value: "approval" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Add step" }));
+    fireEvent.change(view.getByLabelText("Approver user IDs"), {
+      target: { value: "alice, bob" },
+    });
+    fireEvent.change(view.getByLabelText("Required approvals"), {
+      target: { value: "2" },
+    });
+    fireEvent.change(view.getByLabelText("New step type"), {
+      target: { value: "wait" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Add step" }));
+    fireEvent.change(view.getByLabelText("Wait duration (ms)"), {
+      target: { value: "1500" },
+    });
+    fireEvent.change(view.getByLabelText("New step type"), {
+      target: { value: "script" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Add step" }));
+    fireEvent.change(view.getByLabelText("Script content or path"), {
+      target: { value: "bun run verify" },
+    });
+    fireEvent.change(view.getByLabelText("Script working directory"), {
+      target: { value: "/projects/release" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Move Script up" }));
+    fireEvent.change(
+      within(
+        view.getByRole("group", { name: "Step 3: Script" }),
+      ).getByLabelText("Depends on (step IDs)"),
+      { target: { value: "step-2" } },
+    );
+    fireEvent.click(view.getByRole("button", { name: "Create Pipeline" }));
+    await view.findByRole("button", { name: /Daily release checks/ });
+    const saved = listPipelines().pipelines[0]!;
+    expect(saved.steps.map((step) => [step.id, step.type])).toEqual([
+      ["step-1", "agent_task"],
+      ["step-2", "approval"],
+      ["step-4", "script"],
+      ["step-3", "wait"],
+    ]);
+    expect(saved.trigger.config).toEqual({
+      type: "schedule",
+      config: { cron: "15 10 * * 1-5", timezone: "America/New_York" },
+    });
+    expect(saved.trigger.enabled).toBe(false);
+    expect(saved.steps[1]?.config).toEqual({
+      type: "approval",
+      config: {
+        message: "Review the results before continuing.",
+        approvers: ["alice", "bob"],
+        minApprovals: 2,
+        onTimeout: "reject",
+      },
+    });
+    expect(saved.steps[2]?.dependsOn).toEqual(["step-2"]);
+    expect(saved.steps[2]?.config).toEqual({
+      type: "script",
+      config: {
+        script: "bun run verify",
+        workingDirectory: "/projects/release",
+        isPath: false,
+      },
+    });
+    expect(saved.steps[3]?.config).toEqual({
+      type: "wait",
+      config: { mode: "duration", duration: 1500, timeout: 60_000 },
+    });
+  });
+
+  test("keeps unsaved edits visible when the server rejects a stale version", async () => {
+    const saved = createPipeline(
+      definition([gate("review-gate", "Security review")]),
+    );
+    connectToRoutes();
+    const view = render(<PipelinesPage />);
+    fireEvent.click(
+      await view.findByRole("button", { name: /Review release/ }),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Edit" }));
+    fireEvent.change(view.getByLabelText("Pipeline name"), {
+      target: { value: "My unsaved changes" },
+    });
+    updatePipeline(saved.id, { description: "Saved by another operator" });
+    fireEvent.click(view.getByRole("button", { name: "Save Pipeline" }));
+    await view.findByRole("alert");
+    expect(
+      (view.getByLabelText("Pipeline name") as HTMLInputElement).value,
+    ).toBe("My unsaved changes");
+    expect(getPipeline(saved.id)?.name).toBe("Review release");
+    expect(getPipeline(saved.id)?.description).toBe(
+      "Saved by another operator",
+    );
+    expect(getPipeline(saved.id)?.version).toBe(2);
+  });
+
   test("creates a valid pipeline with an explicit repository, provider, driver and model", async () => {
     const fetch = connectToRoutes();
     const view = render(<PipelinesPage />);
