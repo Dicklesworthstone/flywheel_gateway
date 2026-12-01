@@ -655,6 +655,28 @@ export const PipelineResponseSchema = createApiResponseSchema(
   "pipeline",
 );
 
+export const JobTypeCapabilitiesSchema = z
+  .object({
+    type: z.string().min(1).openapi({
+      description:
+        "A job type with a registered execution handler on this worker",
+      example: "checkpoint_compact",
+    }),
+    supportsPause: z.boolean().openapi({
+      description:
+        "Whether the registered handler supports both pausing and resuming a live execution",
+      example: false,
+    }),
+  })
+  .openapi("JobTypeCapabilities");
+
+registry.register("JobTypeCapabilities", JobTypeCapabilitiesSchema);
+
+export const JobTypeCapabilitiesResponseSchema = createApiListResponseSchema(
+  "JobTypeCapabilitiesResponse",
+  JobTypeCapabilitiesSchema,
+);
+
 // ============================================================================
 // Dashboard Schemas
 // ============================================================================

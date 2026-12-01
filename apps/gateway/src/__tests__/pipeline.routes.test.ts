@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentEvent } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
 import { sqlite } from "../db";
@@ -2209,6 +2210,181 @@ describe("Pipeline agent tasks", () => {
     expect(terminate).toHaveBeenCalledWith(agentId, false);
   });
 });
+
+test("real ACP outcomes stop pipelines without retrying or destroying reusable sessions", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "flywheel-acp-outcomes-"));
+  const recordPath = join(directory, "requests.jsonl");
+  const agentUrl = new URL("../services/agent.ts", import.meta.url).href;
+  const stateUrl = new URL(
+    "../services/agent-state-machine.ts",
+    import.meta.url,
+  ).href;
+  const pipelineUrl = new URL(
+    "../services/pipeline.service.ts",
+    import.meta.url,
+  ).href;
+  // Real independent stdio peer: no provider credentials or paid requests.
+  const adapterSource = String.raw`
+    import { createInterface } from "node:readline";
+    import { appendFileSync } from "node:fs";
+    let active;
+    const sessionId = "outcomes-session";
+    const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+    const result = (id, value) => send({ jsonrpc: "2.0", id, result: value });
+    const output = text => send({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }
+    } });
+    createInterface({ input: process.stdin }).on("line", line => {
+      const { id, method, params } = JSON.parse(line);
+      const text = params?.prompt?.at(-1)?.text;
+      appendFileSync(process.env.ACP_TEST_RECORD, JSON.stringify({ method, text }) + "\n");
+      if (method === "initialize") return result(id, { protocolVersion: 1 });
+      if (method === "session/new") return result(id, { sessionId, configOptions: [{
+        id: "model", name: "Model", category: "model", type: "select", currentValue: "test-model",
+        options: [{ value: "test-model", name: "Test model" }]
+      }] });
+      if (method === "session/prompt") {
+        const reason = text.split(":").at(-1);
+        active = { id, reason };
+        if (reason === "user_cancel" || reason === "cancel_completes") {
+          output("waiting for interrupt");
+          return;
+        }
+        const stopReason = ["max_tokens", "max_turn_requests", "refusal", "cancelled"].includes(reason)
+          ? reason : "end_turn";
+        output(stopReason === "end_turn" ? "completed response" : "partial response");
+        active = undefined;
+        return result(id, { stopReason });
+      }
+      if (method === "session/cancel" && active) {
+        const request = active;
+        active = undefined;
+        result(request.id, { stopReason: request.reason === "cancel_completes" ? "end_turn" : "cancelled" });
+      }
+    });
+  `;
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--smol",
+      "--eval",
+      `
+      import assert from "node:assert/strict";
+      import { createAcpDriver, DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
+      const agent = await import(${JSON.stringify(agentUrl)});
+      const { getAgentState } = await import(${JSON.stringify(stateUrl)});
+      const pipeline = await import(${JSON.stringify(pipelineUrl)});
+      const workingDirectory = ${JSON.stringify(directory)};
+      const recordPath = ${JSON.stringify(recordPath)};
+      const registry = new DriverRegistry();
+      const driver = await createAcpDriver({
+        driverId: "acp-default", agentBinary: process.execPath,
+        agentArgs: ["--eval", ${JSON.stringify(adapterSource)}],
+        agentEnv: { ACP_TEST_RECORD: recordPath },
+        rpcTimeoutMs: 5000, promptTimeoutMs: 5000,
+      });
+      registry.register({ type: "acp", description: "Real ACP outcome fixture",
+        supportedProviders: ["claude"], defaultCapabilities: driver.getCapabilities(),
+        factory: async () => driver });
+      setDriverRegistry(registry);
+      const waitFor = async check => {
+        const deadline = Date.now() + 8000;
+        while (!(await check())) {
+          if (Date.now() >= deadline) throw new Error("ACP outcome scenario timed out");
+          await Bun.sleep(2);
+        }
+      };
+      const requests = async () => (await Bun.file(recordPath).text()).trim().split("\\n").map(JSON.parse);
+      const spawnConfig = { workingDirectory, driver: "acp", provider: "claude", model: "test-model" };
+      const runTask = async reason => {
+        const marker = workingDirectory + "/downstream-" + reason;
+        const prompt = "pipeline:" + reason;
+        const definition = pipeline.createPipeline({
+          name: "ACP outcome " + reason,
+          trigger: { type: "manual", config: { type: "manual", config: {} } },
+          retryPolicy: { maxRetries: 2, initialDelay: 1, maxDelay: 1 },
+          steps: [
+            { id: "task", name: "ACP task", type: "agent_task", config: { type: "agent_task",
+              config: { ...spawnConfig, prompt, timeout: 5000 } } },
+            { id: "downstream", name: "Side effect", type: "script", dependsOn: ["task"],
+              config: { type: "script", config: { script: 'printf executed > "$ACP_DOWNSTREAM_MARKER"',
+                env: { ACP_DOWNSTREAM_MARKER: marker } } } },
+          ],
+        });
+        const run = await pipeline.runPipeline(definition.id);
+        if (reason === "user_cancel" || reason === "cancel_completes") {
+          await waitFor(async () => (await requests()).some(request => request.text === prompt));
+          const taskAgent = (await agent.listAgents({})).agents[0]?.agentId;
+          assert.ok(taskAgent);
+          await driver.interrupt(taskAgent);
+        }
+        await waitFor(() => run.status !== "running");
+        assert.equal((await requests()).filter(request => request.text === prompt).length, 1);
+        assert.equal(run.steps[0].result.retryCount, 0);
+        if (reason === "end_turn") {
+          assert.equal(run.status, "completed");
+          assert.equal(await Bun.file(marker).text(), "executed");
+        } else {
+          assert.equal(run.status, "failed", reason);
+          assert.equal(run.error.code, "AGENT_TASK_INTERRUPTED");
+          assert.equal(run.steps[1].result, undefined);
+          assert.equal(await Bun.file(marker).exists(), false);
+        }
+      };
+      try {
+        for (const reason of ["max_tokens", "max_turn_requests", "refusal", "cancelled"]) {
+          const { agentId } = await agent.spawnAgent(spawnConfig);
+          let historyLength = getAgentState(agentId).history.length;
+          await agent.sendMessage(agentId, "user", "direct:" + reason);
+          await waitFor(() => getAgentState(agentId).history.length >= historyLength + 2 &&
+            getAgentState(agentId).currentState === "ready");
+          assert.equal((await driver.getOutput(agentId)).at(-1).metadata.acpStopReason, reason);
+          historyLength = getAgentState(agentId).history.length;
+          await agent.sendMessage(agentId, "user", "explicit follow-up");
+          await waitFor(() => getAgentState(agentId).history.length >= historyLength + 2 &&
+            getAgentState(agentId).currentState === "ready");
+          assert.equal((await driver.getOutput(agentId)).at(-1).content, "completed response");
+          await agent.terminateAgent(agentId, false);
+          await runTask(reason);
+        }
+        await runTask("user_cancel");
+        await runTask("cancel_completes");
+        await runTask("end_turn");
+        console.log("acp-outcomes-ok");
+      } finally {
+        await pipeline.clearAll();
+        for (const entry of (await agent.listAgents({})).agents)
+          await agent.terminateAgent(entry.agentId, false);
+        agent._clearAgentsForTest();
+      }
+    `,
+    ],
+    {
+      cwd: fileURLToPath(new URL("../../../../", import.meta.url)),
+      env: {
+        ...process.env,
+        NODE_ENV: "test",
+        DB_FILE_NAME: ":memory:",
+        LOG_LEVEL: "silent",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const timer = setTimeout(() => child.kill("SIGKILL"), 25_000);
+  try {
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    expect(stdout).toBe("acp-outcomes-ok\n");
+  } finally {
+    clearTimeout(timer);
+  }
+}, 30_000);
 
 describe("Pipeline Routes", () => {
   describe("GET /pipelines", () => {

@@ -85,6 +85,45 @@ describe("OpenAPI Specification", () => {
       expect(spec.paths?.["/health"]?.get).toBeDefined();
     });
 
+    it("should publish typed job capabilities at a static path", () => {
+      const spec = generateOpenAPISpec();
+      const capabilities = spec.paths?.["/jobs/types"]?.get;
+
+      expect(capabilities?.operationId).toBe("listJobTypes");
+      expect(capabilities?.parameters ?? []).toEqual([]);
+      expect(capabilities?.responses?.["200"]).toMatchObject({
+        content: {
+          "application/json": {
+            schema: {
+              $ref: "#/components/schemas/JobTypeCapabilitiesResponse",
+            },
+          },
+        },
+      });
+      expect(capabilities?.responses?.["401"]).toBeDefined();
+      expect(capabilities?.responses?.["403"]).toBeDefined();
+
+      const schemas = spec.components?.schemas ?? {};
+      expect(schemas["JobTypeCapabilitiesResponse"]).toMatchObject({
+        properties: {
+          data: {
+            type: "array",
+            items: { $ref: "#/components/schemas/JobTypeCapabilities" },
+          },
+        },
+      });
+      expect(schemas["JobTypeCapabilities"]).toMatchObject({
+        required: expect.arrayContaining(["type", "supportsPause"]),
+        properties: {
+          type: { type: "string" },
+          supportsPause: { type: "boolean" },
+        },
+      });
+
+      const individualJob = spec.paths?.["/jobs/{id}"]?.get;
+      expect(individualJob).not.toBe(capabilities);
+    });
+
     it("should define checkpoint endpoints", () => {
       const spec = generateOpenAPISpec();
 

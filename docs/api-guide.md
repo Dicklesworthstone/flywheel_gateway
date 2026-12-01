@@ -249,6 +249,33 @@ Updating an existing step without a token preserves its configured secret; set
 `webhookToken` to an empty string to remove that optional credential. Waiters are
 active within the gateway process; callbacks are not queued before a step starts.
 
+## Background Jobs
+
+Background jobs require administrator access. Discover executable job types before submitting work:
+
+```http
+GET /jobs/types
+```
+
+The response's `data` array contains objects such as `{ "type": "checkpoint_compact", "supportsPause": false }`. The list reflects the worker's registered handlers. Submitting an unavailable type returns HTTP 400 with `JOB_TYPE_UNAVAILABLE` and creates no job.
+
+To compact one agent's saved checkpoint chains using the configured retention policy:
+
+```http
+POST /jobs
+Content-Type: application/json
+
+{
+  "type": "checkpoint_compact",
+  "agentId": "agent_123",
+  "input": {}
+}
+```
+
+The HTTP 201 response includes `data.id`. Poll `GET /jobs/{id}` for progress and retrieve the completed result from `GET /jobs/{id}/output`. Compaction reports merged/deleted checkpoint counts, freed bytes, and storage statistics before and after maintenance. A target can also be supplied through `sessionId` or `input.agentId`; all supplied target IDs must agree, and the target must have saved checkpoints.
+
+Use `POST /jobs/{id}/cancel` to cancel queued or running work. Checkpoint compaction checks cancellation before its atomic database transaction; cancellation cannot interrupt that transaction or undo maintenance already completed. A job whose handler reports `supportsPause: false` rejects `POST /jobs/{id}/pause` with HTTP 409 and `JOB_PAUSE_UNSUPPORTED`, leaving its state unchanged.
+
 ## Cost Analytics API
 
 Track AI usage costs, manage budgets, and get optimization recommendations.

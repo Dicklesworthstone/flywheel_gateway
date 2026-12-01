@@ -59,6 +59,7 @@ import {
   GrantPermissionRequestSchema,
   HealthCheckResponseSchema,
   InterruptAgentRequestSchema,
+  JobTypeCapabilitiesResponseSchema,
   ListBeadsQuerySchema,
   NotificationListResponseSchema,
   OptimizationSummaryResponseSchema,
@@ -3099,6 +3100,38 @@ registry.registerPath({
 // ============================================================================
 // History & Jobs Paginated List Routes
 // ============================================================================
+
+registry.registerPath({
+  method: "get",
+  path: "/jobs/types",
+  operationId: "listJobTypes",
+  summary: "Discover executable job types",
+  description:
+    "Requires administrator access. Returns the worker's registered job types and live pause/resume support. Check this endpoint before POST /jobs: unregistered types are rejected with JOB_TYPE_UNAVAILABLE without creating a job. A false supportsPause means live pause requests return JOB_PAUSE_UNSUPPORTED; cancellation remains available.",
+  tags: ["System"],
+  responses: {
+    200: {
+      description: "Complete, unpaginated list of registered job capabilities",
+      content: {
+        "application/json": {
+          schema: JobTypeCapabilitiesResponseSchema,
+        },
+      },
+    },
+    401: {
+      description: "Authentication required",
+      content: {
+        "application/json": { schema: ApiErrorResponseSchema },
+      },
+    },
+    403: {
+      description: "Administrator access required",
+      content: {
+        "application/json": { schema: ApiErrorResponseSchema },
+      },
+    },
+  },
+});
 
 registry.registerPath({
   method: "get",
