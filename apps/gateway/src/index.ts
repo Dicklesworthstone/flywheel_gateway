@@ -76,6 +76,10 @@ import {
   stopPipelineScheduler,
 } from "./services/pipeline-scheduler.service";
 import {
+  startPipelineTriggers,
+  stopPipelineTriggers,
+} from "./services/pipeline-trigger.service";
+import {
   startCleanupJob as startReservationCleanupJob,
   stopCleanupJob as stopReservationCleanupJob,
 } from "./services/reservation.service";
@@ -171,6 +175,7 @@ export async function startGateway() {
   startRunbookScheduler();
   startContextAutomationScheduler();
   startPipelineScheduler(dispatchScheduledPipelines);
+  startPipelineTriggers();
 
   // Initialize CASS service
   initCassService({ cwd: process.cwd() });
@@ -390,6 +395,7 @@ export async function startGateway() {
     const runbookStopped = stopRunbookScheduler();
     const contextAutomationStopped = stopContextAutomationScheduler();
     const pipelineSchedulerStopped = stopPipelineScheduler();
+    const pipelineTriggersStopped = stopPipelineTriggers();
 
     let wsActiveConnections = 0;
     try {
@@ -436,6 +442,7 @@ export async function startGateway() {
         runbookStopped,
         contextAutomationStopped,
         pipelineSchedulerStopped,
+        pipelineTriggersStopped,
       ]),
       Bun.sleep(Math.max(0, shutdownDeadlineAt - Date.now())),
     ]);

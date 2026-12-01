@@ -28,6 +28,7 @@ import {
   type PipelineRun,
   type PipelineRunFilter,
   type PipelineStep,
+  type PipelineTrigger,
   type RetryPolicy,
   type ScriptConfig,
   type StepResult,
@@ -49,7 +50,7 @@ import {
 import { getMaintenanceState } from "./maintenance.service";
 import {
   nextPipelineSchedule,
-  validatePipelineTrigger,
+  validatePipelineTrigger as validateScheduleTrigger,
 } from "./pipeline-scheduler.service";
 
 const UNSAFE_CONTEXT_KEYS = new Set(["__proto__", "prototype", "constructor"]);
@@ -317,6 +318,15 @@ function ensurePipelineTables(): void {
         definition BLOB NOT NULL,
         execution_state BLOB NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS pipeline_trigger_receipts (
+        pipeline_id TEXT NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
+        trigger_type TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE,
+        received_at INTEGER NOT NULL,
+        PRIMARY KEY (pipeline_id, trigger_type, delivery_id)
+      );
       CREATE TABLE IF NOT EXISTS pipeline_schedules (
         id TEXT PRIMARY KEY,
         pipeline_id TEXT NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
@@ -360,6 +370,100 @@ function toEpochSeconds(date?: Date): number | null {
 function fromEpochTimestamp(ts: number | null | undefined): Date | undefined {
   if (ts === null || ts === undefined) return undefined;
   return new Date(ts);
+}
+
+export class PipelineTriggerError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly status: 400 | 403 | 404 | 409 | 503 = 400,
+  ) {
+    super(message);
+    this.name = "PipelineTriggerError";
+  }
+}
+
+/** The supported mapping grammar is deliberately smaller than executable JSONPath. */
+export function parsePipelinePayloadPath(path: string): string[] {
+  if (path === "$" || path === "") return [];
+  const normalized = path.startsWith("$.") ? path.slice(2) : path;
+  if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*$/.test(normalized)) {
+    throw new PipelineTriggerError(
+      "INVALID_PAYLOAD_MAPPING",
+      "Payload paths must use dotted property names and numeric array indexes",
+    );
+  }
+  const parts = normalized.replace(/\[(\d+)\]/g, ".$1").split(".");
+  if (parts.some((part) => UNSAFE_CONTEXT_KEYS.has(part))) {
+    throw new PipelineTriggerError(
+      "INVALID_PAYLOAD_MAPPING",
+      "Unsafe payload path",
+    );
+  }
+  return parts;
+}
+
+export function validatePipelineTrigger(
+  trigger: Pick<PipelineTrigger, "type" | "config">,
+): void {
+  if (trigger.type !== trigger.config.type) {
+    throw new PipelineTriggerError(
+      "INVALID_TRIGGER",
+      "Trigger type must match its configuration type",
+    );
+  }
+  const config = trigger.config;
+  if (config.type === "schedule") {
+    validateScheduleTrigger(trigger);
+  } else if (config.type === "webhook") {
+    for (const [name, path] of Object.entries(
+      config.config.payloadMapping ?? {},
+    )) {
+      if (!name || UNSAFE_CONTEXT_KEYS.has(name) || name.startsWith("__")) {
+        throw new PipelineTriggerError(
+          "INVALID_PAYLOAD_MAPPING",
+          "Unsafe output variable",
+        );
+      }
+      parsePipelinePayloadPath(path);
+    }
+    try {
+      const headers = new Headers(config.config.expectedHeaders);
+      headers.forEach((value, key) => {
+        if (!key || value.length > 8192) throw new Error("Invalid header");
+      });
+    } catch {
+      throw new PipelineTriggerError(
+        "INVALID_TRIGGER_HEADERS",
+        "Invalid expected webhook headers",
+      );
+    }
+  } else if (config.type === "bead_event") {
+    if (
+      config.config.events.length === 0 ||
+      config.config.events.some(
+        (event) =>
+          !["created", "updated", "closed", "assigned"].includes(event),
+      )
+    ) {
+      throw new PipelineTriggerError(
+        "INVALID_TRIGGER",
+        "Select at least one supported bead event",
+      );
+    }
+  }
+}
+
+/** Fresh reads are essential for competing trigger dispatchers and configuration edits. */
+export function listPipelineTriggerDefinitions(): Pipeline[] {
+  ensurePipelineTables();
+  return (
+    sqlite
+      .query(
+        "SELECT * FROM pipelines WHERE enabled = 1 AND trigger_enabled = 1",
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(pipelineFromRow);
 }
 
 function persistPipelineToDb(pipeline: Pipeline): void {
@@ -3528,6 +3632,13 @@ async function executeStep(
   }
 }
 
+/** Validate an editable definition before accepting it through the API. */
+export function validatePipelineSteps(
+  steps: CreatePipelineInput["steps"],
+): void {
+  getRootStepIds(steps.map((step) => ({ ...step, status: "pending" })));
+}
+
 /**
  * Control-flow children are stored beside their parent in the flat definition.
  * Only roots belong to the outer execution sequence; parents choose their children.
@@ -3968,7 +4079,7 @@ export function createPipeline(input: CreatePipelineInput): Pipeline {
     name: input.name,
     description: input.description,
     version: 1,
-    enabled: true,
+    enabled: input.enabled ?? true,
     trigger: {
       type: input.trigger.type,
       config: input.trigger.config,
@@ -4018,7 +4129,6 @@ export function createPipeline(input: CreatePipelineInput): Pipeline {
  * Get a pipeline by ID.
  */
 export function getPipeline(id: string): Pipeline | undefined {
-  hydratePipelinesAndRunsFromDb();
   return refreshPipelineFromDb(id);
 }
 
@@ -4029,14 +4139,28 @@ export function updatePipeline(
   id: string,
   input: UpdatePipelineInput,
 ): Pipeline | undefined {
-  hydratePipelinesAndRunsFromDb();
-  return sqlite
+  ensurePipelineTables();
+  const updated = sqlite
     .transaction(() => {
-      const current = refreshPipelineFromDb(id);
-      if (!current) {
+      const row = sqlite
+        .query("SELECT * FROM pipelines WHERE id = ?")
+        .get(id) as Record<string, unknown> | null;
+      const pipeline = row ? pipelineFromRow(row) : undefined;
+      if (!pipeline) {
         return undefined;
       }
-      const pipeline = structuredClone(current);
+      if (
+        input.expectedVersion !== undefined &&
+        input.expectedVersion !== pipeline.version
+      ) {
+        throw new PipelineTriggerError(
+          "PIPELINE_VERSION_CONFLICT",
+          "This pipeline changed since it was loaded. Reload before applying your edit.",
+          409,
+        );
+      }
+      const previousTrigger = structuredClone(pipeline.trigger);
+      const previouslyEnabled = pipeline.enabled;
 
       // Update fields
       if (input.name !== undefined) pipeline.name = input.name;
@@ -4053,13 +4177,30 @@ export function updatePipeline(
       if (input.trigger) {
         if (input.trigger.type !== undefined)
           pipeline.trigger.type = input.trigger.type;
-        if (input.trigger.config !== undefined)
-          pipeline.trigger.config = input.trigger.config;
+        if (input.trigger.config !== undefined) {
+          const config = structuredClone(input.trigger.config);
+          const previous = previousTrigger.config;
+          if (config.type === "webhook" && previous.type === "webhook") {
+            if (
+              config.config.secret === undefined &&
+              previous.config.secret !== undefined
+            ) {
+              config.config.secret = previous.config.secret;
+            }
+            if (
+              config.config.expectedHeaders === undefined &&
+              previous.config.expectedHeaders !== undefined
+            ) {
+              config.config.expectedHeaders = previous.config.expectedHeaders;
+            }
+          }
+          pipeline.trigger.config = config;
+        }
         if (input.trigger.enabled !== undefined)
           pipeline.trigger.enabled = input.trigger.enabled;
       }
-      validatePipelineTrigger(pipeline.trigger);
 
+      validatePipelineTrigger(pipeline.trigger);
       // Update steps (replace all)
       if (input.steps) {
         const previousSteps = new Map(
@@ -4104,10 +4245,15 @@ export function updatePipeline(
       pipeline.version++;
       pipeline.updatedAt = new Date();
       persistPipelineToDb(pipeline);
-      if (input.trigger !== undefined || input.enabled !== undefined) {
+      if (
+        previouslyEnabled !== pipeline.enabled ||
+        previousTrigger.enabled !== pipeline.trigger.enabled ||
+        previousTrigger.type !== pipeline.trigger.type ||
+        JSON.stringify(previousTrigger.config) !==
+          JSON.stringify(pipeline.trigger.config)
+      ) {
         syncPipelineSchedule(pipeline, pipeline.updatedAt);
       }
-      pipelines.set(id, pipeline);
 
       const log = getLogger();
       log.info({ pipelineId: id }, "[PIPELINE] Updated pipeline");
@@ -4115,6 +4261,8 @@ export function updatePipeline(
       return pipeline;
     })
     .immediate();
+  if (updated) pipelines.set(id, updated);
+  return updated;
 }
 
 /**
@@ -4145,7 +4293,7 @@ export function listPipelines(filter: PipelineFilter = {}): {
   hasMore: boolean;
   nextCursor?: string;
 } {
-  hydratePipelinesAndRunsFromDb();
+  ensurePipelineTables();
   let result = (
     sqlite.query("SELECT * FROM pipelines").all() as Array<
       Record<string, unknown>
@@ -4230,6 +4378,238 @@ function startRunExecution(
       activeRunExecutions.delete(run.id);
     }
   });
+}
+
+/** Read a receipt's run without hydrating/recovering any other process's execution. */
+function readTriggerRun(runId: string): PipelineRun {
+  const row = sqlite
+    .query("SELECT * FROM pipeline_runs WHERE id = ?")
+    .get(runId) as Record<string, unknown> | null;
+  const snapshot = sqlite
+    .query(
+      "SELECT definition, execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+    )
+    .get(runId) as { definition: unknown; execution_state: unknown } | null;
+  const definition = parseJsonColumn<RunDefinition | undefined>(
+    snapshot?.definition,
+    undefined,
+  );
+  const executionState = parseJsonColumn<RunExecutionState | undefined>(
+    snapshot?.execution_state,
+    undefined,
+  );
+  if (
+    !row ||
+    !definition ||
+    !Array.isArray(definition.steps) ||
+    !executionState?.approvals ||
+    definition.version !== Number(row["pipeline_version"])
+  ) {
+    throw new PipelineTriggerError(
+      "TRIGGER_RECEIPT_UNAVAILABLE",
+      "The accepted trigger's durable run cannot be read; inspect recovery state before retrying",
+      503,
+    );
+  }
+  const savedSteps = sqlite
+    .query("SELECT * FROM pipeline_step_results WHERE run_id = ?")
+    .all(runId) as Array<Record<string, unknown>>;
+  const stepRows = new Map(
+    savedSteps.map((step) => [String(step["step_id"]), step]),
+  );
+  return {
+    id: runId,
+    pipelineId: String(row["pipeline_id"]),
+    pipelineVersion: definition.version,
+    status: String(row["status"]) as PipelineRun["status"],
+    currentStepIndex: Number(row["current_step_index"]),
+    executedStepIds: parseJsonColumn(row["executed_step_ids"], []),
+    context: parseJsonColumn(row["context"], {}),
+    triggerParams: parseJsonColumn(row["trigger_params"], undefined),
+    triggeredBy: {
+      type: String(
+        row["triggered_by_type"],
+      ) as PipelineRun["triggeredBy"]["type"],
+      ...(typeof row["triggered_by_id"] === "string" && {
+        id: row["triggered_by_id"],
+      }),
+    },
+    startedAt: new Date(Number(row["started_at"])),
+    ...(row["completed_at"] != null && {
+      completedAt: new Date(Number(row["completed_at"])),
+    }),
+    ...(row["duration_ms"] != null && {
+      durationMs: Number(row["duration_ms"]),
+    }),
+    ...(typeof row["error_code"] === "string" && {
+      error: {
+        code: row["error_code"],
+        message: String(row["error_message"] ?? ""),
+        ...(typeof row["error_step_id"] === "string" && {
+          stepId: row["error_step_id"],
+        }),
+      },
+    }),
+    steps: definition.steps.map((step) => {
+      const saved = stepRows.get(step.id);
+      if (!saved) return structuredClone(step);
+      return {
+        ...structuredClone(step),
+        status: String(saved["status"]) as StepStatus,
+        ...(executionState.approvals[step.id] && {
+          approvals: executionState.approvals[step.id]!.records.map(
+            (record) => ({
+              ...record,
+              timestamp: new Date(record.timestamp),
+            }),
+          ),
+        }),
+        ...(saved["started_at"] != null && {
+          startedAt: new Date(Number(saved["started_at"])),
+        }),
+        ...(saved["completed_at"] != null && {
+          completedAt: new Date(Number(saved["completed_at"])),
+        }),
+        ...(saved["success"] != null && {
+          result: {
+            success: Boolean(saved["success"]),
+            output: parseJsonColumn(saved["output"], undefined),
+            durationMs: Number(saved["duration_ms"] ?? 0),
+            retryCount: Number(saved["retry_count"] ?? 0),
+            ...(typeof saved["error_code"] === "string" && {
+              error: {
+                code: saved["error_code"],
+                message: String(saved["error_message"] ?? ""),
+              },
+            }),
+          },
+        }),
+      };
+    }),
+  };
+}
+
+export interface PipelineTriggerAdmission {
+  type: "webhook" | "bead_event";
+  deliveryId: string;
+  payloadHash: string;
+  /** Credentials are checked even when the delivery was already accepted. */
+  authorize?(pipeline: Pipeline): void;
+  /** Runs synchronously under write authority against the current definition. */
+  prepare(pipeline: Pipeline): {
+    params?: Record<string, unknown>;
+    skip?: boolean;
+  };
+}
+
+/**
+ * One write transaction binds the delivery, run and immutable definition. A
+ * crash after commit leaves a reviewable run; retransmission never repeats it.
+ */
+export function admitTriggeredPipelineRun(
+  pipelineId: string,
+  admission: PipelineTriggerAdmission,
+): { run: PipelineRun; duplicate: boolean } | undefined {
+  ensurePipelineTables();
+  const admitted = sqlite
+    .transaction(
+      ():
+        | { duplicate: true; run: PipelineRun }
+        | {
+            duplicate: false;
+            pipeline: Pipeline;
+            prepared: PreparedPipelineRun;
+          }
+        | undefined => {
+        const row = sqlite
+          .query("SELECT * FROM pipelines WHERE id = ?")
+          .get(pipelineId) as Record<string, unknown> | null;
+        if (!row)
+          throw new PipelineTriggerError(
+            "PIPELINE_NOT_FOUND",
+            "Pipeline not found",
+            404,
+          );
+        const pipeline = pipelineFromRow(row);
+        if (!pipeline.enabled || !pipeline.trigger.enabled) {
+          throw new PipelineTriggerError(
+            "TRIGGER_DISABLED",
+            "This pipeline trigger is disabled",
+            409,
+          );
+        }
+        if (pipeline.trigger.type !== admission.type) {
+          throw new PipelineTriggerError(
+            "TRIGGER_TYPE_MISMATCH",
+            "This pipeline does not accept this trigger type",
+            409,
+          );
+        }
+        validatePipelineTrigger(pipeline.trigger);
+        admission.authorize?.(pipeline);
+        // Authenticate/validate the current configuration before disclosing an
+        // earlier receipt. Secret rotation must also apply to duplicate requests.
+        const receipt = sqlite
+          .query(`SELECT payload_hash, run_id FROM pipeline_trigger_receipts
+        WHERE pipeline_id = ? AND trigger_type = ? AND delivery_id = ?`)
+          .get(pipelineId, admission.type, admission.deliveryId) as {
+          payload_hash: string;
+          run_id: string;
+        } | null;
+        if (receipt) {
+          if (receipt.payload_hash !== admission.payloadHash) {
+            throw new PipelineTriggerError(
+              "TRIGGER_DELIVERY_CONFLICT",
+              "This delivery ID was already used with different content",
+              409,
+            );
+          }
+          return {
+            run: readTriggerRun(receipt.run_id),
+            duplicate: true,
+          };
+        }
+        const input = admission.prepare(pipeline);
+        if (input.skip) return undefined;
+        const prepared = preparePipelineRun(
+          pipeline,
+          {
+            triggeredBy: { type: admission.type, id: admission.deliveryId },
+            ...(input.params && { params: input.params }),
+          },
+          new Date(),
+        );
+        const { run } = prepared;
+        persistRunToDb(run, prepared);
+        sqlite
+          .query(`INSERT INTO pipeline_trigger_receipts
+        (pipeline_id, trigger_type, delivery_id, payload_hash, run_id, received_at)
+        VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(
+            pipelineId,
+            admission.type,
+            admission.deliveryId,
+            admission.payloadHash,
+            run.id,
+            run.startedAt.getTime(),
+          );
+        sqlite
+          .query("UPDATE pipelines SET last_triggered_at = ? WHERE id = ?")
+          .run(run.startedAt.getTime(), pipelineId);
+        pipeline.trigger.lastTriggeredAt = run.startedAt;
+        return { pipeline, prepared, duplicate: false };
+      },
+    )
+    .immediate();
+  if (!admitted) return undefined;
+  if (admitted.duplicate) {
+    return { run: admitted.run, duplicate: true };
+  }
+  pipelines.set(pipelineId, admitted.pipeline);
+  return {
+    run: activatePipelineRun(admitted.pipeline, admitted.prepared),
+    duplicate: false,
+  };
 }
 
 interface PipelineRunOptions {
@@ -4758,6 +5138,7 @@ export async function clearAll(): Promise<void> {
   pipelinesHydrated = true;
   ensurePipelineTables();
   sqlite.transaction(() => {
+    sqlite.query(`DELETE FROM pipeline_trigger_receipts`).run();
     sqlite.query(`DELETE FROM pipeline_run_snapshots`).run();
     sqlite.query(`DELETE FROM pipeline_step_results`).run();
     sqlite.query(`DELETE FROM pipeline_runs`).run();

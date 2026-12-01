@@ -401,6 +401,9 @@ export const PipelineStepTypeSchema = z
     "script",
     "loop",
     "wait",
+    "transform",
+    "webhook",
+    "sub_pipeline",
   ])
   .openapi({
     description: "Type of pipeline step",
@@ -417,9 +420,14 @@ export const PipelineStepSchema = z
       description: "Human-readable step name",
     }),
     type: PipelineStepTypeSchema,
-    config: z.record(z.string(), z.unknown()).openapi({
-      description: "Step-specific configuration",
-    }),
+    config: z
+      .object({
+        type: PipelineStepTypeSchema,
+        config: z.record(z.string(), z.unknown()),
+      })
+      .openapi({
+        description: "Tagged step configuration; type must match the step type",
+      }),
     dependsOn: z.array(z.string()).optional().openapi({
       description: "IDs of steps this step depends on",
     }),
@@ -428,17 +436,39 @@ export const PipelineStepSchema = z
 
 registry.register("PipelineStep", PipelineStepSchema);
 
+export const PipelineTriggerSchema = z
+  .object({
+    type: z.enum(["manual", "schedule", "webhook", "bead_event"]),
+    config: z.object({
+      type: z.enum(["manual", "schedule", "webhook", "bead_event"]),
+      config: z.record(z.string(), z.unknown()).openapi({
+        description:
+          "manual: description/requiredParams; schedule: cron/timezone/startDate/endDate; webhook: secret/expectedHeaders/payloadMapping; bead_event: events/beadType/beadPriority/beadLabels. Secret values are omitted from responses.",
+      }),
+    }),
+    enabled: z.boolean().optional(),
+    nextTriggerAt: TimestampSchema.optional(),
+    lastTriggeredAt: TimestampSchema.optional(),
+  })
+  .openapi("PipelineTrigger");
+
 export const CreatePipelineRequestSchema = z
   .object({
-    name: z.string().min(1).max(100).openapi({
+    name: z.string().min(1).max(200).openapi({
       description: "Pipeline name",
     }),
-    description: z.string().max(500).optional().openapi({
+    description: z.string().max(2000).optional().openapi({
       description: "Pipeline description",
     }),
     steps: z.array(PipelineStepSchema).min(1).openapi({
       description: "Pipeline steps",
     }),
+    enabled: z.boolean().optional(),
+    trigger: PipelineTriggerSchema,
+    contextDefaults: z.record(z.string(), z.unknown()).optional(),
+    retryPolicy: z.record(z.string(), z.unknown()).optional(),
+    tags: z.array(z.string()).optional(),
+    ownerId: z.string().optional(),
   })
   .openapi("CreatePipelineRequest");
 
@@ -452,9 +482,10 @@ export const PipelineSchema = z
     name: z.string(),
     description: z.string().optional(),
     steps: z.array(PipelineStepSchema),
-    status: z.enum(["draft", "active", "paused", "archived"]).openapi({
-      description: "Pipeline status",
-    }),
+    version: z.number().int().positive(),
+    enabled: z.boolean(),
+    trigger: PipelineTriggerSchema,
+    contextDefaults: z.record(z.string(), z.unknown()).optional(),
     createdAt: TimestampSchema,
     updatedAt: TimestampSchema,
   })

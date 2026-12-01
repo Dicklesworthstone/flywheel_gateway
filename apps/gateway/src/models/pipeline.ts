@@ -602,6 +602,7 @@ export interface Pipeline {
 export interface CreatePipelineInput {
   name: string;
   description?: string | undefined;
+  enabled?: boolean | undefined;
   trigger: {
     type: TriggerType;
     config: TriggerConfig;
@@ -629,6 +630,8 @@ export interface CreatePipelineInput {
  * Input for updating a pipeline.
  */
 export interface UpdatePipelineInput {
+  /** Reject an edit when another writer has changed this definition. */
+  expectedVersion?: number | undefined;
   name?: string | undefined;
   description?: string | undefined;
   enabled?: boolean | undefined;
@@ -729,6 +732,22 @@ export function serializeStep(step: PipelineStep): Record<string, unknown> {
  * Serialize dates in a pipeline for API responses.
  */
 export function serializePipeline(pipeline: Pipeline): Record<string, unknown> {
+  const triggerConfig =
+    pipeline.trigger.config.type === "webhook"
+      ? {
+          ...pipeline.trigger.config,
+          config: {
+            ...pipeline.trigger.config.config,
+            secret: undefined,
+            expectedHeaders: undefined,
+            secretConfigured: Boolean(pipeline.trigger.config.config.secret),
+            expectedHeadersConfigured: Boolean(
+              Object.keys(pipeline.trigger.config.config.expectedHeaders ?? {})
+                .length,
+            ),
+          },
+        }
+      : pipeline.trigger.config;
   return {
     ...pipeline,
     createdAt: pipeline.createdAt.toISOString(),
@@ -736,6 +755,7 @@ export function serializePipeline(pipeline: Pipeline): Record<string, unknown> {
     ...(pipeline.lastRunAt && { lastRunAt: pipeline.lastRunAt.toISOString() }),
     trigger: {
       ...pipeline.trigger,
+      config: triggerConfig,
       ...(pipeline.trigger.lastTriggeredAt && {
         lastTriggeredAt: pipeline.trigger.lastTriggeredAt.toISOString(),
       }),

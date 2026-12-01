@@ -32,6 +32,7 @@ import {
   listPipelines,
   listRuns,
   PipelineResumeError,
+  PipelineTriggerError,
   pauseRun,
   resumeRun,
   runPipeline,
@@ -40,8 +41,10 @@ import {
   TRANSFORM_MAP_ALLOWED_IDENTIFIERS,
   TRANSFORM_REDUCE_ALLOWED_IDENTIFIERS,
   updatePipeline,
+  validatePipelineSteps,
 } from "../services/pipeline.service";
 import { PipelineScheduleError } from "../services/pipeline-scheduler.service";
+import { triggerWebhookPipeline } from "../services/pipeline-trigger.service";
 import {
   sendError,
   sendInternalError,
@@ -374,15 +377,31 @@ const StepSchema = z.object({
   timeout: z.number().positive().optional(),
 });
 
+const StepsSchema = z
+  .array(StepSchema)
+  .min(1)
+  .superRefine((steps, context) => {
+    try {
+      validatePipelineSteps(steps as CreatePipelineInput["steps"]);
+    } catch (error) {
+      context.addIssue({
+        code: "custom",
+        message:
+          error instanceof Error ? error.message : "Invalid pipeline steps",
+      });
+    }
+  });
+
 const CreatePipelineSchema = z.object({
   name: z.string().min(1).max(200),
+  enabled: z.boolean().optional(),
   description: z.string().max(2000).optional(),
   trigger: z.object({
     type: z.enum(["manual", "schedule", "webhook", "bead_event"]),
     config: TriggerConfigSchema,
     enabled: z.boolean().optional(),
   }),
-  steps: z.array(StepSchema).min(1),
+  steps: StepsSchema,
   contextDefaults: z.record(z.string(), z.unknown()).optional(),
   retryPolicy: RetryPolicySchema.optional(),
   tags: z.array(z.string().max(50)).optional(),
@@ -390,6 +409,7 @@ const CreatePipelineSchema = z.object({
 });
 
 const UpdatePipelineSchema = z.object({
+  expectedVersion: z.number().int().positive().optional(),
   name: z.string().min(1).max(200).optional(),
   description: z.string().max(2000).optional(),
   enabled: z.boolean().optional(),
@@ -400,7 +420,7 @@ const UpdatePipelineSchema = z.object({
       enabled: z.boolean().optional(),
     })
     .optional(),
-  steps: z.array(StepSchema).min(1).optional(),
+  steps: StepsSchema.optional(),
   contextDefaults: z.record(z.string(), z.unknown()).optional(),
   retryPolicy: RetryPolicySchema.optional(),
   tags: z.array(z.string().max(50)).optional(),
@@ -420,12 +440,18 @@ const WebhookCallbackSchema = z.object({
   payload: z.unknown().optional(),
 });
 
+const TriggerDeliveryIdSchema = z.string().trim().min(1).max(256);
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
 
 function handleError(error: unknown, c: Context) {
   const log = getLogger();
+
+  if (error instanceof PipelineTriggerError) {
+    return sendError(c, error.code, error.message, error.status);
+  }
 
   if (error instanceof PipelineResumeError) {
     return sendError(c, error.code, error.message, 409);
@@ -437,6 +463,10 @@ function handleError(error: unknown, c: Context) {
 
   if (error instanceof z.ZodError) {
     return sendValidationError(c, transformZodError(error));
+  }
+
+  if (error instanceof SyntaxError) {
+    return sendError(c, "INVALID_REQUEST", "Invalid JSON in request body", 400);
   }
 
   if (error instanceof Error && error.message.includes("not found")) {
@@ -664,6 +694,50 @@ pipelines.delete("/:id", (c) => {
 // ============================================================================
 // Pipeline Execution Routes
 // ============================================================================
+
+/**
+ * POST /pipelines/:id/trigger/webhook - Admit a webhook-triggered run.
+ *
+ * Normal gateway authentication applies. The configured webhook secret is an
+ * additional credential in X-Pipeline-Webhook-Token. The caller must reuse the
+ * same X-Pipeline-Delivery-Id when retrying one event; successful redeliveries
+ * return the original durable run without executing its steps again.
+ */
+pipelines.post("/:id/trigger/webhook", async (c) => {
+  try {
+    const deliveryId = TriggerDeliveryIdSchema.safeParse(
+      c.req.header("X-Pipeline-Delivery-Id"),
+    );
+    if (!deliveryId.success) {
+      return sendError(
+        c,
+        "INVALID_TRIGGER_DELIVERY_ID",
+        "X-Pipeline-Delivery-Id must contain a stable event ID of 1 to 256 characters",
+        400,
+      );
+    }
+
+    const payload = await parseOptionalJson(c);
+    if (payload instanceof Response) return payload;
+    const { run, duplicate } = await triggerWebhookPipeline(c.req.param("id"), {
+      deliveryId: deliveryId.data,
+      payload,
+      headers: c.req.raw.headers,
+    });
+
+    return sendResource(
+      c,
+      "pipeline_run",
+      {
+        ...serializeRun(run),
+        triggerDelivery: { id: deliveryId.data, duplicate },
+      },
+      duplicate ? 200 : 201,
+    );
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
 
 /**
  * POST /pipelines/:id/run - Start a pipeline run

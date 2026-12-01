@@ -739,6 +739,48 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: "post",
+  path: "/pipelines/{id}/trigger/webhook",
+  summary: "Trigger a pipeline from a webhook",
+  description:
+    "Requires normal gateway authentication and a stable X-Pipeline-Delivery-Id. If configured, supply the additional secret in X-Pipeline-Webhook-Token and the expected headers. Retries return the original durable run; reusing an ID for changed JSON returns 409. JSON object key ordering does not affect duplicate detection.",
+  tags: ["Pipelines"],
+  request: {
+    params: z.object({ id: z.string() }),
+    headers: z.object({
+      "X-Pipeline-Delivery-Id": z.string().min(1).max(256),
+      "X-Pipeline-Webhook-Token": z.string().optional(),
+    }),
+    body: {
+      required: false,
+      content: { "application/json": { schema: z.unknown() } },
+    },
+  },
+  responses: {
+    201: {
+      description:
+        "New durable pipeline run admitted; data.triggerDelivery.duplicate is false",
+    },
+    200: {
+      description:
+        "Existing run returned; data.triggerDelivery.duplicate is true",
+    },
+    400: {
+      description:
+        "Invalid delivery ID, payload, mapping or trigger configuration",
+    },
+    401: { description: "Gateway authentication required" },
+    403: { description: "Webhook credentials did not match" },
+    404: { description: "Pipeline not found" },
+    409: {
+      description:
+        "Disabled or mismatched trigger, or delivery ID reused with a different payload",
+    },
+    503: { description: "Triggers suspended during maintenance or shutdown" },
+  },
+});
+
 // ============================================================================
 // Dashboard Routes
 // ============================================================================

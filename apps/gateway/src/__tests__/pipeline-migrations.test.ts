@@ -21,7 +21,9 @@ function columns(sqlite: Database, table: string): string[] {
 function expectBothFeatures(sqlite: Database): void {
   expect(columns(sqlite, "cost_records")).toContain("cache_creation_tokens");
   expect(columns(sqlite, "cost_records")).toContain("cache_creation_1h_tokens");
-  expect(columns(sqlite, "cost_records")).toContain("cache_creation_cost_units");
+  expect(columns(sqlite, "cost_records")).toContain(
+    "cache_creation_cost_units",
+  );
   expect(columns(sqlite, "model_rate_cards")).toContain(
     "cache_creation_cost_per_1k_tokens",
   );
@@ -33,9 +35,17 @@ function expectBothFeatures(sqlite: Database): void {
     "definition",
     "execution_state",
   ]);
+  expect(columns(sqlite, "pipeline_trigger_receipts")).toEqual([
+    "pipeline_id",
+    "trigger_type",
+    "delivery_id",
+    "payload_hash",
+    "run_id",
+    "received_at",
+  ]);
 }
 
-test("fresh databases include cache pricing and durable pipeline snapshots", () => {
+test("fresh databases include cache pricing, pipeline snapshots and trigger receipts", () => {
   const sqlite = new Database(":memory:");
   try {
     migrate(drizzle(sqlite), { migrationsFolder });
@@ -46,7 +56,9 @@ test("fresh databases include cache pricing and durable pipeline snapshots", () 
 });
 
 test("pipeline migration upgrades an existing cache-pricing database without losing data", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "flywheel-pipeline-migration-"));
+  const directory = await mkdtemp(
+    join(tmpdir(), "flywheel-pipeline-migration-"),
+  );
   const previousMigrations = join(directory, "previous-migrations");
   await cp(migrationsFolder, previousMigrations, { recursive: true });
   const journalPath = join(previousMigrations, "meta", "_journal.json");
@@ -100,7 +112,9 @@ test("pipeline migration upgrades an existing cache-pricing database without los
     // A second startup must not reapply the preceding ALTER TABLE migration.
     migrate(db, { migrationsFolder });
     expect(
-      upgraded.query("SELECT COUNT(*) AS count FROM __drizzle_migrations").get(),
+      upgraded
+        .query("SELECT COUNT(*) AS count FROM __drizzle_migrations")
+        .get(),
     ).toEqual({ count: journal.entries.length });
   } finally {
     upgraded.close();

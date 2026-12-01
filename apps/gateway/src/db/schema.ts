@@ -2,6 +2,7 @@ import {
   blob,
   index,
   integer,
+  primaryKey,
   real,
   sqliteTable,
   text,
@@ -1234,6 +1235,28 @@ export const pipelineRunSnapshots = sqliteTable("pipeline_run_snapshots", {
   definition: blob("definition", { mode: "json" }).notNull(),
   executionState: blob("execution_state", { mode: "json" }).notNull(),
 });
+
+/** One durable admission per pipeline, trigger kind and external delivery ID. */
+export const pipelineTriggerReceipts = sqliteTable(
+  "pipeline_trigger_receipts",
+  {
+    pipelineId: text("pipeline_id")
+      .notNull()
+      .references(() => pipelines.id, { onDelete: "cascade" }),
+    triggerType: text("trigger_type").notNull(),
+    deliveryId: text("delivery_id").notNull(),
+    payloadHash: text("payload_hash").notNull(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => pipelineRuns.id, { onDelete: "cascade" }),
+    receivedAt: integer("received_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.pipelineId, table.triggerType, table.deliveryId],
+    }),
+  ],
+);
 
 /**
  * Pipeline step results - Execution results for individual steps within a run.

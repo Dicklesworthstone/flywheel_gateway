@@ -5,6 +5,7 @@
  * Provides typed CRUD wrappers + ready/list/show/close/update/sync.
  */
 
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type {
   BrClient,
@@ -27,6 +28,7 @@ import {
   logCliCommand,
   logCliWarning,
 } from "../utils/cli-logging";
+import { logger } from "./logger";
 
 // ============================================================================
 // Constants
@@ -34,6 +36,74 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 60000;
 const DEFAULT_MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
+
+export interface BrMutationEvent {
+  id: string;
+  type: "created" | "updated" | "closed" | "assigned";
+  bead: BrIssue;
+  projectRoot?: string;
+}
+
+const mutationListeners = new Set<
+  (event: BrMutationEvent) => void | Promise<void>
+>();
+
+/** Notifications describe completed Gateway mutations, not unobserved external CLI writes. */
+export function onBrMutation(
+  listener: (event: BrMutationEvent) => void | Promise<void>,
+): () => void {
+  mutationListeners.add(listener);
+  return () => mutationListeners.delete(listener);
+}
+
+async function emitMutation(
+  type: BrMutationEvent["type"],
+  bead: BrIssue,
+  options?: BrCommandOptions,
+): Promise<void> {
+  if (mutationListeners.size === 0) return;
+  const projectRoot = path.resolve(options?.cwd ?? getBrProjectRoot());
+  const revision =
+    bead.updated_at ??
+    (type === "closed"
+      ? bead.closed_at
+      : type === "created"
+        ? bead.created_at
+        : undefined) ??
+    crypto.randomUUID();
+  const id = createHash("sha256")
+    .update(
+      JSON.stringify([
+        projectRoot,
+        options?.db ?? null,
+        type,
+        bead.id,
+        revision,
+      ]),
+    )
+    .digest("hex");
+  const event: BrMutationEvent = {
+    id,
+    type,
+    bead: structuredClone(bead),
+    projectRoot,
+  };
+  const outcomes = await Promise.allSettled(
+    [...mutationListeners].map((listener) =>
+      Promise.resolve().then(() => listener(event)),
+    ),
+  );
+  for (const outcome of outcomes) {
+    if (outcome.status === "rejected") {
+      // The CLI mutation already committed; report downstream failure honestly
+      // without making clients retry and repeat that successful mutation.
+      logger.warn(
+        { error: outcome.reason, eventId: id, beadId: bead.id },
+        "Bead mutation subscriber failed",
+      );
+    }
+  }
+}
 
 // ============================================================================
 // Helpers
@@ -260,6 +330,7 @@ export async function createBrIssue(
     id: issue.id,
     title: input.title,
   });
+  await emitMutation("created", issue, options);
   return issue;
 }
 
@@ -278,6 +349,13 @@ export async function updateBrIssues(
     ids: Array.isArray(ids) ? ids : [ids],
     count: issues.length,
   });
+  const eventType =
+    input.status === "closed"
+      ? "closed"
+      : input.claim || input.assignee !== undefined
+        ? "assigned"
+        : "updated";
+  for (const issue of issues) await emitMutation(eventType, issue, options);
   return issues;
 }
 
@@ -295,6 +373,7 @@ export async function closeBrIssues(
     ids: Array.isArray(ids) ? ids : [ids],
     count: issues.length,
   });
+  for (const issue of issues) await emitMutation("closed", issue, options);
   return issues;
 }
 
