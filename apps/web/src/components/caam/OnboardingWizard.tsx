@@ -10,6 +10,7 @@
 
 import { useCallback, useState } from "react";
 import {
+  type AccountProfile,
   AUTH_MODE_LABELS,
   type AuthMode,
   PROVIDER_INFO,
@@ -294,6 +295,7 @@ interface WizardState {
 
 interface OnboardingWizardProps {
   initialProvider?: ProviderId;
+  existingProfile?: AccountProfile;
   workspaceId?: string;
   onComplete?: () => void;
   onCancel?: () => void;
@@ -301,11 +303,13 @@ interface OnboardingWizardProps {
 
 export function OnboardingWizard({
   initialProvider,
+  existingProfile,
   workspaceId = "default",
   onComplete,
   onCancel,
 }: OnboardingWizardProps) {
-  const { data: byoaStatus } = useByoaStatus(workspaceId);
+  const profileWorkspaceId = existingProfile?.workspaceId ?? workspaceId;
+  const { data: byoaStatus } = useByoaStatus(profileWorkspaceId);
   const {
     create,
     isLoading: creating,
@@ -313,12 +317,18 @@ export function OnboardingWizard({
   } = useCreateProfile();
 
   const [state, setState] = useState<WizardState>({
-    step: initialProvider ? "select-auth" : "select-provider",
-    provider: initialProvider ?? null,
-    authMode: null,
-    profileName: "",
-    profileId: null,
+    step: existingProfile
+      ? "review"
+      : initialProvider
+        ? "select-auth"
+        : "select-provider",
+    provider: existingProfile?.provider ?? initialProvider ?? null,
+    authMode: existingProfile?.authMode ?? null,
+    profileName: existingProfile?.name ?? "",
+    profileId: existingProfile?.id ?? null,
   });
+  const [completedProfile, setCompletedProfile] =
+    useState<AccountProfile | null>(null);
 
   // Always call hook unconditionally with a fallback provider to satisfy Rules of Hooks
   const guidanceResult = useOnboardingGuidance(state.provider ?? "claude");
@@ -362,7 +372,7 @@ export function OnboardingWizard({
         state.profileId ??
         (
           await create({
-            workspaceId,
+            workspaceId: profileWorkspaceId,
             provider: state.provider,
             name: accountName,
             authMode: state.authMode,
@@ -377,7 +387,7 @@ export function OnboardingWizard({
     } catch {
       // Error handled by hook
     }
-  }, [state, workspaceId, create]);
+  }, [state, profileWorkspaceId, create]);
 
   const providerInfo = state.provider ? PROVIDER_INFO[state.provider] : null;
   const onboarding = state.provider
@@ -388,13 +398,20 @@ export function OnboardingWizard({
     <div className="bg-white dark:bg-gray-900 rounded-xl shadow-lg max-w-2xl mx-auto overflow-hidden">
       {/* Header */}
       <div className="bg-gradient-to-r from-blue-600 to-indigo-600 px-6 py-4 text-white">
-        <h2 className="text-xl font-semibold">Add AI Provider Account</h2>
+        <h2 className="text-xl font-semibold">
+          {existingProfile
+            ? "Re-authenticate Account"
+            : "Add AI Provider Account"}
+        </h2>
         <p className="text-blue-100 text-sm mt-1">
           {state.step === "select-provider" &&
             "Choose a provider to get started"}
           {state.step === "select-auth" &&
             `Set up ${providerInfo?.displayName}`}
-          {state.step === "review" && "Review setup details"}
+          {state.step === "review" &&
+            (existingProfile
+              ? "Verify the saved account details"
+              : "Review setup details")}
           {state.step === "authenticate" && "Complete authentication"}
           {state.step === "complete" && "Setup complete!"}
         </p>
@@ -553,7 +570,9 @@ export function OnboardingWizard({
             {/* Summary */}
             <div className="bg-gray-50 dark:bg-gray-800 rounded-lg p-4">
               <h4 className="font-medium text-gray-900 dark:text-white mb-3">
-                Setup Summary
+                {existingProfile
+                  ? "Account to Re-authenticate"
+                  : "Setup Summary"}
               </h4>
               <div className="space-y-2 text-sm">
                 <div className="flex justify-between">
@@ -574,6 +593,14 @@ export function OnboardingWizard({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500 dark:text-gray-400">
+                    Workspace
+                  </span>
+                  <span className="text-gray-900 dark:text-white font-medium">
+                    {profileWorkspaceId}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-500 dark:text-gray-400">
                     Auth Method
                   </span>
                   <span className="text-gray-900 dark:text-white font-medium">
@@ -585,6 +612,14 @@ export function OnboardingWizard({
               </div>
             </div>
 
+            {existingProfile && (
+              <p className="text-sm text-gray-600 dark:text-gray-400">
+                Update the credentials saved under this profile's name in its
+                workspace, then complete verification. This keeps the existing
+                account profile and its pool membership.
+              </p>
+            )}
+
             {/* Security Notes */}
             <InfoCard
               title="Security & Data Handling"
@@ -593,7 +628,7 @@ export function OnboardingWizard({
             />
 
             {/* Steps Checklist */}
-            {guidance && (
+            {!existingProfile && guidance && (
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <h4 className="font-medium text-gray-900 dark:text-white">
@@ -626,11 +661,14 @@ export function OnboardingWizard({
           state.profileId && (
             <DeviceCodeFlow
               provider={state.provider}
-              workspaceId={workspaceId}
+              workspaceId={profileWorkspaceId}
               profileId={state.profileId}
               mode={state.authMode}
               name={state.profileName}
-              onSuccess={() => setStep("complete")}
+              onSuccess={(profile) => {
+                setCompletedProfile(profile ?? null);
+                setStep("complete");
+              }}
               onCancel={() => setStep("review")}
             />
           )}
@@ -655,11 +693,14 @@ export function OnboardingWizard({
               </svg>
             </div>
             <h3 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">
-              Account Added Successfully!
+              {existingProfile
+                ? "Account Re-authenticated Successfully!"
+                : "Account Added Successfully!"}
             </h3>
             <p className="text-gray-500 dark:text-gray-400 mb-6">
-              Your {providerInfo?.displayName} account is now connected and
-              ready to use.
+              {completedProfile?.status === "cooldown"
+                ? `Your ${providerInfo?.displayName} credentials were verified. This account remains unavailable until its existing cooldown ends${completedProfile.cooldownUntil ? ` at ${new Date(completedProfile.cooldownUntil).toLocaleString()}` : ""}.`
+                : `Your ${providerInfo?.displayName} account is now connected and ready to use.`}
             </p>
             <button
               type="button"
@@ -679,7 +720,7 @@ export function OnboardingWizard({
             type="button"
             disabled={creating}
             onClick={() => {
-              if (state.step === "select-provider") {
+              if (existingProfile || state.step === "select-provider") {
                 onCancel?.();
               } else if (state.step === "select-auth") {
                 setStep("select-provider");
@@ -689,7 +730,9 @@ export function OnboardingWizard({
             }}
             className="px-4 py-2 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-lg transition-colors"
           >
-            {state.step === "select-provider" ? "Cancel" : "Back"}
+            {existingProfile || state.step === "select-provider"
+              ? "Cancel"
+              : "Back"}
           </button>
 
           {state.step === "select-auth" && (

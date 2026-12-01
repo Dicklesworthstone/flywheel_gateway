@@ -170,6 +170,9 @@ export function AccountsPage() {
   const [onboardingProvider, setOnboardingProvider] = useState<
     ProviderId | undefined
   >();
+  const [reauthProfile, setReauthProfile] = useState<AccountProfile | null>(
+    null,
+  );
 
   // Data hooks
   const { data: byoaStatus, refetch: refetchStatus } = useByoaStatus();
@@ -191,13 +194,19 @@ export function AccountsPage() {
   );
 
   const handleAddProfile = (provider?: ProviderId) => {
+    setReauthProfile(null);
     setOnboardingProvider(provider);
     setShowOnboarding(true);
   };
 
-  const handleOnboardingComplete = () => {
+  const closeOnboarding = () => {
     setShowOnboarding(false);
     setOnboardingProvider(undefined);
+    setReauthProfile(null);
+  };
+
+  const handleOnboardingComplete = () => {
+    closeOnboarding();
     refetchStatus();
     refetchProfiles();
   };
@@ -208,6 +217,7 @@ export function AccountsPage() {
   };
 
   const handleReauth = (profile: AccountProfile) => {
+    setReauthProfile(profile);
     setOnboardingProvider(profile.provider);
     setShowOnboarding(true);
   };
@@ -389,20 +399,19 @@ export function AccountsPage() {
       </section>
 
       {/* Onboarding Modal */}
-      <Modal
-        open={showOnboarding}
-        onClose={() => setShowOnboarding(false)}
-        title=""
-      >
-        <OnboardingWizard
-          {...(onboardingProvider !== null &&
-            onboardingProvider !== undefined && {
+      <Modal open={showOnboarding} onClose={closeOnboarding} title="">
+        {showOnboarding && (
+          <OnboardingWizard
+            key={reauthProfile?.id ?? onboardingProvider ?? "new-account"}
+            {...(onboardingProvider !== undefined && {
               initialProvider: onboardingProvider,
             })}
-          workspaceId="default"
-          onComplete={handleOnboardingComplete}
-          onCancel={() => setShowOnboarding(false)}
-        />
+            {...(reauthProfile && { existingProfile: reauthProfile })}
+            workspaceId={reauthProfile?.workspaceId ?? "default"}
+            onComplete={handleOnboardingComplete}
+            onCancel={closeOnboarding}
+          />
+        )}
       </Modal>
     </div>
   );

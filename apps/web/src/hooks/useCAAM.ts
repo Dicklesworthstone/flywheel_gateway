@@ -706,6 +706,7 @@ export type DeviceCodeStatus =
 export interface UseDeviceCodeFlowResult {
   status: DeviceCodeStatus;
   challenge: DeviceCodeChallenge | null;
+  verifiedProfile: AccountProfile | null;
   error: Error | null;
   remainingSeconds: number;
   start: (
@@ -726,6 +727,9 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
   const mockMode = useUiStore((state) => state.mockMode);
   const [status, setStatus] = useState<DeviceCodeStatus>("idle");
   const [challenge, setChallenge] = useState<DeviceCodeChallenge | null>(null);
+  const [verifiedProfile, setVerifiedProfile] = useState<AccountProfile | null>(
+    null,
+  );
   const [error, setError] = useState<Error | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState(0);
 
@@ -791,6 +795,7 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
       clearIntervals();
       setStatus("starting");
       setChallenge(null);
+      setVerifiedProfile(null);
       setError(null);
       providerRef.current = provider;
       workspaceIdRef.current = workspaceId;
@@ -836,6 +841,19 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
 
         // Guard against setState after unmount
         if (!isMounted.current || requestId !== requestRef.current) return;
+
+        if (
+          result.challenge?.provider !== provider ||
+          typeof result.challenge.profileId !== "string" ||
+          result.challenge.profileId.trim().length === 0 ||
+          (options.profileId !== undefined &&
+            result.challenge.profileId !== options.profileId) ||
+          (options.mode !== undefined && result.challenge.mode !== options.mode)
+        ) {
+          throw new Error(
+            "Login challenge does not match the selected account",
+          );
+        }
 
         const flowChallenge: DeviceCodeChallenge = {
           ...result.challenge,
@@ -886,15 +904,22 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
       );
       // Guard against setState after unmount
       if (!isMounted.current || requestId !== requestRef.current) return;
+      const verifiedDuringCooldown =
+        result.profile?.status === "cooldown" &&
+        typeof result.profile.lastVerifiedAt === "string" &&
+        Number.isFinite(Date.parse(result.profile.lastVerifiedAt)) &&
+        typeof result.profile.cooldownUntil === "string" &&
+        Number.isFinite(Date.parse(result.profile.cooldownUntil));
       if (
         result.profile?.id !== challenge.profileId ||
         result.profile.provider !== challenge.provider ||
-        result.profile.status !== "verified" ||
-        !result.profile.artifacts?.authFilesPresent
+        (result.profile.status !== "verified" && !verifiedDuringCooldown) ||
+        result.profile.artifacts?.authFilesPresent !== true
       ) {
         throw new Error("The saved account has not been verified");
       }
       clearIntervals();
+      setVerifiedProfile(result.profile);
       setStatus("success");
     } catch (e) {
       // Guard against setState after unmount
@@ -910,6 +935,7 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
     clearIntervals();
     setStatus("cancelled");
     setChallenge(null);
+    setVerifiedProfile(null);
   }, [clearIntervals]);
 
   const retry = useCallback(() => {
@@ -925,6 +951,7 @@ export function useDeviceCodeFlow(): UseDeviceCodeFlowResult {
   return {
     status,
     challenge,
+    verifiedProfile,
     error,
     remainingSeconds,
     start,

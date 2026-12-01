@@ -12,6 +12,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  type AccountProfile,
   AUTH_MODE_LABELS,
   type AuthMode,
   type DeviceCodeStatus,
@@ -238,7 +239,7 @@ interface DeviceCodeFlowProps {
   profileId?: string;
   mode?: AuthMode;
   name?: string;
-  onSuccess?: () => void;
+  onSuccess?: (profile?: AccountProfile) => void;
   onCancel?: () => void;
 }
 
@@ -254,6 +255,7 @@ export function DeviceCodeFlow({
   const {
     status,
     challenge,
+    verifiedProfile,
     error,
     remainingSeconds,
     start,
@@ -289,10 +291,13 @@ export function DeviceCodeFlow({
   // Call onSuccess when verification succeeds
   useEffect(() => {
     if (status === "success" && onSuccess) {
-      const timer = setTimeout(onSuccess, 1500);
+      const timer = setTimeout(
+        () => onSuccess(verifiedProfile ?? undefined),
+        1500,
+      );
       return () => clearTimeout(timer);
     }
-  }, [status, onSuccess]);
+  }, [status, verifiedProfile, onSuccess]);
 
   const handleCancel = useCallback(() => {
     cancel();
@@ -445,10 +450,14 @@ export function DeviceCodeFlow({
               </svg>
             </div>
             <h4 className="text-lg font-semibold text-gray-900 dark:text-white mb-1">
-              Connected Successfully!
+              {verifiedProfile?.status === "cooldown"
+                ? "Credentials Verified"
+                : "Connected Successfully!"}
             </h4>
             <p className="text-sm text-gray-500 dark:text-gray-400">
-              Your {providerInfo.displayName} account is now linked
+              {verifiedProfile?.status === "cooldown"
+                ? `The account remains in cooldown${verifiedProfile.cooldownUntil ? ` until ${new Date(verifiedProfile.cooldownUntil).toLocaleString()}` : ""}. Verification does not end the cooldown.`
+                : `Your ${providerInfo.displayName} account is now linked`}
             </p>
           </div>
         )}
@@ -578,7 +587,7 @@ export function DeviceCodeFlow({
         {status === "success" && (
           <button
             type="button"
-            onClick={onSuccess}
+            onClick={() => onSuccess?.(verifiedProfile ?? undefined)}
             className="w-full px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors font-medium"
           >
             Continue
