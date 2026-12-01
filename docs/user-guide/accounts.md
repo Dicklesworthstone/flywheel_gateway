@@ -74,6 +74,24 @@ For environments without a browser:
 
 ## Account Rotation
 
+### Workspace execution
+
+CAAM commands run in the environment that owns the saved credentials. The
+default `CAAM_EXECUTION_MODE=local` binds execution to workspace `default`.
+Set `CAAM_LOCAL_WORKSPACE_ID` when a local Gateway instance represents a
+different workspace. Requests for any other workspace are rejected before
+starting CAAM; changing a workspace ID never selects the host's credentials.
+
+For containerized workspaces, set `CAAM_EXECUTION_MODE=docker`. Commands then
+run through `docker exec flywheel-workspace-<workspaceId> caam ...`. Each
+container needs its own CAAM installation and credential storage. A missing
+or unavailable container produces an error; there is no fallback to local
+execution. Restart Gateway after changing these environment variables.
+
+The runner requires a valid JSON activation result for the requested provider
+and saved profile. A zero process exit with missing, malformed, or mismatched
+output is not treated as successful activation.
+
 With multiple accounts per provider, Flywheel Gateway automatically:
 
 - Distributes load across accounts

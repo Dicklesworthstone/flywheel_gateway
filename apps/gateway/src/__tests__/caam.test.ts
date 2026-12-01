@@ -31,7 +31,8 @@ mock.module("../services/logger", () => ({
 // Ensure we use the real db by re-mocking with the real implementation
 // This prevents other test files' db mocks from affecting these tests
 import { Database } from "bun:sqlite";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import * as schema from "../db/schema";
@@ -126,7 +127,12 @@ import {
   peekNextProfile,
   rotate,
 } from "../caam/rotation";
-import { CaamRunner, setCaamRunnerForTesting } from "../caam/runner";
+import {
+  CaamRunner,
+  DockerExecutor,
+  LocalExecutor,
+  setCaamRunnerForTesting,
+} from "../caam/runner";
 import type { ProviderId } from "../caam/types";
 import { db } from "../db";
 import {
@@ -904,6 +910,46 @@ describe("CAAM Runner", () => {
       expect(result.success).toBe(false);
       expect(result.error).toBeDefined();
     });
+
+    test.each([
+      "",
+      "Activated successfully",
+      "null",
+      "[]",
+      JSON.stringify({ success: true, tool: "codex", profile: "work" }),
+      JSON.stringify({ success: true, tool: "claude", profile: "other" }),
+      JSON.stringify({ success: "true", tool: "claude", profile: "work" }),
+      JSON.stringify({
+        success: false,
+        tool: "claude",
+        profile: "work",
+        error: "Rejected",
+      }),
+      JSON.stringify({
+        success: true,
+        tool: "claude",
+        profile: "work",
+        error: "Rejected",
+      }),
+    ])("does not report activation for an invalid or mismatched response: %s", async (stdout) => {
+      const invalidRunner = new CaamRunner({
+        exec: async () => ({ stdout, stderr: "", exitCode: 0 }),
+      });
+      const result = await invalidRunner.activate("test-ws", "claude", "work");
+      expect(result.success).toBe(false);
+      expect(result.error).toBeDefined();
+      expect(result.tool).toBe("claude");
+      expect(result.profile).toBe("work");
+    });
+
+    test("does not treat a profile name as a CLI flag", async () => {
+      for (const name of ["", "  ", "--force", "--auto"]) {
+        expect((await runner.activate("test-ws", "claude", name)).success).toBe(
+          false,
+        );
+      }
+      expect(mockExecutor.getCallHistory()).toHaveLength(0);
+    });
   });
 
   describe("validateProfile", () => {
@@ -1013,6 +1059,34 @@ describe("CAAM Runner", () => {
       expect(result.success).toBe(false);
       expect(result.reason).toContain("No profiles available");
     });
+
+    test.each([
+      "not JSON",
+      "null",
+      JSON.stringify({ success: true, tool: "codex", profile: "work" }),
+      JSON.stringify({ success: true, tool: "claude", profile: "" }),
+      JSON.stringify({ success: true, tool: "claude", profile: " " }),
+      JSON.stringify({
+        success: false,
+        tool: "claude",
+        profile: "work",
+        error: "Rejected",
+      }),
+      JSON.stringify({
+        success: true,
+        tool: "claude",
+        profile: "work",
+        rotation: { algorithm: "smart", selected: "other" },
+      }),
+    ])("rejects an unconfirmed automatic activation: %s", async (stdout) => {
+      const invalidRunner = new CaamRunner({
+        exec: async () => ({ stdout, stderr: "", exitCode: 0 }),
+      });
+      const result = await invalidRunner.activateAuto("test-ws", "claude");
+      expect(result.success).toBe(false);
+      expect(result.new_profile).toBe("");
+      expect(result.provider).toBe("claude");
+    });
   });
 
   describe("setCooldown", () => {
@@ -1023,8 +1097,28 @@ describe("CAAM Runner", () => {
       const calls = mockExecutor.getCallHistory();
       const cooldownCall = calls.find((c) => c.args[0] === "cooldown");
       expect(cooldownCall).toBeDefined();
-      expect(cooldownCall!.args).toContain("set");
-      expect(cooldownCall!.args).toContain("15");
+      expect(cooldownCall!.args).toEqual([
+        "cooldown",
+        "set",
+        "claude/work",
+        "--minutes",
+        "15",
+        "--notes",
+        "Rate limited",
+      ]);
+    });
+
+    test.each([
+      0,
+      -1,
+      0.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ])("rejects invalid cooldown duration %s without invoking CAAM", async (minutes) => {
+      await expect(
+        runner.setCooldown("test-ws", "claude", "work", minutes),
+      ).rejects.toThrow("positive integer");
+      expect(mockExecutor.getCallHistory()).toHaveLength(0);
     });
 
     test("throws on CLI failure", async () => {
@@ -1044,7 +1138,7 @@ describe("CAAM Runner", () => {
       const calls = mockExecutor.getCallHistory();
       const cooldownCall = calls.find((c) => c.args[0] === "cooldown");
       expect(cooldownCall).toBeDefined();
-      expect(cooldownCall!.args).toContain("clear");
+      expect(cooldownCall!.args).toEqual(["cooldown", "clear", "claude/work"]);
     });
   });
 
@@ -1126,6 +1220,79 @@ describe("CAAM Runner", () => {
       expect(calls[1]!.args[0]).toBe("status");
       expect(calls[2]!.args[0]).toBe("version");
     });
+  });
+});
+
+describe("CAAM workspace execution contract", () => {
+  test("executes cooldown commands against the real CAAM CLI argument contract", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flywheel-caam-contract-"));
+    const binary = join(directory, "caam");
+    // This executable implements the positional/flag contract from CAAM's
+    // cmd/caam/cmd/cooldown.go. A subprocess rejects the former invalid argv.
+    writeFileSync(
+      binary,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+const expected = args[1] === "set"
+  ? ["cooldown", "set", "claude/work account", "--minutes", "15", "--notes", "rate limit -- not a flag"]
+  : ["cooldown", "clear", "claude/work account"];
+if (JSON.stringify(args) !== JSON.stringify(expected)) {
+  console.error("Unexpected CLI arguments: " + JSON.stringify(args));
+  process.exit(2);
+}
+console.log("Cooldown updated");
+`,
+      { mode: 0o755 },
+    );
+    const executor = new LocalExecutor("isolated-workspace", binary);
+    const runner = new CaamRunner(executor);
+    await runner.setCooldown(
+      "isolated-workspace",
+      "claude",
+      "work account",
+      15,
+      "rate limit -- not a flag",
+    );
+    await runner.clearCooldown("isolated-workspace", "claude", "work account");
+    await expect(
+      executor.exec({ workspaceId: "different-workspace", args: ["version"] }),
+    ).rejects.toThrow("bound to workspace");
+  });
+
+  test("the default local executor cannot access another workspace's host credentials", async () => {
+    await expect(
+      new LocalExecutor().exec({
+        workspaceId: "tenant-b",
+        args: ["activate", "claude", "work", "--json"],
+      }),
+    ).rejects.toThrow("bound to workspace 'default'");
+    await expect(
+      new DockerExecutor().exec({
+        workspaceId: "../host",
+        args: ["version"],
+      }),
+    ).rejects.toThrow("Invalid CAAM workspace ID");
+  });
+
+  test("drains stdout and stderr before waiting for subprocess exit", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flywheel-caam-output-"));
+    const binary = join(directory, "caam");
+    writeFileSync(
+      binary,
+      `#!${process.execPath}
+await Bun.write(Bun.stdout, "o".repeat(256 * 1024));
+await Bun.write(Bun.stderr, "e".repeat(256 * 1024));
+`,
+      { mode: 0o755 },
+    );
+    const result = await new LocalExecutor("default", binary).exec({
+      workspaceId: "default",
+      args: ["ls", "--json"],
+      timeout: 3000,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toHaveLength(256 * 1024);
+    expect(result.stderr).toHaveLength(256 * 1024);
   });
 });
 

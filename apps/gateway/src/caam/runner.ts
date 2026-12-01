@@ -9,6 +9,7 @@
  * @see /data/projects/coding_agent_account_manager for the CAAM CLI source
  */
 
+import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
 import type {
   CaamCliCooldown,
@@ -119,6 +120,43 @@ interface CaamRotationAlternative {
   score: number;
 }
 
+const ActivationOutputSchema = z.object({
+  success: z.literal(true),
+  tool: z.enum(["claude", "codex", "gemini"]),
+  profile: z
+    .string()
+    .min(1)
+    .refine((value) => value.trim().length > 0),
+  previous_profile: z.string().optional(),
+  source: z.string().optional(),
+  auto_backup: z.string().optional(),
+  refreshed: z.boolean().optional(),
+  rotation: z
+    .object({
+      algorithm: z.string(),
+      selected: z.string(),
+      alternatives: z
+        .array(
+          z.object({
+            profile: z.string(),
+            score: z.number(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
+  error: z.literal("").optional(),
+});
+
+function activationFailure(result: CaamExecResult<unknown>): string {
+  if (result.error) return result.error;
+  if (result.data && typeof result.data === "object") {
+    const error = (result.data as Record<string, unknown>)["error"];
+    if (typeof error === "string" && error.length > 0) return error;
+  }
+  return "CAAM did not confirm activation of the requested profile";
+}
+
 /**
  * Options for workspace execution.
  */
@@ -199,10 +237,8 @@ export interface ICaamRunner {
 /**
  * CaamRunner implementation that executes caam commands in workspace containers.
  *
- * For now, this uses a stub/mock executor. In production, this would:
- * 1. Use Docker exec for containerized workspaces
- * 2. Use tmux send-keys for terminal-based workspaces
- * 3. Use SSH for remote workspaces
+ * Local execution is bound to one explicitly named workspace. Containerized
+ * execution uses Docker and never falls back to the gateway host's credentials.
  */
 export class CaamRunner implements ICaamRunner {
   private executor: WorkspaceExecutor;
@@ -394,30 +430,63 @@ export class CaamRunner implements ICaamRunner {
     profile: string,
   ): Promise<CaamActivateOutput> {
     const log = getLogger();
+    if (profile.trim().length === 0 || profile.startsWith("-")) {
+      return {
+        success: false,
+        tool: provider,
+        profile,
+        error:
+          "A saved profile name is required; CLI flags are not profile names",
+      };
+    }
     const args = ["activate", provider, profile, "--json"];
 
-    const result = await this.exec<CaamActivateOutput>(workspaceId, args);
+    const result = await this.exec<unknown>(workspaceId, args);
+    const parsed = ActivationOutputSchema.safeParse(result.data);
 
-    if (!result.success) {
+    if (
+      !result.success ||
+      !parsed.success ||
+      parsed.data.tool !== provider ||
+      parsed.data.profile !== profile
+    ) {
+      const error = activationFailure(result);
       log.error(
-        { workspaceId, provider, profile, error: result.error },
+        { workspaceId, provider, profile, error },
         "caam activate failed",
       );
       return {
         success: false,
         tool: provider,
         profile,
-        error: result.error ?? "Activation failed",
+        error,
       };
     }
 
-    return (
-      result.data ?? {
-        success: true,
-        tool: provider,
-        profile,
-      }
-    );
+    return {
+      success: true,
+      tool: provider,
+      profile,
+      ...(parsed.data.previous_profile !== undefined && {
+        previous_profile: parsed.data.previous_profile,
+      }),
+      ...(parsed.data.source !== undefined && { source: parsed.data.source }),
+      ...(parsed.data.auto_backup !== undefined && {
+        auto_backup: parsed.data.auto_backup,
+      }),
+      ...(parsed.data.refreshed !== undefined && {
+        refreshed: parsed.data.refreshed,
+      }),
+      ...(parsed.data.rotation && {
+        rotation: {
+          algorithm: parsed.data.rotation.algorithm,
+          selected: parsed.data.rotation.selected,
+          ...(parsed.data.rotation.alternatives !== undefined && {
+            alternatives: parsed.data.rotation.alternatives,
+          }),
+        },
+      }),
+    };
   }
 
   /**
@@ -430,29 +499,37 @@ export class CaamRunner implements ICaamRunner {
     const log = getLogger();
     const args = ["activate", provider, "--auto", "--json"];
 
-    const result = await this.exec<CaamActivateOutput>(workspaceId, args);
+    const result = await this.exec<unknown>(workspaceId, args);
+    const parsed = ActivationOutputSchema.safeParse(result.data);
 
-    if (!result.success || !result.data) {
+    if (
+      !result.success ||
+      !parsed.success ||
+      parsed.data.tool !== provider ||
+      (parsed.data.rotation &&
+        parsed.data.rotation.selected !== parsed.data.profile)
+    ) {
+      const error = activationFailure(result);
       log.error(
-        { workspaceId, provider, error: result.error },
+        { workspaceId, provider, error },
         "caam activate --auto failed",
       );
       return {
         success: false,
         provider,
         new_profile: "",
-        reason: result.error ?? "Auto-activation failed",
+        reason: error,
       };
     }
 
     const rotationResult: CaamCliRotationResult = {
-      success: result.data.success,
-      provider: result.data.tool,
-      new_profile: result.data.profile,
-      reason: result.data.source ?? "smart rotation",
+      success: true,
+      provider,
+      new_profile: parsed.data.profile,
+      reason: parsed.data.source ?? "smart rotation",
     };
-    if (result.data.previous_profile) {
-      rotationResult.previous_profile = result.data.previous_profile;
+    if (parsed.data.previous_profile) {
+      rotationResult.previous_profile = parsed.data.previous_profile;
     }
     return rotationResult;
   }
@@ -468,9 +545,20 @@ export class CaamRunner implements ICaamRunner {
     reason?: string,
   ): Promise<void> {
     const log = getLogger();
-    const args = ["cooldown", "set", provider, profile, String(minutes)];
+    if (!Number.isSafeInteger(minutes) || minutes <= 0) {
+      throw new Error(
+        "Cooldown duration must be a positive integer number of minutes",
+      );
+    }
+    const args = [
+      "cooldown",
+      "set",
+      `${provider}/${profile}`,
+      "--minutes",
+      String(minutes),
+    ];
     if (reason) {
-      args.push("--reason", reason);
+      args.push("--notes", reason);
     }
 
     const result = await this.exec(workspaceId, args);
@@ -495,7 +583,7 @@ export class CaamRunner implements ICaamRunner {
     profile: string,
   ): Promise<void> {
     const log = getLogger();
-    const args = ["cooldown", "clear", provider, profile];
+    const args = ["cooldown", "clear", `${provider}/${profile}`];
 
     const result = await this.exec(workspaceId, args);
 
@@ -665,15 +753,29 @@ export interface WorkspaceExecutor {
  * Executes caam commands on the local machine.
  */
 export class LocalExecutor implements WorkspaceExecutor {
+  constructor(
+    private readonly workspaceId = "default",
+    private readonly binary = "caam",
+  ) {
+    if (workspaceId.trim().length === 0) {
+      throw new Error("A local CAAM workspace ID is required");
+    }
+  }
+
   async exec(options: WorkspaceExecOptions): Promise<{
     stdout: string;
     stderr: string;
     exitCode: number;
   }> {
-    const { args, timeout = 30000, cwd } = options;
+    const { workspaceId, args, timeout = 30000, cwd } = options;
+    if (workspaceId !== this.workspaceId) {
+      throw new Error(
+        `Local CAAM execution is bound to workspace '${this.workspaceId}', not '${workspaceId}'. Configure the workspace executor before using this account.`,
+      );
+    }
 
     // Use Bun's subprocess API
-    const proc = Bun.spawn(["caam", ...args], {
+    const proc = Bun.spawn([this.binary, ...args], {
       cwd: cwd ?? process.cwd(),
       stdout: "pipe",
       stderr: "pipe",
@@ -689,10 +791,16 @@ export class LocalExecutor implements WorkspaceExecutor {
     });
 
     try {
-      const exitCode = await Promise.race([proc.exited, timeoutPromise]);
-
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
+      // Drain both pipes while the process runs; waiting for exit first can
+      // deadlock when a large profile/status response fills a pipe buffer.
+      const [exitCode, stdout, stderr] = await Promise.race([
+        Promise.all([
+          proc.exited,
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]),
+        timeoutPromise,
+      ]);
 
       return {
         stdout,
@@ -721,6 +829,9 @@ export class DockerExecutor implements WorkspaceExecutor {
     exitCode: number;
   }> {
     const { workspaceId, args, timeout = 30000 } = options;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(workspaceId)) {
+      throw new Error("Invalid CAAM workspace ID for Docker execution");
+    }
 
     // Container name derived from workspace ID
     const containerName = `flywheel-workspace-${workspaceId}`;
@@ -740,10 +851,14 @@ export class DockerExecutor implements WorkspaceExecutor {
     });
 
     try {
-      const exitCode = await Promise.race([proc.exited, timeoutPromise]);
-
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
+      const [exitCode, stdout, stderr] = await Promise.race([
+        Promise.all([
+          proc.exited,
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]),
+        timeoutPromise,
+      ]);
 
       return {
         stdout,
@@ -770,9 +885,12 @@ export class DockerExecutor implements WorkspaceExecutor {
  */
 export function createCaamRunner(
   mode: "local" | "docker" = "local",
+  localWorkspaceId = "default",
 ): CaamRunner {
   const executor =
-    mode === "docker" ? new DockerExecutor() : new LocalExecutor();
+    mode === "docker"
+      ? new DockerExecutor()
+      : new LocalExecutor(localWorkspaceId);
   return new CaamRunner(executor);
 }
 
@@ -784,7 +902,14 @@ let _defaultRunner: ICaamRunner | null = null;
  */
 export function getCaamRunner(): ICaamRunner {
   if (!_defaultRunner) {
-    _defaultRunner = createCaamRunner("local");
+    const mode = process.env["CAAM_EXECUTION_MODE"] ?? "local";
+    if (mode !== "local" && mode !== "docker") {
+      throw new Error("CAAM_EXECUTION_MODE must be 'local' or 'docker'");
+    }
+    _defaultRunner = createCaamRunner(
+      mode,
+      process.env["CAAM_LOCAL_WORKSPACE_ID"] ?? "default",
+    );
   }
   return _defaultRunner;
 }
