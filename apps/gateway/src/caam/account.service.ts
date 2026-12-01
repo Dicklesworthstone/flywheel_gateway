@@ -5,7 +5,18 @@
  * Gateway stores only metadata - auth artifacts live in workspace containers.
  */
 
-import { and, desc, eq, inArray } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  or,
+  type SQL,
+} from "drizzle-orm";
 import { db } from "../db";
 import {
   accountPoolMembers,
@@ -14,10 +25,12 @@ import {
 } from "../db/schema";
 import { getLogger } from "../middleware/correlation";
 import { audit } from "../services/audit";
+import { getCaamRunner, type ICaamRunner } from "./runner";
 import type {
   AccountPool,
   AccountProfile,
   ByoaStatus,
+  CaamCliProfileValidation,
   CreateProfileOptions,
   HealthStatus,
   ListProfilesOptions,
@@ -27,6 +40,153 @@ import type {
   UpdateProfileOptions,
 } from "./types";
 import { DEFAULT_COOLDOWN_MINUTES } from "./types";
+
+export class AccountOperationError extends Error {
+  public override name = "AccountOperationError";
+
+  constructor(
+    public readonly code:
+      | "PROFILE_NOT_READY"
+      | "PROFILE_SCOPE_MISMATCH"
+      | "VERIFICATION_FAILED"
+      | "ACTIVATION_FAILED"
+      | "COOLDOWN_FAILED"
+      | "CAAM_UNAVAILABLE"
+      | "INVALID_REQUEST",
+    message: string,
+    public readonly status: 400 | 409 | 502 | 503,
+  ) {
+    super(message);
+  }
+}
+
+export interface AccountPoolMutation {
+  activateProfile(profileId: string): Promise<AccountProfile | null>;
+  setCooldown(
+    profileId: string,
+    minutes: number,
+    reason?: string,
+  ): Promise<AccountProfile | null>;
+}
+
+// CAAM switches workspace-local credential files. Keep the external operation
+// and its metadata publication ordered across all profiles of that provider.
+const poolMutations = new Map<string, Promise<void>>();
+
+export async function withAccountPoolMutation<T>(
+  workspaceId: string,
+  provider: ProviderId,
+  operation: (mutation: AccountPoolMutation) => Promise<T>,
+): Promise<T> {
+  const key = JSON.stringify([workspaceId, provider]);
+  const previous = poolMutations.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  poolMutations.set(key, pending);
+  await previous;
+  const scopedProfile = async (profileId: string) => {
+    const profile = await getProfile(profileId);
+    if (
+      profile &&
+      (profile.workspaceId !== workspaceId || profile.provider !== provider)
+    ) {
+      throw new AccountOperationError(
+        "PROFILE_SCOPE_MISMATCH",
+        "Profile does not belong to this workspace and provider",
+        409,
+      );
+    }
+    return profile;
+  };
+  try {
+    return await operation({
+      activateProfile: async (profileId) => {
+        const profile = await scopedProfile(profileId);
+        return profile ? activateProfileUnlocked(profile) : null;
+      },
+      setCooldown: async (profileId, minutes, reason) => {
+        const profile = await scopedProfile(profileId);
+        return profile ? setCooldownUnlocked(profile, minutes, reason) : null;
+      },
+    });
+  } finally {
+    release();
+    if (poolMutations.get(key) === pending) poolMutations.delete(key);
+  }
+}
+
+async function withProfileMutation<T>(
+  profileId: string,
+  operation: (profile: AccountProfile) => Promise<T>,
+): Promise<T | null> {
+  const initial = await getProfile(profileId);
+  if (!initial) return null;
+  return withAccountPoolMutation(
+    initial.workspaceId,
+    initial.provider,
+    async () => {
+      const current = await getProfile(profileId);
+      return current ? operation(current) : null;
+    },
+  );
+}
+
+/** Advance time-based metadata without treating an unverified account as ready. */
+async function refreshProfileStatuses(scope?: SQL): Promise<void> {
+  const now = new Date();
+  await db
+    .update(accountProfiles)
+    .set({ status: "expired", updatedAt: now })
+    .where(
+      and(
+        scope,
+        inArray(accountProfiles.status, ["verified", "cooldown"]),
+        or(
+          lte(accountProfiles.expiresAt, now),
+          lte(accountProfiles.tokenExpiresAt, now),
+        ),
+      ),
+    );
+  await db
+    .update(accountProfiles)
+    .set({
+      status: "verified",
+      cooldownUntil: null,
+      statusMessage: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        scope,
+        eq(accountProfiles.status, "cooldown"),
+        lte(accountProfiles.cooldownUntil, now),
+        isNotNull(accountProfiles.lastVerifiedAt),
+        eq(accountProfiles.authFilesPresent, true),
+        or(
+          isNull(accountProfiles.expiresAt),
+          gt(accountProfiles.expiresAt, now),
+        ),
+        or(
+          isNull(accountProfiles.tokenExpiresAt),
+          gt(accountProfiles.tokenExpiresAt, now),
+        ),
+      ),
+    );
+}
+
+export function isProfileAvailable(profile: AccountProfile): boolean {
+  const now = Date.now();
+  return (
+    profile.status === "verified" &&
+    profile.artifacts.authFilesPresent &&
+    profile.lastVerifiedAt !== undefined &&
+    (!profile.cooldownUntil || profile.cooldownUntil.getTime() <= now) &&
+    (!profile.expiresAt || profile.expiresAt.getTime() > now) &&
+    (!profile.tokenExpiresAt || profile.tokenExpiresAt.getTime() > now)
+  );
+}
 
 // ============================================================================
 // ID Generation
@@ -60,6 +220,7 @@ export async function listProfiles(options: ListProfilesOptions = {}): Promise<{
   if (options.provider) {
     conditions.push(eq(accountProfiles.provider, options.provider));
   }
+  await refreshProfileStatuses(and(...conditions));
   if (options.status && options.status.length > 0) {
     conditions.push(inArray(accountProfiles.status, options.status));
   }
@@ -99,6 +260,7 @@ export async function listProfiles(options: ListProfilesOptions = {}): Promise<{
 export async function getProfile(
   profileId: string,
 ): Promise<AccountProfile | null> {
+  await refreshProfileStatuses(eq(accountProfiles.id, profileId));
   const rows = await db
     .select()
     .from(accountProfiles)
@@ -111,7 +273,15 @@ export async function getProfile(
 /**
  * Create a new profile.
  */
-export async function createProfile(
+export function createProfile(
+  options: CreateProfileOptions,
+): Promise<AccountProfile> {
+  return withAccountPoolMutation(options.workspaceId, options.provider, () =>
+    createProfileUnlocked(options),
+  );
+}
+
+async function createProfileUnlocked(
   options: CreateProfileOptions,
 ): Promise<AccountProfile> {
   const log = getLogger();
@@ -162,12 +332,22 @@ export async function createProfile(
 /**
  * Update a profile.
  */
-export async function updateProfile(
+export function updateProfile(
   profileId: string,
+  options: UpdateProfileOptions,
+): Promise<AccountProfile | null> {
+  return withProfileMutation(profileId, (profile) =>
+    updateProfileUnlocked(profile, options),
+  );
+}
+
+async function updateProfileUnlocked(
+  profile: AccountProfile,
   options: UpdateProfileOptions,
 ): Promise<AccountProfile | null> {
   const log = getLogger();
   const now = new Date();
+  const profileId = profile.id;
 
   const updateData: Record<string, unknown> = { updatedAt: now };
 
@@ -181,10 +361,36 @@ export async function updateProfile(
   if (options.cooldownUntil !== undefined)
     updateData["cooldownUntil"] = options.cooldownUntil;
 
-  await db
-    .update(accountProfiles)
-    .set(updateData)
-    .where(eq(accountProfiles.id, profileId));
+  // The name identifies an entry in CAAM's vault. Editing it does not rename
+  // that entry or transfer evidence about its credentials to another account.
+  const changedIdentity =
+    options.name !== undefined && options.name !== profile.name;
+  if (changedIdentity) {
+    Object.assign(updateData, {
+      status: "unlinked",
+      statusMessage: null,
+      lastVerifiedAt: null,
+      authFilesPresent: false,
+      authFileHash: null,
+      healthScore: null,
+      cooldownUntil: null,
+      expiresAt: null,
+      tokenExpiresAt: null,
+    });
+  }
+
+  db.transaction((tx) => {
+    tx.update(accountProfiles)
+      .set(updateData)
+      .where(eq(accountProfiles.id, profileId))
+      .run();
+    if (changedIdentity) {
+      tx.update(accountPools)
+        .set({ activeProfileId: null, updatedAt: now })
+        .where(eq(accountPools.activeProfileId, profileId))
+        .run();
+    }
+  });
 
   const updated = await getProfile(profileId);
 
@@ -210,6 +416,14 @@ export async function updateProfile(
  * Delete a profile.
  */
 export async function deleteProfile(profileId: string): Promise<boolean> {
+  return (
+    (await withProfileMutation(profileId, (profile) =>
+      deleteProfileUnlocked(profile.id),
+    )) ?? false
+  );
+}
+
+async function deleteProfileUnlocked(profileId: string): Promise<boolean> {
   const log = getLogger();
 
   // Check if profile exists
@@ -218,13 +432,16 @@ export async function deleteProfile(profileId: string): Promise<boolean> {
     return false;
   }
 
-  // Remove from any pools first
-  await db
-    .delete(accountPoolMembers)
-    .where(eq(accountPoolMembers.profileId, profileId));
-
-  // Delete the profile
-  await db.delete(accountProfiles).where(eq(accountProfiles.id, profileId));
+  db.transaction((tx) => {
+    tx.update(accountPools)
+      .set({ activeProfileId: null, updatedAt: new Date() })
+      .where(eq(accountPools.activeProfileId, profileId))
+      .run();
+    tx.delete(accountPoolMembers)
+      .where(eq(accountPoolMembers.profileId, profileId))
+      .run();
+    tx.delete(accountProfiles).where(eq(accountProfiles.id, profileId)).run();
+  });
 
   audit({
     action: "profile.delete",
@@ -241,22 +458,84 @@ export async function deleteProfile(profileId: string): Promise<boolean> {
 /**
  * Set a profile into cooldown.
  */
-export async function setCooldown(
+export function setCooldown(
   profileId: string,
   minutes: number,
   reason?: string,
 ): Promise<AccountProfile | null> {
+  return withProfileMutation(profileId, (profile) =>
+    setCooldownUnlocked(profile, minutes, reason),
+  );
+}
+
+async function setCooldownUnlocked(
+  profile: AccountProfile,
+  minutes: number,
+  reason?: string,
+): Promise<AccountProfile | null> {
   const log = getLogger();
+  const profileId = profile.id;
+  if (!Number.isSafeInteger(minutes) || minutes <= 0 || minutes > 1440) {
+    throw new AccountOperationError(
+      "INVALID_REQUEST",
+      "Cooldown duration must be an integer from 1 to 1440 minutes",
+      400,
+    );
+  }
+  if (
+    (profile.status !== "verified" && profile.status !== "cooldown") ||
+    !profile.lastVerifiedAt ||
+    !profile.artifacts.authFilesPresent
+  ) {
+    throw new AccountOperationError(
+      "PROFILE_NOT_READY",
+      "Verify the saved profile before setting its cooldown",
+      409,
+    );
+  }
+  try {
+    await getCaamRunner().setCooldown(
+      profile.workspaceId,
+      profile.provider,
+      profile.name,
+      minutes,
+      reason,
+    );
+  } catch (error) {
+    throw new AccountOperationError(
+      "COOLDOWN_FAILED",
+      error instanceof Error
+        ? error.message
+        : "CAAM could not set the profile cooldown",
+      503,
+    );
+  }
+
   const now = new Date();
   const cooldownUntil = new Date(now.getTime() + minutes * 60 * 1000);
-
-  const updated = await updateProfile(profileId, {
-    status: "cooldown",
-    statusMessage: reason ?? `Cooldown for ${minutes} minutes`,
-    cooldownUntil,
-  });
+  await db
+    .update(accountProfiles)
+    .set({
+      status: "cooldown",
+      statusMessage: reason ?? `Cooldown for ${minutes} minutes`,
+      cooldownUntil,
+      updatedAt: now,
+    })
+    .where(eq(accountProfiles.id, profileId));
+  const updated = await getProfile(profileId);
 
   if (updated) {
+    audit({
+      action: "profile.cooldown",
+      resourceType: "account_profile",
+      resource: profileId,
+      outcome: "success",
+      metadata: {
+        workspaceId: profile.workspaceId,
+        provider: profile.provider,
+        minutes,
+      },
+    });
     log.warn({ profileId, minutes, cooldownUntil }, "Profile set to cooldown");
   }
 
@@ -266,38 +545,108 @@ export async function setCooldown(
 /**
  * Activate a profile for use.
  */
-export async function activateProfile(
+export function activateProfile(
   profileId: string,
 ): Promise<AccountProfile | null> {
+  return withProfileMutation(profileId, activateProfileUnlocked);
+}
+
+async function activateProfileUnlocked(
+  profile: AccountProfile,
+): Promise<AccountProfile> {
   const log = getLogger();
-  const now = new Date();
-
-  const profile = await getProfile(profileId);
-  if (!profile) return null;
-
-  // Update last used time
-  await db
-    .update(accountProfiles)
-    .set({ lastUsedAt: now, updatedAt: now })
-    .where(eq(accountProfiles.id, profileId));
-
-  // Update pool's active profile
-  await db
-    .update(accountPools)
-    .set({ activeProfileId: profileId, updatedAt: now })
-    .where(
-      and(
-        eq(accountPools.workspaceId, profile.workspaceId),
-        eq(accountPools.provider, profile.provider),
-      ),
+  const profileId = profile.id;
+  if (!isProfileAvailable(profile)) {
+    throw new AccountOperationError(
+      "PROFILE_NOT_READY",
+      "Profile must be verified, unexpired, and out of cooldown before activation",
+      409,
     );
+  }
+
+  let runner: ICaamRunner;
+  let validation: CaamCliProfileValidation;
+  try {
+    runner = getCaamRunner();
+    validation = await runner.validateProfile(
+      profile.workspaceId,
+      profile.provider,
+      profile.name,
+    );
+  } catch (error) {
+    throw new AccountOperationError(
+      "CAAM_UNAVAILABLE",
+      error instanceof Error
+        ? error.message
+        : "CAAM profile validation is unavailable",
+      503,
+    );
+  }
+  if (
+    !validation.valid ||
+    validation.provider !== profile.provider ||
+    validation.profile !== profile.name ||
+    validation.method !== "passive"
+  ) {
+    const message =
+      validation.error ?? "CAAM could not verify the exact saved profile";
+    await db
+      .update(accountProfiles)
+      .set({ status: "error", statusMessage: message, updatedAt: new Date() })
+      .where(eq(accountProfiles.id, profileId));
+    throw new AccountOperationError("VERIFICATION_FAILED", message, 409);
+  }
+  let activation: Awaited<ReturnType<typeof runner.activate>>;
+  try {
+    activation = await runner.activate(
+      profile.workspaceId,
+      profile.provider,
+      profile.name,
+    );
+  } catch (error) {
+    throw new AccountOperationError(
+      "ACTIVATION_FAILED",
+      error instanceof Error ? error.message : "CAAM profile activation failed",
+      502,
+    );
+  }
+  if (
+    !activation.success ||
+    activation.tool !== profile.provider ||
+    activation.profile !== profile.name
+  ) {
+    throw new AccountOperationError(
+      "ACTIVATION_FAILED",
+      activation.error ?? "CAAM did not confirm profile activation",
+      502,
+    );
+  }
+
+  // Publish only a confirmed external switch, with both metadata writes in one
+  // synchronous SQLite transaction. No provider call runs inside the transaction.
+  const now = new Date();
+  db.transaction((tx) => {
+    tx.update(accountProfiles)
+      .set({ lastUsedAt: now, lastVerifiedAt: now, updatedAt: now })
+      .where(eq(accountProfiles.id, profileId))
+      .run();
+    tx.update(accountPools)
+      .set({ activeProfileId: profileId, updatedAt: now })
+      .where(
+        and(
+          eq(accountPools.workspaceId, profile.workspaceId),
+          eq(accountPools.provider, profile.provider),
+        ),
+      )
+      .run();
+  });
 
   audit({
     action: "profile.activate",
     resourceType: "account_profile",
     resource: profileId,
     outcome: "success",
-    metadata: { provider: profile.provider },
+    metadata: { workspaceId: profile.workspaceId, provider: profile.provider },
   });
 
   log.info(
@@ -305,24 +654,86 @@ export async function activateProfile(
     "Activated account profile",
   );
 
-  return getProfile(profileId);
+  return { ...profile, lastUsedAt: now, lastVerifiedAt: now, updatedAt: now };
 }
 
-/**
- * Mark a profile as verified after successful login.
- */
-export async function markVerified(
+/** Verify the exact saved credential and publish its readiness together. */
+export function verifyProfile(
   profileId: string,
+): Promise<AccountProfile | null> {
+  return withProfileMutation(profileId, async (profile) => {
+    let validation: CaamCliProfileValidation;
+    try {
+      const runner = getCaamRunner();
+      if (!(await runner.isAvailable(profile.workspaceId))) {
+        throw new Error(
+          "CAAM is unavailable; saved credentials could not be verified",
+        );
+      }
+      validation = await runner.validateProfile(
+        profile.workspaceId,
+        profile.provider,
+        profile.name,
+      );
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : "CAAM is unavailable; saved credentials could not be verified";
+      await updateProfileUnlocked(profile, {
+        status: "error",
+        statusMessage: message,
+      });
+      throw new AccountOperationError("CAAM_UNAVAILABLE", message, 503);
+    }
+    if (
+      !validation.valid ||
+      validation.provider !== profile.provider ||
+      validation.profile !== profile.name ||
+      validation.method !== "passive"
+    ) {
+      const message =
+        validation.error ?? "Saved profile credentials failed validation";
+      await updateProfileUnlocked(profile, {
+        status: "error",
+        statusMessage: message,
+      });
+      throw new AccountOperationError("VERIFICATION_FAILED", message, 400);
+    }
+    // Verification and publication share the same lock as rename, activation,
+    // cooldown and deletion, so evidence cannot be applied to a changed identity.
+    return markVerifiedUnlocked(profile);
+  });
+}
+
+export function markVerified(
+  profileId: string,
+  authFileHash?: string,
+): Promise<AccountProfile | null> {
+  return withProfileMutation(profileId, (profile) =>
+    markVerifiedUnlocked(profile, authFileHash),
+  );
+}
+
+async function markVerifiedUnlocked(
+  profile: AccountProfile,
   authFileHash?: string,
 ): Promise<AccountProfile | null> {
   const log = getLogger();
   const now = new Date();
+  const profileId = profile.id;
+  const cooling = profile.cooldownUntil && profile.cooldownUntil > now;
 
   await db
     .update(accountProfiles)
     .set({
-      status: "verified",
-      statusMessage: null,
+      status: cooling ? "cooldown" : "verified",
+      statusMessage: cooling ? (profile.statusMessage ?? null) : null,
+      cooldownUntil: cooling ? profile.cooldownUntil : null,
+      // A new passive verification establishes current credentials, but CAAM
+      // does not supply their expiry here. Retire the previous credential's dates.
+      expiresAt: null,
+      tokenExpiresAt: null,
       lastVerifiedAt: now,
       authFilesPresent: true,
       authFileHash: authFileHash ?? null,
@@ -431,6 +842,7 @@ export async function getPoolProfiles(
   const profileIds = members.map(
     (m: { profileId: string; priority: number }) => m.profileId,
   );
+  await refreshProfileStatuses(inArray(accountProfiles.id, profileIds));
   const profiles = await db
     .select()
     .from(accountProfiles)
@@ -476,6 +888,7 @@ export async function addProfileToPool(
  * Get BYOA readiness status for a workspace.
  */
 export async function getByoaStatus(workspaceId: string): Promise<ByoaStatus> {
+  await refreshProfileStatuses(eq(accountProfiles.workspaceId, workspaceId));
   const profiles = await db
     .select()
     .from(accountProfiles)
@@ -488,11 +901,15 @@ export async function getByoaStatus(workspaceId: string): Promise<ByoaStatus> {
   let inCooldown = 0;
   let error = 0;
 
-  for (const profile of profiles) {
-    if (profile.status === "verified") {
-      verifiedProviders.add(profile.provider as ProviderId);
+  for (const row of profiles) {
+    const profile = rowToProfile(row);
+    if (isProfileAvailable(profile)) {
+      verifiedProviders.add(profile.provider);
       verified++;
-    } else if (profile.status === "cooldown") {
+    } else if (
+      profile.status === "cooldown" ||
+      (profile.cooldownUntil && profile.cooldownUntil > new Date())
+    ) {
       inCooldown++;
     } else if (profile.status === "error") {
       error++;

@@ -1,76 +1,63 @@
 # Account Management
 
-Flywheel Gateway uses BYOA (Bring Your Own Account) for AI providers. This guide covers account setup and management.
+Flywheel Gateway uses BYOA (Bring Your Own Account) for AI providers. CAAM
+(Coding Agent Account Manager) manages saved credentials in each workspace;
+Gateway tracks profiles, verification, active accounts, and cooldowns.
 
 ## Overview
 
-BYOA means you link your own AI provider accounts rather than using shared credits. Benefits include:
+BYOA means you connect your own AI provider accounts. You manage billing and
+usage directly with each provider. Multiple saved accounts let you choose a
+different account when one becomes unavailable.
 
-- **Direct billing** - Pay providers directly
-- **Full control** - Manage rate limits and usage
-- **Privacy** - Conversations stay in your account
-- **Failover** - Multiple accounts for redundancy
+Gateway verifies the exact named entry in the workspace's CAAM vault before
+marking it ready. A profile name alone, an unrelated active login, or completing
+the wizard without saved credentials does not establish readiness.
 
 ## Supported Providers
 
-| Provider | Auth Methods | Notes |
-|----------|--------------|-------|
-| Claude (Anthropic) | OAuth, API Key | Full model access |
-| Codex (OpenAI) | OAuth, API Key | GPT-4 and GPT-4o |
-| Gemini (Google) | OAuth, Device Code | Gemini Pro and Ultra |
+| Provider | Authentication methods |
+|----------|------------------------|
+| Claude (Anthropic) | Browser OAuth, API key |
+| Codex (OpenAI) | Browser OAuth, device code, API key |
+| Gemini (Google) | Browser OAuth, API key, Vertex ADC |
 
 ## Adding an Account
 
-### Step 1: Navigate to Accounts
+1. Open **Accounts** and click **Add Account**.
+2. Select the provider, authentication method, and saved profile name.
+3. Follow the wizard's CAAM instructions in that workspace's terminal. For
+   OAuth or device-code login, the provider supplies its URL or code there.
+   For API keys or Vertex ADC, configure the provider in the workspace and
+   save the intended credential to the named CAAM vault entry.
+4. Run the displayed validation command, then click **I completed login**.
+   Gateway performs passive validation of that exact saved profile before
+   reporting it verified.
 
-Click **Accounts** in the sidebar to open the Account Management page.
+Claude OAuth uses CAAM's isolated profile workflow: create the profile, run
+Claude Code inside it, complete `/login`, exit, and back up that profile to the
+vault. The wizard provides the commands. Keep the isolated session stopped
+while using its vault copy because both share the same OAuth grant.
 
-### Step 2: Click Add Account
-
-Click the **Add Account** button to start the onboarding wizard.
-
-### Step 3: Select Provider
-
-Choose from:
-
-- **Claude** - Anthropic's Claude models
-- **Codex** - OpenAI's GPT models
-- **Gemini** - Google's Gemini models
-
-### Step 4: Choose Authentication Method
-
-#### OAuth (Recommended)
-
-1. Click **Connect with [Provider]**
-2. You'll be redirected to the provider's auth page
-3. Log in and authorize Flywheel Gateway
-4. You'll be redirected back with your account linked
-
-#### API Key
-
-1. Select **API Key** method
-2. Go to your provider's dashboard and create an API key
-3. Paste the key into the form
-4. Click **Verify** to test the connection
-
-#### Device Code (Headless)
-
-For environments without a browser:
-
-1. Select **Device Code** method
-2. Copy the code displayed
-3. Visit the URL shown on another device
-4. Enter the code and authorize
-5. The wizard will detect authorization automatically
+Keep keys and tokens in the workspace. Gateway's wizard provides instructions;
+it does not accept provider credentials pasted into a form. Passive verification
+checks saved credential structure and expiry without making a provider request,
+so a verified profile is not a guarantee of available quota or network access.
 
 ## Account Status
 
 | Status | Description | Action |
 |--------|-------------|--------|
-| Verified | Account is working | None needed |
-| Cooldown | Rate limited temporarily | Wait for cooldown |
-| Expired | OAuth token expired | Re-authenticate |
-| Error | Account has issues | Check error message |
+| Unlinked / Linked | Saved credentials have not passed verification | Complete login and verification |
+| Verified | Saved credentials passed verification and are available for selection | Activate or rotate to this account |
+| Cooldown | Account is temporarily excluded from selection | Wait for the cooldown to end |
+| Expired | Gateway has a past credential-expiry timestamp | Update the exact saved credential and verify again |
+| Error | Verification or another account operation failed | Check the error and workspace configuration |
+
+When a cooldown ends, Gateway restores a previously verified, unexpired account
+to the available set on the next profile, pool, or readiness read. An elapsed
+timer cannot verify an unlinked account or revive expired credentials.
+Reverification preserves an active cooldown.
 
 ## Account Rotation
 
@@ -92,27 +79,38 @@ The runner requires a valid JSON activation result for the requested provider
 and saved profile. A zero process exit with missing, malformed, or mismatched
 output is not treated as successful activation.
 
-With multiple accounts per provider, Flywheel Gateway automatically:
+### Activating and rotating accounts
 
-- Distributes load across accounts
-- Switches on rate limits
-- Fails over on errors
+Use **Set as Active** on a verified profile, or **Rotate** on the provider card
+to select another available account. Gateway validates the saved profile and
+asks CAAM to activate it. The active-profile pointer and last-used timestamp
+change only after CAAM confirms the requested provider and profile. A failed
+activation leaves the previous active-profile pointer unchanged.
 
-### Manual Rotation
+Rotation excludes the current account and profiles that are unverified, expired,
+or cooling down. If no alternative is available, it returns an error instead of
+reporting the current account as a successful rotation. Pool selection supports
+`smart`, `round_robin`, `least_recent`, and `random`; the default is `smart`.
+Concurrent account mutations are ordered per workspace and provider within the
+Gateway process, so a second rotation selects from the first confirmed result.
 
-To manually rotate to a different account:
+Activation changes the credential files used by new CLI sessions. An already
+running agent may retain its existing credentials. Gateway does not currently
+detect a driver's rate-limit response and automatically replay its command with
+another account.
 
-1. Open the provider card
-2. Click **Rotate**
-3. The next available account becomes primary
+### Cooldowns and rate-limit recovery
 
-### Rotation Settings
+Setting a cooldown writes it through CAAM before publishing it in Gateway.
+The duration must be a whole number from 1 to 1440 minutes.
 
-Configure rotation behavior:
-
-- **Strategy**: Round-robin, least-used, or failover-only
-- **Cooldown**: How long to wait after rate limit
-- **Max Retries**: Attempts before marking account error
+The administrative endpoint
+`POST /api/v1/accounts/pools/{provider}/rate-limit?workspaceId={workspaceId}`
+puts the current account into its pool's configured cooldown, then attempts
+rotation. It reports an error if cooldown or activation fails, or if no alternate
+account is available. A successfully applied cooldown remains in effect even
+when there is no account to rotate to; the previous active-profile pointer
+continues to identify the last confirmed activation.
 
 ## Removing an Account
 
@@ -122,50 +120,42 @@ To remove a linked account:
 2. Click the **Delete** button (trash icon)
 3. Confirm removal
 
-Note: Removing an account doesn't affect past session data.
+Removal deletes Gateway's profile metadata and clears the pool's active pointer
+if it referenced that profile. It does not delete CAAM vault credentials or
+revoke access at the provider. Use CAAM and the provider's account controls for
+those operations. Past session data is retained.
+
+Renaming a Gateway profile changes the vault entry it refers to. It clears the
+profile's verification and active pointer; verify the new saved name before
+using it. It does not rename the entry in CAAM.
 
 ## Security Considerations
 
-### API Key Security
-
-- Keys are encrypted at rest
-- Keys are never exposed in the UI
-- Keys are transmitted over HTTPS only
-
-### OAuth Security
-
-- Tokens refresh automatically
-- Minimal permission scopes requested
-- Revoke access anytime via provider dashboard
-
-### Best Practices
-
-1. Use OAuth when available (more secure)
-2. Create dedicated API keys for Flywheel
-3. Set up multiple accounts for redundancy
-4. Monitor usage via provider dashboards
-5. Rotate keys periodically
+Gateway stores account metadata; credential files remain in the selected
+workspace and CAAM vault. Protect the workspace's filesystem, container access,
+and provider accounts. Use the provider dashboard to monitor usage, revoke
+access, or rotate a compromised key. Deleting Gateway metadata does not perform
+those provider operations.
 
 ## Troubleshooting
 
-### "Account verification failed"
+### Verification fails
 
-- Check that the API key is correct
-- Verify the key has required permissions
-- Ensure the key isn't rate limited
+Run `caam validate <provider> <profile> --json` in the configured workspace.
+Check that the exact profile exists in the vault and contains the intended
+credential. Update or reauthenticate that saved entry, then complete Gateway's
+verification again. Logging in to a different profile does not verify this one.
 
-### "OAuth token expired"
+### CAAM is unavailable or the workspace is rejected
 
-- Click **Re-authenticate** on the account
-- Complete the OAuth flow again
+Check the configured execution mode, the local workspace binding, or the
+workspace container's CAAM installation. Local execution accepts only
+`CAAM_LOCAL_WORKSPACE_ID`; Docker execution requires a working matching
+container. Restart Gateway after changing execution configuration.
 
-### "Rate limit exceeded"
+### Activation or rotation fails
 
-- Wait for the cooldown period
-- Add additional accounts for load balancing
-- Check your provider's rate limits
-
-### "Account not found"
-
-- The API key may have been deleted
-- Re-link the account with a new key
+Read the returned error. An account must be verified, unexpired, and out of
+cooldown, and CAAM must confirm activation. Add and verify another account or
+wait for its cooldown if no alternative is available. Check the provider's usage
+dashboard when an activated account still cannot make requests.

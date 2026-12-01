@@ -7,6 +7,7 @@
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import {
+  AccountOperationError,
   activateProfile,
   createProfile,
   deleteProfile,
@@ -14,9 +15,9 @@ import {
   getPool,
   getProfile,
   listProfiles,
-  markVerified,
   setCooldown,
   updateProfile,
+  verifyProfile,
 } from "../caam/account.service";
 import { handleRateLimit, peekNextProfile, rotate } from "../caam/rotation";
 import { getCaamRunner } from "../caam/runner";
@@ -70,7 +71,7 @@ const UpdateProfileSchema = z.object({
 });
 
 const CooldownSchema = z.object({
-  minutes: z.number().min(1).max(1440).default(15),
+  minutes: z.number().int().min(1).max(1440).default(15),
   reason: z.string().max(500).optional(),
 });
 
@@ -126,6 +127,10 @@ function loginInstructions(profile: AccountProfile): {
 
 function handleError(error: unknown, c: Context) {
   const log = getLogger();
+
+  if (error instanceof AccountOperationError) {
+    return sendError(c, error.code, error.message, error.status);
+  }
 
   if (error instanceof z.ZodError) {
     return sendValidationError(c, transformZodError(error));
@@ -444,39 +449,12 @@ accounts.post("/providers/:provider/login/complete", async (c) => {
       );
     }
 
-    const runner = getCaamRunner();
-    const cliAvailable = await runner
-      .isAvailable(existingProfile.workspaceId)
-      .catch(() => false);
-    if (!cliAvailable) {
-      const message =
-        "CAAM is unavailable; saved credentials could not be verified";
-      await updateProfile(profileId, {
-        status: "error",
-        statusMessage: message,
-      });
-      return sendError(c, "CAAM_UNAVAILABLE", message, 503);
-    }
-
-    const validation = await runner.validateProfile(
-      existingProfile.workspaceId,
-      provider,
-      existingProfile.name,
-    );
-    if (!validation.valid) {
-      const message =
-        validation.error ?? "Saved profile credentials failed validation";
-      await updateProfile(profileId, {
-        status: "error",
-        statusMessage: message,
-      });
-      return sendError(c, "VERIFICATION_FAILED", message, 400);
-    }
-
     // CAAM's passive validator establishes artifact presence and structure. It
     // does not return a content hash, so never persist an account label or a
-    // user-supplied string as an authentication file hash.
-    const profile = await markVerified(profileId);
+    // user-supplied string as an authentication file hash. Verify and publish
+    // under the account mutation lock, protecting against concurrent renames.
+    const profile = await verifyProfile(profileId);
+    if (!profile) return sendNotFound(c, "profile", profileId);
 
     return sendResource(c, "login_complete", {
       profile,

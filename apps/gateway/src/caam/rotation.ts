@@ -10,10 +10,11 @@ import { accountPools } from "../db/schema";
 import { getLogger } from "../middleware/correlation";
 import { audit } from "../services/audit";
 import {
-  activateProfile,
+  type AccountPoolMutation,
   getPool,
   getPoolProfiles,
-  setCooldown,
+  isProfileAvailable,
+  withAccountPoolMutation,
 } from "./account.service";
 import type {
   AccountProfile,
@@ -35,15 +36,15 @@ function selectRoundRobin(
   currentProfileId?: string,
 ): AccountProfile | null {
   if (profiles.length === 0) return null;
-
-  const available = profiles.filter(isProfileAvailable);
-  if (available.length === 0) return null;
-
-  if (!currentProfileId) return available[0]!;
-
-  const currentIndex = available.findIndex((p) => p.id === currentProfileId);
-  const nextIndex = (currentIndex + 1) % available.length;
-  return available[nextIndex]!;
+  // Keep the original pool order even when the current profile is cooling.
+  const currentIndex = profiles.findIndex((p) => p.id === currentProfileId);
+  for (let offset = 1; offset <= profiles.length; offset++) {
+    const profile = profiles[(currentIndex + offset) % profiles.length]!;
+    if (profile.id !== currentProfileId && isProfileAvailable(profile)) {
+      return profile;
+    }
+  }
+  return null;
 }
 
 /**
@@ -83,10 +84,7 @@ function selectRandom(profiles: AccountProfile[]): AccountProfile | null {
  * Select next profile using smart strategy.
  * Considers health score, cooldown status, and recent usage.
  */
-function selectSmart(
-  profiles: AccountProfile[],
-  currentProfileId?: string,
-): AccountProfile | null {
+function selectSmart(profiles: AccountProfile[]): AccountProfile | null {
   const available = profiles.filter(isProfileAvailable);
   if (available.length === 0) return null;
 
@@ -102,11 +100,6 @@ function selectSmart(
       ? (Date.now() - p.lastUsedAt.getTime()) / (1000 * 60 * 60)
       : 24;
     score += Math.min(hoursSinceUse, 24) * 1.25; // Up to 30 points
-
-    // Avoid current profile slightly
-    if (p.id === currentProfileId) {
-      score -= 10;
-    }
 
     // Verification recency (prefer recently verified)
     if (p.lastVerifiedAt) {
@@ -124,26 +117,6 @@ function selectSmart(
   return scored[0]?.profile ?? null;
 }
 
-/**
- * Check if a profile is available for use.
- */
-function isProfileAvailable(profile: AccountProfile): boolean {
-  // Must be verified
-  if (profile.status !== "verified") return false;
-
-  // Must not be in cooldown
-  if (profile.cooldownUntil && profile.cooldownUntil > new Date()) {
-    return false;
-  }
-
-  // Must not be expired
-  if (profile.expiresAt && profile.expiresAt <= new Date()) {
-    return false;
-  }
-
-  return true;
-}
-
 // ============================================================================
 // Rotation Operations
 // ============================================================================
@@ -151,13 +124,23 @@ function isProfileAvailable(profile: AccountProfile): boolean {
 /**
  * Rotate to the next available profile in a pool.
  */
-export async function rotate(
+export function rotate(
   workspaceId: string,
   provider: ProviderId,
   reason?: string,
 ): Promise<RotationResult> {
+  return withAccountPoolMutation(workspaceId, provider, (mutation) =>
+    rotatePool(workspaceId, provider, mutation, reason),
+  );
+}
+
+async function rotatePool(
+  workspaceId: string,
+  provider: ProviderId,
+  mutation: AccountPoolMutation,
+  reason?: string,
+): Promise<RotationResult> {
   const log = getLogger();
-  const now = new Date();
 
   // Get pool
   const pool = await getPool(workspaceId, provider);
@@ -193,25 +176,34 @@ export async function rotate(
     const failResult: RotationResult = {
       success: false,
       newProfileId: "",
-      reason: "No available profiles (all in cooldown or error state)",
+      reason:
+        "No available profiles other than the current account (unverified, expired, or in cooldown)",
       retriesRemaining: 0,
     };
     if (currentProfileId) failResult.previousProfileId = currentProfileId;
     return failResult;
   }
 
-  // Update pool
+  // Activate first. A failed external switch must not publish a new active
+  // profile or successful rotation timestamp in Gateway's metadata.
+  const activated = await mutation.activateProfile(nextProfile.id);
+  if (!activated) {
+    return {
+      success: false,
+      newProfileId: "",
+      reason: "Selected profile no longer exists",
+      retriesRemaining: 0,
+      ...(currentProfileId && { previousProfileId: currentProfileId }),
+    };
+  }
+  const now = new Date();
   await db
     .update(accountPools)
     .set({
-      activeProfileId: nextProfile.id,
       lastRotatedAt: now,
       updatedAt: now,
     })
     .where(eq(accountPools.id, pool.id));
-
-  // Activate the new profile
-  await activateProfile(nextProfile.id);
 
   // Log audit
   audit({
@@ -255,9 +247,20 @@ export async function rotate(
 /**
  * Handle a rate limit by putting current profile in cooldown and rotating.
  */
-export async function handleRateLimit(
+export function handleRateLimit(
   workspaceId: string,
   provider: ProviderId,
+  errorMessage?: string,
+): Promise<RotationResult> {
+  return withAccountPoolMutation(workspaceId, provider, (mutation) =>
+    handleRateLimitPool(workspaceId, provider, mutation, errorMessage),
+  );
+}
+
+async function handleRateLimitPool(
+  workspaceId: string,
+  provider: ProviderId,
+  mutation: AccountPoolMutation,
   errorMessage?: string,
 ): Promise<RotationResult> {
   const log = getLogger();
@@ -274,11 +277,19 @@ export async function handleRateLimit(
   }
 
   // Put current profile in cooldown
-  await setCooldown(
+  const cooled = await mutation.setCooldown(
     pool.activeProfileId,
     pool.cooldownMinutesDefault,
     `Rate limit: ${errorMessage ?? "API rate limit exceeded"}`,
   );
+  if (!cooled) {
+    return {
+      success: false,
+      newProfileId: "",
+      reason: "Active profile no longer exists",
+      retriesRemaining: 0,
+    };
+  }
 
   log.warn(
     {
@@ -290,7 +301,7 @@ export async function handleRateLimit(
   );
 
   // Rotate to next profile
-  return rotate(workspaceId, provider, "Rate limit recovery");
+  return rotatePool(workspaceId, provider, mutation, "Rate limit recovery");
 }
 
 /**
@@ -335,17 +346,20 @@ function selectByStrategy(
   profiles: AccountProfile[],
   currentProfileId?: string,
 ): AccountProfile | null {
+  const alternatives = profiles.filter(
+    (profile) => profile.id !== currentProfileId,
+  );
   switch (strategy) {
     case "round_robin":
       return selectRoundRobin(profiles, currentProfileId);
     case "least_recent":
-      return selectLeastRecent(profiles);
+      return selectLeastRecent(alternatives);
     case "random":
-      return selectRandom(profiles);
+      return selectRandom(alternatives);
     case "smart":
-      return selectSmart(profiles, currentProfileId);
+      return selectSmart(alternatives);
     default:
       // Default to smart strategy for unknown values
-      return selectSmart(profiles, currentProfileId);
+      return selectSmart(alternatives);
   }
 }

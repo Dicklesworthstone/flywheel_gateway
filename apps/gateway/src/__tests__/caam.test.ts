@@ -120,6 +120,7 @@ import {
   markVerified,
   setCooldown,
   updateProfile,
+  verifyProfile,
 } from "../caam/account.service";
 import {
   handleRateLimit,
@@ -133,7 +134,7 @@ import {
   LocalExecutor,
   setCaamRunnerForTesting,
 } from "../caam/runner";
-import type { ProviderId } from "../caam/types";
+import type { AccountProfile, ProviderId } from "../caam/types";
 import { db } from "../db";
 import {
   accountPoolMembers,
@@ -142,9 +143,26 @@ import {
 } from "../db/schema";
 import { accounts as accountsRoutes } from "../routes/accounts";
 
+function useSavedProfiles(...profiles: AccountProfile[]): MockCaamExecutor {
+  const executor = createMockCaamExecutor({
+    validations: profiles.map((profile) => ({
+      provider: profile.provider,
+      profile: profile.name,
+      valid: true,
+      method: "passive",
+    })),
+  });
+  setCaamRunnerForTesting(new CaamRunner(executor));
+  return executor;
+}
+
 describe("CAAM Account Service", () => {
+  beforeEach(() => {
+    useSavedProfiles();
+  });
   // Clean up test data after each test
   afterEach(async () => {
+    setCaamRunnerForTesting(null);
     await db.delete(accountPoolMembers);
     await db.delete(accountProfiles);
     await db.delete(accountPools);
@@ -390,6 +408,8 @@ describe("CAAM Account Service", () => {
       });
 
       const before = Date.now();
+      await markVerified(created.id);
+      useSavedProfiles(created);
       const activated = await activateProfile(created.id);
 
       expect(activated!.lastUsedAt).toBeDefined();
@@ -410,6 +430,8 @@ describe("CAAM Account Service", () => {
         authMode: "device_code",
       });
 
+      await markVerified(created.id);
+      useSavedProfiles(created);
       await activateProfile(created.id);
       const pool = await getPool("test-ws", "claude");
 
@@ -500,7 +522,11 @@ describe("CAAM Account Service", () => {
 });
 
 describe("CAAM Rotation", () => {
+  beforeEach(() => {
+    useSavedProfiles();
+  });
   afterEach(async () => {
+    setCaamRunnerForTesting(null);
     await db.delete(accountPoolMembers);
     await db.delete(accountProfiles);
     await db.delete(accountPools);
@@ -523,6 +549,7 @@ describe("CAAM Rotation", () => {
 
       await markVerified(p1.id);
       await markVerified(p2.id);
+      useSavedProfiles(p1, p2);
       await activateProfile(p1.id);
 
       const result = await rotate("test-ws", "claude", "Test rotation");
@@ -599,6 +626,7 @@ describe("CAAM Rotation", () => {
 
       await markVerified(p1.id);
       await markVerified(p2.id);
+      useSavedProfiles(p1, p2);
       await activateProfile(p1.id);
 
       const result = await handleRateLimit(
@@ -670,6 +698,7 @@ describe("CAAM Rotation", () => {
 
       await markVerified(p1.id);
       await markVerified(p2.id);
+      useSavedProfiles(p1, p2);
       await activateProfile(p1.id);
 
       const next = await peekNextProfile("test-ws", "claude");
@@ -685,6 +714,460 @@ describe("CAAM Rotation", () => {
       const next = await peekNextProfile("non-existent", "claude");
       expect(next).toBeNull();
     });
+  });
+});
+
+describe("CAAM activation and rotation integration", () => {
+  async function readyProfile(name: string, workspaceId = "test-ws") {
+    const profile = await createProfile({
+      workspaceId,
+      provider: "claude",
+      name,
+      authMode: "oauth_browser",
+    });
+    return (await markVerified(profile.id))!;
+  }
+
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  afterEach(async () => {
+    setCaamRunnerForTesting(null);
+    await db.delete(accountPoolMembers);
+    await db.delete(accountProfiles);
+    await db.delete(accountPools);
+  });
+
+  test("publishes activation metadata only after the exact saved account is activated", async () => {
+    const previous = await readyProfile("previous");
+    const next = await readyProfile("next");
+    const executor = useSavedProfiles(previous, next);
+    await activateProfile(previous.id);
+    executor.clearCallHistory();
+    const started = gate();
+    const finish = gate();
+    const workspaces: string[] = [];
+    setCaamRunnerForTesting(
+      new CaamRunner({
+        exec: async (options) => {
+          workspaces.push(options.workspaceId);
+          if (options.args[0] === "activate") {
+            started.resolve();
+            await finish.promise;
+          }
+          return executor.exec(options);
+        },
+      }),
+    );
+    const activation = activateProfile(next.id);
+    await started.promise;
+    try {
+      expect((await getPool("test-ws", "claude"))?.activeProfileId).toBe(
+        previous.id,
+      );
+      expect((await getProfile(next.id))?.lastUsedAt).toBeUndefined();
+    } finally {
+      finish.resolve();
+    }
+    const result = await activation;
+    expect(result?.lastUsedAt).toBeDefined();
+    expect((await getPool("test-ws", "claude"))?.activeProfileId).toBe(next.id);
+    expect(workspaces).toEqual(["test-ws", "test-ws"]);
+    expect(executor.getCallHistory().map((call) => call.args)).toEqual([
+      ["validate", "claude", "next", "--json"],
+      ["activate", "claude", "next", "--json"],
+    ]);
+  });
+
+  test("a failed activation preserves the previous account and rotation timestamp, and releases the queue", async () => {
+    const previous = await readyProfile("previous");
+    const next = await readyProfile("next");
+    const executor = useSavedProfiles(previous, next);
+    await activateProfile(previous.id);
+    const originalPool = await getPool("test-ws", "claude");
+    executor.injectFailure(
+      "activate claude next",
+      "CAAM activation unavailable",
+      1,
+    );
+    await expect(rotate("test-ws", "claude")).rejects.toThrow(
+      "CAAM activation unavailable",
+    );
+    const pool = await getPool("test-ws", "claude");
+    expect(pool?.activeProfileId).toBe(previous.id);
+    expect(pool?.lastRotatedAt).toEqual(originalPool?.lastRotatedAt);
+    expect((await getProfile(next.id))?.lastUsedAt).toBeUndefined();
+    executor.clearFailures();
+    expect((await rotate("test-ws", "claude")).newProfileId).toBe(next.id);
+  });
+
+  test("activation rejects unverified, expired, and cooling accounts without invoking CAAM", async () => {
+    const unverified = await createProfile({
+      workspaceId: "test-ws",
+      provider: "claude",
+      name: "unverified",
+      authMode: "oauth_browser",
+    });
+    const expired = await readyProfile("expired");
+    const cooling = await readyProfile("cooling");
+    const executor = useSavedProfiles(expired, cooling);
+    await setCooldown(cooling.id, 15);
+    await db
+      .update(accountProfiles)
+      .set({ tokenExpiresAt: new Date(Date.now() - 60_000) })
+      .where(eq(accountProfiles.id, expired.id));
+    executor.clearCallHistory();
+    for (const profile of [unverified, expired, cooling]) {
+      await expect(activateProfile(profile.id)).rejects.toThrow(
+        "verified, unexpired, and out of cooldown",
+      );
+    }
+    expect(executor.getCallHistory()).toHaveLength(0);
+    expect((await getByoaStatus("test-ws")).ready).toBe(false);
+  });
+
+  test("cached verification cannot activate a missing or invalid saved credential", async () => {
+    const profile = await readyProfile("missing-from-vault");
+    const executor = useSavedProfiles();
+    await expect(activateProfile(profile.id)).rejects.toThrow(
+      "Saved profile failed passive validation",
+    );
+    expect((await getProfile(profile.id))?.status).toBe("error");
+    expect(
+      (await getPool("test-ws", "claude"))?.activeProfileId,
+    ).toBeUndefined();
+    expect(
+      executor.getCallHistory().some((call) => call.args[0] === "activate"),
+    ).toBe(false);
+    expect((await getByoaStatus("test-ws")).ready).toBe(false);
+  });
+
+  test("a failed CAAM cooldown does not publish a successful cooldown", async () => {
+    const profile = await readyProfile("work");
+    const executor = useSavedProfiles(profile);
+    executor.injectFailure("cooldown set", "Workspace unavailable", 1);
+    await expect(setCooldown(profile.id, 15)).rejects.toThrow(
+      "Workspace unavailable",
+    );
+    expect((await getProfile(profile.id))?.status).toBe("verified");
+    expect((await getProfile(profile.id))?.cooldownUntil).toBeUndefined();
+    executor.clearFailures();
+    expect((await setCooldown(profile.id, 15))?.status).toBe("cooldown");
+  });
+
+  test("reverification retires stale expiry without bypassing an active cooldown", async () => {
+    const profile = await readyProfile("work");
+    useSavedProfiles(profile);
+    const cooling = (await setCooldown(profile.id, 15))!;
+    await db
+      .update(accountProfiles)
+      .set({ tokenExpiresAt: new Date(Date.now() - 60_000) })
+      .where(eq(accountProfiles.id, profile.id));
+    const verified = (await verifyProfile(profile.id))!;
+    expect(verified.status).toBe("cooldown");
+    expect(verified.cooldownUntil).toEqual(cooling.cooldownUntil);
+    expect(verified.tokenExpiresAt).toBeUndefined();
+    expect(verified.artifacts.authFilesPresent).toBe(true);
+    expect((await getByoaStatus("test-ws")).ready).toBe(false);
+  });
+
+  test("a thrown verification failure removes readiness and releases the mutation queue", async () => {
+    const profile = await readyProfile("work");
+    const executor = useSavedProfiles(profile);
+    class FailingValidationRunner extends CaamRunner {
+      override async validateProfile(): Promise<never> {
+        throw new Error("Workspace credential store unavailable");
+      }
+    }
+    setCaamRunnerForTesting(new FailingValidationRunner(executor));
+    await expect(verifyProfile(profile.id)).rejects.toMatchObject({
+      code: "CAAM_UNAVAILABLE",
+      status: 503,
+    });
+    expect((await getProfile(profile.id))?.status).toBe("error");
+    expect((await getByoaStatus("test-ws")).ready).toBe(false);
+    useSavedProfiles(profile);
+    expect((await verifyProfile(profile.id))?.status).toBe("verified");
+  });
+
+  test("elapsed cooldown restores verified accounts across readiness, filtered lists and rotation", async () => {
+    const profile = await readyProfile("work");
+    useSavedProfiles(profile);
+    await setCooldown(profile.id, 15);
+    expect((await getByoaStatus("test-ws")).ready).toBe(false);
+    await db
+      .update(accountProfiles)
+      .set({ cooldownUntil: new Date(Date.now() - 60_000) })
+      .where(eq(accountProfiles.id, profile.id));
+    expect((await getByoaStatus("test-ws")).ready).toBe(true);
+    expect(
+      (
+        await listProfiles({ workspaceId: "test-ws", status: ["verified"] })
+      ).profiles.map((entry) => entry.id),
+    ).toEqual([profile.id]);
+    expect((await peekNextProfile("test-ws", "claude"))?.id).toBe(profile.id);
+    expect((await getProfile(profile.id))?.cooldownUntil).toBeUndefined();
+    expect((await rotate("test-ws", "claude")).newProfileId).toBe(profile.id);
+  });
+
+  test("an elapsed timer cannot restore unverified or expired credentials", async () => {
+    const expired = await readyProfile("expired");
+    const unverified = await createProfile({
+      workspaceId: "test-ws",
+      provider: "claude",
+      name: "unverified",
+      authMode: "oauth_browser",
+    });
+    const past = new Date(Date.now() - 60_000);
+    await db
+      .update(accountProfiles)
+      .set({ status: "cooldown", cooldownUntil: past, tokenExpiresAt: past })
+      .where(eq(accountProfiles.id, expired.id));
+    await db
+      .update(accountProfiles)
+      .set({ status: "cooldown", cooldownUntil: past })
+      .where(eq(accountProfiles.id, unverified.id));
+    expect((await getByoaStatus("test-ws")).ready).toBe(false);
+    expect(
+      (await listProfiles({ status: ["verified"] })).profiles,
+    ).toHaveLength(0);
+    expect(await peekNextProfile("test-ws", "claude")).toBeNull();
+    expect((await getProfile(expired.id))?.status).toBe("expired");
+  });
+
+  test("rate-limit recovery preserves round-robin order while cooling the current account", async () => {
+    const profiles = await Promise.all([
+      readyProfile("first"),
+      readyProfile("second"),
+      readyProfile("third"),
+    ]);
+    const [first, second, third] = profiles as [
+      AccountProfile,
+      AccountProfile,
+      AccountProfile,
+    ];
+    const executor = useSavedProfiles(...profiles);
+    const pool = (await getPool("test-ws", "claude"))!;
+    await db
+      .update(accountPools)
+      .set({ rotationStrategy: "round_robin" })
+      .where(eq(accountPools.id, pool.id));
+    for (let index = 0; index < profiles.length; index++) {
+      await db
+        .update(accountPoolMembers)
+        .set({ priority: index })
+        .where(eq(accountPoolMembers.profileId, profiles[index]!.id));
+    }
+    await activateProfile(second.id);
+    executor.clearCallHistory();
+    const result = await handleRateLimit("test-ws", "claude", "429");
+    expect(result.previousProfileId).toBe(second.id);
+    expect(result.newProfileId).toBe(third.id);
+    expect((await getProfile(second.id))?.status).toBe("cooldown");
+    expect((await getProfile(first.id))?.lastUsedAt).toBeUndefined();
+    const calls = executor.getCallHistory().map((call) => call.args);
+    expect(calls[0]).toEqual([
+      "cooldown",
+      "set",
+      "claude/second",
+      "--minutes",
+      String(pool.cooldownMinutesDefault),
+      "--notes",
+      "Rate limit: 429",
+    ]);
+    expect(calls.slice(1)).toEqual([
+      ["validate", "claude", "third", "--json"],
+      ["activate", "claude", "third", "--json"],
+    ]);
+  });
+
+  test("rotation does not report the current account as an alternative", async () => {
+    const profile = await readyProfile("only-account");
+    const executor = useSavedProfiles(profile);
+    await activateProfile(profile.id);
+    executor.clearCallHistory();
+    expect((await rotate("test-ws", "claude")).success).toBe(false);
+    expect(await peekNextProfile("test-ws", "claude")).toBeNull();
+    expect(executor.getCallHistory()).toHaveLength(0);
+    expect((await getPool("test-ws", "claude"))?.lastRotatedAt).toBeUndefined();
+  });
+
+  test("concurrent rotations select from the last confirmed state", async () => {
+    const profiles = await Promise.all([
+      readyProfile("first"),
+      readyProfile("second"),
+      readyProfile("third"),
+    ]);
+    const [first, second, third] = profiles as [
+      AccountProfile,
+      AccountProfile,
+      AccountProfile,
+    ];
+    const executor = useSavedProfiles(...profiles);
+    const pool = (await getPool("test-ws", "claude"))!;
+    await db
+      .update(accountPools)
+      .set({ rotationStrategy: "round_robin" })
+      .where(eq(accountPools.id, pool.id));
+    for (let index = 0; index < profiles.length; index++) {
+      await db
+        .update(accountPoolMembers)
+        .set({ priority: index })
+        .where(eq(accountPoolMembers.profileId, profiles[index]!.id));
+    }
+    await activateProfile(first.id);
+    const started = gate();
+    const finish = gate();
+    const attempted: string[] = [];
+    setCaamRunnerForTesting(
+      new CaamRunner({
+        exec: async (options) => {
+          if (options.args[0] === "activate") {
+            attempted.push(options.args[2]!);
+            if (options.args[2] === "second") {
+              started.resolve();
+              await finish.promise;
+            }
+          }
+          return executor.exec(options);
+        },
+      }),
+    );
+    const one = rotate("test-ws", "claude");
+    await started.promise;
+    const two = rotate("test-ws", "claude");
+    try {
+      expect((await getPool("test-ws", "claude"))?.activeProfileId).toBe(
+        first.id,
+      );
+      expect(attempted).toEqual(["second"]);
+    } finally {
+      finish.resolve();
+    }
+    const results = await Promise.all([one, two]);
+    expect(results.map((result) => result.newProfileId)).toEqual([
+      second.id,
+      third.id,
+    ]);
+    expect(attempted).toEqual(["second", "third"]);
+    expect((await getPool("test-ws", "claude"))?.activeProfileId).toBe(
+      third.id,
+    );
+  });
+
+  test("verification cannot attach old credential evidence to a concurrently renamed profile", async () => {
+    const profile = await readyProfile("original");
+    const executor = useSavedProfiles(profile);
+    const started = gate();
+    const finish = gate();
+    setCaamRunnerForTesting(
+      new CaamRunner({
+        exec: async (options) => {
+          if (options.args[0] === "validate") {
+            started.resolve();
+            await finish.promise;
+          }
+          return executor.exec(options);
+        },
+      }),
+    );
+    const verification = verifyProfile(profile.id);
+    await started.promise;
+    const rename = updateProfile(profile.id, { name: "different-vault-entry" });
+    try {
+      expect((await getProfile(profile.id))?.name).toBe("original");
+    } finally {
+      finish.resolve();
+    }
+    await Promise.all([verification, rename]);
+    const renamed = (await getProfile(profile.id))!;
+    expect(renamed.name).toBe("different-vault-entry");
+    expect(renamed.status).toBe("unlinked");
+    expect(renamed.lastVerifiedAt).toBeUndefined();
+    expect(renamed.artifacts.authFilesPresent).toBe(false);
+    expect((await getByoaStatus("test-ws")).ready).toBe(false);
+  });
+
+  test("an activation in one workspace does not block another workspace", async () => {
+    const first = await readyProfile("first", "workspace-a");
+    const second = await readyProfile("second", "workspace-b");
+    const executor = useSavedProfiles(first, second);
+    const started = gate();
+    const finish = gate();
+    setCaamRunnerForTesting(
+      new CaamRunner({
+        exec: async (options) => {
+          if (
+            options.workspaceId === "workspace-a" &&
+            options.args[0] === "activate"
+          ) {
+            started.resolve();
+            await finish.promise;
+          }
+          return executor.exec(options);
+        },
+      }),
+    );
+    const pending = activateProfile(first.id);
+    await started.promise;
+    try {
+      expect((await activateProfile(second.id))?.id).toBe(second.id);
+      expect(
+        (await getPool("workspace-a", "claude"))?.activeProfileId,
+      ).toBeUndefined();
+      expect((await getPool("workspace-b", "claude"))?.activeProfileId).toBe(
+        second.id,
+      );
+    } finally {
+      finish.resolve();
+    }
+    await pending;
+  });
+
+  test("deleting an active Gateway profile clears the metadata pointer without deleting CAAM credentials", async () => {
+    const profile = await readyProfile("work");
+    const executor = useSavedProfiles(profile);
+    await activateProfile(profile.id);
+    executor.clearCallHistory();
+    expect(await deleteProfile(profile.id)).toBe(true);
+    expect(
+      (await getPool("test-ws", "claude"))?.activeProfileId,
+    ).toBeUndefined();
+    expect(executor.getCallHistory()).toHaveLength(0);
+  });
+
+  test("activation routes expose eligibility and upstream failures instead of success", async () => {
+    const profile = await createProfile({
+      workspaceId: "test-ws",
+      provider: "claude",
+      name: "work",
+      authMode: "oauth_browser",
+    });
+    const executor = useSavedProfiles(profile);
+    const unverified = await accountsRoutes.request(
+      `/profiles/${profile.id}/activate`,
+      { method: "POST" },
+    );
+    expect(unverified.status).toBe(409);
+    expect(((await unverified.json()) as any).error.code).toBe(
+      "PROFILE_NOT_READY",
+    );
+    await markVerified(profile.id);
+    executor.injectFailure("activate", "Activation rejected", 1);
+    const failed = await accountsRoutes.request(
+      `/profiles/${profile.id}/activate`,
+      { method: "POST" },
+    );
+    expect(failed.status).toBe(502);
+    expect(((await failed.json()) as any).error.code).toBe("ACTIVATION_FAILED");
+    expect(
+      (await getPool("test-ws", "claude"))?.activeProfileId,
+    ).toBeUndefined();
   });
 });
 
@@ -953,6 +1436,16 @@ describe("CAAM Runner", () => {
   });
 
   describe("validateProfile", () => {
+    test.each([
+      "",
+      "  ",
+      "--live",
+    ])("rejects an invalid saved profile name without invoking CAAM: %s", async (name) => {
+      const result = await runner.validateProfile("test-ws", "claude", name);
+      expect(result.valid).toBe(false);
+      expect(mockExecutor.getCallHistory()).toHaveLength(0);
+    });
+
     test("validates the exact saved profile using passive CAAM validation", async () => {
       const executor = createMockCaamExecutor({
         validations: [

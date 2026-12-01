@@ -374,6 +374,11 @@ export class CaamRunner implements ICaamRunner {
       method: "passive",
       error,
     });
+    if (profile.trim().length === 0 || profile.startsWith("-")) {
+      return invalid(
+        "A saved profile name is required; CLI flags are not profile names",
+      );
+    }
     const result = await this.exec<unknown>(workspaceId, [
       "validate",
       provider,
