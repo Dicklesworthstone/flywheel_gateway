@@ -91,6 +91,16 @@ export class NoHandlerError extends Error {
   }
 }
 
+export class JobControlUnsupportedError extends Error {
+  public override name = "JobControlUnsupportedError";
+
+  constructor(jobId: string, operation: "pause" | "resume") {
+    super(
+      `Cannot ${operation} job ${jobId}: no live execution supports both pause and resume`,
+    );
+  }
+}
+
 export class JobValidationError extends Error {
   public override name = "JobValidationError";
   public errors: string[];
@@ -269,8 +279,22 @@ class JobExecution {
     }
   }
 
-  getContext(): JobExecutionContext {
-    return this.context;
+  supportsPause(): boolean {
+    return !!(this.handler.onPause && this.handler.onResume);
+  }
+
+  async pause(): Promise<void> {
+    if (!this.handler.onPause || !this.handler.onResume) {
+      throw new JobControlUnsupportedError(this.job.id, "pause");
+    }
+    await this.handler.onPause(this.context);
+  }
+
+  async resume(): Promise<void> {
+    if (!this.handler.onPause || !this.handler.onResume) {
+      throw new JobControlUnsupportedError(this.job.id, "resume");
+    }
+    await this.handler.onResume(this.context);
   }
 }
 
@@ -380,6 +404,14 @@ export class JobService {
     this.handlers.delete(type);
   }
 
+  /** Discover executable job types from this worker's registered handlers. */
+  getHandlerCapabilities(): { type: JobType; supportsPause: boolean }[] {
+    return Array.from(this.handlers, ([type, handler]) => ({
+      type,
+      supportsPause: !!(handler.onPause && handler.onResume),
+    })).sort((a, b) => a.type.localeCompare(b.type));
+  }
+
   // ==========================================================================
   // Job Management
   // ==========================================================================
@@ -388,6 +420,10 @@ export class JobService {
    * Create and enqueue a new job.
    */
   async createJob(input: CreateJobInput): Promise<Job> {
+    if (!this.handlers.has(input.type)) {
+      throw new NoHandlerError(input.type);
+    }
+
     const correlationId = getCorrelationId();
     const log = getLogger();
 
@@ -682,6 +718,10 @@ export class JobService {
       throw new Error(`Cannot retry job in status: ${job.status}`);
     }
 
+    if (!this.handlers.has(job.type)) {
+      throw new NoHandlerError(job.type);
+    }
+
     // Reset job state
     await db
       .update(jobs)
@@ -739,11 +779,10 @@ export class JobService {
     }
 
     const execution = this.running.get(jobId);
-    const handler = this.handlers.get(job.type);
-
-    if (execution && handler?.onPause) {
-      await handler.onPause(execution.getContext());
+    if (!execution?.supportsPause()) {
+      throw new JobControlUnsupportedError(jobId, "pause");
     }
+    await execution.pause();
 
     if (execution && this.running.get(jobId) !== execution) {
       return (await this.getJob(jobId)) ?? job;
@@ -779,9 +818,11 @@ export class JobService {
     }
 
     const execution = this.running.get(jobId);
-    const handler = this.handlers.get(job.type);
-    if (execution && handler?.onResume) {
-      await handler.onResume(execution.getContext());
+    if (execution) {
+      await execution.resume();
+    } else if (!this.handlers.has(job.type)) {
+      // A recovered paused job can be requeued, but only to a usable worker.
+      throw new NoHandlerError(job.type);
     }
     if (execution && this.running.get(jobId) !== execution) {
       return (await this.getJob(jobId)) ?? job;

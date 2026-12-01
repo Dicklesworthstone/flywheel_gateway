@@ -15,8 +15,10 @@ import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
   getJobService,
+  JobControlUnsupportedError,
   JobNotFoundError,
   JobValidationError,
+  NoHandlerError,
 } from "../services/job.service";
 import type { Job, JobPriority, JobStatus, JobType } from "../types/job.types";
 import { getLinkContext, jobLinks, jobListLinks } from "../utils/links";
@@ -202,6 +204,12 @@ jobs.post("/", async (c) => {
       `/jobs/${job.id}`,
     );
   } catch (error) {
+    if (error instanceof NoHandlerError) {
+      return sendError(c, "JOB_TYPE_UNAVAILABLE", error.message, 400, {
+        severity: "recoverable",
+        hint: "Use GET /jobs/types to discover this worker's executable job types.",
+      });
+    }
     if (error instanceof JobValidationError) {
       return sendValidationError(
         c,
@@ -211,6 +219,11 @@ jobs.post("/", async (c) => {
     log.error({ error }, "Failed to create job");
     return sendInternalError(c);
   }
+});
+
+/** GET /jobs/types - Discover registered job types and live pause support. */
+jobs.get("/types", (c) => {
+  return sendList(c, getJobService().getHandlerCapabilities());
 });
 
 /**
@@ -351,6 +364,12 @@ jobs.post("/:id/retry", async (c) => {
     if (error instanceof JobNotFoundError) {
       return sendNotFound(c, "job", id);
     }
+    if (error instanceof NoHandlerError) {
+      return sendError(c, "JOB_TYPE_UNAVAILABLE", error.message, 409, {
+        severity: "recoverable",
+        hint: "Restore the job's handler before retrying. GET /jobs/types lists available handlers.",
+      });
+    }
     if (error instanceof Error && error.message.includes("Cannot retry")) {
       return sendError(c, "INVALID_STATE", error.message, 409, {
         severity: "recoverable",
@@ -383,6 +402,12 @@ jobs.post("/:id/pause", async (c) => {
     if (error instanceof JobNotFoundError) {
       return sendNotFound(c, "job", id);
     }
+    if (error instanceof JobControlUnsupportedError) {
+      return sendError(c, "JOB_PAUSE_UNSUPPORTED", error.message, 409, {
+        severity: "recoverable",
+        hint: "This execution cannot pause safely. Leave it running or cancel it.",
+      });
+    }
     if (error instanceof Error && error.message.includes("Cannot pause")) {
       return sendError(c, "INVALID_STATE", error.message, 409, {
         severity: "recoverable",
@@ -414,6 +439,18 @@ jobs.post("/:id/resume", async (c) => {
   } catch (error) {
     if (error instanceof JobNotFoundError) {
       return sendNotFound(c, "job", id);
+    }
+    if (error instanceof JobControlUnsupportedError) {
+      return sendError(c, "JOB_RESUME_UNSUPPORTED", error.message, 409, {
+        severity: "recoverable",
+        hint: "This live execution has no supported resume operation. Cancel it before retrying.",
+      });
+    }
+    if (error instanceof NoHandlerError) {
+      return sendError(c, "JOB_TYPE_UNAVAILABLE", error.message, 409, {
+        severity: "recoverable",
+        hint: "Restore the job's handler before resuming. GET /jobs/types lists available handlers.",
+      });
     }
     if (error instanceof Error && error.message.includes("Cannot resume")) {
       return sendError(c, "INVALID_STATE", error.message, 409, {

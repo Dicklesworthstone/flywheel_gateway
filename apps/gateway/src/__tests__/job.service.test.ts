@@ -9,8 +9,10 @@ import { sqlite } from "../db/connection";
 import {
   _clearJobService,
   initializeJobService,
+  JobControlUnsupportedError,
   JobNotFoundError,
   type JobService,
+  NoHandlerError,
 } from "../services/job.service";
 import type {
   JobContext,
@@ -165,6 +167,13 @@ describe("JobService", () => {
   // ==========================================================================
 
   describe("createJob", () => {
+    test("rejects unregistered types without enqueuing a doomed job", async () => {
+      await expect(
+        service.createJob({ type: "embedding_generate", input: {} }),
+      ).rejects.toThrow(NoHandlerError);
+      expect((await service.listJobs({})).total).toBe(0);
+    });
+
     test("creates a job with pending status", async () => {
       const job = await service.createJob({
         type: "codebase_scan",
@@ -726,12 +735,16 @@ describe("JobService", () => {
         finish = resolve;
       });
       let executions = 0;
+      let pauses = 0;
       let resumes = 0;
       service.registerHandler("codebase_scan", {
         validate: async () => ({ valid: true, errors: [] }),
         execute: async () => {
           executions++;
           return result;
+        },
+        onPause: async () => {
+          pauses++;
         },
         onResume: async () => {
           resumes++;
@@ -741,6 +754,10 @@ describe("JobService", () => {
       service.start();
       await waitForJobStatus(service, job.id, "running", 2000);
       expect((await service.pauseJob(job.id)).status).toBe("paused");
+      expect(pauses).toBe(1);
+      // The live execution owns its original hooks even if future jobs use a
+      // replacement handler or the type is disabled for new admissions.
+      service.unregisterHandler("codebase_scan");
       expect((await service.resumeJob(job.id)).status).toBe("running");
       expect(resumes).toBe(1);
 
@@ -768,6 +785,7 @@ describe("JobService", () => {
           enteredPause();
           return paused;
         },
+        onResume: async () => {},
       });
       const job = await service.createJob({ type: "codebase_scan", input: {} });
       service.start();
@@ -778,6 +796,62 @@ describe("JobService", () => {
       finishPause();
       expect((await pause).status).toBe("cancelled");
       expect((await service.getJob(job.id))?.status).toBe("cancelled");
+    });
+
+    test("unsupported live controls preserve execution state", async () => {
+      service.registerHandler("codebase_scan", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => new Promise(() => {}),
+      });
+      const job = await service.createJob({ type: "codebase_scan", input: {} });
+      service.start();
+      await waitForJobStatus(service, job.id, "running", 2000);
+
+      await expect(service.pauseJob(job.id)).rejects.toThrow(
+        JobControlUnsupportedError,
+      );
+      expect((await service.getJob(job.id))?.status).toBe("running");
+
+      // Older workers could persist a paused status for a handler that never
+      // paused. Do not report a successful resume for that live execution.
+      sqlite.run("UPDATE jobs SET status = 'paused' WHERE id = ?", [job.id]);
+      await expect(service.resumeJob(job.id)).rejects.toThrow(
+        JobControlUnsupportedError,
+      );
+      expect((await service.getJob(job.id))?.status).toBe("paused");
+      await service.cancelJob(job.id);
+    });
+
+    test("does not strand an execution with a pause hook but no resume hook", async () => {
+      let pauseCalls = 0;
+      service.registerHandler("codebase_scan", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => new Promise(() => {}),
+        onPause: async () => {
+          pauseCalls++;
+        },
+      });
+      const job = await service.createJob({ type: "codebase_scan", input: {} });
+      service.start();
+      await waitForJobStatus(service, job.id, "running", 2000);
+
+      await expect(service.pauseJob(job.id)).rejects.toThrow(
+        JobControlUnsupportedError,
+      );
+      expect(pauseCalls).toBe(0);
+      expect((await service.getJob(job.id))?.status).toBe("running");
+      await service.cancelJob(job.id);
+    });
+
+    test("keeps recovered paused jobs paused when their handler is unavailable", async () => {
+      const job = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 3 },
+      });
+      sqlite.run("UPDATE jobs SET status = 'paused' WHERE id = ?", [job.id]);
+      service.unregisterHandler("codebase_scan");
+      await expect(service.resumeJob(job.id)).rejects.toThrow(NoHandlerError);
+      expect((await service.getJob(job.id))?.status).toBe("paused");
     });
 
     test("requeues a paused job with no live execution", async () => {
@@ -882,6 +956,19 @@ describe("JobService", () => {
   });
 
   describe("retryJob", () => {
+    test("preserves a cancelled job when its handler was unregistered", async () => {
+      const job = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 7 },
+      });
+      await service.cancelJob(job.id, "Operator cancelled");
+      service.unregisterHandler("codebase_scan");
+      await expect(service.retryJob(job.id)).rejects.toThrow(NoHandlerError);
+      const unchanged = await service.getJob(job.id);
+      expect(unchanged?.status).toBe("cancelled");
+      expect(unchanged?.cancellation?.reason).toBe("Operator cancelled");
+    });
+
     test("retries a failed job", async () => {
       const job = await service.createJob({
         type: "context_compact",

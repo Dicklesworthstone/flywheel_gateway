@@ -6,6 +6,7 @@
 
 import type { JobService } from "../../services/job.service";
 import type { JobHandler, JobType } from "../../types/job.types";
+import { CheckpointCompactHandler } from "./checkpoint-compact.handler";
 import { CodebaseScanHandler } from "./codebase-scan.handler";
 import { ContextBuildHandler } from "./context-build.handler";
 
@@ -16,6 +17,7 @@ const handlers: Partial<Record<JobType, JobHandler>> = {
   codebase_scan: new CodebaseScanHandler(),
   context_build: new ContextBuildHandler(),
   session_export: new SessionExportHandler(),
+  checkpoint_compact: new CheckpointCompactHandler(),
 };
 
 /**
@@ -27,5 +29,6 @@ export function registerJobHandlers(service: JobService): void {
   }
 }
 
+export { CheckpointCompactHandler } from "./checkpoint-compact.handler";
 export { CodebaseScanHandler } from "./codebase-scan.handler";
 export { ContextBuildHandler } from "./context-build.handler";
