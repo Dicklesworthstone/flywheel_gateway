@@ -2240,3 +2240,69 @@ export const scannerTriage = sqliteTable(
   },
   (table) => [index("scanner_triage_project_idx").on(table.projectRoot)],
 );
+
+/** Ordered, restart-safe event history shared by SSE and outbound deliveries. */
+export const streamEvents = sqliteTable(
+  "stream_events",
+  {
+    sequence: integer("sequence").primaryKey({ autoIncrement: true }),
+    id: text("id").notNull().unique(),
+    eventType: text("event_type").notNull(),
+    source: text("source").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    index("stream_events_type_sequence_idx").on(
+      table.eventType,
+      table.sequence,
+    ),
+  ],
+);
+
+export const webhookSubscriptions = sqliteTable("webhook_subscriptions", {
+  id: text("id").primaryKey(),
+  configJson: text("config_json").notNull(),
+  secretCiphertext: blob("secret_ciphertext", { mode: "buffer" }).notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const streamEventState = sqliteTable("stream_event_state", {
+  id: integer("id").primaryKey(),
+  prunedThrough: integer("pruned_through").notNull().default(0),
+});
+
+export const webhookDeliveries = sqliteTable(
+  "webhook_deliveries",
+  {
+    id: text("id").primaryKey(),
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references(() => webhookSubscriptions.id, { onDelete: "cascade" }),
+    eventSequence: integer("event_sequence")
+      .notNull()
+      .references(() => streamEvents.sequence, { onDelete: "cascade" }),
+    status: text("status").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: integer("next_attempt_at").notNull(),
+    owner: text("owner"),
+    leaseUntil: integer("lease_until"),
+    retryDelaysJson: text("retry_delays_json").notNull().default("[]"),
+    receiptJson: text("receipt_json"),
+    lastError: text("last_error"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("webhook_deliveries_subscription_event_idx").on(
+      table.subscriptionId,
+      table.eventSequence,
+    ),
+    index("webhook_deliveries_pending_idx").on(
+      table.status,
+      table.nextAttemptAt,
+      table.leaseUntil,
+    ),
+    index("webhook_deliveries_event_idx").on(table.eventSequence, table.status),
+  ],
+);

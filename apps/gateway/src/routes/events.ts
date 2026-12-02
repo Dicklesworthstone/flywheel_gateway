@@ -18,12 +18,16 @@ import { z } from "zod";
 import { requireAdminMiddleware } from "../middleware/auth";
 import {
   CreateWebhookSubscriptionSchema,
+  createLiveEventStream,
   createWebhookSubscription,
   deleteWebhookSubscription,
+  getEventStreamBounds,
   getSseStreamBackfill,
   listDeadLetterQueue,
+  listWebhookReceipts,
   listWebhookSubscriptions,
   publishStreamEvent,
+  retryWebhookDelivery,
   setWebhookMaintenanceWindow,
   setWebhookSubscriptionEnabled,
   verifyWebhookSubscription,
@@ -54,8 +58,8 @@ const MaintenanceWindowSchema = z.object({
 });
 
 const PublishEventSchema = z.object({
-  type: z.string().min(1),
-  source: z.string().optional(),
+  type: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),
+  source: z.string().min(1).max(256).optional(),
   payload: z.record(z.string(), z.unknown()).default({}),
 });
 
@@ -89,7 +93,7 @@ events.post("/subscriptions/:id/verify", async (c) => {
   }
 
   try {
-    const sub = verifyWebhookSubscription(id, parsed.data.challengeToken);
+    const sub = await verifyWebhookSubscription(id, parsed.data.challengeToken);
     if (!sub) return sendNotFound(c, "webhook_subscription", id);
     return sendResource(c, "webhook_subscription", sub);
   } catch (err) {
@@ -142,7 +146,17 @@ events.post("/publish", async (c) => {
     return sendValidationError(c, transformZodError(parsed.error));
   }
 
-  const result = await publishStreamEvent(parsed.data);
+  if (Buffer.byteLength(JSON.stringify(parsed.data.payload)) > 262_144)
+    return sendError(
+      c,
+      "EVENT_TOO_LARGE",
+      "Event payload exceeds 256 KiB",
+      413,
+    );
+  const result = await publishStreamEvent({
+    ...parsed.data,
+    waitForDelivery: false,
+  });
   return sendCreated(
     c,
     "stream_event_dispatch",
@@ -156,24 +170,116 @@ events.get("/dlq", (c) => {
   return sendList(c, items, { total: items.length });
 });
 
+events.post("/dlq/:id/retry", (c) => {
+  const id = c.req.param("id");
+  if (!retryWebhookDelivery(id))
+    return sendError(
+      c,
+      "DELIVERY_NOT_RETRYABLE",
+      "Delivery is missing or is not in the dead-letter queue",
+      409,
+    );
+  return sendResource(c, "webhook_delivery", { id, status: "pending" });
+});
+
+events.get("/deliveries", (c) => {
+  const raw = c.req.query("eventSeq");
+  if (
+    raw !== undefined &&
+    (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw)))
+  )
+    return sendError(
+      c,
+      "INVALID_REQUEST",
+      "eventSeq must be a positive safe integer",
+      400,
+    );
+  const receipts = listWebhookReceipts(
+    raw === undefined ? undefined : Number(raw),
+  );
+  return sendList(c, receipts, { total: receipts.length });
+});
+
 events.get("/stream", (c) => {
   const lastEventIdHeader = c.req.header("Last-Event-ID");
   const sinceSeqParam = c.req.query("sinceSeq") ?? lastEventIdHeader;
-  const sinceSeq = sinceSeqParam ? Number.parseInt(sinceSeqParam, 10) : 0;
+  if (
+    sinceSeqParam !== undefined &&
+    (!/^(0|[1-9]\d*)$/.test(sinceSeqParam) ||
+      !Number.isSafeInteger(Number(sinceSeqParam)))
+  )
+    return sendError(
+      c,
+      "INVALID_CURSOR",
+      "Event cursor must be a nonnegative safe integer",
+      400,
+    );
+  const sinceSeq = Number(sinceSeqParam ?? 0);
+  const bounds = getEventStreamBounds();
+  if (sinceSeq > bounds.newest)
+    return sendError(
+      c,
+      "EVENT_CURSOR_INVALID",
+      "Event cursor is ahead of this gateway's history; reconnect without a cursor",
+      409,
+    );
+  if (sinceSeq > 0 && sinceSeq < bounds.prunedThrough)
+    return sendError(
+      c,
+      "EVENT_CURSOR_EXPIRED",
+      "Event history was pruned; refresh state and reconnect without a cursor",
+      410,
+    );
   const typesParam = c.req.query("types");
   const eventTypes = typesParam
-    ? typesParam.split(",").map((t) => t.trim())
+    ? typesParam
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean)
     : undefined;
-
-  const { sseBody } = getSseStreamBackfill({
-    ...(Number.isFinite(sinceSeq) && { sinceSeq }),
-    ...(eventTypes && { eventTypes }),
-  });
+  if (
+    eventTypes &&
+    (eventTypes.length > 100 ||
+      eventTypes.some((type) => !/^(?:\*|[A-Za-z0-9_.:-]{1,128})$/.test(type)))
+  )
+    return sendError(c, "INVALID_REQUEST", "Invalid event type filter", 400);
+  const live = c.req.query("live") ?? "true";
+  if (live !== "true" && live !== "false")
+    return sendError(c, "INVALID_REQUEST", "live must be true or false", 400);
 
   c.header("Content-Type", "text/event-stream; charset=utf-8");
   c.header("Cache-Control", "no-cache");
   c.header("Connection", "keep-alive");
-  return c.body(sseBody, 200);
+  c.header("X-Accel-Buffering", "no");
+  if (live === "false") {
+    const {
+      events: page,
+      sseBody,
+      cursorExpired,
+      cursorAhead,
+    } = getSseStreamBackfill({
+      sinceSeq,
+      ...(eventTypes && { eventTypes }),
+      limit: 1000,
+    });
+    if (cursorExpired || cursorAhead)
+      return sendError(
+        c,
+        "EVENT_CURSOR_EXPIRED",
+        "Event history changed; refresh state and reconnect without a cursor",
+        410,
+      );
+    c.header("X-Event-Next-Seq", String(page.at(-1)?.seq ?? sinceSeq));
+    return c.body(sseBody, 200);
+  }
+  return c.body(
+    createLiveEventStream({
+      sinceSeq,
+      ...(eventTypes && { eventTypes }),
+      signal: c.req.raw.signal,
+    }),
+    200,
+  );
 });
 
 export { events };

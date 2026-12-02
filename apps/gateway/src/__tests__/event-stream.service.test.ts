@@ -40,7 +40,15 @@ describe("Event Streaming API — Webhooks and SSE (bd-2d0a3)", () => {
     expect(rUnverified.receipts[0]?.status).toBe("skipped_unverified");
 
     // Verify challenge handshake
-    const verified = verifyWebhookSubscription(sub.id, sub.challengeToken);
+    setWebhookTransportForTesting(async ({ body }) => ({
+      ok: true,
+      status: 200,
+      body: JSON.stringify({ challenge: JSON.parse(body).challenge }),
+    }));
+    const verified = await verifyWebhookSubscription(
+      sub.id,
+      sub.challengeToken,
+    );
     expect(verified?.verified).toBe(true);
 
     let capturedBody = "";
@@ -132,7 +140,7 @@ describe("Event Streaming API — Webhooks and SSE (bd-2d0a3)", () => {
       }),
     });
 
-    const sseRes = await app.request("/events/stream?sinceSeq=1");
+    const sseRes = await app.request("/events/stream?sinceSeq=1&live=false");
     expect(sseRes.status).toBe(200);
     expect(sseRes.headers.get("Content-Type")).toContain("text/event-stream");
     const text = await sseRes.text();

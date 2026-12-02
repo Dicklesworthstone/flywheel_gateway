@@ -10,6 +10,7 @@
  */
 
 import type { ServerWebSocket } from "bun";
+import { captureGatewayStreamEvent } from "../services/event-stream.service";
 import { logger } from "../services/logger";
 import {
   clearConnectionRateLimits,
@@ -450,6 +451,7 @@ export class WebSocketHub {
     });
 
     // Fan out to subscribers
+    captureGatewayStreamEvent(message);
     const subs = this.subscribers.get(channelStr);
     if (subs && subs.size > 0) {
       const serverMessage: ChannelMessage = {

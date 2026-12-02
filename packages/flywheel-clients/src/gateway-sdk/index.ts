@@ -232,7 +232,7 @@ export class GatewaySdkClient {
 
   /** GET /events/stream (SSE) */
   async *streamEvents(
-    params?: { types?: string; sinceSeq?: number },
+    params?: { types?: string; sinceSeq?: number; live?: boolean },
     options?: GatewayRequestOptions,
   ): AsyncGenerator<GatewayStreamEvent> {
     const query = params
@@ -275,24 +275,45 @@ export class GatewaySdkClient {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        buffer += decoder.decode();
-        break;
-      }
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.startsWith("data: ")) {
-          yield JSON.parse(line.slice(6)) as GatewayStreamEvent;
+    let eventType = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.startsWith("event: ")) eventType = line.slice(7).trim();
+          if (!line.trim()) eventType = "";
+          if (line.startsWith("data: ")) {
+            if (eventType === "stream.reset")
+              throw new GatewaySdkError({
+                message:
+                  "Event history expired; refresh state before reconnecting",
+                status: 410,
+                code: "EVENT_CURSOR_EXPIRED",
+              });
+            yield JSON.parse(line.slice(6)) as GatewayStreamEvent;
+          }
         }
       }
-    }
-    if (buffer.startsWith("data: ")) {
-      yield JSON.parse(buffer.slice(6)) as GatewayStreamEvent;
+      if (buffer.startsWith("data: ")) {
+        if (eventType === "stream.reset")
+          throw new GatewaySdkError({
+            message: "Event history expired; refresh state before reconnecting",
+            status: 410,
+            code: "EVENT_CURSOR_EXPIRED",
+          });
+        yield JSON.parse(buffer.slice(6)) as GatewayStreamEvent;
+      }
+    } finally {
+      // Breaking a for-await loop must release the live HTTP stream too.
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
     }
   }
 

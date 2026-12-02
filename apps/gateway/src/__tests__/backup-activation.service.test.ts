@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Buffer } from "node:buffer";
+import { readFileSync } from "node:fs";
 import { quarantineStagedDatabase } from "../services/backup-activation.service";
 
 let database: Database;
@@ -69,6 +70,83 @@ function row(table: string, id: string): Record<string, unknown> {
   return database
     .query("SELECT * FROM " + table + " WHERE id = ?")
     .get(id) as Record<string, unknown>;
+}
+
+function createWebhookFixture(): void {
+  database.exec(
+    readFileSync(
+      new URL(
+        "../db/migrations/0021_durable_event_delivery.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  for (const enabled of [true, false]) {
+    const id = enabled ? "enabled" : "disabled";
+    database.query("INSERT INTO webhook_subscriptions VALUES (?, ?, ?, ?)").run(
+      id,
+      JSON.stringify({
+        id,
+        name: id,
+        url: "https://receiver.example/webhook",
+        eventTypes: ["job.completed"],
+        maxRetries: 3,
+        baseDelayMs: 100,
+        timeoutMs: 1000,
+        enabled,
+        verified: true,
+        challengeToken: "retained-challenge",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      }),
+      Buffer.from("opaque encrypted subscription secret"),
+      1000,
+    );
+  }
+  const fixtures = [
+    { id: "queued", status: "pending", nextAt: 0, lease: null },
+    {
+      id: "retry",
+      status: "pending",
+      nextAt: Date.now() + 60_000,
+      lease: null,
+    },
+    {
+      id: "active",
+      status: "delivering",
+      nextAt: 0,
+      lease: Date.now() + 60_000,
+    },
+    { id: "expired", status: "delivering", nextAt: 0, lease: 1 },
+    { id: "delivered", status: "delivered", nextAt: 0, lease: null },
+    { id: "dead", status: "dlq", nextAt: 0, lease: null },
+    { id: "skipped", status: "skipped_disabled", nextAt: 0, lease: null },
+  ];
+  for (const [index, fixture] of fixtures.entries()) {
+    database
+      .query(
+        "INSERT INTO stream_events (sequence, id, event_type, source, payload_json, created_at) VALUES (?, ?, 'job.completed', 'gateway', ?, 1000)",
+      )
+      .run(
+        index + 1,
+        `event-${fixture.id}`,
+        JSON.stringify({ id: fixture.id }),
+      );
+    database
+      .query(
+        "INSERT INTO webhook_deliveries (id, subscription_id, event_sequence, status, attempts, next_attempt_at, owner, lease_until, retry_delays_json, receipt_json, last_error, created_at, updated_at) VALUES (?, 'enabled', ?, ?, 2, ?, ?, ?, '[100]', ?, 'original error', 1000, 2000)",
+      )
+      .run(
+        fixture.id,
+        index + 1,
+        fixture.status,
+        fixture.nextAt,
+        fixture.lease === null ? null : "previous-process-owner",
+        fixture.lease,
+        JSON.stringify({ receiptId: fixture.id, status: fixture.status }),
+      );
+  }
 }
 
 describe("staged database activation quarantine", () => {
@@ -220,5 +298,103 @@ describe("staged database activation quarantine", () => {
 
     expect(row("jobs", "active")["status"]).toBe("running");
     expect(row("jobs", "active")["error_code"]).toBeNull();
+  });
+
+  test("quarantines restored webhooks without replaying uncertain receiver effects", () => {
+    createFixture();
+    createWebhookFixture();
+    const originalSubscription = row("webhook_subscriptions", "enabled");
+    const disabledSubscription = row("webhook_subscriptions", "disabled");
+    const completed = ["delivered", "dead", "skipped"].map((id) =>
+      row("webhook_deliveries", id),
+    );
+    const originalEvents = database.query("SELECT * FROM stream_events").all();
+
+    const report = quarantineStagedDatabase(database);
+
+    expect(report.quarantined["webhook_subscriptions"]).toBe(1);
+    expect(report.quarantined["webhook_deliveries"]).toBe(4);
+    const recoveredSubscription = row("webhook_subscriptions", "enabled");
+    expect(JSON.parse(recoveredSubscription["config_json"] as string)).toEqual({
+      ...JSON.parse(originalSubscription["config_json"] as string),
+      enabled: false,
+      updatedAt: expect.any(String),
+    });
+    expect(recoveredSubscription["secret_ciphertext"]).toEqual(
+      originalSubscription["secret_ciphertext"],
+    );
+    expect(row("webhook_subscriptions", "disabled")).toEqual(
+      disabledSubscription,
+    );
+    for (const id of ["queued", "retry", "active", "expired"]) {
+      const delivery = row("webhook_deliveries", id);
+      expect(delivery).toMatchObject({
+        id,
+        subscription_id: "enabled",
+        status: "dlq",
+        attempts: 2,
+        next_attempt_at: 0,
+        owner: null,
+        lease_until: null,
+        retry_delays_json: "[100]",
+        receipt_json: null,
+        created_at: 1000,
+      });
+      expect(delivery["last_error"]).toContain(
+        "SNAPSHOT_RECOVERY_REVIEW_REQUIRED",
+      );
+      expect(delivery["last_error"]).toContain("Review effects");
+      expect(delivery["updated_at"]).toBeGreaterThan(2000);
+    }
+    expect(
+      database
+        .query(
+          "SELECT id FROM webhook_deliveries WHERE (status = 'pending' AND next_attempt_at <= ?) OR (status = 'delivering' AND lease_until <= ?)",
+        )
+        .all(Date.now() + 120_000, Date.now() + 120_000),
+    ).toEqual([]);
+    expect(
+      ["delivered", "dead", "skipped"].map((id) =>
+        row("webhook_deliveries", id),
+      ),
+    ).toEqual(completed);
+    expect(database.query("SELECT * FROM stream_events").all()).toEqual(
+      originalEvents,
+    );
+    const quarantinedDeliveries = database
+      .query("SELECT * FROM webhook_deliveries")
+      .all();
+    expect(
+      Object.values(quarantineStagedDatabase(database).quarantined).every(
+        (count) => count === 0,
+      ),
+    ).toBe(true);
+    expect(database.query("SELECT * FROM webhook_deliveries").all()).toEqual(
+      quarantinedDeliveries,
+    );
+    expect(report.instructions.join(" ")).toContain("receiver effects");
+    expect(report.instructions.join(" ")).toContain("delivery IDs");
+  });
+
+  test.each([
+    "{broken",
+    "[]",
+    '{"enabled":"true"}',
+  ])("refuses invalid restored webhook configuration and rolls back all work: %s", (config) => {
+    createFixture();
+    createWebhookFixture();
+    database
+      .query("UPDATE webhook_subscriptions SET config_json = ? WHERE id = ?")
+      .run(config, "disabled");
+    const enabledSubscription = row("webhook_subscriptions", "enabled");
+    const activeDelivery = row("webhook_deliveries", "active");
+
+    expect(() => quarantineStagedDatabase(database)).toThrow();
+
+    expect(row("jobs", "active")["status"]).toBe("running");
+    expect(row("webhook_subscriptions", "enabled")).toEqual(
+      enabledSubscription,
+    );
+    expect(row("webhook_deliveries", "active")).toEqual(activeDelivery);
   });
 });

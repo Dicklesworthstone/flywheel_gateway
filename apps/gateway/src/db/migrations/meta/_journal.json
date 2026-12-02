@@ -148,6 +148,13 @@
       "when": 1796230800000,
       "tag": "0020_durable_scanner_triage",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1796234400000,
+      "tag": "0021_durable_event_delivery",
+      "breakpoints": true
     }
   ]
 }

@@ -47,6 +47,11 @@ import {
   stopDCGCleanupJob,
 } from "./services/dcg-pending.service";
 import {
+  startEventDeliveryWorker,
+  stopEventDeliveryWorker,
+  stopGatewayEventCapture,
+} from "./services/event-stream.service";
+import {
   startCleanupJob as startHandoffCleanupJob,
   stopCleanupJob as stopHandoffCleanupJob,
 } from "./services/handoff.service";
@@ -170,6 +175,7 @@ export async function startGateway() {
   startSafetyCleanupJob();
   startHandoffCleanupJob();
   startWsEventLogCleanupJob();
+  startEventDeliveryWorker();
   startHeartbeat();
   const agentEvents = startAgentEvents(getHub());
   await initializeAgentService();
@@ -398,6 +404,9 @@ export async function startGateway() {
     const contextAutomationStopped = stopContextAutomationScheduler();
     const pipelineSchedulerStopped = stopPipelineScheduler();
     const pipelineTriggersStopped = stopPipelineTriggers();
+    const eventDeliveryStopped = stopEventDeliveryWorker({
+      preserveGatewayCapture: true,
+    });
 
     let wsActiveConnections = 0;
     try {
@@ -445,6 +454,7 @@ export async function startGateway() {
         contextAutomationStopped,
         pipelineSchedulerStopped,
         pipelineTriggersStopped,
+        eventDeliveryStopped,
       ]),
       Bun.sleep(Math.max(0, shutdownDeadlineAt - Date.now())),
     ]);
@@ -485,6 +495,7 @@ export async function startGateway() {
       "Shutdown complete",
     );
 
+    stopGatewayEventCapture();
     process.exit(0);
   }
 

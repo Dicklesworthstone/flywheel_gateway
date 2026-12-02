@@ -160,6 +160,7 @@ describe("CI Flake Diagnostics & Type-Safe Gateway Client SDK (bd-1r6vi, bd-3540
       sinceSeq: 0,
     })) {
       streamed.push(ev.type);
+      if (ev.type === "sdk.tested") break;
     }
     expect(streamed).toContain("sdk.tested");
 
