@@ -35,6 +35,15 @@ export interface DaemonSpec {
   restartPolicy: RestartPolicy;
   maxRestarts: number;
   restartDelayMs: number;
+  /** Cap for exponential restart backoff (default: 30 seconds). */
+  maxRestartDelayMs?: number;
+  healthCheckIntervalMs?: number;
+  healthCheckTimeoutMs?: number;
+  /** Failed probes during initial startup do not trigger recovery. */
+  healthStartupGraceMs?: number;
+  healthFailureThreshold?: number;
+  /** Grace period for each of SIGTERM and SIGKILL (default: 5 seconds). */
+  stopTimeoutMs?: number;
   env?: Record<string, string>;
 }
 
@@ -47,6 +56,8 @@ export interface DaemonState {
   stoppedAt?: Date;
   restartCount: number;
   lastHealthCheck?: Date;
+  health?: "unknown" | "healthy" | "unhealthy";
+  consecutiveHealthFailures?: number;
   lastError?: string;
   uptime?: number;
 }
@@ -71,6 +82,8 @@ export interface SupervisorEvent {
     port?: number;
     error?: string;
     restartCount?: number;
+    health?: DaemonState["health"];
+    consecutiveHealthFailures?: number;
   };
 }
 
@@ -114,6 +127,10 @@ export class SupervisorService {
   >();
   private startingTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
   private restartTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
+  private healthProbes = new Map<string, AbortController>();
+  private commandRevisions = new Map<string, number>();
+  private pendingStops = new Map<string, Promise<DaemonState>>();
+  private terminations = new Map<Subprocess, Promise<void>>();
   private started = false;
 
   private static readonly MAX_LOG_ENTRIES = 1000;
@@ -165,16 +182,20 @@ export class SupervisorService {
 
     log.info({ correlationId }, "Stopping all daemons");
 
-    for (const name of this.specs.keys()) {
-      try {
-        await this.stopDaemon(name);
-      } catch (error) {
-        log.error(
-          { correlationId, daemon: name, error },
-          "Failed to stop daemon",
-        );
-      }
-    }
+    // Fence every daemon before waiting for any process to exit. Otherwise a
+    // different daemon can restart while an earlier one is still stopping.
+    await Promise.all(
+      Array.from(this.specs.keys(), async (name) => {
+        try {
+          await this.stopDaemon(name);
+        } catch (error) {
+          log.error(
+            { correlationId, daemon: name, error },
+            "Failed to stop daemon",
+          );
+        }
+      }),
+    );
 
     this.started = false;
   }
@@ -183,6 +204,18 @@ export class SupervisorService {
    * Start a specific daemon.
    */
   async startDaemon(name: string): Promise<DaemonState> {
+    if (!this.specs.has(name)) throw new DaemonNotFoundError(name);
+    const revision = this.nextCommandRevision(name);
+    this.clearRestartTimeout(name);
+    const stopping = this.pendingStops.get(name);
+    if (stopping) await stopping;
+    if (this.commandRevisions.get(name) !== revision) {
+      return this.getDaemonStatus(name);
+    }
+    return this.spawnDaemon(name);
+  }
+
+  private async spawnDaemon(name: string): Promise<DaemonState> {
     const correlationId = getCorrelationId();
     const log = getLogger();
 
@@ -193,11 +226,9 @@ export class SupervisorService {
 
     // Check if already running
     const existingState = this.daemons.get(name);
-    if (
-      existingState &&
-      (existingState.status === "running" ||
-        existingState.status === "starting")
-    ) {
+    // A pending restart also has status "starting", but owns no process yet.
+    // Only a real process may make spawn idempotent.
+    if (existingState && this.processes.has(name)) {
       log.warn({ correlationId, daemon: name }, "Daemon already running");
       return existingState;
     }
@@ -214,6 +245,10 @@ export class SupervisorService {
       restartCount: existingState?.restartCount ?? 0,
       startedAt: new Date(),
       ...(spec.port && { port: spec.port }),
+      ...(spec.healthEndpoint && {
+        health: "unknown" as const,
+        consecutiveHealthFailures: 0,
+      }),
     };
     this.daemons.set(name, state);
 
@@ -223,8 +258,8 @@ export class SupervisorService {
         stdout: "pipe",
         stderr: "pipe",
         env: { ...process.env, ...spec.env },
-        onExit: (_proc, exitCode) => {
-          this.handleExit(name, exitCode);
+        onExit: (exitedProcess, exitCode) => {
+          this.handleExit(name, exitedProcess, exitCode);
         },
       });
 
@@ -244,7 +279,11 @@ export class SupervisorService {
         const timeout = setTimeout(() => {
           this.startingTimeouts.delete(name);
           const currentState = this.daemons.get(name);
-          if (currentState && currentState.status === "starting") {
+          if (
+            currentState === state &&
+            this.processes.get(name) === proc &&
+            currentState.status === "starting"
+          ) {
             currentState.status = "running";
             this.emitEvent("daemon.started", currentState);
           }
@@ -270,6 +309,29 @@ export class SupervisorService {
    * Stop a specific daemon.
    */
   async stopDaemon(name: string): Promise<DaemonState> {
+    if (!this.specs.has(name)) throw new DaemonNotFoundError(name);
+    this.nextCommandRevision(name);
+    return this.stopDaemonProcess(name);
+  }
+
+  private stopDaemonProcess(name: string): Promise<DaemonState> {
+    this.stopHealthCheck(name);
+    this.clearRestartTimeout(name);
+    this.clearStartingTimeout(name);
+    const pending = this.pendingStops.get(name);
+    if (pending) return pending;
+    const stopping = this.finishStopDaemon(name);
+    this.pendingStops.set(name, stopping);
+    void stopping
+      .finally(() => {
+        if (this.pendingStops.get(name) === stopping)
+          this.pendingStops.delete(name);
+      })
+      .catch(() => {});
+    return stopping;
+  }
+
+  private async finishStopDaemon(name: string): Promise<DaemonState> {
     const correlationId = getCorrelationId();
     const log = getLogger();
 
@@ -289,11 +351,6 @@ export class SupervisorService {
       "Stopping daemon",
     );
 
-    // Stop health checks, pending restarts, and starting timeouts
-    this.stopHealthCheck(name);
-    this.clearRestartTimeout(name);
-    this.clearStartingTimeout(name);
-
     // Update state
     state.status = "stopping";
 
@@ -301,11 +358,15 @@ export class SupervisorService {
     const proc = this.processes.get(name);
     if (proc) {
       try {
-        proc.kill();
-      } catch {
-        // Process may already be dead
+        await this.terminateProcess(proc, spec);
+      } catch (error) {
+        state.status = "failed";
+        state.lastError =
+          error instanceof Error ? error.message : String(error);
+        this.emitEvent("daemon.failed", state);
+        throw error;
       }
-      this.processes.delete(name);
+      if (this.processes.get(name) === proc) this.processes.delete(name);
     }
 
     state.status = "stopped";
@@ -327,7 +388,13 @@ export class SupervisorService {
 
     log.info({ correlationId, daemon: name }, "Restarting daemon");
 
-    await this.stopDaemon(name);
+    if (!this.specs.has(name)) throw new DaemonNotFoundError(name);
+    const revision = this.nextCommandRevision(name);
+    await this.stopDaemonProcess(name);
+    // An operator stop issued during termination must not resurrect the daemon.
+    if (this.commandRevisions.get(name) !== revision) {
+      return this.getDaemonStatus(name);
+    }
 
     // Reset restart count on manual restart
     const state = this.daemons.get(name);
@@ -335,10 +402,7 @@ export class SupervisorService {
       state.restartCount = 0;
     }
 
-    // Small delay before restart
-    await Bun.sleep(500);
-
-    return this.startDaemon(name);
+    return this.spawnDaemon(name);
   }
 
   // ==========================================================================
@@ -432,17 +496,32 @@ export class SupervisorService {
   // Private Methods
   // ==========================================================================
 
-  private handleExit(name: string, exitCode: number | null): void {
+  private nextCommandRevision(name: string): number {
+    const revision = (this.commandRevisions.get(name) ?? 0) + 1;
+    this.commandRevisions.set(name, revision);
+    return revision;
+  }
+
+  private handleExit(
+    name: string,
+    proc: Subprocess,
+    exitCode: number | null,
+  ): void {
     const correlationId = getCorrelationId();
     const log = getLogger();
 
     const spec = this.specs.get(name);
     const state = this.daemons.get(name);
 
-    if (!spec || !state) return;
+    // Exit callbacks from a previous generation must never change a new
+    // process's status, cancel its probes, or schedule an extra restart.
+    if (!spec || !state || this.processes.get(name) !== proc) return;
+    this.processes.delete(name);
+    this.clearStartingTimeout(name);
+    this.stopHealthCheck(name);
 
     // If we're stopping, don't restart
-    if (state.status === "stopping") {
+    if (state.status === "stopping" || state.status === "stopped") {
       return;
     }
 
@@ -452,14 +531,15 @@ export class SupervisorService {
     state.stoppedAt = new Date();
     delete state.pid;
 
-    // Clear any pending starting timeout and health checks
-    this.clearStartingTimeout(name);
-    this.stopHealthCheck(name);
-
     // Check restart policy
     const shouldRestart =
       spec.restartPolicy === "always" ||
-      (spec.restartPolicy === "on-failure" && exitCode !== 0);
+      (spec.restartPolicy === "on-failure" &&
+        (exitCode !== 0 || state.health === "unhealthy"));
+
+    if (exitCode !== 0 && state.health !== "unhealthy") {
+      state.lastError = `Daemon exited with code ${exitCode ?? "signal"}`;
+    }
 
     if (shouldRestart && state.restartCount < spec.maxRestarts) {
       state.restartCount++;
@@ -479,21 +559,33 @@ export class SupervisorService {
 
       // Schedule restart (track timeout so stopDaemon can cancel it)
       this.clearRestartTimeout(name);
+      const revision = this.commandRevisions.get(name);
+      const delayMs = Math.min(
+        spec.maxRestartDelayMs ?? 30_000,
+        spec.restartDelayMs * 2 ** Math.min(state.restartCount - 1, 30),
+      );
       const restartTimeout = setTimeout(async () => {
         this.restartTimeouts.delete(name);
+        if (
+          this.commandRevisions.get(name) !== revision ||
+          this.daemons.get(name) !== state ||
+          state.status !== "starting"
+        )
+          return;
         try {
-          await this.startDaemon(name);
+          await this.spawnDaemon(name);
         } catch (error) {
           log.error(
             { correlationId, daemon: name, error },
             "Failed to restart daemon",
           );
         }
-      }, spec.restartDelayMs);
+      }, delayMs);
+      restartTimeout.unref?.();
       this.restartTimeouts.set(name, restartTimeout);
     } else if (shouldRestart) {
       state.status = "failed";
-      state.lastError = `Max restarts (${spec.maxRestarts}) exceeded`;
+      state.lastError = `Max restarts (${spec.maxRestarts}) exceeded${state.lastError ? `: ${state.lastError}` : ""}`;
 
       log.error(
         { correlationId, daemon: name, restartCount: state.restartCount },
@@ -506,6 +598,43 @@ export class SupervisorService {
     }
   }
 
+  /** Do not release process ownership until the old process really exits. */
+  private terminateProcess(proc: Subprocess, spec: DaemonSpec): Promise<void> {
+    const pending = this.terminations.get(proc);
+    if (pending) return pending;
+    const termination = (async () => {
+      const timeoutMs = spec.stopTimeoutMs ?? 5000;
+      for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+        try {
+          proc.kill(signal);
+        } catch {
+          // A concurrently exited process can still resolve its exit promise.
+        }
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const exited = await Promise.race([
+            proc.exited.then(() => true),
+            new Promise<false>((resolve) => {
+              timeout = setTimeout(() => resolve(false), timeoutMs);
+            }),
+          ]);
+          if (exited) return;
+        } finally {
+          if (timeout !== undefined) clearTimeout(timeout);
+        }
+      }
+      throw new Error(`Daemon ${spec.name} did not exit after SIGKILL`);
+    })();
+    this.terminations.set(proc, termination);
+    void termination
+      .finally(() => {
+        if (this.terminations.get(proc) === termination)
+          this.terminations.delete(proc);
+      })
+      .catch(() => {});
+    return termination;
+  }
+
   private startHealthCheck(name: string): void {
     const spec = this.specs.get(name);
     if (!spec || !spec.healthEndpoint || !spec.port) return;
@@ -515,7 +644,7 @@ export class SupervisorService {
 
     const interval = setInterval(async () => {
       await this.checkHealth(name);
-    }, SupervisorService.HEALTH_CHECK_INTERVAL);
+    }, spec.healthCheckIntervalMs ?? SupervisorService.HEALTH_CHECK_INTERVAL);
 
     // Ensure the interval doesn't prevent process exit
     if (interval.unref) {
@@ -533,6 +662,11 @@ export class SupervisorService {
     if (interval) {
       clearInterval(interval);
       this.healthCheckIntervals.delete(name);
+    }
+    const probe = this.healthProbes.get(name);
+    if (probe) {
+      this.healthProbes.delete(name);
+      probe.abort();
     }
   }
 
@@ -555,39 +689,117 @@ export class SupervisorService {
   private async checkHealth(name: string): Promise<void> {
     const spec = this.specs.get(name);
     const state = this.daemons.get(name);
+    const proc = this.processes.get(name);
 
-    if (!spec || !state || !spec.healthEndpoint || !spec.port) return;
+    if (
+      !spec ||
+      !state ||
+      !proc ||
+      !spec.healthEndpoint ||
+      !spec.port ||
+      this.healthProbes.has(name) ||
+      (state.status !== "starting" && state.status !== "running")
+    )
+      return;
+
+    const controller = new AbortController();
+    this.healthProbes.set(name, controller);
+    const timeout = setTimeout(
+      () => controller.abort(),
+      spec.healthCheckTimeoutMs ?? 3000,
+    );
+    let failure: string | undefined;
 
     try {
       const res = await fetch(
         `http://localhost:${spec.port}${spec.healthEndpoint}`,
         {
-          signal: AbortSignal.timeout(3000),
+          signal: controller.signal,
+          redirect: "error",
         },
       );
+      if (!res.ok) failure = `Health endpoint returned HTTP ${res.status}`;
+      // Probes use only the status; do not retain unread response streams.
+      void res.body?.cancel().catch(() => {});
+    } catch (error) {
+      failure = controller.signal.aborted
+        ? "Health check timed out"
+        : `Health check failed: ${error instanceof Error ? error.message : String(error)}`;
+    } finally {
+      clearTimeout(timeout);
+    }
 
+    // Stopped/replaced processes can finish an already-running probe later.
+    if (
+      this.healthProbes.get(name) !== controller ||
+      this.processes.get(name) !== proc ||
+      this.daemons.get(name) !== state
+    )
+      return;
+
+    try {
       state.lastHealthCheck = new Date();
-
-      if (res.ok) {
+      if (!failure) {
+        const healthChanged = state.health !== "healthy";
+        state.health = "healthy";
+        state.consecutiveHealthFailures = 0;
+        delete state.lastError;
         if (state.status === "starting") {
           state.status = "running";
           this.emitEvent("daemon.started", state);
         }
-      } else if (state.status === "running") {
-        // Health check failed while running
-        logger.warn(
-          { daemon: name, status: res.status },
-          "Daemon health check failed",
-        );
+        if (healthChanged) this.emitEvent("daemon.health_changed", state);
+        return;
       }
-    } catch {
-      // Health check failed - daemon may still be starting
-      if (state.status === "running") {
-        logger.warn(
-          { daemon: name },
-          "Daemon health check failed (connection error)",
-        );
+
+      state.lastError = failure;
+      // Warm-up failures must not consume the bounded restart budget.
+      if (
+        state.status === "starting" &&
+        state.startedAt &&
+        Date.now() - state.startedAt.getTime() <
+          (spec.healthStartupGraceMs ?? 30_000)
+      )
+        return;
+
+      state.consecutiveHealthFailures =
+        (state.consecutiveHealthFailures ?? 0) + 1;
+      logger.warn(
+        {
+          daemon: name,
+          failures: state.consecutiveHealthFailures,
+          error: failure,
+        },
+        "Daemon health check failed",
+      );
+      if (state.consecutiveHealthFailures < (spec.healthFailureThreshold ?? 3))
+        return;
+      if (state.health !== "unhealthy") {
+        state.health = "unhealthy";
+        this.emitEvent("daemon.health_changed", state);
       }
+      // A never-restart daemon remains observable and can recover naturally.
+      if (spec.restartPolicy === "never") return;
+
+      this.stopHealthCheck(name);
+      try {
+        await this.terminateProcess(proc, spec);
+        // The process's exit callback performs the same bounded restart path
+        // as a crash, including clean exits caused by SIGTERM handling.
+      } catch (error) {
+        if (
+          this.processes.get(name) === proc &&
+          this.daemons.get(name)?.status !== "stopping"
+        ) {
+          state.status = "failed";
+          state.lastError =
+            error instanceof Error ? error.message : String(error);
+          this.emitEvent("daemon.failed", state);
+        }
+      }
+    } finally {
+      if (this.healthProbes.get(name) === controller)
+        this.healthProbes.delete(name);
     }
   }
 
@@ -684,6 +896,9 @@ export class SupervisorService {
     if (state.lastError !== undefined) data.error = state.lastError;
     if (state.restartCount !== undefined)
       data.restartCount = state.restartCount;
+    if (state.health !== undefined) data.health = state.health;
+    if (state.consecutiveHealthFailures !== undefined)
+      data.consecutiveHealthFailures = state.consecutiveHealthFailures;
 
     const event: SupervisorEvent = { type, data };
 

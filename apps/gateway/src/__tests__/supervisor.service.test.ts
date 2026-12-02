@@ -42,12 +42,54 @@ const TEST_SPECS: DaemonSpec[] = [
   },
 ];
 
+async function waitUntil(
+  predicate: () => boolean,
+  timeoutMs = 3000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline)
+      throw new Error("Timed out waiting for daemon state");
+    await Bun.sleep(5);
+  }
+}
+
 // ============================================================================
 // Test Setup
 // ============================================================================
 
 describe("SupervisorService", () => {
   let service: SupervisorService;
+  const healthServers: Array<ReturnType<typeof Bun.serve>> = [];
+
+  function manageDaemon(overrides: Partial<DaemonSpec> = {}): void {
+    service = initializeSupervisor([
+      {
+        name: "managed-daemon",
+        command: [
+          process.execPath,
+          "-e",
+          'console.log("booted"); setInterval(() => {}, 1000);',
+        ],
+        restartPolicy: "on-failure",
+        maxRestarts: 2,
+        restartDelayMs: 10,
+        maxRestartDelayMs: 20,
+        stopTimeoutMs: 200,
+        healthCheckIntervalMs: 10,
+        healthCheckTimeoutMs: 100,
+        healthStartupGraceMs: 0,
+        healthFailureThreshold: 2,
+        ...overrides,
+      },
+    ]);
+  }
+
+  function healthEndpoint(fetch: () => Response | Promise<Response>): number {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
+    healthServers.push(server);
+    return server.port!;
+  }
 
   beforeEach(() => {
     _clearSupervisor();
@@ -61,6 +103,9 @@ describe("SupervisorService", () => {
     } catch {
       // Ignore errors during cleanup
     }
+    await Promise.all(
+      healthServers.splice(0).map((server) => server.stop(true)),
+    );
     _clearSupervisor();
   });
 
@@ -272,16 +317,231 @@ describe("SupervisorService", () => {
       expect(status.restartCount).toBe(0);
     });
 
-    test("'always' policy tracks restart count", async () => {
-      const _state = await service.startDaemon("test-daemon");
+    test("'always' policy actually respawns clean exits and stops at its budget", async () => {
+      await service.startDaemon("test-daemon");
+      await waitUntil(
+        () => service.getDaemonStatus("test-daemon").status === "failed",
+      );
+      await waitUntil(() => service.getLogs("test-daemon").length === 4);
 
-      // Wait for process to exit and possibly restart
-      await Bun.sleep(500);
+      const state = service.getDaemonStatus("test-daemon");
+      expect(state.restartCount).toBe(3);
+      expect(state.pid).toBeUndefined();
+      expect(state.lastError).toContain("Max restarts (3) exceeded");
+    });
 
-      // Check that restart count may have increased
-      const currentStatus = service.getDaemonStatus("test-daemon");
-      // The process exits quickly so restarts may have happened
-      expect(currentStatus.restartCount).toBeGreaterThanOrEqual(0);
+    test("'on-failure' respawns crashes but leaves successful exits stopped", async () => {
+      manageDaemon({
+        command: [
+          process.execPath,
+          "-e",
+          'console.log("crash"); process.exit(1);',
+        ],
+      });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(
+        () => service.getDaemonStatus("managed-daemon").status === "failed",
+      );
+      await waitUntil(() => service.getLogs("managed-daemon").length === 3);
+      expect(service.getDaemonStatus("managed-daemon").restartCount).toBe(2);
+
+      await service.stopAll();
+      manageDaemon({
+        command: [process.execPath, "-e", 'console.log("done");'],
+      });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(
+        () => service.getDaemonStatus("managed-daemon").status === "stopped",
+      );
+      await Bun.sleep(60);
+      expect(service.getDaemonStatus("managed-daemon").restartCount).toBe(0);
+      expect(service.getLogs("managed-daemon")).toHaveLength(1);
+    });
+
+    test("manual stop cannot be undone by a delayed process exit callback", async () => {
+      manageDaemon({ restartPolicy: "always" });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(() => service.getLogs("managed-daemon").length > 0);
+      await service.stopDaemon("managed-daemon");
+      await Bun.sleep(80);
+
+      const state = service.getDaemonStatus("managed-daemon");
+      expect(state.status).toBe("stopped");
+      expect(state.pid).toBeUndefined();
+      expect(state.restartCount).toBe(0);
+      expect(service.getLogs("managed-daemon")).toHaveLength(1);
+    });
+
+    test("manual stop cancels a queued automatic restart", async () => {
+      manageDaemon({
+        command: [
+          process.execPath,
+          "-e",
+          'console.log("crash"); process.exit(1);',
+        ],
+        restartDelayMs: 150,
+        maxRestartDelayMs: 150,
+      });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(
+        () => service.getDaemonStatus("managed-daemon").restartCount === 1,
+      );
+      await service.stopDaemon("managed-daemon");
+      await Bun.sleep(200);
+      expect(service.getDaemonStatus("managed-daemon").status).toBe("stopped");
+      expect(service.getLogs("managed-daemon")).toHaveLength(1);
+    });
+
+    test("manual restart waits for the previous process and a later stop wins", async () => {
+      manageDaemon({
+        restartPolicy: "always",
+        command: [
+          process.execPath,
+          "-e",
+          'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 70)); console.log("booted"); setInterval(() => {}, 1000);',
+        ],
+      });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(() => service.getLogs("managed-daemon").length > 0);
+      const restarting = service.restartDaemon("managed-daemon");
+      expect(service.getDaemonStatus("managed-daemon").status).toBe("stopping");
+      const stopping = service.stopDaemon("managed-daemon");
+      await Promise.all([restarting, stopping]);
+      await Bun.sleep(80);
+      expect(service.getDaemonStatus("managed-daemon").status).toBe("stopped");
+      expect(service.getDaemonStatus("managed-daemon").pid).toBeUndefined();
+      expect(service.getLogs("managed-daemon")).toHaveLength(1);
+    });
+
+    test("termination escalates when a daemon ignores SIGTERM", async () => {
+      manageDaemon({
+        restartPolicy: "always",
+        stopTimeoutMs: 40,
+        command: [
+          process.execPath,
+          "-e",
+          'process.on("SIGTERM", () => {}); console.log("booted"); setInterval(() => {}, 1000);',
+        ],
+      });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(() => service.getLogs("managed-daemon").length > 0);
+      const pid = service.getDaemonStatus("managed-daemon").pid!;
+      await service.stopDaemon("managed-daemon");
+      expect(service.getDaemonStatus("managed-daemon").status).toBe("stopped");
+      expect(() => process.kill(pid, 0)).toThrow();
+    });
+  });
+
+  describe("health-driven recovery", () => {
+    test("persistent unhealthy responses restart the real process within the configured budget", async () => {
+      const port = healthEndpoint(
+        () => new Response("unhealthy", { status: 503 }),
+      );
+      manageDaemon({ port, healthEndpoint: "/health" });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(
+        () => service.getDaemonStatus("managed-daemon").status === "failed",
+      );
+
+      const state = service.getDaemonStatus("managed-daemon");
+      expect(state.restartCount).toBe(2);
+      expect(state.health).toBe("unhealthy");
+      expect(state.lastError).toContain("HTTP 503");
+      expect(state.lastHealthCheck).toBeInstanceOf(Date);
+      expect(state.pid).toBeUndefined();
+    });
+
+    test("startup grace and transient failures do not consume restart attempts", async () => {
+      let healthy = false;
+      const port = healthEndpoint(
+        () => new Response(null, { status: healthy ? 200 : 503 }),
+      );
+      manageDaemon({
+        port,
+        healthEndpoint: "/health",
+        healthStartupGraceMs: 200,
+        healthFailureThreshold: 5,
+      });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(
+        () =>
+          service.getDaemonStatus("managed-daemon").lastHealthCheck !==
+          undefined,
+      );
+      expect(
+        service.getDaemonStatus("managed-daemon").consecutiveHealthFailures,
+      ).toBe(0);
+      expect(service.getDaemonStatus("managed-daemon").health).toBe("unknown");
+      healthy = true;
+      await waitUntil(
+        () => service.getDaemonStatus("managed-daemon").status === "running",
+      );
+      const originalPid = service.getDaemonStatus("managed-daemon").pid;
+
+      healthy = false;
+      await waitUntil(
+        () =>
+          (service.getDaemonStatus("managed-daemon")
+            .consecutiveHealthFailures ?? 0) > 0,
+      );
+      healthy = true;
+      await waitUntil(
+        () =>
+          service.getDaemonStatus("managed-daemon")
+            .consecutiveHealthFailures === 0,
+      );
+      expect(service.getDaemonStatus("managed-daemon").pid).toBe(originalPid);
+      expect(service.getDaemonStatus("managed-daemon").restartCount).toBe(0);
+      expect(
+        service.getDaemonStatus("managed-daemon").lastError,
+      ).toBeUndefined();
+    });
+
+    test("never policy exposes unhealthy status and recovers without killing the process", async () => {
+      let healthy = false;
+      const port = healthEndpoint(
+        () => new Response(null, { status: healthy ? 200 : 503 }),
+      );
+      manageDaemon({ port, healthEndpoint: "/health", restartPolicy: "never" });
+      await service.startDaemon("managed-daemon");
+      const pid = service.getDaemonStatus("managed-daemon").pid;
+      await waitUntil(
+        () => service.getDaemonStatus("managed-daemon").health === "unhealthy",
+      );
+      healthy = true;
+      await waitUntil(
+        () => service.getDaemonStatus("managed-daemon").health === "healthy",
+      );
+      expect(service.getDaemonStatus("managed-daemon").status).toBe("running");
+      expect(service.getDaemonStatus("managed-daemon").pid).toBe(pid);
+      expect(service.getDaemonStatus("managed-daemon").restartCount).toBe(0);
+    });
+
+    test("slow health probes never overlap and their late responses cannot revive a stopped daemon", async () => {
+      let active = 0;
+      let maximumActive = 0;
+      let requests = 0;
+      const port = healthEndpoint(async () => {
+        active++;
+        requests++;
+        maximumActive = Math.max(maximumActive, active);
+        await Bun.sleep(60);
+        active--;
+        return new Response("ok");
+      });
+      manageDaemon({
+        port,
+        healthEndpoint: "/health",
+        healthCheckTimeoutMs: 200,
+      });
+      await service.startDaemon("managed-daemon");
+      await waitUntil(() => requests >= 2);
+      expect(maximumActive).toBe(1);
+      await service.stopDaemon("managed-daemon");
+      await Bun.sleep(100);
+      expect(service.getDaemonStatus("managed-daemon").status).toBe("stopped");
+      expect(service.getDaemonStatus("managed-daemon").pid).toBeUndefined();
+      expect(service.getDaemonStatus("managed-daemon").restartCount).toBe(0);
     });
   });
 
