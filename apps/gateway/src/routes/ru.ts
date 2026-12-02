@@ -61,7 +61,10 @@ import {
   getSyncOperation,
   getSyncStats,
   type SyncOptions,
+  SyncStateError,
   type SyncStatus,
+  SyncUnavailableError,
+  SyncValidationError,
   startFleetSync,
   syncSingleRepo,
 } from "../services/ru-sync.service";
@@ -201,6 +204,18 @@ function handleError(error: unknown, c: Context) {
 
   if (error instanceof SweepStateError) {
     return sendConflict(c, "INVALID_STATE", error.message);
+  }
+
+  if (error instanceof SyncStateError) {
+    return sendConflict(c, error.code, error.message);
+  }
+
+  if (error instanceof SyncValidationError) {
+    return sendError(c, error.code, error.message, 400);
+  }
+
+  if (error instanceof SyncUnavailableError) {
+    return sendError(c, error.code, error.message, 503);
   }
 
   if (error instanceof SweepCapabilityError) {
@@ -983,32 +998,54 @@ ru.get("/sweeps/:id/dcg-summary", async (c) => {
 // FLEET SYNC ROUTES
 // ============================================================================
 
-const StartFleetSyncSchema = z.object({
-  triggeredBy: z.string().min(1).max(100).default("api-user"),
-  parallelism: z.number().int().min(1).max(20).optional(),
-  dryRun: z.boolean().optional(),
-  force: z.boolean().optional(),
-  filter: z
-    .object({
-      repos: z.array(z.string()).optional(),
-      group: z.string().optional(),
-      owner: z.string().optional(),
-    })
-    .optional(),
-});
+const StartFleetSyncSchema = z
+  .object({
+    triggeredBy: z.string().min(1).max(100).default("api-user"),
+    parallelism: z.number().int().min(1).max(20).optional(),
+    dryRun: z.boolean().optional(),
+    force: z.literal(false).optional(),
+    timeoutSeconds: z.number().positive().max(3600).optional(),
+    filter: z
+      .object({
+        repos: z.array(z.string().min(1)).min(1).optional(),
+        group: z.string().trim().min(1).optional(),
+        owner: z.string().trim().min(1).optional(),
+      })
+      .strict()
+      .refine(
+        (filter) =>
+          Object.values(filter).filter((value) => value !== undefined)
+            .length === 1,
+        "Choose exactly one nonempty repository, group, or owner filter",
+      )
+      .optional(),
+  })
+  .strict();
+
+async function readSyncRequestBody(c: Context): Promise<unknown> {
+  const body = await c.req.text();
+  if (!body.trim()) return {};
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new SyncValidationError("Fleet sync request body must be valid JSON");
+  }
+}
 
 /**
  * POST /ru/sync - Start a fleet sync session
  */
 ru.post("/sync", async (c) => {
   try {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readSyncRequestBody(c);
     const parsed = StartFleetSyncSchema.parse(body);
     const options: SyncOptions = {};
     if (parsed.parallelism !== undefined)
       options.parallelism = parsed.parallelism;
     if (parsed.dryRun !== undefined) options.dryRun = parsed.dryRun;
     if (parsed.force !== undefined) options.force = parsed.force;
+    if (parsed.timeoutSeconds !== undefined)
+      options.timeoutSeconds = parsed.timeoutSeconds;
     if (parsed.filter) {
       const filter: NonNullable<SyncOptions["filter"]> = {};
       if (parsed.filter.repos !== undefined) filter.repos = parsed.filter.repos;
@@ -1035,12 +1072,23 @@ ru.post("/sync", async (c) => {
 ru.post("/sync/repo/:repoId", async (c) => {
   try {
     const repoId = c.req.param("repoId");
-    const body = await c.req.json().catch(() => ({}));
-    const triggeredBy =
-      typeof body.triggeredBy === "string" ? body.triggeredBy : "api-user";
-    const options: { force?: boolean; dryRun?: boolean } = {};
-    if (typeof body.force === "boolean") options.force = body.force;
-    if (typeof body.dryRun === "boolean") options.dryRun = body.dryRun;
+    const body = await readSyncRequestBody(c);
+    const parsed = StartFleetSyncSchema.pick({
+      triggeredBy: true,
+      force: true,
+      dryRun: true,
+      timeoutSeconds: true,
+    }).parse(body);
+    const triggeredBy = parsed.triggeredBy;
+    const options: {
+      force?: boolean;
+      dryRun?: boolean;
+      timeoutSeconds?: number;
+    } = {};
+    if (parsed.force !== undefined) options.force = parsed.force;
+    if (parsed.dryRun !== undefined) options.dryRun = parsed.dryRun;
+    if (parsed.timeoutSeconds !== undefined)
+      options.timeoutSeconds = parsed.timeoutSeconds;
 
     const result = await syncSingleRepo(repoId, triggeredBy, options);
     return sendCreated(

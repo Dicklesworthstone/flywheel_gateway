@@ -1,8 +1,21 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 
-test("gateway startup executes queued context jobs through the public API", async () => {
+test("gateway startup executes queued context jobs and delivers their durable events", async () => {
   const root = resolve(import.meta.dir, "../../../..");
+  const received: Array<{
+    type: string;
+    source: string;
+    payload: { data: { jobId: string } };
+  }> = [];
+  const receiver = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (request) => {
+      received.push(await request.json());
+      return new Response("accepted");
+    },
+  });
   const listener = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -52,6 +65,19 @@ test("gateway startup executes queued context jobs through the public API", asyn
     }
     expect(ready).toBe(true);
 
+    const subscription = await fetch(`${base}/events/subscriptions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "startup integration receiver",
+        url: receiver.url.toString(),
+        secret: "startup-event-signing-key",
+        eventTypes: ["job.completed"],
+        requireVerification: false,
+      }),
+    });
+    expect(subscription.status).toBe(201);
+
     const created = await fetch(`${base}/jobs`, {
       method: "POST",
       headers,
@@ -89,9 +115,30 @@ test("gateway startup executes queued context jobs through the public API", asyn
     };
     expect(data.output.filesIncluded).toBe(1);
     expect(data.output.context).toContain("# Flywheel Gateway");
+
+    while (
+      Date.now() < deadline &&
+      !received.some((event) => event.payload.data.jobId === job.id)
+    )
+      await Bun.sleep(25);
+    expect(received).toContainEqual(
+      expect.objectContaining({
+        type: "job.completed",
+        source: "system:jobs",
+        payload: expect.objectContaining({
+          data: expect.objectContaining({ jobId: job.id }),
+        }),
+      }),
+    );
   } finally {
     child.kill("SIGTERM");
-    await child.exited;
-    await stderr;
+    const shutdownGuard = setTimeout(() => child.kill("SIGKILL"), 5_000);
+    try {
+      expect(await child.exited).toBe(0);
+      await stderr;
+    } finally {
+      clearTimeout(shutdownGuard);
+      await receiver.stop(true);
+    }
   }
 }, 20_000);

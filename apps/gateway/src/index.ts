@@ -89,6 +89,7 @@ import {
   startCleanupJob as startReservationCleanupJob,
   stopCleanupJob as stopReservationCleanupJob,
 } from "./services/reservation.service";
+import { stopFleetSyncs } from "./services/ru-sync.service";
 import {
   startRunbookScheduler,
   stopRunbookScheduler,
@@ -400,6 +401,7 @@ export async function startGateway() {
 
     // Enter drain mode first: closes active WebSockets and returns 503 for mutating routes.
     startDraining({ deadlineSeconds, reason: `shutdown:${signal}` });
+    const fleetSyncsStopped = stopFleetSyncs();
     const runbookStopped = stopRunbookScheduler();
     const contextAutomationStopped = stopContextAutomationScheduler();
     const pipelineSchedulerStopped = stopPipelineScheduler();
@@ -407,6 +409,17 @@ export async function startGateway() {
     const eventDeliveryStopped = stopEventDeliveryWorker({
       preserveGatewayCapture: true,
     });
+    // Attach settlement handlers immediately, and keep waiting for every owner
+    // if one cleanup fails while another still owns a subprocess.
+    const backgroundStopped = Promise.allSettled([
+      getJobService().stop(),
+      runbookStopped,
+      contextAutomationStopped,
+      pipelineSchedulerStopped,
+      pipelineTriggersStopped,
+      eventDeliveryStopped,
+      fleetSyncsStopped,
+    ]);
 
     let wsActiveConnections = 0;
     try {
@@ -447,17 +460,17 @@ export async function startGateway() {
     stopNtmIngest();
 
     // Let already admitted work finish within the overall shutdown deadline.
-    await Promise.race([
-      Promise.all([
-        getJobService().stop(),
-        runbookStopped,
-        contextAutomationStopped,
-        pipelineSchedulerStopped,
-        pipelineTriggersStopped,
-        eventDeliveryStopped,
-      ]),
-      Bun.sleep(Math.max(0, shutdownDeadlineAt - Date.now())),
+    const settledBackground = await Promise.race([
+      backgroundStopped,
+      Bun.sleep(Math.max(0, shutdownDeadlineAt - Date.now())).then(() => null),
     ]);
+    for (const result of settledBackground ?? []) {
+      if (result.status === "rejected")
+        logger.error(
+          { error: result.reason },
+          "Background shutdown work failed",
+        );
+    }
 
     // Wait for in-flight HTTP requests (bounded).
     while (Date.now() < shutdownDeadlineAt) {

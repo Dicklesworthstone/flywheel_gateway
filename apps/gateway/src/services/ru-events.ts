@@ -43,7 +43,7 @@ export interface SyncRepoProgressEventData {
   sessionId: string;
   repoId: string;
   fullName: string;
-  status: "running" | "success" | "failed";
+  status: "running" | "success" | "failed" | "cancelled";
   completed: number;
   failed: number;
   total: number;

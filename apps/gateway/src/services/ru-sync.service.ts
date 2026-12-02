@@ -5,30 +5,31 @@
  * Spawns RU CLI processes and tracks results in the database.
  */
 
+import { mkdir, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type Subprocess, spawn } from "bun";
 import { and, count, desc, eq, inArray, sql } from "drizzle-orm";
+import { z } from "zod";
 import { db } from "../db";
 import { fleetRepos, fleetSyncOps } from "../db/schema";
 import { getCorrelationId } from "../middleware/correlation";
 import { logger } from "./logger";
+import { getMaintenanceState } from "./maintenance.service";
 import {
+  publishRepoUpdated,
   publishSyncCancelled,
   publishSyncCompleted,
   publishSyncProgress,
   publishSyncStarted,
 } from "./ru-events";
-import {
-  type FleetRepo,
-  type RepoStatus,
-  type UpdateRepoParams,
-  updateFleetRepo,
-} from "./ru-fleet.service";
+import type { FleetRepo, RepoStatus } from "./ru-fleet.service";
 
 // ============================================================================
 // Types
 // ============================================================================
 
-export type SyncOperation = "clone" | "pull" | "fetch" | "push";
+export type SyncOperation = "clone" | "pull" | "fetch" | "push" | "preview";
 export type SyncStatus =
   | "pending"
   | "running"
@@ -41,8 +42,10 @@ export interface SyncOptions {
   parallelism?: number;
   /** Don't actually sync, just report what would happen */
   dryRun?: boolean;
-  /** Force sync even if repo appears up-to-date */
+  /** RU sync has no force mode; true is rejected before starting work. */
   force?: boolean;
+  /** Maximum lifetime of each RU command, in seconds (default: 300). */
+  timeoutSeconds?: number;
   /** Filter which repos to sync */
   filter?: {
     repos?: string[];
@@ -95,18 +98,52 @@ export interface SyncResult {
 // State
 // ============================================================================
 
-// Active sync processes by repo ID
-const activeSyncs = new Map<string, Subprocess>();
+interface SyncTarget {
+  repo: FleetRepo;
+  operationId: string;
+  path?: string;
+  ownershipKeys: string[];
+}
 
-// Active sync sessions
-const activeSessions = new Map<
-  string,
-  {
-    aborted: boolean;
-    startTime: number;
-    repos: FleetRepo[];
+interface ActiveSyncSession {
+  controller: AbortController;
+  completion: Promise<void>;
+  processes: Set<Subprocess>;
+  startTime: number;
+  targets: SyncTarget[];
+}
+
+const activeSessions = new Map<string, ActiveSyncSession>();
+// Reserve pending repositories too, before any worker yields to the event loop.
+const repositoryOwners = new Map<string, string>();
+
+export class SyncStateError extends Error {
+  readonly code = "FLEET_SYNC_IN_PROGRESS";
+}
+
+export class SyncValidationError extends Error {
+  readonly code = "INVALID_SYNC_OPTIONS";
+}
+
+export class SyncUnavailableError extends Error {
+  readonly code = "GATEWAY_UNAVAILABLE";
+}
+
+function requireSyncAdmission(): void {
+  if (getMaintenanceState().mode !== "running")
+    throw new SyncUnavailableError(
+      "Fleet sync is suspended during maintenance or shutdown",
+    );
+}
+
+class SyncExecutionError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
   }
->();
+}
 
 // ============================================================================
 // Helpers
@@ -114,8 +151,8 @@ const activeSessions = new Map<
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
-/** Maximum time to wait for subprocess exit (5 minutes) */
-const SUBPROCESS_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_TIMEOUT_SECONDS = 300;
+const TERMINATION_GRACE_MS = 2_000;
 
 /**
  * Safely read a stream up to a limit, draining excess to avoid pipe blocking.
@@ -123,45 +160,311 @@ const SUBPROCESS_TIMEOUT_MS = 5 * 60 * 1000;
 async function readStreamSafe(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,
+  signal: AbortSignal,
 ): Promise<string> {
   const reader = stream.getReader();
+  const cancel = () => void reader.cancel().catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
   const decoder = new TextDecoder();
   let content = "";
-  let totalBytes = 0;
-  const drainLimit = maxBytes * 5;
+  let capturedBytes = 0;
+  let truncated = false;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
 
-      totalBytes += value.length;
-
-      if (content.length < maxBytes) {
-        content += decoder.decode(value, { stream: true });
-      }
-
-      if (totalBytes > drainLimit) {
-        await reader.cancel();
-        break;
-      }
+      const captured = value.subarray(0, maxBytes - capturedBytes);
+      capturedBytes += captured.length;
+      truncated ||= captured.length < value.length;
+      content += decoder.decode(captured, { stream: true });
     }
-  } catch {
-    // Ignore errors
   } finally {
+    signal.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
+  content += decoder.decode();
+  return truncated ? `${content}\n[TRUNCATED]` : content;
+}
 
-  // Flush decoder
-  if (content.length < maxBytes) {
-    content += decoder.decode();
+function throwIfCancelled(signal: AbortSignal): void {
+  if (signal.aborted)
+    throw new SyncExecutionError("SYNC_CANCELLED", "Fleet sync cancelled");
+}
+
+/** A cancelled session owns its processes until exit and pipe cleanup settle. */
+async function runSyncCommand(
+  session: ActiveSyncSession,
+  args: string[],
+  env: Record<string, string | undefined>,
+  timeoutMs: number,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const signal = session.controller.signal;
+  throwIfCancelled(signal);
+  // Preparation and earlier repository work may have yielded since the session
+  // was admitted. Fence every external command at its actual spawn boundary.
+  if (getMaintenanceState().mode !== "running") {
+    session.controller.abort();
+    throw new SyncExecutionError(
+      "SYNC_CANCELLED",
+      "Fleet sync cancelled before the next command during maintenance or shutdown",
+    );
   }
+  const proc = spawn(args, {
+    env,
+    detached: process.platform !== "win32",
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  session.processes.add(proc);
+  const outputController = new AbortController();
+  let stopped: Error | undefined;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  const sendSignal = (name: "SIGTERM" | "SIGKILL") => {
+    try {
+      if (process.platform !== "win32") {
+        // RU may be waiting on git/ssh grandchildren. Terminate the owned group,
+        // including descendants that outlive the RU leader.
+        try {
+          process.kill(-proc.pid, name);
+          return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+      }
+      if (proc.exitCode === null) proc.kill(name);
+    } catch (error) {
+      // Do not release ownership or report cancellation while a process whose
+      // termination was denied is still alive.
+      logger.error(
+        { error, pid: proc.pid, signal: name },
+        "Sync process termination failed",
+      );
+    }
+  };
+  const stop = (error: Error) => {
+    if (stopped) return;
+    stopped = error;
+    sendSignal("SIGTERM");
+    graceTimer = setTimeout(() => {
+      sendSignal("SIGKILL");
+      outputController.abort();
+    }, TERMINATION_GRACE_MS);
+  };
+  const cancel = () =>
+    stop(new SyncExecutionError("SYNC_CANCELLED", "Fleet sync cancelled"));
+  const timer = setTimeout(
+    () =>
+      stop(
+        new SyncExecutionError(
+          "SYNC_TIMEOUT",
+          `Sync command timed out after ${timeoutMs / 1000}s`,
+        ),
+      ),
+    timeoutMs,
+  );
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
 
-  if (content.length > maxBytes) {
-    content = `${content.slice(0, maxBytes)}\n[TRUNCATED]`;
+  const stdout = readStreamSafe(
+    proc.stdout,
+    MAX_LOG_BYTES,
+    outputController.signal,
+  );
+  const stderr = readStreamSafe(
+    proc.stderr,
+    MAX_LOG_BYTES,
+    outputController.signal,
+  );
+  try {
+    const [exitCode, output, errors] = await Promise.all([
+      proc.exited,
+      stdout,
+      stderr,
+    ]);
+    if (stopped) throw stopped;
+    return { stdout: output, stderr: errors, exitCode };
+  } catch (error) {
+    stop(error instanceof Error ? error : new Error(String(error)));
+    await proc.exited;
+    throw stopped ?? error;
+  } finally {
+    // A leader can exit before a redirected grandchild. Kill any remaining
+    // members of the owned group before releasing a cancelled operation.
+    if (stopped) sendSignal("SIGKILL");
+    outputController.abort();
+    await Promise.allSettled([stdout, stderr]);
+    clearTimeout(timer);
+    if (graceTimer) clearTimeout(graceTimer);
+    signal.removeEventListener("abort", cancel);
+    session.processes.delete(proc);
   }
+}
 
-  return content;
+// repo_updater's generate_json_report is wrapped by build_json_envelope.
+// Exit zero alone is insufficient: its repository result can still be skipped.
+const ruSyncReportSchema = z.object({
+  command: z.literal("sync"),
+  data: z.object({
+    summary: z.object({
+      total: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      conflicts: z.number().int().nonnegative(),
+      skipped: z.number().int().nonnegative(),
+    }),
+    repos: z.array(
+      z.object({
+        name: z.string(),
+        action: z.enum(["clone", "pull", "skip"]),
+        status: z.string(),
+        path: z.string(),
+        message: z.string(),
+      }),
+    ),
+  }),
+  _meta: z.object({ exit_code: z.number().int().optional() }).optional(),
+});
+
+function syncEnvironment(): Record<string, string | undefined> {
+  const env = { ...process.env };
+  // RU gives these environment settings precedence over its config file.
+  env["RU_UPDATE_STRATEGY"] = "ff-only";
+  env["RU_AUTOSTASH"] = "false";
+  for (const key of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+  ])
+    delete env[key];
+  return env;
+}
+
+/** Resolve aliases even when several final directories have not been cloned. */
+async function canonicalCheckoutPath(localPath: string): Promise<string> {
+  let ancestor = resolve(localPath);
+  const missing: string[] = [];
+  while (true) {
+    try {
+      return join(await realpath(ancestor), ...missing);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const parent = dirname(ancestor);
+      if (parent === ancestor) throw error;
+      missing.unshift(basename(ancestor));
+      ancestor = parent;
+    }
+  }
+}
+
+/** Keep a registered checkout independent of RU's default path and layout. */
+async function prepareSyncCommand(sessionId: string, target: SyncTarget) {
+  const env = syncEnvironment();
+  let spec = target.repo.fullName;
+  if (target.path) {
+    const name = basename(target.path);
+    const stateRoot = resolve(
+      process.env["FLYWHEEL_RU_STATE_DIR"]?.trim() ||
+        join(
+          process.env["XDG_STATE_HOME"]?.trim() ||
+            join(homedir(), ".local", "state"),
+          "flywheel-gateway",
+          "ru-syncs",
+        ),
+    );
+    const directory = join(
+      stateRoot,
+      "sync-sessions",
+      sessionId,
+      target.operationId,
+    );
+    const configDir = join(directory, "config");
+    await mkdir(configDir, { recursive: true });
+    await Bun.write(
+      join(configDir, "config"),
+      `PROJECTS_DIR=${dirname(target.path)}\nLAYOUT=flat\nUPDATE_STRATEGY=ff-only\nAUTOSTASH=false\n`,
+    );
+    env["RU_CONFIG_DIR"] = configDir;
+    env["RU_STATE_DIR"] = join(directory, "state");
+    env["RU_PROJECTS_DIR"] = dirname(target.path);
+    env["RU_LAYOUT"] = "flat";
+    spec = `${target.repo.fullName} as ${name}`;
+  }
+  return { env, spec };
+}
+
+/** Capture actual checkout state; a successful pull can still leave it ahead. */
+async function inspectSyncedCheckout(
+  session: ActiveSyncSession,
+  path: string,
+  env: Record<string, string | undefined>,
+): Promise<Partial<typeof fleetRepos.$inferInsert>> {
+  const result = await runSyncCommand(
+    session,
+    ["git", "-C", path, "status", "--porcelain=v2", "--branch", "-z"],
+    { ...env, GIT_OPTIONAL_LOCKS: "0" },
+    10_000,
+  );
+  if (result.exitCode !== 0)
+    throw new SyncExecutionError(
+      "SYNC_STATUS_UNAVAILABLE",
+      `RU finished, but checkout status could not be verified: ${result.stderr.slice(0, 2000)}`,
+    );
+  const entries = result.stdout.split("\0").filter(Boolean);
+  const head = entries
+    .find((line) => line.startsWith("# branch.oid "))
+    ?.slice(13);
+  const branch = entries
+    .find((line) => line.startsWith("# branch.head "))
+    ?.slice(14);
+  const counts = entries
+    .find((line) => line.startsWith("# branch.ab "))
+    ?.match(/^# branch\.ab \+(\d+) -(\d+)$/);
+  const aheadBy = Number(counts?.[1] ?? 0);
+  const behindBy = Number(counts?.[2] ?? 0);
+  const dirty = entries.some((line) => !line.startsWith("# "));
+  const status: RepoStatus = dirty
+    ? "dirty"
+    : aheadBy && behindBy
+      ? "diverged"
+      : behindBy
+        ? "behind"
+        : aheadBy
+          ? "ahead"
+          : counts
+            ? "healthy"
+            : "unknown";
+  return {
+    isCloned: true,
+    localPath: path,
+    currentBranch: branch && branch !== "(detached)" ? branch : null,
+    lastCommit: head && head !== "(initial)" ? head : null,
+    hasUncommittedChanges: dirty,
+    hasUnpushedCommits: aheadBy > 0,
+    aheadBy,
+    behindBy,
+    status,
+    lastSyncAt: new Date(),
+    updatedAt: new Date(),
+  };
+}
+
+function publishSafely(publish: () => void): void {
+  try {
+    publish();
+  } catch (error) {
+    logger.warn({ error }, "Fleet sync event publication failed");
+  }
 }
 
 /**
@@ -190,79 +493,259 @@ export async function startFleetSync(
   triggeredBy: string,
   options?: SyncOptions,
 ): Promise<{ sessionId: string }> {
+  requireSyncAdmission();
   const correlationId = getCorrelationId();
   const sessionId = generateId("sync_");
   const startTime = Date.now();
-
-  logger.info(
-    { correlationId, sessionId, triggeredBy, options },
-    "Starting fleet sync",
-  );
+  const parallelism = options?.parallelism ?? 4;
+  if (!Number.isInteger(parallelism) || parallelism < 1 || parallelism > 20)
+    throw new SyncValidationError(
+      "Sync parallelism must be an integer between 1 and 20",
+    );
+  const timeout = options?.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
+  if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 3600)
+    throw new SyncValidationError(
+      "Sync timeout must be positive and at most 3600 seconds",
+    );
+  if (options?.force)
+    throw new SyncValidationError(
+      "RU sync does not support force; resolve checkout conflicts before retrying",
+    );
+  if (options?.filter?.repos?.length === 0)
+    throw new SyncValidationError("Select at least one repository to sync");
+  if (
+    options?.filter &&
+    (Object.values(options.filter).filter((value) => value !== undefined)
+      .length !== 1 ||
+      [options.filter.group, options.filter.owner].some(
+        (value) => value !== undefined && value.trim().length === 0,
+      ))
+  )
+    throw new SyncValidationError(
+      "Choose exactly one nonempty repository, group, or owner filter",
+    );
 
   // Get target repos
   let repos: FleetRepo[];
   if (options?.filter?.repos) {
-    const result = await db
+    repos = db
       .select()
       .from(fleetRepos)
-      .where(inArray(fleetRepos.id, options.filter.repos));
-    repos = result as FleetRepo[];
+      .where(inArray(fleetRepos.id, options.filter.repos))
+      .all() as FleetRepo[];
+    if (repos.length !== new Set(options.filter.repos).size)
+      throw new Error("One or more sync repositories were not found");
   } else if (options?.filter?.group) {
-    const result = await db
+    repos = db
       .select()
       .from(fleetRepos)
-      .where(eq(fleetRepos.ruGroup, options.filter.group));
-    repos = result as FleetRepo[];
+      .where(eq(fleetRepos.ruGroup, options.filter.group))
+      .all() as FleetRepo[];
   } else if (options?.filter?.owner) {
-    const result = await db
+    repos = db
       .select()
       .from(fleetRepos)
-      .where(eq(fleetRepos.owner, options.filter.owner));
-    repos = result as FleetRepo[];
+      .where(eq(fleetRepos.owner, options.filter.owner))
+      .all() as FleetRepo[];
   } else {
-    const result = await db.select().from(fleetRepos);
-    repos = result as FleetRepo[];
+    repos = db.select().from(fleetRepos).all() as FleetRepo[];
+  }
+  if (repos.length === 0)
+    throw new SyncValidationError("No repositories matched the sync selection");
+
+  // Snapshot all aliases before asynchronous filesystem resolution. The
+  // immediate transaction below rechecks this snapshot before claiming work.
+  const registered = db
+    .select({ id: fleetRepos.id, localPath: fleetRepos.localPath })
+    .from(fleetRepos)
+    .all();
+  const registeredPaths = new Map(
+    registered.map((repo) => [repo.id, repo.localPath]),
+  );
+  const canonicalPaths = new Map(
+    await Promise.all(
+      registered.map(async (repo) => {
+        if (repo.localPath && /[\r\n\0]/.test(repo.localPath))
+          throw new SyncValidationError(
+            "Invalid registered checkout path for RU",
+          );
+        return [
+          repo.id,
+          repo.localPath
+            ? await canonicalCheckoutPath(repo.localPath)
+            : undefined,
+        ] as const;
+      }),
+    ),
+  );
+
+  const targets = await Promise.all(
+    repos.map(async (repo): Promise<SyncTarget> => {
+      if (
+        !registeredPaths.has(repo.id) ||
+        registeredPaths.get(repo.id) !== repo.localPath
+      )
+        throw new SyncStateError(
+          "Fleet checkout registration changed during sync admission; retry the request",
+        );
+      if (
+        !/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(
+          repo.fullName,
+        )
+      )
+        throw new SyncValidationError("Invalid fleet repository name for RU");
+      const target: SyncTarget = {
+        repo,
+        operationId: generateId("syncop_"),
+        ownershipKeys: [`repo:${repo.id}`],
+      };
+      if (repo.localPath) {
+        if (/[\r\n\0]/.test(repo.localPath))
+          throw new SyncValidationError("Invalid checkout path for RU");
+        const canonicalPath = canonicalPaths.get(repo.id);
+        if (!canonicalPath)
+          throw new SyncStateError(
+            "Fleet checkout registration changed during sync admission; retry the request",
+          );
+        const name = basename(canonicalPath);
+        if (
+          !name ||
+          /\s/.test(name) ||
+          name.includes("\\") ||
+          name.startsWith("-") ||
+          [...name].some(
+            (character) =>
+              character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
+          )
+        )
+          throw new SyncValidationError(
+            "RU requires a checkout directory name without whitespace, control characters, or a leading dash",
+          );
+        target.path = canonicalPath;
+        target.ownershipKeys.push(`path:${canonicalPath}`);
+      }
+      return target;
+    }),
+  );
+
+  const targetPaths = new Set(
+    targets.flatMap((target) => (target.path ? [target.path] : [])),
+  );
+  const conflictRepoIds = new Set(targets.map((target) => target.repo.id));
+  for (const [repoId, path] of canonicalPaths) {
+    if (path && targetPaths.has(path)) conflictRepoIds.add(repoId);
   }
 
-  if (repos.length === 0) {
-    logger.info({ correlationId, sessionId }, "No repos to sync");
-    return { sessionId };
+  requireSyncAdmission();
+  const claimedKeys = new Set<string>();
+  for (const target of targets) {
+    for (const key of target.ownershipKeys) {
+      const owner = repositoryOwners.get(key);
+      if (owner)
+        throw new SyncStateError(
+          `${target.repo.fullName} already belongs to active sync ${owner}`,
+        );
+      if (claimedKeys.has(key))
+        throw new SyncValidationError(
+          "Selected repositories share the same checkout path",
+        );
+      claimedKeys.add(key);
+    }
   }
 
-  // Create sync operation records
+  // Claim without an await, including repositories queued behind other workers.
+  for (const key of claimedKeys) repositoryOwners.set(key, sessionId);
   const now = new Date();
-  const operations = repos.map((repo) => ({
-    id: generateId("syncop_"),
-    repoId: repo.id,
-    repoFullName: repo.fullName,
-    operation: (repo.isCloned ? "pull" : "clone") as SyncOperation,
-    status: "pending" as SyncStatus,
-    triggeredBy,
-    correlationId: sessionId,
-    retryCount: 0,
-    createdAt: now,
-  }));
+  try {
+    db.transaction(
+      (tx) => {
+        const currentRegistrations = tx
+          .select({ id: fleetRepos.id, localPath: fleetRepos.localPath })
+          .from(fleetRepos)
+          .all();
+        if (
+          currentRegistrations.length !== registered.length ||
+          currentRegistrations.some(
+            (repo) =>
+              !registeredPaths.has(repo.id) ||
+              registeredPaths.get(repo.id) !== repo.localPath,
+          )
+        ) {
+          throw new SyncStateError(
+            "Fleet checkout registrations changed during sync admission; retry the request",
+          );
+        }
+        const outstanding = tx
+          .select({
+            repoFullName: fleetSyncOps.repoFullName,
+            sessionId: fleetSyncOps.correlationId,
+          })
+          .from(fleetSyncOps)
+          .where(
+            and(
+              inArray(fleetSyncOps.repoId, [...conflictRepoIds]),
+              inArray(fleetSyncOps.status, ["pending", "running"]),
+            ),
+          )
+          .get();
+        if (outstanding)
+          throw new SyncStateError(
+            `${outstanding.repoFullName} has unfinished sync ${outstanding.sessionId}; confirm its process outcome before starting another sync`,
+          );
+        tx.insert(fleetSyncOps)
+          .values(
+            targets.map(({ repo, operationId }) => ({
+              id: operationId,
+              repoId: repo.id,
+              repoFullName: repo.fullName,
+              operation: (options?.dryRun
+                ? "preview"
+                : repo.isCloned
+                  ? "pull"
+                  : "clone") as SyncOperation,
+              status: "pending" as SyncStatus,
+              triggeredBy,
+              correlationId: sessionId,
+              retryCount: 0,
+              createdAt: now,
+            })),
+          )
+          .run();
+      },
+      { behavior: "immediate" },
+    );
+  } catch (error) {
+    for (const key of claimedKeys) repositoryOwners.delete(key);
+    throw error;
+  }
 
-  await db.insert(fleetSyncOps).values(operations);
-
-  // Track session
-  activeSessions.set(sessionId, {
-    aborted: false,
+  const session: ActiveSyncSession = {
+    controller: new AbortController(),
+    completion: Promise.resolve(),
+    processes: new Set(),
     startTime,
-    repos,
-  });
-
-  // Publish start event
-  publishSyncStarted({
-    sessionId,
-    repoCount: repos.length,
-    triggeredBy,
-  });
-
-  // Start sync process (non-blocking)
-  runSyncProcess(sessionId, repos, options).catch((error) => {
-    logger.error({ correlationId, sessionId, error }, "Sync process failed");
-  });
+    targets,
+  };
+  activeSessions.set(sessionId, session);
+  session.completion = Promise.resolve()
+    .then(() => runSyncProcess(sessionId, session, options))
+    .finally(() => {
+      if (activeSessions.get(sessionId) === session)
+        activeSessions.delete(sessionId);
+      for (const key of claimedKeys)
+        if (repositoryOwners.get(key) === sessionId)
+          repositoryOwners.delete(key);
+    });
+  void session.completion.catch((error) =>
+    logger.error({ correlationId, sessionId, error }, "Sync process failed"),
+  );
+  publishSafely(() =>
+    publishSyncStarted({ sessionId, repoCount: repos.length, triggeredBy }),
+  );
+  logger.info(
+    { correlationId, sessionId, triggeredBy, options },
+    "Starting fleet sync",
+  );
 
   return { sessionId };
 }
@@ -272,239 +755,252 @@ export async function startFleetSync(
  */
 async function runSyncProcess(
   sessionId: string,
-  repos: FleetRepo[],
+  session: ActiveSyncSession,
   options?: SyncOptions,
 ): Promise<void> {
   const correlationId = getCorrelationId();
-  const parallelism = options?.parallelism || 4;
-  const session = activeSessions.get(sessionId);
-
-  if (!session) {
-    logger.warn({ correlationId, sessionId }, "Session not found");
-    return;
-  }
-
+  const signal = session.controller.signal;
+  const targets = session.targets;
+  const parallelism = options?.parallelism ?? 4;
+  const timeoutMs = (options?.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000;
+  let next = 0;
   let completed = 0;
   let failed = 0;
   let cancelled = 0;
 
-  // Process repos in batches
-  for (let i = 0; i < repos.length; i += parallelism) {
-    // Check if session was cancelled
-    if (session.aborted) {
-      cancelled = repos.length - completed - failed;
-      break;
-    }
-
-    const batch = repos.slice(i, i + parallelism);
-
-    await Promise.all(
-      batch.map(async (repo) => {
-        if (session.aborted) {
-          cancelled++;
-          return;
-        }
-
-        const opStartTime = Date.now();
-
-        try {
-          // Update status to running
-          await db
-            .update(fleetSyncOps)
-            .set({ status: "running", startedAt: new Date() })
-            .where(
-              and(
-                eq(fleetSyncOps.repoId, repo.id),
-                eq(fleetSyncOps.correlationId, sessionId),
-              ),
+  const workers = Array.from(
+    { length: Math.min(parallelism, targets.length) },
+    async () => {
+      try {
+        while (!signal.aborted && next < targets.length) {
+          if (getMaintenanceState().mode !== "running") {
+            session.controller.abort();
+            break;
+          }
+          const target = targets[next++];
+          if (!target) return;
+          const { repo, operationId } = target;
+          const opStartTime = Date.now();
+          let status: SyncStatus = "running";
+          try {
+            db.update(fleetSyncOps)
+              .set({ status: "running", startedAt: new Date() })
+              .where(eq(fleetSyncOps.id, operationId))
+              .run();
+            publishSafely(() =>
+              publishSyncProgress({
+                sessionId,
+                repoId: repo.id,
+                fullName: repo.fullName,
+                status: "running",
+                completed,
+                failed,
+                total: targets.length,
+              }),
             );
 
-          publishSyncProgress({
-            sessionId,
-            repoId: repo.id,
-            fullName: repo.fullName,
-            status: "running",
-            completed,
-            failed,
-            total: repos.length,
-          });
-
-          // Determine operation
-          const operation: SyncOperation = repo.isCloned ? "pull" : "clone";
-
-          // Build RU command
-          const args = ["ru", "sync", "--json", repo.fullName];
-          if (options?.dryRun) args.push("--dry-run");
-          if (options?.force) args.push("--force");
-
-          // Spawn RU process
-          const proc = spawn(args, { stdout: "pipe", stderr: "pipe" });
-          activeSyncs.set(repo.id, proc);
-
-          const stdout = await readStreamSafe(proc.stdout, MAX_LOG_BYTES);
-          const stderr = await readStreamSafe(proc.stderr, MAX_LOG_BYTES);
-
-          // Wait for process exit with timeout to prevent indefinite hang
-          let timeoutId: ReturnType<typeof setTimeout> | undefined;
-          const timeoutPromise = new Promise<never>((_, reject) => {
-            timeoutId = setTimeout(() => {
-              try {
-                proc.kill();
-              } catch {
-                // Process may have already exited
-              }
-              reject(
-                new Error(
-                  `Subprocess timed out after ${SUBPROCESS_TIMEOUT_MS}ms`,
-                ),
-              );
-            }, SUBPROCESS_TIMEOUT_MS);
-          });
-
-          let exitCode: number;
-          try {
-            exitCode = await Promise.race([proc.exited, timeoutPromise]);
-          } finally {
-            if (timeoutId) clearTimeout(timeoutId);
-          }
-
-          activeSyncs.delete(repo.id);
-
-          const duration = Date.now() - opStartTime;
-
-          if (exitCode === 0) {
-            // Success - parse result
-            let result: {
-              commit?: string;
-              commits?: number;
-              files?: number;
-            } = {};
+            const { env, spec } = await prepareSyncCommand(sessionId, target);
+            const args = [
+              "ru",
+              "sync",
+              "--json",
+              "--non-interactive",
+              "--parallel",
+              "1",
+            ];
+            if (options?.dryRun) args.push("--dry-run");
+            args.push(spec);
+            const result = await runSyncCommand(session, args, env, timeoutMs);
+            throwIfCancelled(signal);
+            let report: z.infer<typeof ruSyncReportSchema>;
             try {
-              result = JSON.parse(stdout);
+              report = ruSyncReportSchema.parse(JSON.parse(result.stdout));
             } catch {
-              // Ignore parse errors
+              throw new SyncExecutionError(
+                result.exitCode === 0
+                  ? "RU_INVALID_RESPONSE"
+                  : `EXIT_${result.exitCode}`,
+                `RU returned no valid sync report (exit ${result.exitCode}): ${result.stderr.slice(0, 2000)}`,
+              );
+            }
+            const outcome = report.data.repos[0];
+            if (
+              report.data.summary.total !== 1 ||
+              report.data.repos.length !== 1 ||
+              outcome?.name !== spec ||
+              (report._meta?.exit_code !== undefined &&
+                report._meta.exit_code !== result.exitCode) ||
+              !outcome.path ||
+              !isAbsolute(outcome.path) ||
+              (target.path !== undefined &&
+                resolve(outcome.path) !== target.path)
+            ) {
+              throw new SyncExecutionError(
+                "RU_INVALID_RESPONSE",
+                "RU returned results for an unexpected repository, checkout, or exit status",
+              );
+            }
+            const success =
+              result.exitCode === 0 &&
+              outcome.action !== "skip" &&
+              report.data.summary.failed === 0 &&
+              report.data.summary.conflicts === 0 &&
+              report.data.summary.skipped === 0 &&
+              (["ok", "updated", "current"].includes(outcome.status) ||
+                (options?.dryRun === true && outcome.status === "dry_run"));
+            if (!success) {
+              // Exit zero can still report a skip. Never turn it into a healthy
+              // clone or a successful pull, and never rewrite state for previews.
+              if (!options?.dryRun) {
+                const observedStatus: RepoStatus =
+                  outcome.status === "dirty"
+                    ? "dirty"
+                    : outcome.status === "diverged"
+                      ? "diverged"
+                      : "unknown";
+                db.update(fleetRepos)
+                  .set({
+                    status: observedStatus,
+                    ...(outcome.status === "dirty" && {
+                      hasUncommittedChanges: true,
+                    }),
+                    updatedAt: new Date(),
+                  })
+                  .where(eq(fleetRepos.id, repo.id))
+                  .run();
+                publishSafely(() =>
+                  publishRepoUpdated({
+                    repoId: repo.id,
+                    fullName: repo.fullName,
+                    status: observedStatus,
+                  }),
+                );
+              }
+              throw new SyncExecutionError(
+                `RU_${outcome.status.toUpperCase().replace(/[^A-Z0-9_]/g, "_")}`,
+                `RU ${outcome.action} reported ${outcome.status}: ${outcome.message || result.stderr.slice(0, 2000) || "No sync was completed"}`,
+              );
             }
 
-            await db
-              .update(fleetSyncOps)
-              .set({
-                status: "success",
-                completedAt: new Date(),
-                durationMs: duration,
-                toCommit: result.commit,
-                commitCount: result.commits,
-                filesChanged: result.files,
-              })
-              .where(
-                and(
-                  eq(fleetSyncOps.repoId, repo.id),
-                  eq(fleetSyncOps.correlationId, sessionId),
-                ),
-              );
-
-            // Update repo status - build params conditionally for exactOptionalPropertyTypes
-            const updateParams: UpdateRepoParams = {
-              isCloned: true,
-              status: "healthy" as RepoStatus,
-              lastSyncAt: new Date(),
-            };
-            if (result.commit) updateParams.lastCommit = result.commit;
-            await updateFleetRepo(repo.id, updateParams);
-
+            const checkout = options?.dryRun
+              ? undefined
+              : await inspectSyncedCheckout(session, outcome.path, env);
+            throwIfCancelled(signal);
+            const duration = Date.now() - opStartTime;
+            db.transaction((tx) => {
+              if (checkout)
+                tx.update(fleetRepos)
+                  .set(checkout)
+                  .where(eq(fleetRepos.id, repo.id))
+                  .run();
+              tx.update(fleetSyncOps)
+                .set({
+                  status: "success",
+                  operation: options?.dryRun
+                    ? "preview"
+                    : outcome.action === "clone"
+                      ? "clone"
+                      : "pull",
+                  completedAt: new Date(),
+                  durationMs: duration,
+                  fromCommit: repo.lastCommit ?? null,
+                  toCommit: checkout?.lastCommit ?? null,
+                })
+                .where(eq(fleetSyncOps.id, operationId))
+                .run();
+            });
+            status = "success";
             completed++;
-          } else {
-            // Failed
-            await db
-              .update(fleetSyncOps)
-              .set({
-                status: "failed",
-                completedAt: new Date(),
-                durationMs: duration,
-                error: stderr || stdout || "Unknown error",
-                errorCode: `EXIT_${exitCode}`,
-              })
-              .where(
-                and(
-                  eq(fleetSyncOps.repoId, repo.id),
-                  eq(fleetSyncOps.correlationId, sessionId),
-                ),
+            if (checkout)
+              publishSafely(() =>
+                publishRepoUpdated({
+                  repoId: repo.id,
+                  fullName: repo.fullName,
+                  status: checkout.status as RepoStatus,
+                }),
               );
-
-            failed++;
-          }
-
-          // Publish progress
-          publishSyncProgress({
-            sessionId,
-            repoId: repo.id,
-            fullName: repo.fullName,
-            status: exitCode === 0 ? "success" : "failed",
-            completed,
-            failed,
-            total: repos.length,
-            duration,
-          });
-
-          logger.info(
-            {
-              correlationId,
-              sessionId,
-              repoId: repo.id,
-              operation,
-              success: exitCode === 0,
-              duration_ms: duration,
-            },
-            "Sync operation completed",
-          );
-        } catch (error) {
-          failed++;
-          logger.error(
-            { correlationId, sessionId, repoId: repo.id, error },
-            "Sync operation failed",
-          );
-          // Update database with failure status
-          try {
-            await db
-              .update(fleetSyncOps)
+          } catch (error) {
+            status = signal.aborted ? "cancelled" : "failed";
+            if (status === "cancelled") cancelled++;
+            else failed++;
+            db.update(fleetSyncOps)
               .set({
-                status: "failed",
+                status,
                 completedAt: new Date(),
-                error:
-                  error instanceof Error ? error.message : "Unknown exception",
-                errorCode: "EXCEPTION",
+                durationMs: Date.now() - opStartTime,
+                error: (error instanceof Error
+                  ? error.message
+                  : String(error)
+                ).slice(0, 16_000),
+                errorCode:
+                  status === "cancelled"
+                    ? "SYNC_CANCELLED"
+                    : error instanceof SyncExecutionError
+                      ? error.code
+                      : "EXCEPTION",
               })
-              .where(
-                and(
-                  eq(fleetSyncOps.repoId, repo.id),
-                  eq(fleetSyncOps.correlationId, sessionId),
-                ),
-              );
-          } catch (dbError) {
-            logger.error(
-              { correlationId, sessionId, repoId: repo.id, dbError },
-              "Failed to update sync op status in database",
+              .where(eq(fleetSyncOps.id, operationId))
+              .run();
+            logger.warn(
+              { correlationId, sessionId, repoId: repo.id, error },
+              "Sync operation did not complete",
             );
           }
+          publishSafely(() =>
+            publishSyncProgress({
+              sessionId,
+              repoId: repo.id,
+              fullName: repo.fullName,
+              status,
+              completed,
+              failed,
+              total: targets.length,
+              duration: Date.now() - opStartTime,
+            }),
+          );
         }
-      }),
-    );
+      } catch (error) {
+        // A journal failure is different from a single repository failure. Stop
+        // admitting side effects, but retain all workers until cleanup settles.
+        session.controller.abort();
+        throw error;
+      }
+    },
+  );
+  const results = await Promise.allSettled(workers);
+  if (signal.aborted) {
+    const pending = db
+      .update(fleetSyncOps)
+      .set({
+        status: "cancelled",
+        completedAt: new Date(),
+        durationMs: 0,
+        error: "Fleet sync cancelled before this operation started",
+        errorCode: "SYNC_CANCELLED",
+      })
+      .where(
+        and(
+          eq(fleetSyncOps.correlationId, sessionId),
+          eq(fleetSyncOps.status, "pending"),
+        ),
+      )
+      .returning({ id: fleetSyncOps.id })
+      .all();
+    cancelled += pending.length;
+    publishSafely(() => publishSyncCancelled(sessionId));
   }
-
-  // Session complete
-  activeSessions.delete(sessionId);
-
-  const totalDuration = Date.now() - session.startTime;
-
-  // Publish completion
-  publishSyncCompleted({
-    sessionId,
-    completed,
-    failed,
-    cancelled,
-    total: repos.length,
-    durationMs: totalDuration,
-  });
-
+  for (const result of results)
+    if (result.status === "rejected") throw result.reason;
+  publishSafely(() =>
+    publishSyncCompleted({
+      sessionId,
+      completed,
+      failed,
+      cancelled,
+      total: targets.length,
+      durationMs: Date.now() - session.startTime,
+    }),
+  );
   logger.info(
     {
       correlationId,
@@ -512,10 +1008,9 @@ async function runSyncProcess(
       completed,
       failed,
       cancelled,
-      total: repos.length,
-      duration_ms: totalDuration,
+      total: targets.length,
     },
-    "Fleet sync completed",
+    "Fleet sync settled",
   );
 }
 
@@ -523,41 +1018,45 @@ async function runSyncProcess(
  * Cancel a running sync session.
  */
 export async function cancelSync(sessionId: string): Promise<void> {
-  const correlationId = getCorrelationId();
   const session = activeSessions.get(sessionId);
-
   if (!session) {
-    logger.warn(
-      { correlationId, sessionId },
-      "Session not found or already completed",
-    );
+    const operations = db
+      .select({ status: fleetSyncOps.status })
+      .from(fleetSyncOps)
+      .where(eq(fleetSyncOps.correlationId, sessionId))
+      .all();
+    if (!operations.length)
+      throw new Error(`Sync session not found: ${sessionId}`);
+    if (
+      operations.some(
+        (operation) =>
+          operation.status === "pending" || operation.status === "running",
+      )
+    )
+      throw new SyncStateError(
+        `Sync ${sessionId} has no local process owner; its outcome must be reconciled before it can be marked cancelled`,
+      );
     return;
   }
+  session.controller.abort();
+  await session.completion;
+}
 
-  // Mark session as aborted
-  session.aborted = true;
-
-  // Kill active processes
-  for (const [repoId, proc] of activeSyncs) {
-    proc.kill();
-    activeSyncs.delete(repoId);
-  }
-
-  // Update pending operations to cancelled
-  await db
-    .update(fleetSyncOps)
-    .set({ status: "cancelled" })
-    .where(
-      and(
-        eq(fleetSyncOps.correlationId, sessionId),
-        inArray(fleetSyncOps.status, ["pending", "running"]),
-      ),
+/** Fence every session before waiting, so shutdown cannot launch queued work. */
+export async function stopFleetSyncs(): Promise<void> {
+  const sessions = [...activeSessions.values()];
+  for (const session of sessions) session.controller.abort();
+  const results = await Promise.allSettled(
+    sessions.map((session) => session.completion),
+  );
+  const failures = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason] : [],
+  );
+  if (failures.length)
+    throw new AggregateError(
+      failures,
+      "Fleet sync shutdown journal cleanup failed",
     );
-
-  // Publish cancellation
-  publishSyncCancelled(sessionId);
-
-  logger.info({ correlationId, sessionId }, "Sync session cancelled");
 }
 
 /**
@@ -647,7 +1146,7 @@ export function getActiveSyncSessions(): Array<{
     sessions.push({
       sessionId,
       startTime: session.startTime,
-      repoCount: session.repos.length,
+      repoCount: session.targets.length,
     });
   }
 
@@ -667,7 +1166,7 @@ export function isSyncSessionActive(sessionId: string): boolean {
 export async function syncSingleRepo(
   repoId: string,
   triggeredBy: string,
-  options?: { force?: boolean; dryRun?: boolean },
+  options?: { force?: boolean; dryRun?: boolean; timeoutSeconds?: number },
 ): Promise<{ sessionId: string }> {
   return startFleetSync(triggeredBy, {
     ...options,

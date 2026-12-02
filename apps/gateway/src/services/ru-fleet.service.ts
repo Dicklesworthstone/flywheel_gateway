@@ -5,9 +5,9 @@
  * Publishes real-time updates via WebSocket.
  */
 
-import { and, count, eq, sql } from "drizzle-orm";
+import { and, count, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db";
-import { fleetRepos } from "../db/schema";
+import { fleetRepos, fleetSyncOps } from "../db/schema";
 import { getCorrelationId } from "../middleware/correlation";
 import { logger } from "./logger";
 import {
@@ -15,6 +15,7 @@ import {
   publishRepoRemoved,
   publishRepoUpdated,
 } from "./ru-events";
+import { SyncStateError } from "./ru-sync.service";
 
 // ============================================================================
 // Types
@@ -420,7 +421,40 @@ export async function updateFleetRepo(
   if (updates.lastSyncAt !== undefined)
     updateData["lastSyncAt"] = updates.lastSyncAt;
 
-  await db.update(fleetRepos).set(updateData).where(eq(fleetRepos.id, repoId));
+  db.transaction(
+    (tx) => {
+      const current = tx
+        .select({ localPath: fleetRepos.localPath })
+        .from(fleetRepos)
+        .where(eq(fleetRepos.id, repoId))
+        .get();
+      if (!current) throw new Error(`Fleet repo not found: ${repoId}`);
+      if (
+        updates.localPath !== undefined &&
+        updates.localPath !== current.localPath
+      ) {
+        const outstanding = tx
+          .select({ id: fleetSyncOps.id })
+          .from(fleetSyncOps)
+          .where(
+            and(
+              eq(fleetSyncOps.repoId, repoId),
+              inArray(fleetSyncOps.status, ["pending", "running"]),
+            ),
+          )
+          .get();
+        if (outstanding)
+          throw new SyncStateError(
+            "A checkout path cannot change while its sync outcome is unfinished",
+          );
+      }
+      tx.update(fleetRepos)
+        .set(updateData)
+        .where(eq(fleetRepos.id, repoId))
+        .run();
+    },
+    { behavior: "immediate" },
+  );
 
   // Fetch updated repo
   const updated = await db
