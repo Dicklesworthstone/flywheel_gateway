@@ -358,8 +358,8 @@ class JobExecution {
     this.rejectStop?.(error);
 
     if (this.handler.onCancel) {
-      // Release capacity for unrelated jobs promptly, but retain this attempt's
-      // durable ownership until both operation and cleanup have actually settled.
+      // Keep this attempt's worker capacity until operation and cleanup settle.
+      // Durable ownership is released only after cleanup succeeds.
       this.cleanup = Promise.resolve().then(() =>
         this.handler.onCancel?.(this.context),
       );
@@ -1473,7 +1473,6 @@ export class JobService {
         await this.handleJobError(job, error);
       }
     } finally {
-      this.running.delete(job.id);
       void execution
         .settled()
         .then(async () => {
@@ -1497,12 +1496,6 @@ export class JobService {
               ),
             )
             .run();
-          void this.processQueue().catch((error) => {
-            baseLogger.error(
-              { error },
-              "Error processing job queue after settlement",
-            );
-          });
         })
         .catch((error) => {
           // Failed cleanup cannot certify stopped external effects. Preserve the
@@ -1527,6 +1520,17 @@ export class JobService {
               "Could not persist unsettled job cleanup",
             );
           }
+        })
+        .finally(() => {
+          if (this.running.get(job.id) === execution) {
+            this.running.delete(job.id);
+          }
+          void this.processQueue().catch((error) => {
+            baseLogger.error(
+              { error },
+              "Error processing job queue after settlement",
+            );
+          });
         });
     }
   }

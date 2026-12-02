@@ -10,6 +10,7 @@ import { appendFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { sqlite } from "../db/connection";
+import type { AuthContext } from "../middleware/auth";
 import {
   _clearJobService,
   initializeJobService,
@@ -902,21 +903,22 @@ describe("JobService", () => {
       service.registerHandler("codebase_scan", new TestHandler());
     });
 
-    test("times out a noncooperative handler and releases its worker slot", async () => {
+    test("reports timeout promptly but holds the worker slot until execution and cleanup settle", async () => {
       let context: JobContext | undefined;
       let cleanupCalls = 0;
+      const work = Promise.withResolvers<Record<string, unknown>>();
+      const cleanup = Promise.withResolvers<void>();
       service.registerHandler("context_build", {
         validate: async () => ({ valid: true, errors: [] }),
         execute: async (value) => {
           context = value;
           await value.updateProgress(25, 100, "Waiting on upstream");
           await value.checkpoint({ saved: true });
-          return new Promise(() => {});
+          return work.promise;
         },
         onCancel: async () => {
           cleanupCalls++;
-          // Cleanup itself is also allowed to be noncooperative.
-          return new Promise(() => {});
+          return cleanup.promise;
         },
       });
       const blocked = await service.createJob({
@@ -931,13 +933,31 @@ describe("JobService", () => {
       service.start();
 
       await waitForJobStatus(service, blocked.id, "timeout", 2000);
-      await waitForJobStatus(service, queued.id, "completed", 2000);
+      await Bun.sleep(20);
+      expect((await service.getJob(queued.id))?.status).toBe("pending");
+      await expect(service.retryJob(blocked.id)).rejects.toThrow(
+        JobOwnershipError,
+      );
+      const { Hono } = await import("hono");
+      const { default: jobsRoutes } = await import("../routes/jobs");
+      const app = new Hono<{ Variables: { auth: AuthContext } }>();
+      app.use("*", async (c, next) => {
+        c.set("auth", { workspaceIds: [], isAdmin: true });
+        await next();
+      });
+      app.route("/jobs", jobsRoutes);
+      const retryResponse = await app.request(`/jobs/${blocked.id}/retry`, {
+        method: "POST",
+      });
+      expect(retryResponse.status).toBe(409);
+      expect((await retryResponse.json()).error.code).toBe(
+        "JOB_EXECUTION_OWNED",
+      );
       const timedOut = await service.getJob(blocked.id);
       expect(timedOut?.error?.code).toBe("JOB_TIMEOUT");
       expect(timedOut?.completedAt).toBeDefined();
       expect(timedOut?.progress.current).toBe(25);
       expect(timedOut?.output).toBeUndefined();
-      expect((await service.getJob(queued.id))?.output).toEqual({ result: 12 });
       expect(cleanupCalls).toBe(1);
       expect(context?.isCancelled()).toBe(true);
 
@@ -952,12 +972,25 @@ describe("JobService", () => {
       );
       expect(await service.getCheckpoint(blocked.id)).toEqual({ saved: true });
       expect((await service.getJob(blocked.id))?.progress.current).toBe(25);
+
+      work.resolve({ lateSuccess: true });
+      await Bun.sleep(10);
+      expect((await service.getJob(queued.id))?.status).toBe("pending");
+      await expect(service.retryJob(blocked.id)).rejects.toThrow(
+        JobOwnershipError,
+      );
+      cleanup.resolve();
+      await waitForJobStatus(service, queued.id, "completed", 2000);
+      expect((await service.getJob(queued.id))?.output).toEqual({ result: 12 });
+      expect((await service.getJob(blocked.id))?.status).toBe("timeout");
+      expect((await service.getJob(blocked.id))?.output).toBeUndefined();
     });
 
     test("includes input validation in the timeout boundary", async () => {
       let executeCalls = 0;
+      const validation = Promise.withResolvers<ValidationResult>();
       service.registerHandler("context_build", {
-        validate: async () => new Promise<ValidationResult>(() => {}),
+        validate: async () => validation.promise,
         execute: async () => {
           executeCalls++;
           return {};
@@ -974,11 +1007,14 @@ describe("JobService", () => {
       });
       service.start();
       await waitForJobStatus(service, blocked.id, "timeout", 2000);
+      await Bun.sleep(20);
+      expect((await service.getJob(queued.id))?.status).toBe("pending");
+      validation.resolve({ valid: true, errors: [] });
       await waitForJobStatus(service, queued.id, "completed", 2000);
       expect(executeCalls).toBe(0);
     });
 
-    test("cancellation frees the slot and late success cannot replace the cancelled state", async () => {
+    test("cancellation returns promptly but late execution still owns the slot", async () => {
       let resolve!: (value: Record<string, unknown>) => void;
       const pending = new Promise<Record<string, unknown>>((done) => {
         resolve = done;
@@ -1007,10 +1043,15 @@ describe("JobService", () => {
       service.start();
       await waitForJobStatus(service, blocked.id, "running", 2000);
       const cancelled = await service.cancelJob(blocked.id, "No longer needed");
-      await waitForJobStatus(service, queued.id, "completed", 2000);
+      expect(cancelled.status).toBe("cancelled");
+      await Bun.sleep(20);
+      expect((await service.getJob(queued.id))?.status).toBe("pending");
+      await expect(service.retryJob(blocked.id)).rejects.toThrow(
+        JobOwnershipError,
+      );
 
       resolve({ lateSuccess: true });
-      await Bun.sleep(10);
+      await waitForJobStatus(service, queued.id, "completed", 2000);
       const result = await service.getJob(blocked.id);
       expect(result?.status).toBe("cancelled");
       expect(result?.output).toBeUndefined();
@@ -1024,6 +1065,9 @@ describe("JobService", () => {
       expect((await service.getJob(queued.id))?.output).toEqual({
         nextJobCompleted: true,
       });
+
+      expect((await service.retryJob(blocked.id)).status).toBe("pending");
+      await waitForJobStatus(service, blocked.id, "completed", 2000);
     });
 
     test("retries opted-in timeouts only after the old operation and cleanup settle", async () => {
@@ -1359,11 +1403,23 @@ describe("JobService", () => {
           throw new Error("Upstream termination failed");
         },
       });
-      const job = await service.createJob({ type: "context_build", input: {} });
+      const job = await service.createJob({
+        type: "context_build",
+        input: {},
+        priority: 3,
+      });
+      const queued = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 7 },
+      });
       service.start();
       await waitForJobStatus(service, job.id, "timeout", 2000);
+      await Bun.sleep(20);
+      expect((await service.getJob(queued.id))?.status).toBe("pending");
+      await expect(service.retryJob(job.id)).rejects.toThrow(JobOwnershipError);
       finish();
-      await Bun.sleep(30);
+      await waitForJobStatus(service, queued.id, "completed", 2000);
+      expect((await service.getJob(queued.id))?.output).toEqual({ result: 14 });
       const failed = await service.getJob(job.id);
       expect(failed?.error?.code).toBe("JOB_CLEANUP_FAILED");
       expect(failed?.error?.retryable).toBe(false);
