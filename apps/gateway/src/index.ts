@@ -36,6 +36,7 @@ import {
   stopStateCleanupJob,
 } from "./services/agent-state-machine";
 import { initCassService } from "./services/cass.service";
+import { initCMService } from "./services/cm.service";
 import { getConfig, loadConfig } from "./services/config.service";
 import {
   startContextAutomationScheduler,
@@ -158,6 +159,10 @@ export async function startGateway() {
     );
   }
 
+  // Context providers must be ready before recovered jobs or schedulers dispatch.
+  initCassService({ cwd: process.cwd() });
+  initCMService({ cwd: process.cwd() });
+
   // Start background jobs
   startReservationCleanupJob();
   startDCGCleanupJob();
@@ -176,9 +181,6 @@ export async function startGateway() {
   startContextAutomationScheduler();
   startPipelineScheduler(dispatchScheduledPipelines);
   startPipelineTriggers();
-
-  // Initialize CASS service
-  initCassService({ cwd: process.cwd() });
 
   // Start NTM services if enabled
   if (config.ntm.enabled) {

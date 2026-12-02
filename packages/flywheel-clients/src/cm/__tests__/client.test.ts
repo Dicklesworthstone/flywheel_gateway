@@ -349,11 +349,11 @@ describe("CM Client", () => {
       expect(runner.calls[0]?.args).toContain("list");
     });
 
-    test("passes filter options correctly", async () => {
+    test("applies Gateway filters without sending unsupported CLI flags", async () => {
       const runner = createRunner(JSON.stringify(samplePlaybookListResult));
       const client = createCMClient({ runner });
 
-      await client.listPlaybook({
+      const result = await client.listPlaybook({
         category: "coding",
         scope: "typescript",
         state: "active",
@@ -363,14 +363,11 @@ describe("CM Client", () => {
 
       expect(runner.calls[0]?.args).toContain("--category");
       expect(runner.calls[0]?.args).toContain("coding");
-      expect(runner.calls[0]?.args).toContain("--scope");
-      expect(runner.calls[0]?.args).toContain("typescript");
-      expect(runner.calls[0]?.args).toContain("--state");
-      expect(runner.calls[0]?.args).toContain("active");
-      expect(runner.calls[0]?.args).toContain("--kind");
-      expect(runner.calls[0]?.args).toContain("rule");
-      expect(runner.calls[0]?.args).toContain("--limit");
-      expect(runner.calls[0]?.args).toContain("20");
+      expect(runner.calls[0]?.args).not.toContain("--scope");
+      expect(runner.calls[0]?.args).not.toContain("--state");
+      expect(runner.calls[0]?.args).not.toContain("--kind");
+      expect(runner.calls[0]?.args).not.toContain("--limit");
+      expect(result.bullets.map((bullet) => bullet.id)).toEqual(["rule-001"]);
     });
   });
 

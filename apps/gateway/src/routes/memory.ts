@@ -96,7 +96,7 @@ function handleError(error: unknown, c: Context) {
       case "command_failed":
         gatewayError = createGatewayError(
           "SYSTEM_INTERNAL_ERROR",
-          "CM command failed",
+          error.message,
           errorOptions,
         );
         break;
@@ -153,12 +153,12 @@ const booleanBodyParam = z
   });
 
 const ContextQuerySchema = z.object({
-  task: z.string().min(1, "Task description is required"),
-  workspace: z.string().optional(),
+  task: z.string().trim().min(1, "Task description is required"),
+  workspace: z.string().trim().min(1).optional(),
   top: z.coerce.number().int().positive().max(50).optional(),
-  history: z.coerce.number().int().positive().max(20).optional(),
+  history: z.coerce.number().int().nonnegative().max(20).optional(),
   days: z.coerce.number().int().positive().max(365).optional(),
-  session: z.string().optional(),
+  session: z.string().trim().min(1).optional(),
   logContext: booleanBodyParam,
 });
 
@@ -172,8 +172,23 @@ const PlaybookListQuerySchema = z.object({
 
 const OutcomeBodySchema = z.object({
   status: z.enum(["success", "failure", "partial"]),
-  ruleIds: z.array(z.string().min(1)).min(1),
-  session: z.string().optional(),
+  ruleIds: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .refine(
+          (id) => !id.includes(","),
+          "Each entry must contain one rule ID",
+        ),
+    )
+    .min(1)
+    .max(200),
+  session: z.string().trim().min(1).optional(),
+  workspace: z.string().trim().min(1).optional(),
+  requestId: z.string().trim().min(1).max(200).optional(),
 });
 
 const DoctorQuerySchema = z.object({
@@ -280,6 +295,10 @@ memory.post("/context", async (c) => {
       })),
       deprecatedWarnings: result.deprecatedWarnings,
       suggestedCassQueries: result.suggestedCassQueries,
+      semanticMode: result.semanticMode,
+      semanticError: result.semanticError,
+      semanticNotice: result.semanticNotice,
+      degraded: result.degraded,
     });
   } catch (error) {
     return handleError(error, c);
@@ -376,6 +395,8 @@ memory.get("/rules", async (c) => {
         text: b.text,
         category: b.category,
         scope: b.scope,
+        workspace: b.workspace,
+        maturity: b.maturity,
         state: b.state,
         kind: b.kind,
         confidence: b.confidence,
@@ -438,6 +459,8 @@ memory.get("/doctor", async (c) => {
  * - status: "success" | "failure" | "partial"
  * - ruleIds: Array of rule IDs that were shown
  * - session: Optional session ID
+ * - workspace: Workspace used to retrieve the selected rules
+ * - requestId: Stable submission ID for safe retries after a lost response
  */
 memory.post("/outcome", async (c) => {
   try {
@@ -448,19 +471,21 @@ memory.post("/outcome", async (c) => {
       return sendValidationError(c, transformZodError(parsed.error));
     }
 
-    const { status, ruleIds, session } = parsed.data;
+    const { status, ruleIds, session, workspace, requestId } = parsed.data;
 
     // Build outcome options
     const outcomeOptions: Parameters<typeof recordOutcome>[2] = {};
     if (session !== undefined) outcomeOptions.session = session;
+    if (workspace !== undefined) outcomeOptions.workspace = workspace;
+    if (requestId !== undefined) outcomeOptions.requestId = requestId;
 
-    const result = await recordOutcome(status, ruleIds, outcomeOptions);
+    const result = await recordOutcome(
+      status,
+      [...new Set(ruleIds)],
+      outcomeOptions,
+    );
 
-    return sendResource(c, "memory_outcome", {
-      success: result.success,
-      message: result.message,
-      recorded: result.recorded,
-    });
+    return sendResource(c, "memory_outcome", result);
   } catch (error) {
     return handleError(error, c);
   }

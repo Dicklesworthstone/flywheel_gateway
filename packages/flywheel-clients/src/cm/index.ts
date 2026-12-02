@@ -66,7 +66,7 @@ const HistorySnippetSchema = z.object({
   title: z.string().optional(),
   snippet: z.string().optional(),
   score: z.number().optional(),
-  created_at: z.number().optional(),
+  created_at: z.union([z.number(), z.string()]).nullable().optional(),
   sessionPath: z.string().optional(),
   timestamp: z.string().optional(),
   origin: z
@@ -77,21 +77,73 @@ const HistorySnippetSchema = z.object({
     .optional(),
 });
 
-// Playbook bullet/rule
-const PlaybookBulletSchema = z.object({
-  id: z.string(),
-  text: z.string(),
-  category: z.string().optional(),
-  scope: z.string().optional(),
-  state: z.enum(["active", "deprecated", "pending"]).optional(),
-  kind: z.enum(["rule", "anti-pattern", "procedure"]).optional(),
-  confidence: z.number().optional(),
-  sourceCount: z.number().optional(),
-  lastApplied: z.string().optional(),
-  helpfulCount: z.number().optional(),
-  harmfulCount: z.number().optional(),
-  score: z.number().optional(),
-});
+const kindAliases: Record<string, string> = {
+  project_convention: "rule",
+  stack_pattern: "rule",
+  workflow_rule: "procedure",
+  anti_pattern: "anti-pattern",
+};
+const stateAliases: Record<string, string> = {
+  draft: "pending",
+  retired: "deprecated",
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Keep the Gateway contract stable across CM's flat and enveloped outputs. */
+function normalizeBullet(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const kind =
+    value["type"] === "anti-pattern" || value["isNegative"] === true
+      ? "anti-pattern"
+      : value["kind"];
+  const state =
+    value["deprecated"] === true || value["maturity"] === "deprecated"
+      ? "deprecated"
+      : value["state"];
+  return {
+    ...value,
+    text: value["text"] ?? value["content"],
+    kind: typeof kind === "string" ? (kindAliases[kind] ?? kind) : kind,
+    state: typeof state === "string" ? (stateAliases[state] ?? state) : state,
+    score: value["score"] ?? value["effectiveScore"],
+  };
+}
+
+function normalizeCounts(
+  counts: Record<string, number>,
+  aliases: Record<string, string>,
+): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const [key, count] of Object.entries(counts)) {
+    const name = aliases[key] ?? key;
+    result[name] = (result[name] ?? 0) + count;
+  }
+  return result;
+}
+
+// CM calls rule text `content`, and uses draft/retired plus more specific kinds.
+const PlaybookBulletSchema = z.preprocess(
+  normalizeBullet,
+  z.object({
+    id: z.string(),
+    text: z.string(),
+    category: z.string().optional(),
+    scope: z.string().optional(),
+    workspace: z.string().optional(),
+    maturity: z.string().optional(),
+    state: z.enum(["active", "deprecated", "pending"]).optional(),
+    kind: z.enum(["rule", "anti-pattern", "procedure"]).optional(),
+    confidence: z.number().optional(),
+    sourceCount: z.number().optional(),
+    lastApplied: z.string().optional(),
+    helpfulCount: z.number().optional(),
+    harmfulCount: z.number().optional(),
+    score: z.number().optional(),
+  }),
+);
 
 // Context response
 const CMContextResultSchema = z.object({
@@ -102,6 +154,20 @@ const CMContextResultSchema = z.object({
   historySnippets: z.array(HistorySnippetSchema),
   deprecatedWarnings: z.array(z.string()).optional(),
   suggestedCassQueries: z.array(z.string()).optional(),
+  semanticMode: z.enum(["semantic", "keyword"]).optional(),
+  semanticError: z.string().optional(),
+  semanticNotice: z.string().optional(),
+  degraded: z
+    .object({
+      cass: z
+        .object({
+          available: z.boolean(),
+          reason: z.string(),
+          message: z.string().optional(),
+        })
+        .optional(),
+    })
+    .optional(),
 });
 
 // Quickstart response
@@ -140,8 +206,12 @@ const CMStatsResultSchema = z.object({
   success: z.boolean(),
   total: z.number(),
   byScope: z.record(z.string(), z.number()),
-  byState: z.record(z.string(), z.number()),
-  byKind: z.record(z.string(), z.number()),
+  byState: z
+    .record(z.string(), z.number())
+    .transform((counts) => normalizeCounts(counts, stateAliases)),
+  byKind: z
+    .record(z.string(), z.number())
+    .transform((counts) => normalizeCounts(counts, kindAliases)),
   scoreDistribution: z.object({
     excellent: z.number(),
     good: z.number(),
@@ -168,7 +238,7 @@ const DoctorCheckSchema = z.object({
   item: z.string(),
   status: z.enum(["pass", "warn", "fail"]),
   message: z.string(),
-  details: z.record(z.string(), z.unknown()).optional(),
+  details: z.unknown().optional(),
   fix: z.string().optional(),
 });
 
@@ -182,11 +252,28 @@ const CMDoctorResultSchema = z.object({
 });
 
 // Outcome response
-const CMOutcomeResultSchema = z.object({
-  success: z.boolean(),
-  message: z.string().optional(),
-  recorded: z.number().optional(),
-});
+const CMOutcomeResultSchema = z.preprocess(
+  (value) => {
+    if (!isRecord(value)) return value;
+    return {
+      ...value,
+      recorded:
+        value["recorded"] ??
+        value["applied"] ??
+        (value["feedbackRecorded"] === false ? 0 : undefined),
+      ...(value["feedbackRecorded"] === false && { effect: false }),
+    };
+  },
+  z.object({
+    success: z.boolean(),
+    message: z.string().optional(),
+    recorded: z.number().int().nonnegative().optional(),
+    outcomeId: z.string().optional(),
+    missing: z.array(z.string()).optional(),
+    effect: z.boolean().optional(),
+    reason: z.string().optional(),
+  }),
+);
 
 // ============================================================================
 // Exported Types
@@ -242,6 +329,10 @@ export interface CMDoctorOptions {
 export interface CMOutcomeOptions {
   /** Session ID for the outcome */
   session?: string;
+  /** Same workspace used to retrieve the rules. */
+  workspace?: string;
+  /** Stable submission ID; reuse when retrying after a lost response. */
+  requestId?: string;
 }
 
 // ============================================================================
@@ -291,10 +382,21 @@ async function runCMCommand(
 ): Promise<string> {
   const result = await runner.run("cm", args, options);
   if (result.exitCode !== 0) {
-    throw new CMClientError("command_failed", "CM command failed", {
+    let message = "CM command failed";
+    try {
+      const payload: unknown = JSON.parse(result.stdout);
+      if (
+        isRecord(payload) &&
+        isRecord(payload["error"]) &&
+        typeof payload["error"]["message"] === "string"
+      ) {
+        message = payload["error"]["message"];
+      }
+    } catch {
+      // Non-JSON failures must not expose raw tasks, snippets, or CLI arguments.
+    }
+    throw new CMClientError("command_failed", message, {
       exitCode: result.exitCode,
-      stderr: result.stderr,
-      args,
     });
   }
   return result.stdout;
@@ -311,8 +413,25 @@ function parseJson<T>(
   } catch (error) {
     throw new CMClientError("parse_error", `Failed to parse CM ${context}`, {
       cause: error instanceof Error ? error.message : String(error),
-      stdout: stdout.slice(0, 500),
     });
+  }
+
+  if (isRecord(parsed) && parsed["success"] === false) {
+    const error = parsed["error"];
+    throw new CMClientError(
+      "command_failed",
+      isRecord(error) && typeof error["message"] === "string"
+        ? error["message"]
+        : `CM ${context} did not succeed`,
+    );
+  }
+  if (isRecord(parsed) && isRecord(parsed["data"])) {
+    parsed = {
+      ...parsed["data"],
+      success: parsed["success"],
+      ...(parsed["effect"] !== undefined && { effect: parsed["effect"] }),
+      ...(parsed["reason"] !== undefined && { reason: parsed["reason"] }),
+    };
   }
 
   const result = schema.safeParse(parsed);
@@ -393,22 +512,13 @@ export function createCMClient(options: CMClientOptions): CMClient {
     },
 
     listPlaybook: async (listOpts) => {
-      const args = ["playbook", "list", "--json"];
+      const includeRetired = listOpts?.state === "deprecated";
+      const args = includeRetired
+        ? ["playbook", "export", "--all", "--json"]
+        : ["playbook", "list", "--json"];
 
-      if (listOpts?.category) {
+      if (listOpts?.category && !includeRetired) {
         args.push("--category", listOpts.category);
-      }
-      if (listOpts?.scope) {
-        args.push("--scope", listOpts.scope);
-      }
-      if (listOpts?.state) {
-        args.push("--state", listOpts.state);
-      }
-      if (listOpts?.kind) {
-        args.push("--kind", listOpts.kind);
-      }
-      if (listOpts?.limit !== undefined) {
-        args.push("--limit", String(listOpts.limit));
       }
 
       const stdout = await runCMCommand(
@@ -416,7 +526,20 @@ export function createCMClient(options: CMClientOptions): CMClient {
         args,
         buildRunOptions(15000),
       );
-      return parseJson(stdout, CMPlaybookListResultSchema, "playbook list");
+      const result = parseJson(
+        stdout,
+        CMPlaybookListResultSchema,
+        "playbook list",
+      );
+      // These are Gateway filters; CM's list command only accepts --category.
+      const bullets = result.bullets.filter(
+        (bullet) =>
+          (!listOpts?.category || bullet.category === listOpts.category) &&
+          (!listOpts?.scope || bullet.scope === listOpts.scope) &&
+          (!listOpts?.state || bullet.state === listOpts.state) &&
+          (!listOpts?.kind || bullet.kind === listOpts.kind),
+      );
+      return { ...result, bullets: bullets.slice(0, listOpts?.limit ?? 100) };
     },
 
     doctor: async (doctorOpts) => {
@@ -439,6 +562,12 @@ export function createCMClient(options: CMClientOptions): CMClient {
 
       if (outcomeOpts?.session) {
         args.push("--session", outcomeOpts.session);
+      }
+      if (outcomeOpts?.workspace) {
+        args.push("--workspace", outcomeOpts.workspace);
+      }
+      if (outcomeOpts?.requestId) {
+        args.push("--request-id", outcomeOpts.requestId);
       }
 
       const stdout = await runCMCommand(

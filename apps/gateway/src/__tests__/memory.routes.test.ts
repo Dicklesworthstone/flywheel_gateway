@@ -288,6 +288,35 @@ describe("Memory Routes", () => {
   });
 
   describe("POST /memory/context", () => {
+    test("supports rules-only task guidance and normalizes its scope", async () => {
+      const res = await app.request("/memory/context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          task: " Plan a migration ",
+          workspace: " /work/project ",
+          session: "session-1",
+          history: 0,
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(mockGetTaskContext).toHaveBeenCalledWith("Plan a migration", {
+        workspace: "/work/project",
+        session: "session-1",
+        history: 0,
+      });
+    });
+
+    test("rejects blank task guidance before invoking CM", async () => {
+      const res = await app.request("/memory/context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: "   " }),
+      });
+      expect(res.status).toBe(400);
+      expect(mockGetTaskContext).not.toHaveBeenCalled();
+    });
+
     test("returns context for a task", async () => {
       const res = await app.request("/memory/context", {
         method: "POST",
@@ -419,6 +448,75 @@ describe("Memory Routes", () => {
   });
 
   describe("POST /memory/outcome", () => {
+    test("keeps workspace and submission identity and reports partial application", async () => {
+      mockRecordOutcome.mockResolvedValueOnce({
+        success: true,
+        recorded: 1,
+        missing: ["b-missing"],
+        outcomeId: "outcome-1",
+      });
+      const res = await app.request("/memory/outcome", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "success",
+          ruleIds: [" b-rule ", "b-rule", "b-missing"],
+          workspace: " /work/project ",
+          session: "session-1",
+          requestId: "submission-1",
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(mockRecordOutcome).toHaveBeenCalledWith(
+        "success",
+        ["b-rule", "b-missing"],
+        {
+          workspace: "/work/project",
+          session: "session-1",
+          requestId: "submission-1",
+        },
+      );
+      expect((await res.json()).data).toMatchObject({
+        success: true,
+        recorded: 1,
+        missing: ["b-missing"],
+        outcomeId: "outcome-1",
+      });
+    });
+
+    test("preserves the reason when CM deliberately applies no feedback", async () => {
+      mockRecordOutcome.mockResolvedValueOnce({
+        success: true,
+        effect: false,
+        recorded: 0,
+        reason: "No signal strong enough",
+      });
+      const res = await app.request("/memory/outcome", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "partial", ruleIds: ["b-rule"] }),
+      });
+      expect(res.status).toBe(200);
+      expect((await res.json()).data).toMatchObject({
+        effect: false,
+        recorded: 0,
+        reason: "No signal strong enough",
+      });
+    });
+
+    test("rejects a comma-separated list disguised as one rule ID", async () => {
+      const res = await app.request("/memory/outcome", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "success",
+          ruleIds: ["b-rule,b-hidden"],
+        }),
+      });
+      expect(res.status).toBe(400);
+      expect(mockRecordOutcome).not.toHaveBeenCalled();
+    });
+
     test("records session outcome", async () => {
       const res = await app.request("/memory/outcome", {
         method: "POST",
