@@ -5,7 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,11 @@ import type { AgentEvent } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
 import { sqlite } from "../db";
 import { authMiddleware } from "../middleware/auth";
-import type { AgentTaskConfig, CreatePipelineInput } from "../models/pipeline";
+import type {
+  AgentTaskConfig,
+  CreatePipelineInput,
+  LoopConfig,
+} from "../models/pipeline";
 import { pipelines } from "../routes/pipelines";
 import * as agentService from "../services/agent";
 import {
@@ -415,6 +419,139 @@ describe("Durable pipeline recovery", () => {
       version: 1,
       ids: ["write", "gate", "original"],
     });
+  }, 20000);
+
+  test("parallel branch variables survive a process crash without replaying completed work", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-branch-recovery-"));
+    const databasePath = join(directory, "gateway.db");
+    const markerPath = join(directory, "executions.txt");
+    const readyPath = join(directory, "ready.json");
+    const modulePath = new URL(
+      "../services/pipeline.service.ts",
+      import.meta.url,
+    ).pathname;
+    const prelude = `
+      import * as p from ${JSON.stringify(modulePath)};
+      const waitFor = async (check) => {
+        const deadline = Date.now() + 10000;
+        while (!check()) {
+          if (Date.now() > deadline) throw new Error("Branch recovery timed out");
+          await Bun.sleep(2);
+        }
+      };
+    `;
+    const definition = executionPipeline([
+      {
+        id: "parallel",
+        name: "Parallel",
+        type: "parallel",
+        config: { type: "parallel", config: { steps: ["branch", "sibling"] } },
+      },
+      {
+        id: "branch",
+        name: "Branch",
+        type: "conditional",
+        config: {
+          type: "conditional",
+          config: {
+            condition: "true",
+            thenSteps: ["write-once", "gate", "proof"],
+          },
+        },
+      },
+      {
+        id: "write-once",
+        name: "Write exactly once",
+        type: "script",
+        config: {
+          type: "script",
+          config: {
+            script: 'printf x >> "$MARKER_PATH"; printf payload',
+            env: { MARKER_PATH: markerPath },
+          },
+        },
+      },
+      approvalStep(),
+      {
+        ...markerStep("proof"),
+        condition: "${context.step_write-once_output.stdout} == payload",
+      },
+      { ...approvalStep(), id: "sibling" },
+    ]);
+    const environment = {
+      ...process.env,
+      DB_FILE_NAME: databasePath,
+      LOG_LEVEL: "silent",
+      NODE_ENV: "test",
+    };
+    const owner = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        prelude +
+          `
+      const pipeline = p.createPipeline(${JSON.stringify(definition)});
+      const run = await p.runPipeline(pipeline.id);
+      await waitFor(() => run.steps.find(s => s.id === "gate").approvals !== undefined);
+      await Bun.write(${JSON.stringify(readyPath)}, JSON.stringify({id: run.id}));
+      setInterval(() => {}, 1000);
+      await new Promise(() => {});
+    `,
+      ],
+      { env: environment, stdout: "ignore", stderr: "pipe" },
+    );
+    const ownerErrors = new Response(owner.stderr).text();
+    let recovery: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+    try {
+      const deadline = Date.now() + 10000;
+      while (!existsSync(readyPath)) {
+        if (owner.exitCode !== null) throw new Error(await ownerErrors);
+        if (Date.now() >= deadline)
+          throw new Error("Owner did not checkpoint the branch");
+        await Bun.sleep(5);
+      }
+      const { id } = JSON.parse(readFileSync(readyPath, "utf8"));
+      owner.kill("SIGKILL");
+      await owner.exited;
+      recovery = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          prelude +
+            `
+        const run = p.getRun(${JSON.stringify(id)});
+        if (run.status !== "paused") throw new Error("Run was not recovered as paused");
+        await p.resumeRun(run.id);
+        await waitFor(() => run.steps.find(s => s.id === "gate").status === "running");
+        for (const stepId of ["gate", "sibling"]) {
+          for (const userId of ["alice", "bob"]) {
+            if (!p.submitApproval(run.id, stepId, {userId, decision:"approved", timestamp:new Date()})) throw new Error("Vote rejected");
+          }
+        }
+        await waitFor(() => run.status !== "running");
+        console.log(JSON.stringify({status:run.status,proof:run.context.proof}));
+        process.exit(0);
+      `,
+        ],
+        { env: environment, stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(recovery.stdout).text(),
+        new Response(recovery.stderr).text(),
+        recovery.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(stderr || stdout);
+      expect(JSON.parse(stdout.trim())).toEqual({
+        status: "completed",
+        proof: true,
+      });
+      expect(readFileSync(markerPath, "utf8")).toBe("x");
+    } finally {
+      if (owner.exitCode === null) owner.kill("SIGKILL");
+      if (recovery?.exitCode === null) recovery.kill("SIGKILL");
+      await owner.exited;
+      await recovery?.exited;
+    }
   }, 20000);
 
   test("rejects unsafe interrupted loop replay with an actionable conflict response", async () => {
@@ -1083,6 +1220,30 @@ describe("Pipeline Service", () => {
   });
 
   describe("runPipeline", () => {
+    function loopStep(
+      id: string,
+      config: Partial<LoopConfig> = {},
+    ): CreatePipelineInput["steps"][number] {
+      return {
+        id,
+        name: id,
+        type: "loop",
+        config: {
+          type: "loop",
+          config: {
+            mode: "times",
+            count: 2,
+            maxIterations: 10,
+            itemVariable: "item",
+            indexVariable: "index",
+            steps: ["body"],
+            outputVariable: `${id}_results`,
+            ...config,
+          },
+        },
+      };
+    }
+
     async function waitForRunToFinish(
       runId: string,
       timeoutMs = 10_000,
@@ -1167,6 +1328,298 @@ describe("Pipeline Service", () => {
         "skipped",
       );
     });
+
+    test("parallel loops bound live subprocesses, isolate nested context and retain input order", async () => {
+      const directory = mkdtempSync(
+        join(tmpdir(), "pipeline-loop-concurrency-"),
+      );
+      const pipeline = createPipeline(
+        executionPipeline([
+          loopStep("loop", {
+            mode: "for_each",
+            collection: "${context.items}",
+            parallel: true,
+            parallelLimit: 2,
+            steps: ["mutate", "body"],
+          }),
+          {
+            id: "mutate",
+            name: "Mutate private iteration context",
+            type: "transform",
+            config: {
+              type: "transform",
+              config: {
+                operations: [
+                  {
+                    op: "extract",
+                    source: "shared",
+                    query: "$.value",
+                    target: "before",
+                  },
+                  { op: "set", path: "shared.value", value: "changed" },
+                ],
+              },
+            },
+          },
+          {
+            id: "body",
+            name: "Wait for explicit release",
+            type: "script",
+            config: {
+              type: "script",
+              config: {
+                workingDirectory: directory,
+                script:
+                  'printf ready > "started-$PIPELINE_INDEX"\nwhile [ ! -f "release-$PIPELINE_INDEX" ]; do sleep 0.01; done\nprintf "%s:%s:%s" "$PIPELINE_INDEX" "$PIPELINE_ITEM" "$PIPELINE_BEFORE"',
+              },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id, {
+        params: {
+          items: ["first", "second", "third", "fourth"],
+          shared: { value: "original" },
+        },
+      });
+      try {
+        await waitForPipeline(() => existsSync(join(directory, "started-1")));
+        expect(existsSync(join(directory, "started-0"))).toBe(true);
+        expect(existsSync(join(directory, "started-2"))).toBe(false);
+        expect(getRun(run.id)?.status).toBe("running");
+        writeFileSync(join(directory, "release-1"), "");
+        await waitForPipeline(() => existsSync(join(directory, "started-2")));
+        expect(existsSync(join(directory, "started-3"))).toBe(false);
+        writeFileSync(join(directory, "release-2"), "");
+        await waitForPipeline(() => existsSync(join(directory, "started-3")));
+        writeFileSync(join(directory, "release-3"), "");
+        writeFileSync(join(directory, "release-0"), "");
+        const finished = await waitForRunToFinish(run.id);
+        expect(finished?.status).toBe("completed");
+        expect(
+          (finished?.context["loop_results"] as Array<{ stdout: string }>).map(
+            (result) => result.stdout,
+          ),
+        ).toEqual([
+          "0:first:original",
+          "1:second:original",
+          "2:third:original",
+          "3:fourth:original",
+        ]);
+        expect(finished?.context["shared"]).toEqual({ value: "original" });
+        expect(finished?.context["item"]).toBeUndefined();
+        expect(finished?.context["index"]).toBeUndefined();
+        expect(finished?.context["before"]).toBeUndefined();
+        expect(finished?.steps.find((step) => step.id === "body")?.status).toBe(
+          "completed",
+        );
+      } finally {
+        await cancelRun(run.id);
+      }
+    });
+
+    test("nested loops restore outer bindings and sibling loops do not share them", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "parallel",
+            name: "Sibling loops",
+            type: "parallel",
+            config: {
+              type: "parallel",
+              config: { steps: ["outer", "sibling"] },
+            },
+          },
+          loopStep("outer", { steps: ["inner", "body"] }),
+          loopStep("inner", { count: 3, steps: ["innerBody"] }),
+          markerStep("innerBody"),
+          {
+            id: "body",
+            name: "Read outer binding",
+            type: "script",
+            config: {
+              type: "script",
+              config: {
+                script: 'printf "%s:%s" "$PIPELINE_ITEM" "$PIPELINE_INDEX"',
+              },
+            },
+          },
+          loopStep("sibling", { count: 3, steps: ["siblingBody"] }),
+          {
+            id: "siblingBody",
+            name: "Read sibling binding",
+            type: "script",
+            config: {
+              type: "script",
+              config: { script: 'printf "sibling:%s" "$PIPELINE_INDEX"' },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id, {
+        params: { item: "outside", index: 42 },
+      });
+      const finished = await waitForRunToFinish(run.id);
+      expect(finished?.status).toBe("completed");
+      expect(
+        (finished?.context["outer_results"] as Array<{ stdout: string }>).map(
+          (r) => r.stdout,
+        ),
+      ).toEqual(["0:0", "1:1"]);
+      expect(
+        (finished?.context["sibling_results"] as Array<{ stdout: string }>).map(
+          (r) => r.stdout,
+        ),
+      ).toEqual(["sibling:0", "sibling:1", "sibling:2"]);
+      expect(finished?.context["item"]).toBe("outside");
+      expect(finished?.context["index"]).toBe(42);
+      expect(finished?.context["__loopDepth"]).toBeUndefined();
+    });
+
+    test("loop failure stops scheduling, settles workers and never retries completed iterations", async () => {
+      const directory = mkdtempSync(join(tmpdir(), "pipeline-loop-failure-"));
+      const input = executionPipeline([
+        loopStep("loop", { parallel: true, parallelLimit: 2, count: 5 }),
+        {
+          id: "body",
+          name: "Fail second iteration",
+          type: "script",
+          retryPolicy: { maxRetries: 0, initialDelay: 1, maxDelay: 1 },
+          config: {
+            type: "script",
+            config: {
+              workingDirectory: directory,
+              script:
+                'printf "%s\\n" "$PIPELINE_INDEX" >> started\nif [ "$PIPELINE_INDEX" = 1 ]; then while [ ! -f zero-started ]; do sleep 0.01; done; exit 7; fi\nprintf ready > zero-started\nwhile [ ! -f never-release ]; do sleep 0.01; done',
+            },
+          },
+        },
+        markerStep("after"),
+      ]);
+      input.retryPolicy = { maxRetries: 3, initialDelay: 1, maxDelay: 1 };
+      const pipeline = createPipeline(input);
+      const run = await runPipeline(pipeline.id);
+      const finished = await waitForRunToFinish(run.id);
+      expect(finished?.status).toBe("failed");
+      expect(
+        readFileSync(join(directory, "started"), "utf8")
+          .trim()
+          .split("\n")
+          .sort(),
+      ).toEqual(["0", "1"]);
+      expect(finished?.context["after"]).toBeUndefined();
+      expect(finished?.steps.find((step) => step.id === "body")?.status).toBe(
+        "failed",
+      );
+      expect(
+        finished?.steps.find((step) => step.id === "loop")?.result?.retryCount,
+      ).toBe(0);
+    });
+
+    test("parallel branches reject conflicting context writes instead of racing", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "parallel",
+            name: "Conflicting branches",
+            type: "parallel",
+            continueOnFailure: true,
+            config: { type: "parallel", config: { steps: ["one", "two"] } },
+          },
+          ...["one", "two"].map((id): CreatePipelineInput["steps"][number] => ({
+            id,
+            name: id,
+            type: "transform",
+            config: {
+              type: "transform",
+              config: {
+                operations: [{ op: "set", path: "shared", value: id }],
+              },
+            },
+          })),
+          markerStep("after"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id, {
+        params: { shared: "original" },
+      });
+      const finished = await waitForRunToFinish(run.id);
+      expect(finished?.status).toBe("failed");
+      expect(finished?.error?.code).toBe("PARALLEL_CONTEXT_CONFLICT");
+      expect(finished?.context["shared"]).toBe("original");
+      expect(finished?.context["after"]).toBeUndefined();
+    });
+
+    test("parallel loop bounds truncate huge counts without eagerly allocating them", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          loopStep("loop", {
+            parallel: true,
+            count: Number.MAX_SAFE_INTEGER,
+            maxIterations: 3,
+          }),
+          markerStep("body"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      const finished = await waitForRunToFinish(run.id);
+      expect(finished?.status).toBe("completed");
+      expect(finished?.context["loop_results"]).toHaveLength(3);
+      expect(finished?.context["body"]).toBeUndefined();
+    });
+
+    for (const invalid of [
+      "condition",
+      "concurrency",
+      "variables",
+      "approval",
+      "webhook",
+    ] as const) {
+      test(`rejects unsupported parallel loop ${invalid} before side effects`, async () => {
+        const body =
+          invalid === "approval"
+            ? {
+                id: "body",
+                name: "Approve",
+                type: "approval" as const,
+                config: {
+                  type: "approval" as const,
+                  config: { approvers: ["alice"], message: "Approve?" },
+                },
+              }
+            : invalid === "webhook"
+              ? {
+                  id: "body",
+                  name: "Callback",
+                  type: "wait" as const,
+                  config: {
+                    type: "wait" as const,
+                    config: { mode: "webhook" as const, timeout: 1000 },
+                  },
+                }
+              : markerStep("body");
+        const pipeline = createPipeline(
+          executionPipeline([
+            markerStep("sideEffect"),
+            loopStep("loop", {
+              parallel: true,
+              ...(invalid === "condition" && {
+                mode: "while",
+                condition: "true",
+              }),
+              ...(invalid === "concurrency" && { parallelLimit: 65 }),
+              ...(invalid === "variables" && { indexVariable: "item" }),
+            }),
+            body,
+          ]),
+        );
+        const run = await runPipeline(pipeline.id);
+        const finished = await waitForRunToFinish(run.id);
+        expect(finished?.status).toBe("failed");
+        expect(finished?.error?.code).toBe("INVALID_PIPELINE");
+        expect(finished?.context["sideEffect"]).toBeUndefined();
+      });
+    }
 
     test("rejects a control-flow cycle before any step has side effects", async () => {
       const pipeline = createPipeline(
@@ -3143,5 +3596,240 @@ describe("Pipeline Triggers", () => {
     expect(rehydratedRun!.pipelineId).toBe(pipeline.id);
     expect(rehydratedRun!.context["persistCheck"]).toBe("yes");
     expect(rehydratedRun!.steps.map((s) => s.id)).toEqual(["step1", "step2"]);
+  });
+});
+
+describe("Owned sub-pipeline cancellation", () => {
+  function childIds(pipelineId: string): string[] {
+    return (
+      sqlite
+        .query("SELECT id FROM pipeline_runs WHERE pipeline_id = ?")
+        .all(pipelineId) as Array<{ id: string }>
+    ).map((row) => row.id);
+  }
+
+  function isSettled(runId: string): boolean {
+    const row = sqlite
+      .query(
+        "SELECT json_extract(execution_state, '$.executionSettled') AS settled FROM pipeline_run_snapshots WHERE run_id = ?",
+      )
+      .get(runId) as { settled: number | null } | null;
+    return row?.settled === 1;
+  }
+
+  function invokeChild(
+    pipelineId: string,
+    options: { timeout?: number; waitForCompletion?: boolean } = {},
+  ): CreatePipelineInput["steps"][number] {
+    return {
+      id: "child",
+      name: "Owned child",
+      type: "sub_pipeline",
+      config: {
+        type: "sub_pipeline",
+        config: {
+          pipelineId,
+          inputs: {},
+          outputVariable: "child_result",
+          ...options,
+        },
+      },
+    };
+  }
+
+  function slowChild(): ReturnType<typeof createPipeline> {
+    return createPipeline(
+      executionPipeline([
+        {
+          id: "wait",
+          name: "Wait",
+          type: "wait",
+          config: {
+            type: "wait",
+            config: { mode: "duration", duration: 30_000, timeout: 30_000 },
+          },
+        },
+        markerStep("after_child"),
+      ]),
+    );
+  }
+
+  test("parent cancellation settles its waited child before releasing execution", async () => {
+    const child = slowChild();
+    const parent = createPipeline(executionPipeline([invokeChild(child.id)]));
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(() => childIds(child.id).length === 1);
+    const childId = childIds(child.id)[0]!;
+    cancelRun(run.id);
+    await waitForPipeline(() => isSettled(run.id));
+    expect(run.status).toBe("cancelled");
+    expect(getRun(childId)?.status).toBe("cancelled");
+    expect(isSettled(childId)).toBe(true);
+    expect(getRun(childId)?.context["after_child"]).toBeUndefined();
+  });
+
+  test("timeout stops the child and does not repeat it through parent retries", async () => {
+    const child = slowChild();
+    const input = executionPipeline([invokeChild(child.id, { timeout: 25 })]);
+    input.retryPolicy = { maxRetries: 3, initialDelay: 1, maxDelay: 1 };
+    const run = await runPipeline(createPipeline(input).id);
+    await waitForPipeline(() => isSettled(run.id));
+    expect(run.status).toBe("failed");
+    expect(run.error?.message).toContain("Sub-pipeline timeout after 25ms");
+    const ids = childIds(child.id);
+    expect(ids).toHaveLength(1);
+    expect(getRun(ids[0]!)?.status).toBe("cancelled");
+    expect(isSettled(ids[0]!)).toBe(true);
+  });
+
+  test("parallel failure stops a sibling sub-pipeline's live subprocess", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-owned-child-"));
+    const pidPath = join(directory, "child.pid");
+    const child = createPipeline(
+      executionPipeline([
+        {
+          id: "long_script",
+          name: "Live subprocess",
+          type: "script",
+          config: {
+            type: "script",
+            config: {
+              script:
+                'printf "%s" "$$" > "$CHILD_PID_PATH"\nwhile :; do sleep 0.01; done',
+              env: { CHILD_PID_PATH: pidPath },
+              timeout: 30_000,
+            },
+          },
+        },
+        markerStep("after_child"),
+      ]),
+    );
+    const parent = createPipeline(
+      executionPipeline([
+        {
+          id: "parallel",
+          name: "Concurrent branches",
+          type: "parallel",
+          config: {
+            type: "parallel",
+            config: { steps: ["child", "fail"], failFast: true },
+          },
+        },
+        invokeChild(child.id),
+        {
+          id: "fail",
+          name: "Fail after child starts",
+          type: "script",
+          config: {
+            type: "script",
+            config: {
+              script:
+                'while [ ! -s "$CHILD_PID_PATH" ]; do sleep 0.01; done\nexit 1',
+              env: { CHILD_PID_PATH: pidPath },
+              timeout: 2000,
+            },
+          },
+        },
+      ]),
+    );
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(() => isSettled(run.id));
+    expect(run.status).toBe("failed");
+    expect(existsSync(pidPath)).toBe(true);
+    const pid = Number(readFileSync(pidPath, "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+    const ids = childIds(child.id);
+    expect(ids).toHaveLength(1);
+    expect(getRun(ids[0]!)?.status).toBe("cancelled");
+    expect(isSettled(ids[0]!)).toBe(true);
+    expect(getRun(ids[0]!)?.context["after_child"]).toBeUndefined();
+  });
+
+  test("explicitly detached child continues after the parent completes", async () => {
+    const child = slowChild();
+    const parent = createPipeline(
+      executionPipeline([invokeChild(child.id, { waitForCompletion: false })]),
+    );
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(() => isSettled(run.id));
+    expect(run.status).toBe("completed");
+    const childId = childIds(child.id)[0]!;
+    expect(getRun(childId)?.status).toBe("running");
+    expect(isSettled(childId)).toBe(false);
+    cancelRun(childId);
+    await waitForPipeline(() => isSettled(childId));
+  });
+
+  test("uncertain child cleanup pauses its parent without acknowledging or retrying the child", async () => {
+    const agentId = "sub_pipeline_cleanup_agent";
+    const spawn = spyOn(agentService, "spawnAgent").mockResolvedValue({
+      agentId,
+      state: "ready",
+      createdAt: new Date().toISOString(),
+      driver: "sdk",
+      provider: "claude",
+      model: "test-model",
+    });
+    const send = spyOn(agentService, "sendMessage").mockResolvedValue({
+      messageId: "sub_pipeline_message",
+      receivedAt: new Date().toISOString(),
+      state: "processing",
+    });
+    const subscribe = spyOn(
+      agentService,
+      "subscribeAgentEvents",
+    ).mockImplementation(async function* () {
+      yield {
+        type: "state_change",
+        agentId,
+        timestamp: new Date(),
+        previousState: "idle",
+        newState: "working",
+      } as AgentEvent;
+      yield {
+        type: "state_change",
+        agentId,
+        timestamp: new Date(),
+        previousState: "working",
+        newState: "idle",
+      } as AgentEvent;
+    });
+    const terminate = spyOn(agentService, "terminateAgent").mockRejectedValue(
+      new Error("Cannot confirm remote termination"),
+    );
+    try {
+      const child = createPipeline(
+        executionPipeline([
+          {
+            id: "agent",
+            name: "Agent work",
+            type: "agent_task",
+            config: {
+              type: "agent_task",
+              config: { prompt: "Work", timeout: 1000 },
+            },
+          },
+        ]),
+      );
+      const input = executionPipeline([
+        invokeChild(child.id, { timeout: 500 }),
+      ]);
+      input.retryPolicy = { maxRetries: 3, initialDelay: 1, maxDelay: 1 };
+      const run = await runPipeline(createPipeline(input).id);
+      await waitForPipeline(() => isSettled(run.id));
+      expect(run.status).toBe("paused");
+      expect(run.error?.code).toBe("RUN_CLEANUP_FAILED");
+      const ids = childIds(child.id);
+      expect(ids).toHaveLength(1);
+      expect(getRun(ids[0]!)?.status).toBe("paused");
+      expect(getRun(ids[0]!)?.error?.code).toBe("RUN_CLEANUP_FAILED");
+      expect(terminate).toHaveBeenCalledTimes(1);
+    } finally {
+      await clearAll();
+      spawn.mockRestore();
+      send.mockRestore();
+      subscribe.mockRestore();
+      terminate.mockRestore();
+    }
   });
 });

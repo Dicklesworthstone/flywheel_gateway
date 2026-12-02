@@ -12,6 +12,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { hostname } from "node:os";
 import { isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { AgentEvent, OutputLine } from "@flywheel/agent-drivers";
 import { sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
@@ -55,6 +56,7 @@ import {
 } from "./pipeline-scheduler.service";
 
 const UNSAFE_CONTEXT_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+const MAX_PARALLEL_LOOP_CONCURRENCY = 64;
 
 export const TRANSFORM_MAP_ALLOWED_IDENTIFIERS = ["$item", "$index"] as const;
 export const TRANSFORM_REDUCE_ALLOWED_IDENTIFIERS = [
@@ -91,8 +93,34 @@ interface RunDefinition {
   retryPolicy?: RetryPolicy;
 }
 
+/** Runtime-only bindings; concurrent branches never share mutable context. */
+interface StepExecutionScope {
+  context: Record<string, unknown>;
+  completed: Set<string>;
+  loopDepth: number;
+  concurrentIterations: boolean;
+  path: string[];
+  checkpoint?: () => void;
+}
+
+interface ParallelExecutionFrame {
+  baseline: Record<string, unknown>;
+  completedBefore: string[];
+  branches: Record<
+    string,
+    { context: Record<string, unknown>; completed: string[] }
+  >;
+}
+
+type ExecuteSteps = (
+  stepIds: string[],
+  signal?: AbortSignal,
+  scope?: StepExecutionScope,
+) => Promise<void>;
+
 interface RunExecutionState {
   approvals: Record<string, { records: ApprovalRecord[]; deadline?: number }>;
+  parallelFrames?: Record<string, ParallelExecutionFrame>;
   owner?: PipelineRunOwner;
   completionRecorded?: boolean;
   executionSettled?: boolean;
@@ -1475,7 +1503,7 @@ async function collectAgentTaskOutput(
 async function executeConditional(
   config: ConditionalConfig,
   context: Record<string, unknown>,
-  executeSteps: (stepIds: string[], signal?: AbortSignal) => Promise<void>,
+  executeSteps: ExecuteSteps,
 ): Promise<{ branch: "then" | "else"; executedSteps: string[] }> {
   const log = getLogger();
   const result = evaluateCondition(config.condition, context);
@@ -1501,7 +1529,10 @@ async function executeConditional(
  */
 async function executeParallel(
   config: ParallelConfig,
-  executeSteps: (stepIds: string[], signal?: AbortSignal) => Promise<void>,
+  run: PipelineRun,
+  stepId: string,
+  scope: StepExecutionScope,
+  executeSteps: ExecuteSteps,
   signal?: AbortSignal,
 ): Promise<{ completedSteps: string[]; failedSteps: string[] }> {
   const log = getLogger();
@@ -1526,6 +1557,63 @@ async function executeParallel(
   else signal?.addEventListener("abort", onAbort, { once: true });
   let index = 0;
   let firstError: unknown;
+  const executionState = runExecutionStates.get(run.id)!;
+  executionState.parallelFrames ??= {};
+  const frames = executionState.parallelFrames;
+  const path = [...scope.path, stepId];
+  const frameKey = JSON.stringify(path);
+  frames[frameKey] ??= {
+    baseline: structuredClone(scope.context),
+    completedBefore: [...scope.completed],
+    branches: {},
+  };
+  const frame = frames[frameKey];
+  // Commit each child's completion and branch variables together. On recovery,
+  // use the original baseline so siblings still cannot observe one another.
+  persistRunToDb(run);
+  const baseline = frame.baseline;
+  const completedBefore = new Set(frame.completedBefore);
+  const writes = new Map<string, { present: boolean; value: unknown }>();
+  const conflicts = new Set<string>();
+
+  // Merge disjoint writes at the join. Conflicting sibling writes are an error,
+  // never a timing-dependent last-writer-wins result. Nested values are cloned.
+  const mergeBranch = (branch: StepExecutionScope): void => {
+    for (const key of new Set([
+      ...Object.keys(baseline),
+      ...Object.keys(branch.context),
+    ])) {
+      const present = Object.hasOwn(branch.context, key);
+      if (
+        present === Object.hasOwn(baseline, key) &&
+        isDeepStrictEqual(branch.context[key], baseline[key])
+      )
+        continue;
+      const previous = writes.get(key);
+      if (
+        conflicts.has(key) ||
+        (previous &&
+          (previous.present !== present ||
+            !isDeepStrictEqual(previous.value, branch.context[key])))
+      ) {
+        conflicts.add(key);
+        if (Object.hasOwn(baseline, key)) {
+          setContextKey(scope.context, key, structuredClone(baseline[key]));
+        } else {
+          deleteContextKey(scope.context, key);
+        }
+        throw new PipelineExecutionError(
+          "PARALLEL_CONTEXT_CONFLICT",
+          `Parallel branches wrote different values to context key ${key}. Use distinct output variables for each branch.`,
+        );
+      }
+      const value = structuredClone(branch.context[key]);
+      writes.set(key, { present, value });
+      if (present) setContextKey(scope.context, key, value);
+      else deleteContextKey(scope.context, key);
+    }
+    for (const id of branch.completed) scope.completed.add(id);
+  };
 
   const executeNext = async (): Promise<void> => {
     while (index < config.steps.length) {
@@ -1533,13 +1621,34 @@ async function executeParallel(
 
       const currentIndex = index;
       index++;
-      const stepId = config.steps[currentIndex];
-      if (!stepId) continue;
+      const childStepId = config.steps[currentIndex];
+      if (!childStepId) continue;
+      const branchKey = JSON.stringify(childStepId);
+      const savedBranch = frame.branches[branchKey];
+      const branch: StepExecutionScope = {
+        context: structuredClone(savedBranch?.context ?? baseline),
+        completed: new Set(savedBranch?.completed ?? completedBefore),
+        loopDepth: scope.loopDepth,
+        concurrentIterations: scope.concurrentIterations,
+        path: [...path, childStepId],
+        checkpoint: () => {
+          frame.branches[branchKey] = {
+            context: structuredClone(branch.context),
+            completed: [...branch.completed],
+          };
+          scope.checkpoint?.();
+        },
+      };
       try {
-        await executeSteps([stepId], controller.signal);
-        completedSteps.push(stepId);
+        try {
+          await executeSteps([childStepId], controller.signal, branch);
+        } finally {
+          branch.checkpoint?.();
+          mergeBranch(branch);
+        }
+        completedSteps.push(childStepId);
       } catch (error) {
-        failedSteps.push(stepId);
+        failedSteps.push(childStepId);
         firstError ??= error;
         if (
           error instanceof PipelineExecutionError &&
@@ -1561,6 +1670,7 @@ async function executeParallel(
     );
     if (signal?.aborted) throw new Error("Execution cancelled");
     if (firstError !== undefined) throw firstError;
+    delete frames[frameKey];
     return { completedSteps, failedSteps };
   } finally {
     signal?.removeEventListener("abort", onAbort);
@@ -1574,6 +1684,7 @@ async function executeApproval(
   step: PipelineStep,
   run: PipelineRun,
   config: ApprovalConfig,
+  scope: StepExecutionScope,
   signal?: AbortSignal,
 ): Promise<{ approved: boolean; approvals: ApprovalRecord[] }> {
   const log = getLogger();
@@ -1593,8 +1704,7 @@ async function executeApproval(
   }
   const state = runExecutionStates.get(runId)!;
   const repeatedLoopStep =
-    Number(run.context["__loopDepth"] ?? 0) > 0 &&
-    run.executedStepIds.includes(stepId);
+    scope.loopDepth > 0 && run.executedStepIds.includes(stepId);
   if (!Object.hasOwn(state.approvals, stepId) || repeatedLoopStep) {
     Object.defineProperty(state.approvals, stepId, {
       value: {
@@ -1876,11 +1986,13 @@ async function executeScript(
  */
 async function executeLoop(
   config: LoopConfig,
-  context: Record<string, unknown>,
-  executeSteps: (stepIds: string[], signal?: AbortSignal) => Promise<void>,
+  stepId: string,
+  scope: StepExecutionScope,
+  executeSteps: ExecuteSteps,
   signal?: AbortSignal,
 ): Promise<{ iterations: number; results: unknown[] }> {
   const log = getLogger();
+  const context = scope.context;
   const results: unknown[] = [];
   let iteration = 0;
 
@@ -1889,28 +2001,39 @@ async function executeLoop(
     "[PIPELINE] Starting loop step",
   );
 
-  // Track loop nesting depth - allows nested loops and enables step re-execution
-  // inside loops (normally steps are skipped if already in executedStepIds)
-  const previousLoopDepth = (context["__loopDepth"] as number) ?? 0;
-  setContextKey(context, "__loopDepth", previousLoopDepth + 1);
-
-  // Get iterator based on mode
-  const getIterator = (): IterableIterator<unknown> | undefined => {
+  // Keep lexical bindings out of sibling branches and restore outer bindings
+  // after nested loops, including failures. Sequential iterations still share
+  // their accumulator context; parallel iterations each receive a deep copy.
+  const bindings = [config.itemVariable, config.indexVariable].map((key) => ({
+    key,
+    present: Object.hasOwn(context, key),
+    value: context[key],
+  }));
+  const completedBefore = new Set(scope.completed);
+  const baseline = config.parallel ? structuredClone(context) : undefined;
+  const getIterator = (): Iterator<unknown> | undefined => {
     switch (config.mode) {
       case "for_each": {
-        const collectionPath = substituteVariables(
-          config.collection ?? "",
+        const expression = config.collection ?? "";
+        const reference = expression.match(/^\$\{context\.([^}]+)\}$/);
+        const collection = getValueByPath(
           context,
+          reference?.[1] ?? substituteVariables(expression, context),
         );
-        const collection = getValueByPath(context, collectionPath);
         if (Array.isArray(collection)) {
           return collection[Symbol.iterator]();
         }
         return undefined;
       }
       case "times": {
-        const count = config.count ?? 0;
-        return Array.from({ length: count }, (_, i) => i)[Symbol.iterator]();
+        let next = 0;
+        const count = Math.min(config.count ?? 0, config.maxIterations);
+        return {
+          next: () =>
+            next < count
+              ? { value: next++, done: false }
+              : { value: undefined, done: true },
+        };
       }
       case "while":
       case "until": {
@@ -1923,7 +2046,6 @@ async function executeLoop(
   };
 
   const shouldContinue = (): boolean => {
-    if (signal?.aborted) return false;
     if (iteration >= config.maxIterations) return false;
 
     switch (config.mode) {
@@ -1936,52 +2058,33 @@ async function executeLoop(
     }
   };
 
-  // Execute iterations
   const iterator = getIterator();
-
-  // For parallel execution, we need to isolate loop variables per iteration
-  // to avoid race conditions where parallel iterations overwrite each other's variables
   const executeIteration = async (
     item: unknown,
     index: number,
-    isolated = false,
+    iterationSignal?: AbortSignal,
   ): Promise<unknown> => {
-    // Set loop variables - for parallel execution, use unique keys per iteration
-    const itemKey = isolated
-      ? `${config.itemVariable}_${index}`
-      : config.itemVariable;
-    const indexKey = isolated
-      ? `${config.indexVariable}_${index}`
-      : config.indexVariable;
+    const iterationContext = baseline ? structuredClone(baseline) : context;
+    setContextKey(
+      iterationContext,
+      config.itemVariable,
+      baseline ? structuredClone(item) : item,
+    );
+    setContextKey(iterationContext, config.indexVariable, index);
+    await executeSteps(config.steps, iterationSignal, {
+      context: iterationContext,
+      completed: new Set(completedBefore),
+      loopDepth: scope.loopDepth + 1,
+      concurrentIterations:
+        scope.concurrentIterations || Boolean(config.parallel),
+      path: [...scope.path, stepId, String(index)],
+      ...(scope.checkpoint && { checkpoint: scope.checkpoint }),
+    });
 
-    setContextKey(context, itemKey, item);
-    setContextKey(context, indexKey, index);
-
-    // Also set the standard keys for step access (last write wins in parallel, but steps
-    // can use the indexed keys for isolation)
-    if (isolated) {
-      setContextKey(context, config.itemVariable, item);
-      setContextKey(context, config.indexVariable, index);
-    }
-
-    await executeSteps(config.steps);
-
-    // Capture result (if output variable set, take last step result)
-    // Note: Step outputs are stored as `step_${stepId}_output` in context
     const lastStepId = config.steps[config.steps.length - 1];
-    let result: unknown;
-    if (lastStepId) {
-      const stepResultKey = `step_${lastStepId}_output`;
-      result = context[stepResultKey];
-    }
-
-    // Clean up isolated keys
-    if (isolated) {
-      deleteContextKey(context, itemKey);
-      deleteContextKey(context, indexKey);
-    }
-
-    return result;
+    return lastStepId
+      ? iterationContext[`step_${lastStepId}_output`]
+      : undefined;
   };
 
   try {
@@ -1990,39 +2093,62 @@ async function executeLoop(
         throw new Error(`Loop mode ${config.mode} requires a valid collection`);
       }
 
-      if (config.parallel && config.parallelLimit && config.parallelLimit > 1) {
-        log.warn(
-          "[PIPELINE] Parallel loop execution is currently disabled due to context isolation constraints. Executing sequentially.",
-        );
-      }
-
-      // Sequential execution
-      for (const item of iterator) {
-        if (signal?.aborted) break;
-        if (iteration >= config.maxIterations) break;
-
-        const result = await executeIteration(item, iteration);
-        if (result !== undefined) {
-          results.push(result);
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+      let firstError: unknown;
+      const work = async (): Promise<void> => {
+        while (!controller.signal.aborted && iteration < config.maxIterations) {
+          const next = iterator.next();
+          if (next.done) return;
+          const index = iteration++;
+          try {
+            results[index] = await executeIteration(
+              next.value,
+              index,
+              controller.signal,
+            );
+          } catch (error) {
+            firstError ??= error;
+            controller.abort();
+            return;
+          }
         }
-        iteration++;
+      };
+      try {
+        // Allocate workers, never one promise or array entry per requested count.
+        const concurrency = config.parallel ? (config.parallelLimit ?? 4) : 1;
+        await Promise.all(
+          Array.from(
+            { length: Math.min(concurrency, config.maxIterations) },
+            () => work(),
+          ),
+        );
+        if (signal?.aborted) throw new Error("Execution cancelled");
+        if (firstError !== undefined) throw firstError;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
       }
     } else {
-      // while/until modes
       while (shouldContinue()) {
-        const result = await executeIteration(iteration, iteration);
-        if (result !== undefined) {
-          results.push(result);
-        }
+        if (signal?.aborted) throw new Error("Execution cancelled");
+        results[iteration] = await executeIteration(
+          iteration,
+          iteration,
+          signal,
+        );
         iteration++;
       }
     }
-
-    // Store results in output variable
-    setContextKey(context, config.outputVariable, results);
   } finally {
-    // Always restore loop depth, even on error (enables proper nesting)
-    setContextKey(context, "__loopDepth", previousLoopDepth);
+    // Retain ordered completed results even when interrupted; resuming an
+    // interrupted loop still requires operator review to prevent duplicate work.
+    setContextKey(context, config.outputVariable, results);
+    for (const binding of bindings) {
+      if (binding.present) setContextKey(context, binding.key, binding.value);
+      else deleteContextKey(context, binding.key);
+    }
   }
 
   log.info(
@@ -3190,9 +3316,21 @@ async function executeWebhook(
 async function executeSubPipeline(
   config: SubPipelineConfig,
   context: Record<string, unknown>,
+  parentRun: PipelineRun,
   signal?: AbortSignal,
 ): Promise<unknown> {
   const log = getLogger();
+  if (signal?.aborted) throw new Error("Sub-pipeline execution cancelled");
+  const timeout = config.timeout ?? 300000;
+  if (
+    config.waitForCompletion !== false &&
+    (!Number.isFinite(timeout) || timeout <= 0)
+  ) {
+    throw new PipelineExecutionError(
+      "INVALID_PIPELINE",
+      "Sub-pipeline timeout must be positive and finite",
+    );
+  }
 
   log.info(
     { pipelineId: config.pipelineId, version: config.version },
@@ -3227,61 +3365,94 @@ async function executeSubPipeline(
     params: inputs,
     triggeredBy: { type: "api" },
   });
-
-  if (config.waitForCompletion === false) {
-    // Return immediately without waiting
-    const result = {
-      runId: run.id,
-      pipelineId: config.pipelineId,
-      status: run.status,
-    };
-    setContextKey(context, config.outputVariable, result);
-    return result;
-  }
-
-  // Wait for completion with timeout
-  const timeout = config.timeout ?? 300000; // 5 minute default
+  let detached = false;
   const startTime = Date.now();
-
-  while (Date.now() - startTime < timeout) {
-    if (signal?.aborted) {
-      throw new Error("Sub-pipeline execution cancelled");
+  const settleOwnedChild = async (): Promise<void> => {
+    try {
+      // Never automatically acknowledge a child's uncertain cleanup. Preserve
+      // that evidence and pause the parent for the operator as well.
+      const currentRun = getRun(run.id);
+      if (runExecutionStates.get(run.id)?.cleanupError) {
+        throw new Error("Child cleanup requires operator review");
+      }
+      if (currentRun?.status === "running" || currentRun?.status === "paused") {
+        cancelRun(run.id);
+      }
+      await activeRunExecutions.get(run.id);
+      const saved = readPersistedRunState(run.id);
+      if (
+        !saved ||
+        !["completed", "failed", "cancelled"].includes(saved.status) ||
+        saved.executionState?.executionSettled !== true ||
+        saved.executionState.cleanupError
+      ) {
+        throw new Error(
+          "Child execution has no verified terminal cleanup receipt",
+        );
+      }
+    } catch (error) {
+      const message = `Sub-pipeline ${run.id} could not be safely stopped. Review its execution before resuming or cancelling this pipeline: ${error instanceof Error ? error.message : String(error)}`;
+      const parentState = runExecutionStates.get(parentRun.id);
+      if (parentState) parentState.cleanupError = message;
+      throw new PipelineExecutionError("RUN_CLEANUP_FAILED", message);
     }
+  };
 
-    const currentRun = getRun(run.id);
-    if (!currentRun) {
-      throw new Error(`Sub-pipeline run not found: ${run.id}`);
-    }
-
-    if (
-      currentRun.status === "completed" ||
-      currentRun.status === "failed" ||
-      currentRun.status === "cancelled"
-    ) {
+  try {
+    // Cancellation can race child admission. A detached child is independent
+    // only after its handoff succeeds, not merely because it was spawned.
+    if (signal?.aborted) throw new Error("Sub-pipeline execution cancelled");
+    if (config.waitForCompletion === false) {
       const result = {
-        runId: currentRun.id,
+        runId: run.id,
         pipelineId: config.pipelineId,
-        status: currentRun.status,
-        context: currentRun.context,
+        status: run.status,
       };
       setContextKey(context, config.outputVariable, result);
-
-      if (currentRun.status === "failed") {
-        throw new Error(`Sub-pipeline failed: ${currentRun.error?.message}`);
-      }
-
-      log.info(
-        { runId: currentRun.id, status: currentRun.status },
-        "[PIPELINE] Sub-pipeline step completed",
-      );
-
+      detached = true;
       return result;
     }
 
-    await sleep(1000); // Poll every second
+    for (;;) {
+      if (signal?.aborted) throw new Error("Sub-pipeline execution cancelled");
+      const currentRun = getRun(run.id);
+      if (!currentRun) throw new Error(`Sub-pipeline run not found: ${run.id}`);
+      if (runExecutionStates.get(run.id)?.cleanupError) {
+        throw new PipelineExecutionError(
+          "RUN_CLEANUP_FAILED",
+          "Sub-pipeline cleanup requires operator review",
+        );
+      }
+      if (["completed", "failed", "cancelled"].includes(currentRun.status)) {
+        // A visible terminal status can precede subprocess/agent cleanup.
+        // Retain the parent's worker slot until that execution is settled.
+        await activeRunExecutions.get(run.id);
+        const result = {
+          runId: currentRun.id,
+          pipelineId: config.pipelineId,
+          status: currentRun.status,
+          context: currentRun.context,
+        };
+        setContextKey(context, config.outputVariable, result);
+        if (currentRun.status !== "completed") {
+          throw new Error(
+            `Sub-pipeline ${currentRun.status}: ${currentRun.error?.message ?? run.id}`,
+          );
+        }
+        log.info(
+          { runId: currentRun.id, status: currentRun.status },
+          "[PIPELINE] Sub-pipeline step completed",
+        );
+        return result;
+      }
+      const remaining = timeout - (Date.now() - startTime);
+      if (remaining <= 0)
+        throw new Error(`Sub-pipeline timeout after ${timeout}ms`);
+      await sleep(Math.min(100, remaining), signal);
+    }
+  } finally {
+    if (!detached) await settleOwnedChild();
   }
-
-  throw new Error(`Sub-pipeline timeout after ${timeout}ms`);
 }
 
 // ============================================================================
@@ -3429,7 +3600,8 @@ async function executeStep(
   step: PipelineStep,
   run: PipelineRun,
   pipeline: Pipeline,
-  executeStepsById: (stepIds: string[], signal?: AbortSignal) => Promise<void>,
+  scope: StepExecutionScope,
+  executeStepsById: ExecuteSteps,
   signal?: AbortSignal,
 ): Promise<StepResult> {
   const log = getLogger();
@@ -3447,7 +3619,7 @@ async function executeStep(
 
   // Check condition
   if (step.condition) {
-    const shouldExecute = evaluateCondition(step.condition, run.context);
+    const shouldExecute = evaluateCondition(step.condition, scope.context);
     if (!shouldExecute) {
       log.info(
         { stepId: step.id, condition: step.condition },
@@ -3471,6 +3643,10 @@ async function executeStep(
 
   // Determine if error is retryable
   const isRetryable = (error: unknown): boolean => {
+    // Leaf steps own their retries. Retrying a control-flow container repeats
+    // children that already completed and can duplicate external effects.
+    if (["loop", "parallel", "conditional", "sub_pipeline"].includes(step.type))
+      return false;
     if (
       error instanceof PipelineExecutionError &&
       (APPROVAL_FAILURE_CODES.has(error.code) ||
@@ -3501,7 +3677,7 @@ async function executeStep(
               type: "agent_task";
               config: AgentTaskConfig;
             };
-            return executeAgentTask(config.config, run.context, run, signal);
+            return executeAgentTask(config.config, scope.context, run, signal);
           }
           case "conditional": {
             const config = step.config as {
@@ -3510,7 +3686,7 @@ async function executeStep(
             };
             return executeConditional(
               config.config,
-              run.context,
+              scope.context,
               executeStepsById,
             );
           }
@@ -3519,7 +3695,14 @@ async function executeStep(
               type: "parallel";
               config: ParallelConfig;
             };
-            return executeParallel(config.config, executeStepsById, signal);
+            return executeParallel(
+              config.config,
+              run,
+              step.id,
+              scope,
+              executeStepsById,
+              signal,
+            );
           }
           case "approval": {
             const config = step.config as {
@@ -3530,6 +3713,7 @@ async function executeStep(
               step,
               run,
               config.config,
+              scope,
               signal,
             );
             if (!approval.approved) {
@@ -3547,7 +3731,7 @@ async function executeStep(
             };
             const result = await executeScript(
               config.config,
-              run.context,
+              scope.context,
               signal,
             );
             if (result.exitCode !== 0) {
@@ -3561,35 +3745,41 @@ async function executeStep(
             const config = step.config as { type: "loop"; config: LoopConfig };
             return executeLoop(
               config.config,
-              run.context,
+              step.id,
+              scope,
               executeStepsById,
               signal,
             );
           }
           case "wait": {
             const config = step.config as { type: "wait"; config: WaitConfig };
-            return executeWait(config.config, run.context, run, step, signal);
+            return executeWait(config.config, scope.context, run, step, signal);
           }
           case "transform": {
             const config = step.config as {
               type: "transform";
               config: TransformConfig;
             };
-            return executeTransform(config.config, run.context);
+            return executeTransform(config.config, scope.context);
           }
           case "webhook": {
             const config = step.config as {
               type: "webhook";
               config: WebhookConfig;
             };
-            return executeWebhook(config.config, run.context, signal);
+            return executeWebhook(config.config, scope.context, signal);
           }
           case "sub_pipeline": {
             const config = step.config as {
               type: "sub_pipeline";
               config: SubPipelineConfig;
             };
-            return executeSubPipeline(config.config, run.context, signal);
+            return executeSubPipeline(
+              config.config,
+              scope.context,
+              run,
+              signal,
+            );
           }
           default:
             throw new Error(`Unknown step type: ${step.type}`);
@@ -3687,6 +3877,39 @@ function getRootStepIds(steps: PipelineStep[]): string[] {
         "Webhook wait timeout must be between 1 and 2147483647 milliseconds",
       );
     }
+    if (step.config.type === "loop") {
+      const config = step.config.config;
+      for (const key of [
+        config.itemVariable,
+        config.indexVariable,
+        config.outputVariable,
+      ]) {
+        assertSafePipelineContextKey(key, "loop variable");
+      }
+      if (
+        !Number.isSafeInteger(config.maxIterations) ||
+        config.maxIterations < 1 ||
+        (config.mode === "times" &&
+          (!Number.isSafeInteger(config.count) || (config.count ?? -1) < 0)) ||
+        (config.parallelLimit !== undefined &&
+          (!Number.isInteger(config.parallelLimit) ||
+            config.parallelLimit < 1 ||
+            config.parallelLimit > MAX_PARALLEL_LOOP_CONCURRENCY)) ||
+        new Set([
+          config.itemVariable,
+          config.indexVariable,
+          config.outputVariable,
+        ]).size !== 3 ||
+        (config.parallel &&
+          config.mode !== "for_each" &&
+          config.mode !== "times")
+      ) {
+        throw new PipelineExecutionError(
+          "INVALID_PIPELINE",
+          `Loop ${step.id} requires distinct variables, valid iteration limits, and parallel concurrency between 1 and ${MAX_PARALLEL_LOOP_CONCURRENCY}. Only for_each and times loops support parallel iterations.`,
+        );
+      }
+    }
     stepMap.set(step.id, step);
     let children: string[] = [];
     switch (step.config.type) {
@@ -3734,6 +3957,44 @@ function getRootStepIds(steps: PipelineStep[]): string[] {
           "INVALID_PIPELINE",
           `Dependency ${dependency} of step ${step.id} not found`,
         );
+      }
+    }
+  }
+
+  const descendants = (id: string, result = new Set<string>()): Set<string> => {
+    if (result.has(id)) return result;
+    result.add(id);
+    for (const child of childrenById.get(id) ?? []) descendants(child, result);
+    return result;
+  };
+  for (const step of steps) {
+    if (step.config.type === "parallel") {
+      const seen = new Set<string>();
+      for (const child of step.config.config.steps) {
+        for (const id of descendants(child)) {
+          if (seen.has(id)) {
+            throw new PipelineExecutionError(
+              "INVALID_PIPELINE",
+              `Parallel step ${step.id} shares child ${id} between branches. Give each branch its own steps.`,
+            );
+          }
+          seen.add(id);
+        }
+      }
+    }
+    if (step.config.type === "loop" && step.config.config.parallel) {
+      for (const id of descendants(step.id)) {
+        const child = stepMap.get(id)!;
+        if (
+          child.type === "approval" ||
+          (child.config.type === "wait" &&
+            child.config.config.mode === "webhook")
+        ) {
+          throw new PipelineExecutionError(
+            "INVALID_PIPELINE",
+            `Parallel loop ${step.id} contains interactive step ${id}. Approval and webhook waits require sequential iterations so each decision addresses exactly one execution.`,
+          );
+        }
       }
     }
   }
@@ -3811,33 +4072,45 @@ async function executePipeline(
 
   // Build step lookup from the run's copy of steps
   const stepMap = new Map(run.steps.map((s) => [s.id, s]));
+  const rootScope: StepExecutionScope = {
+    context: run.context,
+    completed: new Set(run.executedStepIds),
+    loopDepth: 0,
+    concurrentIterations: false,
+    path: [],
+  };
+  const activeIterations = new Map<string, number>();
+  const iterationFailures = new Map<string, StepResult>();
 
   // Helper to execute steps by ID
   const executeStepsById = async (
     stepIds: string[],
     executionSignal = signal,
+    scope = rootScope,
   ): Promise<void> => {
     for (const stepId of stepIds) {
       if (executionSignal.aborted) {
         throw new Error("Execution cancelled");
       }
 
-      const step = stepMap.get(stepId);
-      if (!step) {
+      const summaryStep = stepMap.get(stepId);
+      if (!summaryStep) {
         throw new Error(`Step ${stepId} not found`);
       }
+      // Concurrent iterations execute separate step objects. The persisted
+      // definition holds aggregate status, never the mutable invocation state.
+      const step = scope.concurrentIterations
+        ? { ...summaryStep, status: "pending" as StepStatus, result: undefined }
+        : summaryStep;
 
-      // Skip if already executed - BUT not when inside a loop
-      // The __loopDepth context variable tracks loop nesting depth
-      const loopDepth = (run.context["__loopDepth"] as number) ?? 0;
-      if (loopDepth === 0 && run.executedStepIds.includes(stepId)) {
+      if (scope.loopDepth === 0 && scope.completed.has(stepId)) {
         continue;
       }
 
       // Check dependencies
       if (step.dependsOn?.length) {
         const unmetDeps = step.dependsOn.filter(
-          (depId) => !run.executedStepIds.includes(depId),
+          (depId) => !scope.completed.has(depId),
         );
         if (unmetDeps.length > 0) {
           throw new Error(
@@ -3849,7 +4122,15 @@ async function executePipeline(
       // Update step status
       step.status = "running";
       step.startedAt = new Date();
-      run.currentStepIndex = run.steps.indexOf(step);
+      if (scope.concurrentIterations) {
+        activeIterations.set(stepId, (activeIterations.get(stepId) ?? 0) + 1);
+        summaryStep.startedAt ??= step.startedAt;
+        summaryStep.status = iterationFailures.has(stepId)
+          ? "failed"
+          : "running";
+        summaryStep.completedAt = undefined;
+      }
+      run.currentStepIndex = run.steps.indexOf(summaryStep);
       persistRunToDb(run);
 
       // Execute the step
@@ -3857,10 +4138,19 @@ async function executePipeline(
         step,
         run,
         pipeline,
-        (childIds, childSignal) =>
-          executeStepsById(childIds, childSignal ?? executionSignal),
+        scope,
+        (childIds, childSignal, childScope) =>
+          executeStepsById(
+            childIds,
+            childSignal ?? executionSignal,
+            childScope ?? scope,
+          ),
         executionSignal,
       );
+
+      if (scope.concurrentIterations) {
+        activeIterations.set(stepId, (activeIterations.get(stepId) ?? 1) - 1);
+      }
 
       if (executionSignal.aborted) {
         step.status = run.status === "paused" ? "pending" : "cancelled";
@@ -3873,6 +4163,12 @@ async function executePipeline(
                 durationMs: result.durationMs,
                 retryCount: result.retryCount,
               };
+        if (scope.concurrentIterations && !activeIterations.get(stepId)) {
+          summaryStep.status = iterationFailures.has(stepId)
+            ? "failed"
+            : step.status;
+          summaryStep.result = iterationFailures.get(stepId) ?? step.result;
+        }
         throw new Error("Execution cancelled");
       }
 
@@ -3882,22 +4178,34 @@ async function executePipeline(
       }
       step.completedAt = new Date();
       step.result = result;
+      if (scope.concurrentIterations) {
+        if (!result.success) iterationFailures.set(stepId, result);
+        summaryStep.result = iterationFailures.get(stepId) ?? result;
+        summaryStep.status = iterationFailures.has(stepId)
+          ? "failed"
+          : activeIterations.get(stepId)
+            ? "running"
+            : step.status;
+        if (!activeIterations.get(stepId))
+          summaryStep.completedAt = step.completedAt;
+      }
 
       // Update context with step output
       if (result.output !== undefined) {
-        run.context[`step_${stepId}_output`] = result.output;
+        setContextKey(scope.context, `step_${stepId}_output`, result.output);
       }
 
       // Mark step as executed (avoid duplicates from loop iterations)
       const requiresStop =
         APPROVAL_FAILURE_CODES.has(result.error?.code ?? "") ||
-        result.error?.code === "RUN_CLEANUP_FAILED";
-      if (
-        (result.success || (step.continueOnFailure && !requiresStop)) &&
-        !run.executedStepIds.includes(stepId)
-      ) {
-        run.executedStepIds.push(stepId);
+        result.error?.code === "RUN_CLEANUP_FAILED" ||
+        result.error?.code === "PARALLEL_CONTEXT_CONFLICT";
+      if (result.success || (step.continueOnFailure && !requiresStop)) {
+        scope.completed.add(stepId);
+        if (!run.executedStepIds.includes(stepId))
+          run.executedStepIds.push(stepId);
       }
+      scope.checkpoint?.();
       persistRunToDb(run);
 
       // Handle failure

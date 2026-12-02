@@ -23,6 +23,38 @@ leaves the newer definition intact. Reload before applying changes to that versi
 Invalid step references, duplicate IDs, control-flow cycles, and impossible dependency
 ordering are rejected before the API saves the definition.
 
+## Parallel branches and loops
+
+Parallel branches receive independent snapshots of the parent context. Their
+outputs are joined when the branches settle. Use distinct output variables:
+different writes to the same top-level context key fail the run with
+`PARALLEL_CONTEXT_CONFLICT` instead of choosing a result based on completion timing.
+Branch variables and completed child IDs are checkpointed together, so explicit
+recovery after a Gateway restart preserves the inputs of unfinished branch steps.
+
+For `for_each` and `times` loops, set `parallel: true` to run iterations concurrently.
+`parallelLimit` defaults to 4 and accepts 1–64 workers. `maxIterations` remains a
+hard limit. Collections can be context paths such as `tasks`, or direct references
+such as `${context.tasks}`. Each parallel iteration receives its own copy of the
+context, including nested objects. The loop's `outputVariable` contains the final
+step output from each iteration in input order, regardless of completion order.
+Private iteration mutations are not merged into the parent context.
+
+Sequential loops share their accumulator context. Nested loops restore the outer
+item/index bindings when they finish, including after errors. `while` and `until`
+loops remain sequential because each condition depends on the preceding iteration.
+Approval gates and incoming-webhook waits also require sequential iterations so a
+review or callback always identifies one execution. The API rejects unsupported
+parallel combinations before starting any work.
+
+An iteration failure stops new admission and waits for active workers to stop.
+Leaf steps apply their retry policy; control-flow containers do not automatically
+repeat already completed children. Waited sub-pipelines are cancelled and settled
+with their parent. `waitForCompletion: false` explicitly detaches a child after
+successful handoff. Unconfirmed child cleanup pauses both runs for review.
+An interrupted loop cannot be resumed automatically; inspect completed iteration
+effects before starting replacement work.
+
 ## Schedules
 
 Schedule triggers use five fields: minute, hour, day of month, month, day of week.
