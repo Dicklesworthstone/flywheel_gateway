@@ -17,16 +17,18 @@ import {
 import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { Hono } from "hono";
-import { agents, db } from "../db";
+import { agents, db, sqlite } from "../db";
 import { checkpoints } from "../routes/checkpoints";
 import {
   captureAgentCheckpointState,
   getAgentDriver,
   getManagedAgent,
+  sendMessage,
   spawnAgent,
   terminateAgent,
   withAgentContextMutation,
 } from "../services/agent";
+import { removeAutoCheckpointService } from "../services/auto-checkpoint.service";
 import {
   createCheckpoint,
   getAgentCheckpoints,
@@ -175,6 +177,155 @@ describe("Live checkpoint restoration routes", () => {
       },
     );
   }
+
+  function configureAuto(agentId: string, body: Record<string, unknown>) {
+    return app.request(`/sessions/${agentId}/checkpoints/auto`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function waitForCheckpointCount(agentId: string, count: number) {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      const saved = await getAgentCheckpoints(agentId);
+      if (saved.length === count) return saved;
+      await Bun.sleep(5);
+    }
+    throw new Error(`Expected ${count} automatic checkpoints`);
+  }
+
+  test("real cumulative provider usage triggers restorable checkpoints for each new token interval", async () => {
+    const agentId = await createSource();
+    const configured = await configureAuto(agentId, {
+      intervalMinutes: 0,
+      messageCountThreshold: 0,
+      tokenThreshold: 36,
+      cooldownSeconds: 0,
+    });
+    expect(configured.status).toBe(200);
+    expect((await configured.json()).data.active).toBe(true);
+    await sendMessage(agentId, "user", "Make the first durable change");
+    await waitForIdle(agentId);
+    const [first] = await waitForCheckpointCount(agentId, 1);
+    expect(first!.tokenUsage.totalTokens).toBe(36);
+    expect(
+      (await restoreCheckpoint(first!.id)).conversationHistory,
+    ).toMatchObject([
+      ...sourceHistory,
+      { role: "user", content: "Make the first durable change" },
+      { role: "assistant", content: "The requested work is recorded" },
+    ]);
+
+    await sendMessage(agentId, "user", "Make the second durable change");
+    await waitForIdle(agentId);
+    const saved = await waitForCheckpointCount(agentId, 2);
+    expect(
+      saved.map((item) => item.tokenUsage.totalTokens).sort((a, b) => a - b),
+    ).toEqual([36, 72]);
+    const status = await app.request(`/sessions/${agentId}/checkpoints/auto`);
+    expect((await status.json()).data.state.checkpointCount).toBe(2);
+  });
+
+  test("disable survives service reconstruction and re-enable updates the existing live policy", async () => {
+    const agentId = await createSource();
+    expect(
+      (
+        await configureAuto(agentId, {
+          intervalMinutes: 0,
+          messageCountThreshold: 1,
+          tokenThreshold: 0,
+          cooldownSeconds: 0,
+        })
+      ).status,
+    ).toBe(200);
+    await sendMessage(agentId, "user", "Save this message milestone");
+    await waitForIdle(agentId);
+    await waitForCheckpointCount(agentId, 1);
+    const disabled = await app.request(
+      `/sessions/${agentId}/checkpoints/auto`,
+      { method: "DELETE" },
+    );
+    expect(disabled.status).toBe(200);
+    removeAutoCheckpointService(agentId);
+    const reconstructed = await configureAuto(agentId, {});
+    expect((await reconstructed.json()).data).toMatchObject({
+      active: false,
+      config: { enabled: false, messageCountThreshold: 1 },
+    });
+    await sendMessage(agentId, "user", "Keep automatic capture disabled");
+    await waitForIdle(agentId);
+    expect((await getAgentCheckpoints(agentId)).length).toBe(1);
+
+    const enabled = await configureAuto(agentId, {
+      enabled: true,
+      descriptionPrefix: "Re-enabled",
+    });
+    expect((await enabled.json()).data).toMatchObject({
+      active: true,
+      config: { enabled: true },
+    });
+    await sendMessage(agentId, "user", "Capture after explicit re-enable");
+    await waitForIdle(agentId);
+    const saved = await waitForCheckpointCount(agentId, 2);
+    expect(
+      saved.some((item) => item.description?.startsWith("Re-enabled:")),
+    ).toBe(true);
+  });
+
+  test("automatic checkpoint endpoints reject invalid policies and unknown owners", async () => {
+    const agentId = await createSource();
+    const malformed = await app.request(
+      `/sessions/${agentId}/checkpoints/auto`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{broken",
+      },
+    );
+    expect(malformed.status).toBe(400);
+    expect(
+      (await configureAuto(agentId, { messageCountThreshold: 0.5 })).status,
+    ).toBe(400);
+    expect((await configureAuto("missing-auto-owner", {})).status).toBe(404);
+    expect(
+      (
+        await app.request("/sessions/missing-auto-owner/checkpoints/auto", {
+          method: "DELETE",
+        })
+      ).status,
+    ).toBe(404);
+  });
+
+  test("checkpoint bookkeeping failure never turns an accepted provider prompt into a failed send", async () => {
+    const agentId = await createSource();
+    await configureAuto(agentId, {
+      intervalMinutes: 0,
+      messageCountThreshold: 1,
+      tokenThreshold: 0,
+      cooldownSeconds: 0,
+    });
+    sqlite.exec(`CREATE TEMP TRIGGER reject_auto_message BEFORE INSERT ON gateway_kv_store
+      WHEN NEW.namespace = 'agent_auto_checkpoint' AND NEW.key = '${agentId}'
+        AND json_extract(NEW.value_json, '$.state.messageCount') > 0
+      BEGIN SELECT RAISE(ABORT, 'checkpoint bookkeeping unavailable'); END`);
+    try {
+      const sent = await sendMessage(
+        agentId,
+        "user",
+        "Execute this prompt exactly once",
+      );
+      expect(sent.messageId).toBeDefined();
+      expect(sent.state).toBe("processing");
+      await waitForIdle(agentId);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.prompt).toEndWith("Execute this prompt exactly once");
+      expect((await getAgentCheckpoints(agentId)).length).toBe(0);
+    } finally {
+      sqlite.exec("DROP TRIGGER reject_auto_message");
+    }
+  });
 
   test("restores the actual provider conversation and preserves a safety checkpoint", async () => {
     const agentId = await createSource();

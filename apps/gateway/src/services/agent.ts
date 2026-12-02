@@ -73,6 +73,8 @@ import {
 } from "./agent-state-machine";
 import { audit } from "./audit";
 import {
+  type AutoCheckpointConfig,
+  getAllAutoCheckpointServices,
   getAutoCheckpointService,
   removeAutoCheckpointService,
 } from "./auto-checkpoint.service";
@@ -204,6 +206,89 @@ const contextPackGenerations = new WeakMap<AgentRecord, string>();
 function stopUsageObserver(agentId: string): void {
   usageObservers.get(agentId)?.();
   usageObservers.delete(agentId);
+  checkpointUsageTasks.delete(agentId);
+}
+
+const checkpointUsageTasks = new Map<
+  string,
+  { dirty: boolean; promise: Promise<void> }
+>();
+
+/** Read the driver's cumulative counter, not an individual billable delta.
+ * Coalesce overlapping samples and fence completions to the same live owner.
+ */
+function observeAutoCheckpointUsage(
+  agentId: string,
+  driver: AgentDriver,
+): void {
+  const service = getAllAutoCheckpointServices().get(agentId);
+  const record = agents.get(agentId);
+  if (!service || !record) return;
+  const existing = checkpointUsageTasks.get(agentId);
+  if (existing) {
+    existing.dirty = true;
+    return;
+  }
+  const task = { dirty: true, promise: Promise.resolve() };
+  task.promise = (async () => {
+    while (task.dirty) {
+      task.dirty = false;
+      const state = await driver.getState(agentId);
+      if (
+        agents.get(agentId) !== record ||
+        getAllAutoCheckpointServices().get(agentId) !== service
+      )
+        return;
+      await service.onTokenUsage(state.tokenUsage);
+    }
+  })()
+    .catch((error) => {
+      getLogger().warn(
+        { error, agentId },
+        "Automatic checkpoint usage sample failed",
+      );
+    })
+    .finally(() => {
+      if (checkpointUsageTasks.get(agentId) !== task) return;
+      checkpointUsageTasks.delete(agentId);
+      // A usage event can arrive after the loop exits but before this finalizer.
+      // Hand that last sample to a fresh task instead of dropping the threshold.
+      if (
+        task.dirty &&
+        agents.get(agentId) === record &&
+        getAllAutoCheckpointServices().get(agentId) === service
+      )
+        observeAutoCheckpointUsage(agentId, driver);
+    });
+  checkpointUsageTasks.set(agentId, task);
+}
+
+/** Apply a policy to the actual managed agent and capture restorable state. */
+export function configureAgentAutoCheckpoints(
+  agentId: string,
+  config?: Partial<AutoCheckpointConfig>,
+) {
+  const record = agents.get(agentId);
+  if (!record)
+    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  const driver = getAgentDriver(agentId);
+  const service = getAutoCheckpointService(agentId, config);
+  service.setStateProvider(async () => {
+    if (agents.get(agentId) !== record)
+      throw new AgentError("AGENT_NOT_FOUND", "Checkpoint owner changed");
+    const state = await captureAgentCheckpointState(agentId, {
+      requireDriverCheckpoint: true,
+    });
+    if (agents.get(agentId) !== record)
+      throw new AgentError(
+        "AGENT_NOT_FOUND",
+        "Checkpoint owner changed during capture",
+      );
+    return state;
+  });
+  service.start();
+  observeAutoCheckpointUsage(agentId, driver);
+  return service;
 }
 
 function startAgentMonitor(agentId: string, driver: AgentDriver): void {
@@ -223,6 +308,7 @@ function startAgentMonitor(agentId: string, driver: AgentDriver): void {
           );
           recordAgentErrorEvent(agentId, "cost_accounting_pending");
         });
+        observeAutoCheckpointUsage(agentId, driver);
       }),
     );
   }
@@ -334,6 +420,7 @@ async function handleAgentEvents(
             // Ignore invalid transitions
             log.warn({ err, agentId }, "Failed to mark agent idle");
           }
+          observeAutoCheckpointUsage(agentId, drv);
         } else if (newState === "stalled") {
           try {
             markAgentPaused(agentId, "timeout");
@@ -368,6 +455,8 @@ async function handleAgentEvents(
             "Agent usage accounting is pending",
           );
           recordAgentErrorEvent(agentId, "cost_accounting_pending");
+        } finally {
+          observeAutoCheckpointUsage(agentId, drv);
         }
       }
 
@@ -2530,9 +2619,7 @@ export async function spawnAgent(config: {
     );
 
     // Initialize auto-checkpointing for the agent
-    const acs = getAutoCheckpointService(agentId);
-    acs.setStateProvider(async () => captureAgentCheckpointState(agentId));
-    acs.start();
+    configureAgentAutoCheckpoints(agentId);
 
     audit({
       action: "agent.spawn",
@@ -3171,7 +3258,16 @@ async function sendAgentMessage(
     record.messagesReceived++;
 
     // Notify auto-checkpoint system of new message
-    await getAutoCheckpointService(agentId).onMessage();
+    try {
+      await getAllAutoCheckpointServices().get(agentId)?.onMessage();
+    } catch (error) {
+      // The driver has accepted the prompt. Checkpoint bookkeeping failure
+      // must not report a failed send and invite a duplicate user retry.
+      log.warn(
+        { error, agentId },
+        "Automatic checkpoint message tracking failed",
+      );
+    }
 
     // Note: Transition back to READY happens when agent finishes processing
     // This is typically detected through output events or polling
@@ -3827,9 +3923,7 @@ export async function initializeAgentService(): Promise<void> {
       hydrateAgentState(row.id, lifecycleState);
 
       // Initialize auto-checkpointing
-      const acs = getAutoCheckpointService(row.id);
-      acs.setStateProvider(async () => captureAgentCheckpointState(row.id));
-      acs.start();
+      configureAgentAutoCheckpoints(row.id);
 
       restored++;
     } catch (err) {

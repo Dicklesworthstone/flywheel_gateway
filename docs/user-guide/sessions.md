@@ -89,11 +89,42 @@ Checkpoints capture session state at specific points:
 
 ### Automatic Checkpoints
 
-The gateway creates checkpoints:
+For drivers that expose restorable conversation and tool state, the gateway can
+create checkpoints on a time interval, after a number of accepted messages, or
+after a number of newly consumed tokens. The defaults are five minutes, 50
+messages, and 10,000 new tokens, with a 30-second cooldown. Token thresholds use
+the driver's cumulative usage and reset their baseline after each checkpoint;
+repeated usage reports do not count the same work again.
 
-- Before tool execution
-- After significant output
-- On state transitions
+Configure a live session with `POST /sessions/:sessionId/checkpoints/auto`:
+
+```json
+{
+  "enabled": true,
+  "intervalMinutes": 5,
+  "messageCountThreshold": 50,
+  "tokenThreshold": 10000,
+  "cooldownSeconds": 30,
+  "compressAutoCheckpoints": true
+}
+```
+
+Set an individual threshold or interval to zero to disable that trigger. A
+threshold reached during cooldown is checked again when the cooldown ends,
+without requiring another prompt. Concurrent triggers share one capture.
+
+`GET /sessions/:sessionId/checkpoints/auto` reports the active state, saved
+configuration, and checkpoint progress. `DELETE` at that URL persistently
+disables automatic capture; sending another message does not enable it again.
+Use `POST` with `{"enabled":true}` to re-enable it. Policies and their progress
+are stored in SQLite and reloaded when the managed session is recovered.
+
+Include `"triggerNow": true` to request an explicit checkpoint immediately.
+Automatic capture requires a real driver checkpoint and does not substitute an
+output-only transcript when the driver cannot provide restorable state. If the
+checkpoint is created but recording scheduler progress fails, the result keeps
+`created: true` and the checkpoint ID and includes a `warning`; the checkpoint
+can still be restored.
 
 ### Restoring from Checkpoint
 

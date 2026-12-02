@@ -14,12 +14,14 @@
  *   autoCheckpoint.onTokenUsage(usage); // Track tokens
  */
 
+import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
 import {
   type CompressionStats,
   type CreateCheckpointOptions,
   createCheckpoint,
 } from "./checkpoint";
+import { kvGet, kvSet } from "./kv-persistence.service";
 
 // ============================================================================
 // Types
@@ -35,7 +37,7 @@ export interface AutoCheckpointConfig {
   intervalMinutes: number;
   /** Create checkpoint every N messages (0 = disabled) */
   messageCountThreshold: number;
-  /** Create checkpoint when total tokens exceed this value (0 = disabled) */
+  /** Newly consumed tokens between checkpoints (0 = disabled) */
   tokenThreshold: number;
   /** Minimum time between checkpoints in seconds (cooldown) */
   cooldownSeconds: number;
@@ -57,6 +59,33 @@ export const DEFAULT_AUTO_CHECKPOINT_CONFIG: AutoCheckpointConfig = {
   compressAutoCheckpoints: true,
   descriptionPrefix: "Auto-checkpoint",
 };
+
+export const AutoCheckpointConfigSchema = z
+  .object({
+    enabled: z.boolean(),
+    intervalMinutes: z.number().min(0).max(1440),
+    messageCountThreshold: z.number().int().min(0).max(10000),
+    tokenThreshold: z.number().int().min(0).max(10000000),
+    cooldownSeconds: z.number().min(0).max(3600),
+    compressAutoCheckpoints: z.boolean(),
+    descriptionPrefix: z.string().max(100),
+  })
+  .strict();
+
+const POLICY_NAMESPACE = "agent_auto_checkpoint";
+const REQUIRED = { required: true } as const;
+const StoredPolicySchema = z.object({
+  version: z.literal(1),
+  config: AutoCheckpointConfigSchema,
+  state: z.object({
+    messageCount: z.number().int().nonnegative(),
+    totalTokens: z.number().int().nonnegative(),
+    lastCheckpointAt: z.string().datetime().nullable(),
+    lastCheckpointId: z.string().nullable(),
+    checkpointCount: z.number().int().nonnegative(),
+  }),
+  checkpointedTokens: z.number().int().nonnegative(),
+});
 
 /**
  * Trigger type for auto-checkpoints.
@@ -87,6 +116,8 @@ export interface AutoCheckpointResult {
   trigger?: AutoCheckpointTrigger;
   reason?: string;
   compressionStats?: CompressionStats;
+  /** The checkpoint exists, but its scheduler bookkeeping needs persistence. */
+  warning?: string;
 }
 
 // ============================================================================
@@ -98,11 +129,16 @@ export interface AutoCheckpointResult {
  */
 export class AutoCheckpointService {
   private readonly agentId: string;
-  private readonly config: AutoCheckpointConfig;
+  private config: AutoCheckpointConfig;
   private state: AutoCheckpointState;
   private intervalTimer: ReturnType<typeof setInterval> | null = null;
-  /** Guard against overlapping interval-triggered checkpoints */
-  private checkpointInProgress = false;
+  private running = false;
+  private generation = 0;
+  private checkpointedTokens = 0;
+  private usageEpoch = 0;
+  /** All trigger sources share one capture, including manual requests. */
+  private inFlight: Promise<AutoCheckpointResult> | null = null;
+  private thresholdTimer: ReturnType<typeof setTimeout> | null = null;
   private stateProvider:
     | (() => Promise<{
         conversationHistory: unknown[];
@@ -118,7 +154,16 @@ export class AutoCheckpointService {
 
   constructor(agentId: string, config: Partial<AutoCheckpointConfig> = {}) {
     this.agentId = agentId;
-    this.config = { ...DEFAULT_AUTO_CHECKPOINT_CONFIG, ...config };
+    const savedValue = kvGet<unknown>(POLICY_NAMESPACE, agentId, REQUIRED);
+    const saved =
+      savedValue === undefined
+        ? undefined
+        : StoredPolicySchema.parse(savedValue);
+    this.config = AutoCheckpointConfigSchema.parse({
+      ...DEFAULT_AUTO_CHECKPOINT_CONFIG,
+      ...saved?.config,
+      ...config,
+    });
     this.state = {
       messageCount: 0,
       totalTokens: 0,
@@ -126,6 +171,55 @@ export class AutoCheckpointService {
       lastCheckpointId: null,
       checkpointCount: 0,
     };
+    if (saved) {
+      this.state = {
+        ...saved.state,
+        lastCheckpointAt: saved.state.lastCheckpointAt
+          ? new Date(saved.state.lastCheckpointAt)
+          : null,
+      };
+      this.checkpointedTokens = saved.checkpointedTokens;
+    }
+    this.persist();
+  }
+
+  private persist(config = this.config): void {
+    kvSet(
+      POLICY_NAMESPACE,
+      this.agentId,
+      {
+        version: 1,
+        config,
+        state: {
+          ...this.state,
+          lastCheckpointAt: this.state.lastCheckpointAt?.toISOString() ?? null,
+        },
+        checkpointedTokens: this.checkpointedTokens,
+      },
+      REQUIRED,
+    );
+  }
+
+  configure(config: Partial<AutoCheckpointConfig>): void {
+    const next = AutoCheckpointConfigSchema.parse({
+      ...this.config,
+      ...config,
+    });
+    // A rejected policy update must leave the previous scheduler running.
+    // No await separates this durable write from activating the new policy.
+    this.persist(next);
+    const wasRunning = this.running;
+    this.stop();
+    this.config = next;
+    if (wasRunning) this.start();
+  }
+
+  isActive(): boolean {
+    return this.running && this.config.enabled;
+  }
+
+  async settle(): Promise<void> {
+    await this.inFlight;
   }
 
   /**
@@ -140,9 +234,10 @@ export class AutoCheckpointService {
    * Start the auto-checkpoint service.
    */
   start(): void {
-    if (!this.config.enabled) {
+    if (this.running || !this.config.enabled) {
       return;
     }
+    this.running = true;
 
     const log = getLogger();
     log.info(
@@ -156,17 +251,8 @@ export class AutoCheckpointService {
     // Start interval timer if configured
     if (this.config.intervalMinutes > 0) {
       const intervalMs = this.config.intervalMinutes * 60 * 1000;
-      this.intervalTimer = setInterval(async () => {
-        // Skip if a checkpoint is already in progress (prevents overlap)
-        if (this.checkpointInProgress) {
-          return;
-        }
-        this.checkpointInProgress = true;
-        try {
-          await this.tryCheckpoint("interval");
-        } finally {
-          this.checkpointInProgress = false;
-        }
+      this.intervalTimer = setInterval(() => {
+        void this.tryCheckpoint("interval");
       }, intervalMs);
 
       // Ensure the interval doesn't prevent process exit
@@ -174,16 +260,21 @@ export class AutoCheckpointService {
         this.intervalTimer.unref();
       }
     }
+    this.scheduleThresholdCheck();
   }
 
   /**
    * Stop the auto-checkpoint service.
    */
   stop(): void {
+    this.running = false;
+    this.generation++;
     if (this.intervalTimer) {
       clearInterval(this.intervalTimer);
       this.intervalTimer = null;
     }
+    if (this.thresholdTimer) clearTimeout(this.thresholdTimer);
+    this.thresholdTimer = null;
 
     const log = getLogger();
     log.info(
@@ -199,7 +290,13 @@ export class AutoCheckpointService {
    * Track a new message and check if checkpoint is needed.
    */
   async onMessage(): Promise<AutoCheckpointResult> {
+    if (!this.isActive())
+      return {
+        created: false,
+        reason: "Auto-checkpointing is stopped or disabled",
+      };
     this.state.messageCount++;
+    this.persist();
 
     if (
       this.config.messageCountThreshold > 0 &&
@@ -219,11 +316,27 @@ export class AutoCheckpointService {
     completionTokens: number;
     totalTokens: number;
   }): Promise<AutoCheckpointResult> {
+    if (!Number.isSafeInteger(usage.totalTokens) || usage.totalTokens < 0)
+      throw new Error("Token usage must be a nonnegative safe integer");
+    // A restored provider transcript can reset its cumulative counter. Start
+    // the next interval from that observed counter, without counting old work.
+    if (usage.totalTokens < this.state.totalTokens) {
+      this.usageEpoch++;
+      this.checkpointedTokens = usage.totalTokens;
+    }
     this.state.totalTokens = usage.totalTokens;
+    if (!this.config.enabled) this.checkpointedTokens = usage.totalTokens;
+    this.persist();
+    if (!this.isActive())
+      return {
+        created: false,
+        reason: "Auto-checkpointing is stopped or disabled",
+      };
 
     if (
       this.config.tokenThreshold > 0 &&
-      this.state.totalTokens >= this.config.tokenThreshold
+      this.state.totalTokens - this.checkpointedTokens >=
+        this.config.tokenThreshold
     ) {
       return await this.tryCheckpoint("token_threshold");
     }
@@ -252,20 +365,73 @@ export class AutoCheckpointService {
     return { ...this.config };
   }
 
+  private pendingTrigger(): AutoCheckpointTrigger | undefined {
+    if (
+      this.config.tokenThreshold > 0 &&
+      this.state.totalTokens - this.checkpointedTokens >=
+        this.config.tokenThreshold
+    )
+      return "token_threshold";
+    if (
+      this.config.messageCountThreshold > 0 &&
+      this.state.messageCount >= this.config.messageCountThreshold
+    )
+      return "message_count";
+    return undefined;
+  }
+
+  /** A threshold reached during cooldown must not need another user prompt. */
+  private scheduleThresholdCheck(): void {
+    if (this.thresholdTimer || !this.isActive() || !this.pendingTrigger())
+      return;
+    const elapsed = this.state.lastCheckpointAt
+      ? Date.now() - this.state.lastCheckpointAt.getTime()
+      : Infinity;
+    const delay = Math.max(25, this.config.cooldownSeconds * 1000 - elapsed);
+    this.thresholdTimer = setTimeout(() => {
+      this.thresholdTimer = null;
+      const trigger = this.pendingTrigger();
+      if (trigger && this.isActive()) void this.tryCheckpoint(trigger);
+    }, delay);
+    this.thresholdTimer.unref();
+  }
+
   /**
    * Try to create a checkpoint if cooldown allows.
    */
-  private async tryCheckpoint(
+  private tryCheckpoint(
     trigger: AutoCheckpointTrigger,
     force = false,
   ): Promise<AutoCheckpointResult> {
+    if (this.inFlight) return this.inFlight;
+    if (!force && !this.isActive())
+      return Promise.resolve({
+        created: false,
+        reason: "Auto-checkpointing is stopped or disabled",
+      });
+    const work = this.capture(trigger, force);
+    this.inFlight = work;
+    const settled = () => {
+      if (this.inFlight === work) this.inFlight = null;
+    };
+    void work.then(settled, settled);
+    return work;
+  }
+
+  private async capture(
+    trigger: AutoCheckpointTrigger,
+    force: boolean,
+  ): Promise<AutoCheckpointResult> {
     const log = getLogger();
+    const generation = this.generation;
+    const usageEpoch = this.usageEpoch;
 
     // Check cooldown (unless forced)
     if (!force && this.state.lastCheckpointAt) {
       const elapsed = Date.now() - this.state.lastCheckpointAt.getTime();
       const cooldownMs = this.config.cooldownSeconds * 1000;
       if (elapsed < cooldownMs) {
+        this.scheduleThresholdCheck();
         const remaining = Math.ceil((cooldownMs - elapsed) / 1000);
         log.debug(
           {
@@ -295,8 +461,15 @@ export class AutoCheckpointService {
     }
 
     try {
+      const capturedMessages = this.state.messageCount;
       // Get current state
       const currentState = await this.stateProvider();
+      if (generation !== this.generation || usageEpoch !== this.usageEpoch)
+        return {
+          created: false,
+          reason:
+            "Checkpoint configuration or lifecycle changed during capture",
+        };
 
       // Build checkpoint options
       const options: CreateCheckpointOptions = {
@@ -317,14 +490,38 @@ export class AutoCheckpointService {
       this.state.lastCheckpointAt = new Date();
       this.state.lastCheckpointId = metadata.id;
       this.state.checkpointCount++;
-
-      // Reset counters based on trigger
-      if (trigger === "message_count") {
-        this.state.messageCount = 0;
+      // Every checkpoint covers the work in its snapshot, regardless of which
+      // trigger won. Preserve messages/usage arriving while capture yielded.
+      this.state.messageCount = Math.max(
+        0,
+        this.state.messageCount - capturedMessages,
+      );
+      if (usageEpoch === this.usageEpoch) {
+        this.checkpointedTokens = this.config.enabled
+          ? currentState.tokenUsage.totalTokens
+          : Math.max(
+              this.state.totalTokens,
+              currentState.tokenUsage.totalTokens,
+            );
+        this.state.totalTokens = Math.max(
+          this.state.totalTokens,
+          this.checkpointedTokens,
+        );
       }
-      if (trigger === "token_threshold") {
-        // Don't reset token count - it's cumulative
+      let warning: string | undefined;
+      try {
+        this.persist();
+      } catch (error) {
+        // Checkpoint creation has already committed. Never invite a duplicate
+        // retry by reporting that this durable checkpoint does not exist.
+        warning =
+          "Checkpoint created, but automatic checkpoint progress could not be persisted";
+        log.error(
+          { error, agentId: this.agentId, checkpointId: metadata.id },
+          warning,
+        );
       }
+      this.scheduleThresholdCheck();
 
       log.info(
         {
@@ -345,6 +542,7 @@ export class AutoCheckpointService {
       };
       if (metadata.compressionStats !== undefined)
         result.compressionStats = metadata.compressionStats;
+      if (warning !== undefined) result.warning = warning;
       return result;
     } catch (error) {
       log.error(
@@ -379,6 +577,8 @@ export function getAutoCheckpointService(
   if (!service) {
     service = new AutoCheckpointService(agentId, config);
     autoCheckpointServices.set(agentId, service);
+  } else if (config !== undefined) {
+    service.configure(config);
   }
   return service;
 }

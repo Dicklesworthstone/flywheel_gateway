@@ -14,11 +14,14 @@ import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
-import { captureAgentCheckpointState } from "../services/agent";
 import {
+  AgentError,
+  captureAgentCheckpointState,
+  configureAgentAutoCheckpoints,
+} from "../services/agent";
+import {
+  AutoCheckpointConfigSchema,
   getAllAutoCheckpointServices,
-  getAutoCheckpointService,
-  removeAutoCheckpointService,
 } from "../services/auto-checkpoint.service";
 import {
   CheckpointError,
@@ -125,6 +128,18 @@ const ImportCheckpointSchema = z.looseObject({
 
 function handleError(error: unknown, c: Context) {
   const log = getLogger();
+
+  if (error instanceof SyntaxError)
+    return sendError(c, "INVALID_REQUEST", "Invalid JSON request body", 400);
+
+  if (error instanceof AgentError) {
+    return sendError(
+      c,
+      error.code,
+      error.message,
+      error.code === "AGENT_NOT_FOUND" ? 404 : 409,
+    );
+  }
 
   if (error instanceof CheckpointError) {
     const statusMap: Record<string, 400 | 404 | 409 | 500> = {
@@ -379,16 +394,11 @@ checkpoints.post("/checkpoints/compact-all", async (c) => {
 // Auto-Checkpoint Lifecycle Routes (auto-checkpoint.service.ts)
 // ============================================================================
 
-const AutoCheckpointConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  intervalMinutes: z.number().min(0).max(1440).optional(),
-  messageCountThreshold: z.number().min(0).max(10000).optional(),
-  tokenThreshold: z.number().min(0).max(10000000).optional(),
-  cooldownSeconds: z.number().min(0).max(3600).optional(),
-  compressAutoCheckpoints: z.boolean().optional(),
-  descriptionPrefix: z.string().max(100).optional(),
-  triggerNow: z.boolean().optional(),
-});
+const AutoCheckpointRequestSchema = AutoCheckpointConfigSchema.partial().extend(
+  {
+    triggerNow: z.boolean().optional(),
+  },
+);
 
 /**
  * GET /sessions/checkpoints/auto - List all active auto-checkpoint services
@@ -399,7 +409,7 @@ checkpoints.get("/checkpoints/auto", (c) => {
     const state = svc.getState();
     return {
       sessionId: agentId,
-      active: true,
+      active: svc.isActive(),
       config: svc.getConfig(),
       state: {
         ...state,
@@ -427,7 +437,7 @@ checkpoints.get("/:sessionId/checkpoints/auto", (c) => {
   const state = existing.getState();
   return sendResource(c, "auto_checkpoint_status", {
     sessionId,
-    active: true,
+    active: existing.isActive(),
     config: existing.getConfig(),
     state: {
       ...state,
@@ -442,8 +452,9 @@ checkpoints.get("/:sessionId/checkpoints/auto", (c) => {
 checkpoints.post("/:sessionId/checkpoints/auto", async (c) => {
   try {
     const sessionId = c.req.param("sessionId");
-    const body = await c.req.json().catch(() => ({}));
-    const validated = AutoCheckpointConfigSchema.parse(body);
+    const text = await c.req.text();
+    const body = text.trim() ? JSON.parse(text) : {};
+    const validated = AutoCheckpointRequestSchema.parse(body);
 
     const { triggerNow, ...configInput } = validated;
     const configClean: Record<string, unknown> = {};
@@ -451,21 +462,7 @@ checkpoints.post("/:sessionId/checkpoints/auto", async (c) => {
       if (v !== undefined) configClean[k] = v;
     }
 
-    const svc = getAutoCheckpointService(sessionId, configClean);
-    svc.setStateProvider(async () => {
-      const live = await captureAgentCheckpointState(sessionId);
-      return {
-        conversationHistory: live?.conversationHistory ?? [],
-        toolState: live?.toolState ?? {},
-        tokenUsage: live?.tokenUsage ?? {
-          promptTokens: 0,
-          completionTokens: 0,
-          totalTokens: 0,
-        },
-        ...(live.agentConfig && { agentConfig: live.agentConfig }),
-      };
-    });
-    svc.start();
+    const svc = configureAgentAutoCheckpoints(sessionId, configClean);
 
     let triggeredResult = null;
     if (triggerNow) {
@@ -475,7 +472,7 @@ checkpoints.post("/:sessionId/checkpoints/auto", async (c) => {
     const state = svc.getState();
     return sendResource(c, "auto_checkpoint_status", {
       sessionId,
-      active: true,
+      active: svc.isActive(),
       config: svc.getConfig(),
       state: {
         ...state,
@@ -489,15 +486,22 @@ checkpoints.post("/:sessionId/checkpoints/auto", async (c) => {
 });
 
 /**
- * DELETE /sessions/:sessionId/checkpoints/auto - Stop and remove auto-checkpoint service for session
+ * DELETE /sessions/:sessionId/checkpoints/auto - Persistently disable auto-checkpointing
  */
-checkpoints.delete("/:sessionId/checkpoints/auto", (c) => {
-  const sessionId = c.req.param("sessionId");
-  removeAutoCheckpointService(sessionId);
-  return sendResource(c, "auto_checkpoint_status", {
-    sessionId,
-    active: false,
-  });
+checkpoints.delete("/:sessionId/checkpoints/auto", async (c) => {
+  try {
+    const sessionId = c.req.param("sessionId");
+    const service = configureAgentAutoCheckpoints(sessionId, {
+      enabled: false,
+    });
+    await service.settle();
+    return sendResource(c, "auto_checkpoint_status", {
+      sessionId,
+      active: false,
+    });
+  } catch (error) {
+    return handleError(error, c);
+  }
 });
 
 /**
