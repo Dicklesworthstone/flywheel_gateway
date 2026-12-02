@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Hono } from "hono";
 import { costAnalytics } from "../routes/cost-analytics";
 import { slb } from "../routes/slb";
 import { utilities } from "../routes/utilities";
+import { getSlbService } from "../services/slb.service";
 
 describe("Wave 8 API Contract Alignment Tests", () => {
   const app = new Hono();
@@ -65,16 +66,96 @@ describe("Wave 8 API Contract Alignment Tests", () => {
     expect(Array.isArray(aprBody.data.workflows)).toBe(true);
   });
 
-  test("POST /slb/requests/:id/approve and /reject accept empty JSON bodies with default operator session", async () => {
+  test("SLB reviews require real reviewer credentials instead of invented defaults", async () => {
     const approveRes = await app.request("/slb/requests/req-test-1/approve", {
       method: "POST",
     });
-    // Should not fail with 400 VALIDATION_ERROR for missing sessionId/sessionKey
-    expect(approveRes.status).not.toBe(400);
+    expect(approveRes.status).toBe(400);
 
     const rejectRes = await app.request("/slb/requests/req-test-1/reject", {
       method: "POST",
     });
-    expect(rejectRes.status).not.toBe(400);
+    expect(rejectRes.status).toBe(400);
+
+    const resume = await app.request("/slb/sessions/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent: "Reviewer",
+        program: "flywheel-web",
+        model: "human",
+      }),
+    });
+    expect(resume.status).toBe(400);
+  });
+
+  test("SLB start and resume return uncached real credentials, and forward authenticated resume", async () => {
+    const credentials = {
+      session: {
+        id: "session-reviewer",
+        agent: "Reviewer",
+        program: "flywheel-web",
+        model: "human",
+        project_path: "/work/repo",
+        started_at: "2026-12-02T00:00:00Z",
+        last_active_at: "2026-12-02T00:00:00Z",
+        status: "active" as const,
+      },
+      key: "private-reviewer-key",
+    };
+    const service = getSlbService();
+    const start = spyOn(service, "startSession").mockResolvedValue(credentials);
+    const resume = spyOn(service, "resumeSession").mockResolvedValue(
+      credentials,
+    );
+    try {
+      for (const path of ["/slb/sessions", "/slb/sessions/resume"]) {
+        const response = await app.request(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent: "Reviewer",
+            program: "flywheel-web",
+            model: "human",
+            project: "/work/repo",
+            sessionId: "session-reviewer",
+            sessionKey: "private-reviewer-key",
+          }),
+        });
+        expect(response.status).toBe(path.endsWith("resume") ? 200 : 201);
+        expect(response.headers.get("Cache-Control")).toBe("no-store");
+        expect((await response.json()).data).toEqual(credentials);
+      }
+      expect(resume).toHaveBeenCalledWith({
+        agent: "Reviewer",
+        program: "flywheel-web",
+        model: "human",
+        project: "/work/repo",
+        sessionId: "session-reviewer",
+        sessionKey: "private-reviewer-key",
+      });
+    } finally {
+      start.mockRestore();
+      resume.mockRestore();
+    }
+  });
+
+  test("SLB rejects missing rejection reasons before invoking the CLI", async () => {
+    const reject = spyOn(getSlbService(), "rejectRequest");
+    try {
+      const response = await app.request("/slb/requests/request-1/reject", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "reviewer-1",
+          sessionKey: "real-key",
+          reason: "   ",
+        }),
+      });
+      expect(response.status).toBe(400);
+      expect(reject).not.toHaveBeenCalled();
+    } finally {
+      reject.mockRestore();
+    }
   });
 });

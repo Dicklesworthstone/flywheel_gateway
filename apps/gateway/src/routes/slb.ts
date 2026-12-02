@@ -40,6 +40,8 @@ const StatusSchema = z.enum([
   "cancelled",
   "timeout",
   "executed",
+  "escalated",
+  "executing",
   "failed",
 ]);
 
@@ -62,11 +64,20 @@ const ProjectQuerySchema = z.object({
 });
 
 const SessionStartSchema = z.object({
-  agent: z.string().min(1).max(100),
-  program: z.string().min(1).max(100),
-  model: z.string().min(1).max(100),
+  agent: z.string().trim().min(1).max(100),
+  program: z.string().trim().min(1).max(100),
+  model: z.string().trim().min(1).max(100),
   project: z.string().optional(),
 });
+
+const ReviewerCredentialsSchema = z.object({
+  sessionId: z.string().trim().min(1).max(256),
+  sessionKey: z.string().trim().min(1).max(4096),
+});
+
+const SessionResumeSchema = SessionStartSchema.extend(
+  ReviewerCredentialsSchema.shape,
+);
 
 const CheckCommandSchema = z.object({
   command: z.string().min(1).max(10000),
@@ -100,8 +111,7 @@ const HistoryQuerySchema = z.object({
 });
 
 const ApproveRequestSchema = z.object({
-  sessionId: z.string().min(1).default("web-operator"),
-  sessionKey: z.string().min(1).default("web-dashboard"),
+  ...ReviewerCredentialsSchema.shape,
   comments: z.string().max(5000).optional(),
   reasonResponse: z.string().max(5000).optional(),
   safetyResponse: z.string().max(5000).optional(),
@@ -112,9 +122,8 @@ const ApproveRequestSchema = z.object({
 });
 
 const RejectRequestSchema = z.object({
-  sessionId: z.string().min(1).default("web-operator"),
-  sessionKey: z.string().min(1).default("web-dashboard"),
-  reason: z.string().max(5000).optional(),
+  ...ReviewerCredentialsSchema.shape,
+  reason: z.string().trim().min(1).max(5000),
   project: z.string().optional(),
 });
 
@@ -166,7 +175,9 @@ function handleError(error: unknown, c: Context) {
     }
 
     log.error({ error: error.message }, "Error in slb route");
-    return sendError(c, "SLB_ERROR", "SLB command execution failed", 500);
+    return sendError(c, "SLB_ERROR", "SLB command execution failed", 500, {
+      hint: "Verify the project, active reviewer credentials, and request approval policy. SLB enforces reviewer independence and may refuse local-session approvals.",
+    });
   }
 
   log.error({ error }, "Unexpected error in slb route");
@@ -225,6 +236,7 @@ slb.post("/sessions", async (c) => {
 
     const result = await service.startSession(options);
 
+    c.header("Cache-Control", "no-store");
     return sendResource(c, "slb_session", result, 201);
   } catch (error) {
     return handleError(error, c);
@@ -232,28 +244,33 @@ slb.post("/sessions", async (c) => {
 });
 
 /**
- * POST /slb/sessions/resume - Resume or start a session
+ * POST /slb/sessions/resume - Resume a session using its original credentials
  */
 slb.post("/sessions/resume", async (c) => {
   try {
     const body = await c.req.json();
-    const validated = SessionStartSchema.parse(body);
+    const validated = SessionResumeSchema.parse(body);
     const service = getSlbService();
 
     const options: {
       agent: string;
       program: string;
       model: string;
+      sessionId: string;
+      sessionKey: string;
       project?: string;
     } = {
       agent: validated.agent,
       program: validated.program,
       model: validated.model,
+      sessionId: validated.sessionId,
+      sessionKey: validated.sessionKey,
     };
     if (validated.project !== undefined) options.project = validated.project;
 
     const result = await service.resumeSession(options);
 
+    c.header("Cache-Control", "no-store");
     return sendResource(c, "slb_session", result);
   } catch (error) {
     return handleError(error, c);
@@ -557,7 +574,7 @@ slb.post("/requests/:id/approve", async (c) => {
 
     const request = await service.approveRequest(requestId, options);
 
-    return sendResource(c, "slb_request", request);
+    return sendResource(c, "slb_review", request);
   } catch (error) {
     return handleError(error, c);
   }
@@ -576,19 +593,19 @@ slb.post("/requests/:id/reject", async (c) => {
     const options: {
       sessionId: string;
       sessionKey: string;
-      reason?: string;
+      reason: string;
       project?: string;
     } = {
       sessionId: validated.sessionId,
       sessionKey: validated.sessionKey,
+      reason: validated.reason,
     };
 
-    if (validated.reason !== undefined) options.reason = validated.reason;
     if (validated.project !== undefined) options.project = validated.project;
 
     const request = await service.rejectRequest(requestId, options);
 
-    return sendResource(c, "slb_request", request);
+    return sendResource(c, "slb_review", request);
   } catch (error) {
     return handleError(error, c);
   }

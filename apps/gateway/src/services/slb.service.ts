@@ -8,6 +8,7 @@
  * CLI: https://github.com/Dicklesworthstone/slb
  */
 
+import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
 
 // ============================================================================
@@ -23,6 +24,8 @@ export type SlbRequestStatus =
   | "cancelled"
   | "timeout"
   | "executed"
+  | "escalated"
+  | "executing"
   | "failed";
 
 export interface SlbVersion {
@@ -56,6 +59,7 @@ export interface SlbSession {
   last_active_at: string;
   ended_at?: string;
   status: "active" | "ended" | "stale";
+  project_path: string;
 }
 
 export interface SlbApproval {
@@ -71,19 +75,142 @@ export interface SlbRequest {
   command: string;
   tier: SlbTier;
   status: SlbRequestStatus;
-  requestor_session_id: string;
+  requestor_session_id?: string;
   requestor_agent?: string;
   reason?: string;
   safety?: string;
   goal?: string;
   expected_effect?: string;
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
   approved_at?: string;
   rejected_at?: string;
   executed_at?: string;
   approvals?: SlbApproval[];
-  required_approvals: number;
+  required_approvals?: number;
+  project_path: string;
+  approval_policy?: string;
+  approval_policy_label?: string;
+  resolved_at?: string;
+}
+
+/** The CLI returns a review receipt, not a full request. */
+export interface SlbReviewReceipt {
+  review_id: string;
+  request_id: string;
+  request_status: string;
+  decision: string;
+  approvals: number;
+  rejections: number;
+  approval_policy?: string;
+  approval_policy_label?: string;
+  assurance?: string;
+}
+
+const SessionOutputSchema = z.object({
+  session_id: z.string().min(1),
+  agent_name: z.string().min(1),
+  program: z.string(),
+  model: z.string(),
+  project_path: z.string().min(1),
+  started_at: z.string().min(1),
+  last_active_at: z.string().optional(),
+});
+
+function parseCliOutput<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (!result.success) throw new Error("SLB returned an invalid response");
+  return result.data;
+}
+
+function normalizeSession(value: unknown): SlbSession {
+  const data = parseCliOutput(SessionOutputSchema, value);
+  return {
+    id: data.session_id,
+    agent: data.agent_name,
+    program: data.program,
+    model: data.model,
+    project_path: data.project_path,
+    started_at: data.started_at,
+    last_active_at: data.last_active_at ?? data.started_at,
+    status: "active",
+  };
+}
+
+function normalizeSessionCredentials(value: unknown): {
+  session: SlbSession;
+  key: string;
+} {
+  const data = parseCliOutput(
+    SessionOutputSchema.extend({
+      session_key: z.string().min(1),
+    }),
+    value,
+  );
+  return { session: normalizeSession(data), key: data.session_key };
+}
+
+const RequestOutputSchema = z.object({
+  request_id: z.string().min(1),
+  command: z.string(),
+  command_redacted: z.string().optional(),
+  risk_tier: z.enum(["safe", "caution", "dangerous", "critical"]),
+  status: z.enum([
+    "pending",
+    "approved",
+    "rejected",
+    "cancelled",
+    "timeout",
+    "executed",
+    "escalated",
+    "executing",
+    "failed",
+  ]),
+  requestor_agent: z.string(),
+  requestor_session_id: z.string().optional(),
+  project_path: z.string().min(1),
+  created_at: z.string(),
+  min_approvals: z.number().int().nonnegative().optional(),
+  reason: z.string().optional(),
+  safety_argument: z.string().optional(),
+  expected_effect: z.string().optional(),
+  goal: z.string().optional(),
+  resolved_at: z.string().optional(),
+  approval_policy: z.string().optional(),
+  approval_policy_label: z.string().optional(),
+});
+
+function normalizeRequest(value: unknown): SlbRequest {
+  const {
+    request_id,
+    risk_tier,
+    min_approvals,
+    command_redacted,
+    safety_argument,
+    requestor_session_id,
+    reason,
+    expected_effect,
+    goal,
+    resolved_at,
+    approval_policy,
+    approval_policy_label,
+    ...data
+  } = parseCliOutput(RequestOutputSchema, value);
+  return {
+    ...data,
+    id: request_id,
+    tier: risk_tier,
+    command: command_redacted || data.command,
+    ...(min_approvals !== undefined && { required_approvals: min_approvals }),
+    ...(safety_argument !== undefined && { safety: safety_argument }),
+    ...(requestor_session_id !== undefined && { requestor_session_id }),
+    ...(reason !== undefined && { reason }),
+    ...(expected_effect !== undefined && { expected_effect }),
+    ...(goal !== undefined && { goal }),
+    ...(resolved_at !== undefined && { resolved_at }),
+    ...(approval_policy !== undefined && { approval_policy }),
+    ...(approval_policy_label !== undefined && { approval_policy_label }),
+  };
 }
 
 export interface SlbTierCheck {
@@ -123,6 +250,16 @@ async function executeSlbCommand<T = unknown>(
 ): Promise<SlbCommandResult<T>> {
   const { timeout = 30000, maxOutputSize = 5 * 1024 * 1024, project } = options;
   const log = getLogger();
+  const secrets = args.flatMap((arg, index) =>
+    (arg === "-k" || arg === "--session-key") && args[index + 1]
+      ? [args[index + 1]!]
+      : [],
+  );
+  const redact = (text: string) =>
+    secrets.reduce(
+      (result, secret) => result.replaceAll(secret, "[REDACTED]"),
+      text,
+    );
 
   try {
     // Always use JSON output
@@ -159,13 +296,10 @@ async function executeSlbCommand<T = unknown>(
         stdout.length > maxOutputSize ? stdout.slice(0, maxOutputSize) : stdout;
 
       if (exitCode !== 0) {
-        log.warn(
-          { args, exitCode, stderr: stderr.slice(0, 200) },
-          "slb command failed",
-        );
+        log.warn({ command: args[0], exitCode }, "slb command failed");
         return {
           ok: false,
-          error: stderr || `Command failed with exit code ${exitCode}`,
+          error: redact(stderr) || `Command failed with exit code ${exitCode}`,
         };
       }
 
@@ -174,10 +308,7 @@ async function executeSlbCommand<T = unknown>(
         const data = output.trim() ? JSON.parse(output.trim()) : null;
         return { ok: true, data: data as T };
       } catch {
-        log.error(
-          { stdout: output.slice(0, 200), stderr },
-          "Failed to parse slb output",
-        );
+        log.error({ command: args[0] }, "Failed to parse slb output");
         return {
           ok: false,
           error: "Failed to parse slb output as JSON",
@@ -195,7 +326,7 @@ async function executeSlbCommand<T = unknown>(
   } catch (error) {
     return {
       ok: false,
-      error: error instanceof Error ? error.message : "Unknown error",
+      error: redact(error instanceof Error ? error.message : "Unknown error"),
     };
   }
 }
@@ -234,6 +365,11 @@ export interface SlbSessionStartOptions {
   project?: string;
 }
 
+export interface SlbSessionResumeOptions extends SlbSessionStartOptions {
+  sessionId: string;
+  sessionKey: string;
+}
+
 /**
  * Start a new slb session for an agent.
  */
@@ -251,25 +387,22 @@ export async function startSession(
     options.model,
   ];
 
-  const result = await executeSlbCommand<{ session: SlbSession; key: string }>(
-    args,
-    {
-      project: options.project,
-    },
-  );
+  const result = await executeSlbCommand<unknown>(args, {
+    project: options.project,
+  });
 
   if (!result.ok || !result.data) {
     throw new Error(result.error ?? "Failed to start session");
   }
 
-  return result.data;
+  return normalizeSessionCredentials(result.data);
 }
 
 /**
- * Resume an existing session or start a new one.
+ * Resume an existing session using its original credentials.
  */
 export async function resumeSession(
-  options: SlbSessionStartOptions,
+  options: SlbSessionResumeOptions,
 ): Promise<{ session: SlbSession; key: string }> {
   const args = [
     "session",
@@ -280,20 +413,22 @@ export async function resumeSession(
     options.program,
     "-m",
     options.model,
+    "--session-id",
+    options.sessionId,
+    "--session-key",
+    options.sessionKey,
+    "--create-if-missing=false",
   ];
 
-  const result = await executeSlbCommand<{ session: SlbSession; key: string }>(
-    args,
-    {
-      project: options.project,
-    },
-  );
+  const result = await executeSlbCommand<unknown>(args, {
+    project: options.project,
+  });
 
   if (!result.ok || !result.data) {
     throw new Error(result.error ?? "Failed to resume session");
   }
 
-  return result.data;
+  return normalizeSessionCredentials(result.data);
 }
 
 /**
@@ -334,11 +469,14 @@ export async function heartbeatSession(
 export async function listSessions(
   options: { project?: string } = {},
 ): Promise<SlbSession[]> {
-  const result = await executeSlbCommand<SlbSession[]>(["session", "list"], {
+  const result = await executeSlbCommand<unknown>(["session", "list"], {
     project: options.project,
   });
 
-  return result.ok ? (result.data ?? []) : [];
+  if (!result.ok) throw new Error(result.error ?? "Failed to list sessions");
+  return parseCliOutput(z.array(z.unknown()), result.data).map(
+    normalizeSession,
+  );
 }
 
 // ============================================================================
@@ -423,7 +561,7 @@ export async function getRequest(
     throw new Error(result.error ?? "Failed to get request");
   }
 
-  return result.data ?? null;
+  return result.data === null ? null : normalizeRequest(result.data);
 }
 
 /**
@@ -445,11 +583,15 @@ export async function listPendingRequests(
     args.push("--all-projects");
   }
 
-  const result = await executeSlbCommand<SlbRequest[]>(args, {
+  const result = await executeSlbCommand<unknown>(args, {
     project: options.project,
   });
 
-  return result.ok ? (result.data ?? []) : [];
+  if (!result.ok)
+    throw new Error(result.error ?? "Failed to list pending requests");
+  return parseCliOutput(z.array(z.unknown()), result.data).map(
+    normalizeRequest,
+  );
 }
 
 /**
@@ -487,11 +629,15 @@ export async function getHistory(
     args.push("--limit", String(options.limit));
   }
 
-  const result = await executeSlbCommand<SlbRequest[]>(args, {
+  const result = await executeSlbCommand<unknown>(args, {
     project: options.project,
   });
 
-  return result.ok ? (result.data ?? []) : [];
+  if (!result.ok)
+    throw new Error(result.error ?? "Failed to get request history");
+  return parseCliOutput(z.array(z.unknown()), result.data).map(
+    normalizeRequest,
+  );
 }
 
 // ============================================================================
@@ -516,11 +662,11 @@ export interface SlbApprovalOptions {
 export async function approveRequest(
   requestId: string,
   options: SlbApprovalOptions,
-): Promise<SlbRequest> {
+): Promise<SlbReviewReceipt> {
   const args = [
     "approve",
     requestId,
-    "-s",
+    "--session-id",
     options.sessionId,
     "-k",
     options.sessionKey,
@@ -545,7 +691,7 @@ export async function approveRequest(
     args.push("--target-project", options.targetProject);
   }
 
-  const result = await executeSlbCommand<SlbRequest>(args, {
+  const result = await executeSlbCommand<SlbReviewReceipt>(args, {
     project: options.project,
   });
 
@@ -564,24 +710,24 @@ export async function rejectRequest(
   options: {
     sessionId: string;
     sessionKey: string;
-    reason?: string;
+    reason: string;
     project?: string;
   },
-): Promise<SlbRequest> {
+): Promise<SlbReviewReceipt> {
   const args = [
     "reject",
     requestId,
-    "-s",
+    "--session-id",
     options.sessionId,
     "-k",
     options.sessionKey,
   ];
 
   if (options.reason) {
-    args.push("-m", options.reason);
+    args.push("--reason", options.reason);
   }
 
-  const result = await executeSlbCommand<SlbRequest>(args, {
+  const result = await executeSlbCommand<SlbReviewReceipt>(args, {
     project: options.project,
   });
 
@@ -725,9 +871,9 @@ export interface SlbService {
     options: SlbSessionStartOptions,
   ): Promise<{ session: SlbSession; key: string }>;
 
-  /** Resume or start a session */
+  /** Resume a session using its original credentials */
   resumeSession(
-    options: SlbSessionStartOptions,
+    options: SlbSessionResumeOptions,
   ): Promise<{ session: SlbSession; key: string }>;
 
   /** End a session */
@@ -782,7 +928,7 @@ export interface SlbService {
   approveRequest(
     requestId: string,
     options: SlbApprovalOptions,
-  ): Promise<SlbRequest>;
+  ): Promise<SlbReviewReceipt>;
 
   /** Reject a request */
   rejectRequest(
@@ -790,10 +936,10 @@ export interface SlbService {
     options: {
       sessionId: string;
       sessionKey: string;
-      reason?: string;
+      reason: string;
       project?: string;
     },
-  ): Promise<SlbRequest>;
+  ): Promise<SlbReviewReceipt>;
 
   /** Cancel a request */
   cancelRequest(
