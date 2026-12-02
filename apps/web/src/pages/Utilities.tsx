@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 import { StatusPill } from "../components/ui/StatusPill";
+import { useUiStore } from "../stores/ui";
 
 // ============================================================================
 // Types
@@ -797,10 +798,325 @@ function RchPanel() {
   );
 }
 
-function UbsScannerPanel() {
-  const [scanProfile, setScanProfile] = useState<"strict" | "loose">("strict");
+interface ScannerFinding {
+  id: string;
+  language?: string;
+  scope?: "project" | "project_aggregate";
+  count?: number;
+  type: string;
+  severity: "critical" | "high" | "medium" | "low";
+  file: string;
+  line: number;
+  column: number;
+  message: string;
+  suggestion?: string;
+  category: string;
+  confidence?: number;
+  confidenceLabel?: string;
+  status: "open" | "dismissed" | "fixed";
+  ruleId?: string;
+  beadId?: string | null;
+  beadCreationStatus?: "pending" | "created" | "uncertain";
+  dismissedBy?: string;
+  dismissReason?: string;
+}
 
-  const { data: statsData, refetch: refetchStats } = useQuery({
+const SCANNER_PAGE_SIZE = 20;
+const FINDING_PRIORITY = { critical: 0, high: 1, medium: 2, low: 3 };
+
+function ScannerFindingCard({
+  finding,
+  onReviewed,
+}: {
+  finding: ScannerFinding;
+  onReviewed: (message: string) => Promise<void>;
+}) {
+  const queryClient = useQueryClient();
+  const [priority, setPriority] = useState(FINDING_PRIORITY[finding.severity]);
+  const [reviewer, setReviewer] = useState("");
+  const [reason, setReason] = useState("");
+  const [showDismiss, setShowDismiss] = useState(false);
+  const [createdBeadId, setCreatedBeadId] = useState<string | null>(null);
+  const [recoveryBeadId, setRecoveryBeadId] = useState("");
+  const linkedBeadId = finding.beadId ?? createdBeadId;
+  const creationBlocked =
+    finding.beadCreationStatus === "pending" ||
+    finding.beadCreationStatus === "uncertain";
+  const confidence =
+    finding.confidenceLabel ??
+    (typeof finding.confidence === "number" &&
+    Number.isFinite(finding.confidence)
+      ? `${Math.round(finding.confidence * 100)}%`
+      : "Not reported");
+
+  const createBead = useMutation({
+    mutationFn: async () => {
+      const response = await fetchJson<{ data: { beadId: string } }>(
+        `/scanner/findings/${encodeURIComponent(finding.id)}/create-bead`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ priority }),
+        },
+      );
+      if (!response.data?.beadId) {
+        throw new Error(
+          "The gateway did not return a bead ID. Refresh findings before retrying.",
+        );
+      }
+      return response.data.beadId;
+    },
+    onSuccess: async (beadId) => {
+      setCreatedBeadId(beadId);
+      await onReviewed(`Linked finding to bead ${beadId}.`);
+    },
+    onError: () =>
+      queryClient.invalidateQueries({ queryKey: ["utilities", "scanner"] }),
+  });
+
+  const linkBead = useMutation({
+    mutationFn: async () => {
+      const response = await fetchJson<{ data: { beadId: string } }>(
+        `/scanner/findings/${encodeURIComponent(finding.id)}/link-bead`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ beadId: recoveryBeadId.trim() }),
+        },
+      );
+      if (!response.data?.beadId) {
+        throw new Error(
+          "The gateway did not confirm the bead link. Refresh findings before retrying.",
+        );
+      }
+      return response.data.beadId;
+    },
+    onSuccess: async (beadId) => {
+      setCreatedBeadId(beadId);
+      createBead.reset();
+      await onReviewed(`Linked finding to existing bead ${beadId}.`);
+    },
+    onError: () =>
+      queryClient.invalidateQueries({ queryKey: ["utilities", "scanner"] }),
+  });
+
+  const dismiss = useMutation({
+    mutationFn: () =>
+      fetchJson(`/scanner/findings/${encodeURIComponent(finding.id)}/dismiss`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dismissedBy: reviewer.trim(),
+          reason: reason.trim(),
+        }),
+      }),
+    onSuccess: async () => {
+      setShowDismiss(false);
+      await onReviewed(`Dismissed finding in ${finding.file}:${finding.line}.`);
+    },
+  });
+  const busy = createBead.isPending || linkBead.isPending || dismiss.isPending;
+  const actionError = linkBead.error ?? createBead.error ?? dismiss.error;
+
+  return (
+    <article
+      className="result-box"
+      aria-label={`Finding ${finding.id}`}
+      style={{ overflowWrap: "anywhere" }}
+    >
+      <div className="form-row">
+        <StatusPill
+          tone={
+            finding.severity === "critical" || finding.severity === "high"
+              ? "danger"
+              : "warning"
+          }
+        >
+          {finding.severity}
+        </StatusPill>
+        <StatusPill tone={finding.status === "open" ? "warning" : "muted"}>
+          {finding.status}
+        </StatusPill>
+        <code>
+          {finding.scope || !finding.file
+            ? "Project finding"
+            : `${finding.file}:${finding.line}:${finding.column}`}
+        </code>
+        {finding.count !== undefined && (
+          <span>{finding.count} occurrences</span>
+        )}
+      </div>
+      <p>{finding.message}</p>
+      <p className="muted">
+        {finding.language ? `${finding.language} · ` : ""}
+        {finding.category}
+        {finding.ruleId ? ` · ${finding.ruleId}` : ""}
+        {` · Confidence: ${confidence}`}
+      </p>
+      {finding.suggestion && (
+        <p>
+          <strong>Suggestion:</strong> {finding.suggestion}
+        </p>
+      )}
+      {finding.status === "dismissed" && (
+        <p className="muted">
+          {finding.dismissedBy
+            ? `Dismissed by ${finding.dismissedBy}`
+            : "Dismissed"}
+          : {finding.dismissReason ?? "No reason recorded"}
+        </p>
+      )}
+      {linkedBeadId && (
+        <p>
+          <a href="/beads">View beads</a> · Linked bead{" "}
+          <code>{linkedBeadId}</code>
+        </p>
+      )}
+      {!linkedBeadId && finding.beadCreationStatus === "pending" && (
+        <output className="muted">
+          Bead creation is in progress. Refresh findings to check its status, or
+          link the matching existing bead below.
+        </output>
+      )}
+      {!linkedBeadId && finding.beadCreationStatus === "uncertain" && (
+        <p className="error-text" role="alert">
+          Bead creation needs reconciliation. <a href="/beads">Inspect Beads</a>{" "}
+          and link the matching existing bead below.
+        </p>
+      )}
+      {!linkedBeadId && creationBlocked && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!busy && recoveryBeadId.trim()) linkBead.mutate();
+          }}
+        >
+          <p className="muted">
+            The gateway verifies that the existing bead belongs to this finding
+            and project.
+          </p>
+          <label className="form-row">
+            Existing bead ID
+            <input
+              className="text-input"
+              value={recoveryBeadId}
+              required
+              disabled={busy}
+              onChange={(event) => setRecoveryBeadId(event.target.value)}
+            />
+          </label>
+          <button
+            className="secondary-button"
+            type="submit"
+            disabled={busy || !recoveryBeadId.trim()}
+          >
+            {linkBead.isPending ? "Checking bead..." : "Link existing bead"}
+          </button>
+        </form>
+      )}
+      {finding.status === "open" && (
+        <div className="form-row">
+          {!linkedBeadId && (
+            <>
+              <label>
+                Bead priority
+                <select
+                  className="select-input"
+                  aria-label={`Bead priority for ${finding.id}`}
+                  value={priority}
+                  disabled={busy || creationBlocked}
+                  onChange={(event) => setPriority(Number(event.target.value))}
+                >
+                  <option value={0}>P0 · Critical</option>
+                  <option value={1}>P1 · High</option>
+                  <option value={2}>P2 · Medium</option>
+                  <option value={3}>P3 · Low</option>
+                  <option value={4}>P4 · Backlog</option>
+                </select>
+              </label>
+              <button
+                className="primary-button"
+                type="button"
+                disabled={busy || creationBlocked}
+                onClick={() => createBead.mutate()}
+              >
+                {createBead.isPending ? "Creating bead..." : "Create bead"}
+              </button>
+            </>
+          )}
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={busy}
+            aria-expanded={showDismiss}
+            onClick={() => setShowDismiss(!showDismiss)}
+          >
+            {showDismiss ? "Cancel dismissal" : "Dismiss finding"}
+          </button>
+        </div>
+      )}
+      {showDismiss && finding.status === "open" && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!busy && reviewer.trim() && reason.trim()) dismiss.mutate();
+          }}
+        >
+          <label className="form-row">
+            Reviewer
+            <input
+              className="text-input"
+              value={reviewer}
+              disabled={busy}
+              required
+              onChange={(event) => setReviewer(event.target.value)}
+            />
+          </label>
+          <label className="form-row">
+            Dismissal reason
+            <textarea
+              className="text-input"
+              value={reason}
+              maxLength={500}
+              disabled={busy}
+              required
+              onChange={(event) => setReason(event.target.value)}
+            />
+          </label>
+          <button
+            className="secondary-button"
+            type="submit"
+            disabled={busy || !reviewer.trim() || !reason.trim()}
+          >
+            {dismiss.isPending ? "Dismissing..." : "Confirm dismissal"}
+          </button>
+        </form>
+      )}
+      {actionError && (
+        <p className="error-text" role="alert">
+          {actionError.message}
+        </p>
+      )}
+    </article>
+  );
+}
+
+export function UbsScannerPanel() {
+  const queryClient = useQueryClient();
+  const mockMode = useUiStore((state) => state.mockMode);
+  const [scanProfile, setScanProfile] = useState<"strict" | "loose">("strict");
+  const [status, setStatus] = useState<ScannerFinding["status"] | "all">(
+    "open",
+  );
+  const [severity, setSeverity] = useState<ScannerFinding["severity"] | "all">(
+    "all",
+  );
+  const [fileDraft, setFileDraft] = useState("");
+  const [fileFilter, setFileFilter] = useState("");
+  const [offset, setOffset] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const { data: statsData, error: statsError } = useQuery({
     queryKey: ["utilities", "scanner", "stats"],
     queryFn: () =>
       fetchJson<{
@@ -812,23 +1128,50 @@ function UbsScannerPanel() {
         };
       }>("/scanner/stats"),
     staleTime: 30_000,
+    enabled: !mockMode,
   });
 
-  const { data: findingsData, refetch: refetchFindings } = useQuery({
-    queryKey: ["utilities", "scanner", "findings"],
-    queryFn: () =>
-      fetchJson<{
-        data: Array<{
-          id: string;
-          severity: string;
-          file: string;
-          line: number;
-          message: string;
-          category: string;
-        }>;
-      }>("/scanner/findings?limit=10"),
+  const {
+    data: findingsData,
+    error: findingsError,
+    isPending: findingsPending,
+    isFetching: findingsFetching,
+    refetch: refetchFindings,
+  } = useQuery({
+    queryKey: [
+      "utilities",
+      "scanner",
+      "findings",
+      status,
+      severity,
+      fileFilter,
+      offset,
+    ],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({
+        limit: String(SCANNER_PAGE_SIZE),
+        offset: String(offset),
+      });
+      if (status !== "all") params.set("status", status);
+      if (severity !== "all") params.set("severity", severity);
+      if (fileFilter) params.set("file", fileFilter);
+      return fetchJson<{ data: ScannerFinding[]; hasMore: boolean }>(
+        `/scanner/findings?${params}`,
+        { signal },
+      );
+    },
     staleTime: 30_000,
+    enabled: !mockMode,
   });
+
+  async function refreshReview(message: string) {
+    setNotice(message);
+    setOffset(0);
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["utilities", "scanner"] }),
+      queryClient.invalidateQueries({ queryKey: ["beads"] }),
+    ]);
+  }
 
   const scanMutation = useMutation({
     mutationFn: () =>
@@ -838,30 +1181,46 @@ function UbsScannerPanel() {
           status: string;
           filesScanned: number;
           findingsCount: number;
+          error?: string;
         };
       }>("/scanner/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ profile: scanProfile }),
       }),
-    onSuccess: () => {
-      refetchStats();
-      refetchFindings();
-    },
+    onSuccess: (response) =>
+      refreshReview(
+        response.data.status === "error"
+          ? "The scan could not complete. Review the scanner error below."
+          : "Scan finished. Findings have been refreshed.",
+      ),
   });
 
   const stats = statsData?.data;
   const findings = findingsData?.data ?? [];
 
+  if (mockMode) {
+    return (
+      <section className="card card--wide" aria-label="Scanner findings">
+        <h3>Ultimate Bug Scanner (ubs)</h3>
+        <p className="muted">
+          Turn off demo mode to scan a live project and review findings.
+        </p>
+      </section>
+    );
+  }
+
   return (
-    <div className="card card--wide">
+    <section className="card card--wide" aria-label="Scanner findings">
       <h3>Ultimate Bug Scanner (ubs)</h3>
       <p className="muted">
-        Run static bug/security analysis scans and inspect open findings.
+        Review code health findings, create prioritized beads, and record
+        dismissal decisions.
       </p>
       <div className="form-row">
         <select
           className="select-input"
+          aria-label="Scanner profile"
           value={scanProfile}
           onChange={(e) => setScanProfile(e.target.value as "strict" | "loose")}
         >
@@ -893,35 +1252,130 @@ function UbsScannerPanel() {
             {scanMutation.data.data.filesScanned} files scanned,{" "}
             {scanMutation.data.data.findingsCount} findings.
           </p>
+          {scanMutation.data.data.error && (
+            <p className="error-text" role="alert">
+              {scanMutation.data.data.error}
+            </p>
+          )}
         </div>
       )}
-      {findings.length > 0 && (
-        <div className="result-box" style={{ marginTop: "8px" }}>
-          <div className="result-list">
-            {findings.slice(0, 5).map((f) => (
-              <div key={f.id} className="result-item">
-                <StatusPill
-                  tone={
-                    f.severity === "critical" || f.severity === "high"
-                      ? "danger"
-                      : "warning"
-                  }
-                >
-                  {f.severity}
-                </StatusPill>
-                <code>
-                  {f.file}:{f.line}
-                </code>
-                <span className="muted">{f.message}</span>
-              </div>
-            ))}
-          </div>
-        </div>
+      <div className="form-row">
+        <label>
+          Finding status
+          <select
+            className="select-input"
+            value={status}
+            onChange={(event) => {
+              setStatus(event.target.value as typeof status);
+              setOffset(0);
+            }}
+          >
+            <option value="open">Open</option>
+            <option value="dismissed">Dismissed</option>
+            <option value="fixed">Fixed</option>
+            <option value="all">All statuses</option>
+          </select>
+        </label>
+        <label>
+          Finding severity
+          <select
+            className="select-input"
+            value={severity}
+            onChange={(event) => {
+              setSeverity(event.target.value as typeof severity);
+              setOffset(0);
+            }}
+          >
+            <option value="all">All severities</option>
+            <option value="critical">Critical</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+        </label>
+        <button
+          className="secondary-button"
+          type="button"
+          disabled={findingsFetching}
+          onClick={() => void refetchFindings()}
+        >
+          Refresh findings
+        </button>
+      </div>
+      <form
+        className="form-row"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setFileFilter(fileDraft.trim());
+          setOffset(0);
+        }}
+      >
+        <label>
+          File path contains
+          <input
+            className="text-input"
+            value={fileDraft}
+            onChange={(event) => setFileDraft(event.target.value)}
+            placeholder="src/"
+          />
+        </label>
+        <button className="secondary-button" type="submit">
+          Filter files
+        </button>
+      </form>
+      {notice && <output className="muted">{notice}</output>}
+      {statsError && (
+        <p className="error-text" role="alert">
+          Scanner statistics: {statsError.message}
+        </p>
       )}
+      {findingsError && (
+        <p className="error-text" role="alert">
+          Could not load findings: {findingsError.message}
+        </p>
+      )}
+      {findingsPending && (
+        <output className="muted">Loading findings...</output>
+      )}
+      {!findingsPending && !findingsError && findings.length === 0 && (
+        <p className="muted">No findings match these filters.</p>
+      )}
+      <div className="result-list" aria-busy={findingsFetching}>
+        {findings.map((finding) => (
+          <ScannerFindingCard
+            key={finding.id}
+            finding={finding}
+            onReviewed={refreshReview}
+          />
+        ))}
+      </div>
+      <nav className="form-row" aria-label="Finding pagination">
+        <button
+          className="secondary-button"
+          type="button"
+          disabled={offset === 0 || findingsFetching}
+          onClick={() => setOffset(Math.max(0, offset - SCANNER_PAGE_SIZE))}
+        >
+          Previous findings
+        </button>
+        <span className="muted">
+          Page {Math.floor(offset / SCANNER_PAGE_SIZE) + 1}
+        </span>
+        <button
+          className="secondary-button"
+          type="button"
+          disabled={!findingsData?.hasMore || findingsFetching}
+          onClick={() => setOffset(offset + SCANNER_PAGE_SIZE)}
+        >
+          Next findings
+        </button>
+      </nav>
       {scanMutation.isError && (
-        <p className="error-text">{(scanMutation.error as Error).message}</p>
+        <p className="error-text" role="alert">
+          {scanMutation.error.message}
+        </p>
       )}
-    </div>
+    </section>
   );
 }
 
