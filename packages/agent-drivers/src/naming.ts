@@ -80,8 +80,8 @@ function deterministicHash(input: string, length: number): string {
 function sanitizeForTmux(input: string, maxLength: number): string {
   return (
     input
-      // Replace path separators and common special chars with hyphen
-      .replace(/[/\\:@#$%^&*()+=[\]{}|;'"<>,?!`~]/g, "-")
+      // Keep names valid for both tmux targets and NTM robot session selectors.
+      .replace(/[^A-Za-z0-9_.-]/g, "-")
       // Collapse multiple hyphens
       .replace(/-+/g, "-")
       // Remove leading/trailing hyphens

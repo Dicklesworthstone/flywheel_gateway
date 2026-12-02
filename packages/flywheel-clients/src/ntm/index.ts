@@ -5,6 +5,7 @@
  * Always sets --robot-format=json to guarantee machine-readable output.
  */
 
+import { isAbsolute } from "node:path";
 import {
   CliClientError,
   type CliErrorDetails,
@@ -30,7 +31,7 @@ export interface NtmCommandRunner {
   run: (
     command: string,
     args: string[],
-    options?: { cwd?: string; timeout?: number },
+    options?: { cwd?: string; timeout?: number; stdin?: string },
   ) => Promise<NtmCommandResult>;
 }
 
@@ -275,6 +276,11 @@ const PaneOutputSchema = z.object({
   state: z.string(),
   lines: z.array(z.string()),
   truncated: z.boolean(),
+  observation_state: z.string().optional(),
+  observation_freshness: z.string().optional(),
+  safe_to_dispatch: z.boolean().optional(),
+  capture_provenance: z.string().optional(),
+  capture_error: z.string().optional(),
 });
 
 const TailAgentHintsSchema = z
@@ -512,6 +518,103 @@ const ActivityOutputSchema = RobotResponseSchema.and(
     .passthrough(),
 );
 
+// These receipts follow NTM internal/robot/{spawn,robot_send,interrupt,lifecycle}.go.
+// Pane selectors in receipts are display addresses; pane_id/target are physical
+// tmux identities. Mutations below always select the latter, never a reused slot.
+const SpawnOutputSchema = RobotResponseSchema.extend({
+  session: z.string(),
+  created_at: z.string(),
+  working_dir: z.string(),
+  agents: z.array(
+    z
+      .object({
+        pane: z.string(),
+        pane_id: z.string().optional(),
+        type: z.string(),
+        variant: z.string().optional(),
+        title: z.string(),
+        ready: z.boolean(),
+        startup_ms: z.number().nonnegative(),
+        error: z.string().optional(),
+      })
+      .passthrough(),
+  ),
+  layout: z.string(),
+  total_startup_ms: z.number().nonnegative(),
+  dry_run: z.boolean().optional(),
+});
+
+const SendOutputSchema = RobotResponseSchema.extend({
+  session: z.string(),
+  sent_at: z.string(),
+  blocked: z.boolean(),
+  targets: z.array(z.string()),
+  successful: z.array(z.string()),
+  failed: z.array(z.object({ pane: z.string(), error: z.string() })),
+  dry_run: z.boolean().optional(),
+});
+
+const InterruptOutputSchema = RobotResponseSchema.extend({
+  session: z.string(),
+  interrupted: z.array(z.string()),
+  ready_for_input: z.array(z.string()),
+  failed: z.array(z.object({ pane: z.string(), reason: z.string() })),
+  timed_out: z.boolean(),
+  message_sent: z.boolean(),
+  dry_run: z.boolean().optional(),
+});
+
+const LifecycleOutputSchema = RobotResponseSchema.extend({
+  session: z.string(),
+  results: z.array(
+    z
+      .object({
+        pane: z.string(),
+        target: z.string(),
+        agent_type: z.string(),
+        pane_state: z.string(),
+        process_state: z.string(),
+        exited: z.boolean(),
+        shell_preserved: z.boolean(),
+        pane_closed: z.boolean().optional(),
+        refused: z.boolean().optional(),
+        verification_failed: z.boolean().optional(),
+        relaunched: z.boolean().optional(),
+        detail: z.string().optional(),
+      })
+      .passthrough(),
+  ),
+});
+
+const RemovedPaneSchema = z
+  .object({
+    pane: z.string(),
+    target: z.string(),
+    agent_type: z.string(),
+  })
+  .passthrough();
+
+const KillPaneOutputSchema = RobotResponseSchema.extend({
+  session: z.string(),
+  removed: z.array(RemovedPaneSchema),
+  failed: z.array(RemovedPaneSchema).optional(),
+  remaining_panes: z.number().int().nonnegative(),
+});
+
+const PaneAddressesOutputSchema = RobotResponseSchema.extend({
+  session: z.string(),
+  multi_window: z.boolean(),
+  panes: z.array(
+    z
+      .object({
+        selector: z.string(),
+        pane_id: z.string(),
+        type: z.string(),
+      })
+      .passthrough(),
+  ),
+});
+
 // ============================================================================
 // Exported Types
 // ============================================================================
@@ -530,6 +633,12 @@ export type NtmSnapshotResult = NtmSnapshotOutput | NtmSnapshotDeltaOutput;
 export type NtmAlertsOutput = z.infer<typeof AlertsOutputSchema>;
 export type NtmActivityOutput = z.infer<typeof ActivityOutputSchema>;
 export type NtmHealthResult = NtmSessionHealthOutput | NtmProjectHealthOutput;
+export type NtmSpawnOutput = z.infer<typeof SpawnOutputSchema>;
+export type NtmSendOutput = z.infer<typeof SendOutputSchema>;
+export type NtmInterruptOutput = z.infer<typeof InterruptOutputSchema>;
+export type NtmLifecycleOutput = z.infer<typeof LifecycleOutputSchema>;
+export type NtmKillPaneOutput = z.infer<typeof KillPaneOutputSchema>;
+export type NtmPaneAddressesOutput = z.infer<typeof PaneAddressesOutputSchema>;
 export type NtmAlert = z.infer<typeof NtmAlertSchema>;
 export type NtmAlertSummary = z.infer<typeof NtmAlertSummarySchema>;
 
@@ -587,11 +696,59 @@ export interface NtmActivityOptions {
   cwd?: string;
 }
 
+export interface NtmSpawnOptions {
+  provider: "claude" | "codex" | "gemini";
+  model: string;
+  workingDirectory: string;
+  readyTimeoutMs?: number;
+  timeoutMs?: number;
+  cwd?: string;
+}
+
+export interface NtmTargetOptions {
+  /** Exact physical tmux pane ID (%N), not an index or a session prefix. */
+  pane: string;
+  timeoutMs?: number;
+  cwd?: string;
+}
+
+export interface NtmSendOptions extends NtmTargetOptions {
+  operationId: string;
+  provider: "claude" | "codex" | "gemini";
+}
+
+export interface NtmInterruptOptions extends NtmTargetOptions {
+  operationId: string;
+  provider: "claude" | "codex" | "gemini";
+}
+
 // ============================================================================
 // Client Interface
 // ============================================================================
 
 export interface NtmClient {
+  paneAddresses: (
+    session: string,
+    options?: { cwd?: string; timeoutMs?: number },
+  ) => Promise<NtmPaneAddressesOutput>;
+  spawn: (session: string, options: NtmSpawnOptions) => Promise<NtmSpawnOutput>;
+  send: (
+    session: string,
+    message: string,
+    options: NtmSendOptions,
+  ) => Promise<NtmSendOutput>;
+  interrupt: (
+    session: string,
+    options: NtmInterruptOptions,
+  ) => Promise<NtmInterruptOutput>;
+  stop: (
+    session: string,
+    options: NtmTargetOptions & { graceful: boolean },
+  ) => Promise<NtmLifecycleOutput>;
+  removePane: (
+    session: string,
+    options: NtmTargetOptions,
+  ) => Promise<NtmKillPaneOutput>;
   status: (options?: { cwd?: string }) => Promise<NtmStatusOutput>;
   context: (
     session: string,
@@ -694,7 +851,315 @@ export function createNtmClient(options: NtmClientOptions): NtmClient {
     return opts;
   };
 
+  const validateSession = (session: string) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(session)) {
+      throw new NtmClientError("validation_error", "Invalid NTM session name");
+    }
+  };
+  const mutationTimeout = (value?: number) => {
+    const timeout = value ?? defaultTimeout;
+    if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 300_000) {
+      throw new NtmClientError(
+        "validation_error",
+        "NTM operation timeout must be between 1 and 300000ms",
+      );
+    }
+    return timeout;
+  };
+  const validateTarget = (session: string, opts: NtmTargetOptions) => {
+    validateSession(session);
+    if (!/^%\d+$/.test(opts.pane)) {
+      throw new NtmClientError(
+        "validation_error",
+        "NTM mutations require a physical %N pane ID",
+      );
+    }
+    return mutationTimeout(opts.timeoutMs);
+  };
+  const validateOperationId = (value: string) => {
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(value)) {
+      throw new NtmClientError("validation_error", "Invalid NTM operation ID");
+    }
+  };
+  const runMutation = async <T extends { success: boolean; session: string }>(
+    session: string,
+    operation: string,
+    args: string[],
+    schema: z.ZodSchema<T>,
+    timeout: number,
+    cwd?: string,
+    stdin?: string,
+  ): Promise<T> => {
+    let result: NtmCommandResult;
+    try {
+      result = await options.runner.run("ntm", [...args, ROBOT_FORMAT_ARG], {
+        ...buildRunOptions(timeout, cwd),
+        ...(stdin !== undefined && { stdin }),
+      });
+    } catch (error) {
+      // A timed-out mutation may already have applied. Do not retry it or include
+      // prompt-bearing argv/stdout in a serialized error.
+      throw new NtmClientError(
+        error instanceof CliClientError ? error.kind : "command_failed",
+        `NTM ${operation} did not confirm completion for ${session}; inspect the original session before retrying`,
+        { session, operation, outcome: "unknown" },
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.stdout);
+    } catch {
+      throw new NtmClientError(
+        result.exitCode === 0 ? "parse_error" : "command_failed",
+        `NTM ${operation} returned no valid receipt for ${session}`,
+        { session, operation, exitCode: result.exitCode, outcome: "unknown" },
+      );
+    }
+    const envelope = RobotResponseSchema.safeParse(parsed);
+    const receipt = schema.safeParse(parsed);
+    if (result.exitCode !== 0 || !envelope.success || !envelope.data.success) {
+      throw new NtmClientError(
+        result.exitCode === 2 ? "unavailable" : "command_failed",
+        `NTM ${operation} failed for ${session}${envelope.success && envelope.data.error_code ? ` (${envelope.data.error_code})` : ""}`,
+        {
+          session,
+          operation,
+          exitCode: result.exitCode,
+          ...(envelope.success && {
+            errorCode: envelope.data.error_code,
+            error: envelope.data.error,
+            hint: envelope.data.hint,
+          }),
+          // Only spawn needs a partial receipt to retire a confirmed new pane.
+          ...(operation === "spawn" &&
+            receipt.success && { receipt: receipt.data }),
+        },
+      );
+    }
+    if (
+      !receipt.success ||
+      receipt.data.session !== session ||
+      envelope.data["dry_run"] === true
+    ) {
+      throw new NtmClientError(
+        "validation_error",
+        `NTM ${operation} returned an invalid or mismatched receipt`,
+        {
+          session,
+          operation,
+          outcome: "unknown",
+        },
+      );
+    }
+    return receipt.data;
+  };
+
   return {
+    paneAddresses: async (session, opts) => {
+      validateSession(session);
+      return runMutation(
+        session,
+        "pane-address",
+        [`--robot-pane-address=${session}`],
+        PaneAddressesOutputSchema,
+        mutationTimeout(opts?.timeoutMs),
+        opts?.cwd,
+      );
+    },
+    spawn: async (session, opts) => {
+      validateSession(session);
+      const timeout = mutationTimeout(opts.timeoutMs);
+      const readyTimeout = opts.readyTimeoutMs ?? Math.max(1, timeout - 1000);
+      const provider = { claude: "cc", codex: "cod", gemini: "gmi" }[
+        opts.provider
+      ];
+      if (
+        !provider ||
+        !isAbsolute(opts.workingDirectory) ||
+        /[\0\r\n]/.test(opts.workingDirectory) ||
+        !opts.model ||
+        /[:@\0\r\n]/.test(opts.model) ||
+        opts.model.length > 200 ||
+        !Number.isSafeInteger(readyTimeout) ||
+        readyTimeout <= 0 ||
+        readyTimeout >= timeout
+      ) {
+        throw new NtmClientError(
+          "validation_error",
+          "Invalid NTM provider, model, working directory, or readiness timeout",
+        );
+      }
+      return runMutation(
+        session,
+        "spawn",
+        [
+          `--robot-spawn=${session}`,
+          `--spawn-${provider}=1:${opts.model}`,
+          `--spawn-dir=${opts.workingDirectory}`,
+          "--spawn-wait",
+          "--spawn-safety",
+          // Recovery injection would start old work before the gateway sends a prompt.
+          "--spawn-no-recovery",
+          `--timeout=${readyTimeout}ms`,
+        ],
+        SpawnOutputSchema,
+        timeout,
+        opts.cwd,
+      );
+    },
+
+    send: async (session, message, opts) => {
+      const timeout = validateTarget(session, opts);
+      validateOperationId(opts.operationId);
+      if (
+        !message ||
+        message.includes("\0") ||
+        !["claude", "codex", "gemini"].includes(opts.provider)
+      ) {
+        throw new NtmClientError(
+          "validation_error",
+          "Invalid NTM message or provider",
+        );
+      }
+      const receipt = await runMutation(
+        session,
+        "send",
+        [
+          `--robot-send=${session}`,
+          `--panes=${opts.pane}`,
+          `--type=${opts.provider}`,
+          "--msg-file=-",
+          "--enter",
+          `--op-id=${opts.operationId}`,
+        ],
+        SendOutputSchema,
+        timeout,
+        opts.cwd,
+        message,
+      );
+      if (
+        receipt.blocked ||
+        receipt.failed.length > 0 ||
+        receipt.targets.length !== 1 ||
+        receipt.successful.length !== 1 ||
+        receipt.successful[0] !== receipt.targets[0]
+      ) {
+        throw new NtmClientError(
+          "command_failed",
+          "NTM did not confirm delivery to exactly one selected agent",
+          {
+            session,
+            pane: opts.pane,
+            operationId: opts.operationId,
+            outcome: "unknown",
+          },
+        );
+      }
+      return receipt;
+    },
+
+    interrupt: async (session, opts) => {
+      const timeout = validateTarget(session, opts);
+      validateOperationId(opts.operationId);
+      if (!["claude", "codex", "gemini"].includes(opts.provider)) {
+        throw new NtmClientError("validation_error", "Invalid NTM provider");
+      }
+      const receipt = await runMutation(
+        session,
+        "interrupt",
+        [
+          `--robot-interrupt=${session}`,
+          `--panes=${opts.pane}`,
+          `--type=${opts.provider}`,
+          `--timeout=${Math.max(1, timeout - 1000)}ms`,
+          `--op-id=${opts.operationId}`,
+        ],
+        InterruptOutputSchema,
+        timeout,
+        opts.cwd,
+      );
+      if (
+        receipt.failed.length > 0 ||
+        receipt.timed_out ||
+        receipt.message_sent ||
+        receipt.ready_for_input.length !== 1 ||
+        receipt.interrupted.length > 1 ||
+        (receipt.interrupted.length === 1 &&
+          receipt.interrupted[0] !== receipt.ready_for_input[0])
+      ) {
+        throw new NtmClientError(
+          "command_failed",
+          "NTM did not verify that the selected agent is ready after interruption",
+          {
+            session,
+            pane: opts.pane,
+            operationId: opts.operationId,
+          },
+        );
+      }
+      return receipt;
+    },
+
+    stop: async (session, opts) => {
+      const timeout = validateTarget(session, opts);
+      const operation = opts.graceful ? "exit-cli" : "kill-agent";
+      const receipt = await runMutation(
+        session,
+        operation,
+        [`--robot-${operation}=${session}`, `--panes=${opts.pane}`],
+        LifecycleOutputSchema,
+        timeout,
+        opts.cwd,
+      );
+      const stopped = receipt.results[0];
+      if (
+        receipt.results.length !== 1 ||
+        !stopped ||
+        stopped.target !== opts.pane ||
+        !stopped.exited ||
+        stopped.process_state !== "exited" ||
+        stopped.refused ||
+        stopped.verification_failed ||
+        stopped.relaunched ||
+        stopped.pane_state === "unknown"
+      ) {
+        throw new NtmClientError(
+          "command_failed",
+          "NTM could not verify termination of the original agent process",
+          {
+            session,
+            pane: opts.pane,
+            outcome: "unknown",
+          },
+        );
+      }
+      return receipt;
+    },
+
+    removePane: async (session, opts) => {
+      const timeout = validateTarget(session, opts);
+      const receipt = await runMutation(
+        session,
+        "kill-pane",
+        [`--robot-kill-pane=${session}`, `--panes=${opts.pane}`],
+        KillPaneOutputSchema,
+        timeout,
+        opts.cwd,
+      );
+      if (
+        receipt.failed?.length ||
+        receipt.removed.length !== 1 ||
+        receipt.removed[0]?.target !== opts.pane
+      ) {
+        throw new NtmClientError(
+          "command_failed",
+          "NTM did not confirm removal of the original agent pane",
+          { session, pane: opts.pane },
+        );
+      }
+      return receipt;
+    },
+
     status: async (opts) => {
       const stdout = await runNtmCommand(
         options.runner,
@@ -895,10 +1360,18 @@ export function createBunNtmCommandRunner(): NtmCommandRunner {
   return {
     run: async (command, args, options) => {
       try {
-        const runOptions: { cwd?: string; timeoutMs?: number } = {};
+        const runOptions: { cwd?: string; timeoutMs?: number; stdin?: string } =
+          {};
         if (options?.cwd) runOptions.cwd = options.cwd;
         if (options?.timeout) runOptions.timeoutMs = options.timeout;
+        if (options?.stdin !== undefined) runOptions.stdin = options.stdin;
         const result = await runner.run(command, args, runOptions);
+        if (result.stdoutTruncated) {
+          throw new NtmClientError(
+            "parse_error",
+            "NTM receipt exceeded the output limit",
+          );
+        }
         return {
           stdout: result.stdout,
           stderr: result.stderr,

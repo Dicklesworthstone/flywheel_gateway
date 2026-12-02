@@ -32,6 +32,8 @@ export interface CliCommandResult {
 
 export interface CliCommandOptions {
   cwd?: string;
+  /** UTF-8 input supplied separately from the command's argument list. */
+  stdin?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
   env?: Record<string, string>;
@@ -57,8 +59,14 @@ const DEFAULT_MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
 async function readStreamSafe(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<{ text: string; truncated: boolean }> {
   const reader = stream.getReader();
+  const cancelRead = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener("abort", cancelRead, { once: true });
+  if (signal?.aborted) cancelRead();
   const decoder = new TextDecoder();
   let content = "";
   let totalBytes = 0;
@@ -92,6 +100,7 @@ async function readStreamSafe(
   } catch {
     // Ignore stream errors (e.g. process killed)
   } finally {
+    signal?.removeEventListener("abort", cancelRead);
     reader.releaseLock();
   }
 
@@ -135,6 +144,9 @@ export function createBunCliRunner(
         if (options?.cwd) {
           spawnOpts.cwd = options.cwd;
         }
+        if (options?.stdin !== undefined) {
+          spawnOpts.stdin = new TextEncoder().encode(options.stdin);
+        }
         proc = Bun.spawn([command, ...args], spawnOpts);
       } catch (error) {
         throw new CliCommandError("spawn_failed", "Failed to spawn command", {
@@ -145,13 +157,19 @@ export function createBunCliRunner(
       }
 
       let timedOut = false;
+      const captureController = new AbortController();
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise =
         timeoutMs > 0
           ? new Promise<never>((_, reject) => {
               timeoutId = setTimeout(() => {
                 timedOut = true;
-                proc.kill(9);
+                captureController.abort();
+                try {
+                  proc.kill(9);
+                } catch {
+                  /* The child may already have exited. */
+                }
                 reject(
                   new CliCommandError("timeout", "Command timed out", {
                     command,
@@ -163,33 +181,40 @@ export function createBunCliRunner(
             })
           : null;
 
-      const stdoutPromise = readStreamSafe(proc.stdout, maxOutputBytes);
+      const stdoutPromise = readStreamSafe(
+        proc.stdout,
+        maxOutputBytes,
+        captureController.signal,
+      );
       const stderrPromise = proc.stderr
-        ? readStreamSafe(proc.stderr, maxOutputBytes)
+        ? readStreamSafe(proc.stderr, maxOutputBytes, captureController.signal)
         : Promise.resolve({ text: "", truncated: false });
 
       try {
-        await Promise.race(
-          [proc.exited, timeoutPromise].filter(Boolean) as Promise<unknown>[],
-        );
+        // A subprocess can exit while a descendant still holds its output
+        // pipes. The deadline covers collection as well as process lifetime.
+        const completion = Promise.all([
+          proc.exited,
+          stdoutPromise,
+          stderrPromise,
+        ]);
+        const [exitCode, stdout, stderr] = timeoutPromise
+          ? await Promise.race([completion, timeoutPromise])
+          : await completion;
+        const result: CliCommandResult = {
+          stdout: stdout.text,
+          stderr: stderr.text,
+          exitCode,
+        };
+        if (stdout.truncated) result.stdoutTruncated = true;
+        if (stderr.truncated) result.stderrTruncated = true;
+        if (timedOut) result.timedOut = true;
+        return result;
       } finally {
         if (timeoutId !== undefined) {
           clearTimeout(timeoutId);
         }
       }
-
-      const stdout = await stdoutPromise;
-      const stderr = await stderrPromise;
-
-      const result: CliCommandResult = {
-        stdout: stdout.text,
-        stderr: stderr.text,
-        exitCode: proc.exitCode ?? -1,
-      };
-      if (stdout.truncated) result.stdoutTruncated = true;
-      if (stderr.truncated) result.stderrTruncated = true;
-      if (timedOut) result.timedOut = true;
-      return result;
     },
   };
 }

@@ -18,6 +18,7 @@ import {
   type Checkpoint,
   getDriverRegistry,
   type ModelProvider,
+  PartialAgentSpawnError,
   selectDriver,
 } from "@flywheel/agent-drivers";
 import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
@@ -2559,6 +2560,26 @@ export async function spawnAgent(config: {
     };
   } catch (error) {
     let retainedSession = false;
+    if (
+      !spawned &&
+      drv &&
+      error instanceof PartialAgentSpawnError &&
+      error.agentId === agentId &&
+      error.driverId === drv.driverId
+    ) {
+      const retained = error.getRetainedAgent();
+      if (
+        retained.id === agentId &&
+        retained.config.id === agentId &&
+        retained.driverId === drv.driverId &&
+        retained.driverType === drv.driverType
+      ) {
+        // Only this explicit receipt proves that this attempt created an agent.
+        // Looking up arbitrary failed IDs could adopt and stop an older session.
+        spawned = true;
+        spawnedAgent = retained;
+      }
+    }
     if (spawned) {
       // Stop monitoring
       activeMonitors.get(agentId)?.abort();

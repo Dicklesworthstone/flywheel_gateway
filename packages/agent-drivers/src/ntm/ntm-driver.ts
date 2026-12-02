@@ -8,12 +8,14 @@
  * - Provides terminal attach capability for debugging
  */
 
+import { resolve } from "node:path";
 import {
   createBunNtmCommandRunner,
   createNtmClient,
   type NtmClient,
+  NtmClientError,
   type NtmCommandRunner,
-  type NtmSnapshotOutput,
+  type NtmSpawnOutput,
   type NtmTailOutput,
 } from "@flywheel/flywheel-clients";
 import {
@@ -24,12 +26,14 @@ import {
   logDriver,
 } from "../base-driver";
 import type { DriverOptions } from "../interface";
+import { generateNtmSessionName } from "../naming";
 import {
-  createAgentNtmMapping,
-  generateNtmPaneId,
-  generateNtmSessionName,
-} from "../naming";
-import type { Agent, AgentConfig, SendResult } from "../types";
+  type Agent,
+  type AgentConfig,
+  PartialAgentSpawnError,
+  type SendResult,
+  type SpawnResult,
+} from "../types";
 
 /**
  * Configuration specific to NTM driver.
@@ -58,8 +62,16 @@ interface NtmAgentSession {
   config: AgentConfig;
   sessionName: string;
   paneId: string;
+  paneAddress: string;
   pollInterval?: ReturnType<typeof setInterval>;
-  lastSnapshotTs?: string;
+  polling: boolean;
+  generation: number;
+  inFlight?: Promise<unknown>;
+  termination?: Promise<void>;
+  terminating: boolean;
+  stopped: boolean;
+  monitorFailed: boolean;
+  previousLines: string[];
   /** Count of consecutive poll errors for zombie detection */
   consecutiveErrors: number;
   /** Timestamp of last successful poll for staleness detection */
@@ -74,7 +86,6 @@ interface NtmAgentSession {
  */
 export class NtmDriver extends BaseDriver {
   private client: NtmClient;
-  private runner: NtmCommandRunner;
   private commandTimeoutMs: number;
   private cwd: string | undefined;
   private pollIntervalMs: number;
@@ -82,11 +93,11 @@ export class NtmDriver extends BaseDriver {
   private maxConsecutivePollErrors: number;
   private maxPollStaleMs: number;
   private sessions = new Map<string, NtmAgentSession>();
+  private spawning = new Set<string>();
 
   constructor(config: BaseDriverConfig, options: NtmDriverOptions = {}) {
     super(config);
     const runner = options.runner ?? createBunNtmCommandRunner();
-    this.runner = runner;
     this.commandTimeoutMs = options.commandTimeoutMs ?? 30000;
     // Build client options, only including cwd if defined
     const clientOpts: {
@@ -108,18 +119,26 @@ export class NtmDriver extends BaseDriver {
     this.maxPollStaleMs = options.maxPollStaleMs ?? 60000; // 1 minute
   }
 
-  private async runNtmCommand(args: string[]): Promise<{
-    exitCode: number;
-    stdout: string;
-    stderr: string;
-  }> {
-    const runOpts: { cwd?: string; timeout?: number } = {
-      timeout: this.commandTimeoutMs,
-    };
-    if (this.cwd !== undefined) {
-      runOpts.cwd = this.cwd;
+  override async spawn(config: AgentConfig): Promise<SpawnResult> {
+    if (this.spawning.has(config.id) || this.sessions.has(config.id)) {
+      throw new Error(
+        `Agent with ID ${config.id} already exists or is spawning`,
+      );
     }
-    return this.runner.run("ntm", args, runOpts);
+    if (
+      this.agents.size + this.spawning.size >=
+      this.config.maxConcurrentAgents
+    ) {
+      throw new Error(`Driver ${this.driverId} is at capacity`);
+    }
+    this.spawning.add(config.id);
+    try {
+      const result = await super.spawn(structuredClone(config));
+      this.startOutputPolling(config.id);
+      return result;
+    } finally {
+      this.spawning.delete(config.id);
+    }
   }
 
   // ============================================================================
@@ -151,86 +170,129 @@ export class NtmDriver extends BaseDriver {
   }
 
   protected async doSpawn(config: AgentConfig): Promise<Agent> {
-    // Generate deterministic session name using naming utility
-    // Format: fw-<project>-<agent>-<hash6>
-    // See naming.ts for full documentation on end-to-end tracing
-    const sessionName = generateNtmSessionName({ config });
-    const mapping = createAgentNtmMapping(config);
-
-    // Generate default pane ID using naming utility
-    let paneId = generateNtmPaneId(sessionName);
-
-    try {
-      const spawnStatusOpts =
-        this.cwd !== undefined ? { cwd: this.cwd } : undefined;
-      const status = await this.client.status(spawnStatusOpts);
-      const existingSession = status.sessions.find(
-        (s) => s.name === sessionName,
+    if (
+      config.systemPrompt !== undefined ||
+      config.temperature !== undefined ||
+      config.accountId !== undefined ||
+      Object.values(config.providerOptions ?? {}).some(
+        (value) => value !== undefined,
+      )
+    ) {
+      throw new Error(
+        "NTM cannot apply system prompts, temperature, account overrides, or imported provider state; choose a driver supporting those options",
       );
-
-      if (existingSession?.agents?.length) {
-        // Use existing agent's pane
-        const firstAgent = existingSession.agents[0];
-        if (firstAgent) {
-          paneId = firstAgent.pane;
-        }
-        logDriver("info", this.driverType, "action=spawn found_existing", {
-          agentId: config.id,
-          sessionName,
-          paneId,
-        });
-      } else {
-        logDriver("info", this.driverType, "action=spawn new_session", {
-          agentId: config.id,
-          sessionName,
-          note: "Session will be created on first send",
-        });
-      }
-    } catch (err) {
-      logDriver("warn", this.driverType, "spawn_status_check_failed", {
-        agentId: config.id,
-        error: String(err),
-      });
     }
+    const sessionName = generateNtmSessionName({ config });
+    let receipt: NtmSpawnOutput | undefined;
+    try {
+      receipt = await this.client.spawn(sessionName, {
+        provider: config.provider,
+        model: config.model,
+        workingDirectory: config.workingDirectory,
+        timeoutMs: this.commandTimeoutMs,
+        ...(this.cwd !== undefined && { cwd: this.cwd }),
+      });
+      const session = this.bindSpawnReceipt(config, sessionName, receipt);
+      const launched = receipt.agents.find((agent) => agent.type !== "user");
+      if (
+        !session ||
+        !receipt.success ||
+        !launched?.ready ||
+        launched.error ||
+        launched.variant !== config.model
+      ) {
+        throw new Error(
+          `NTM did not verify the requested model ready in its new pane for ${sessionName}`,
+        );
+      }
+      this.sessions.set(config.id, session);
+      logDriver("info", this.driverType, "action=spawn", {
+        agentId: config.id,
+        sessionName,
+        paneId: session.paneId,
+        model: config.model,
+        workingDirectory: config.workingDirectory,
+      });
+      return this.newAgent(config, "idle");
+    } catch (error) {
+      const partial =
+        receipt ??
+        (error instanceof NtmClientError
+          ? (error.details?.["receipt"] as NtmSpawnOutput | undefined)
+          : undefined);
+      const session = this.bindSpawnReceipt(config, sessionName, partial);
+      if (session) {
+        // A physical ID in a matching spawn receipt is evidence of our new
+        // process. A conflict or lost receipt is never permission to adopt an
+        // existing same-name session or to guess its pane.
+        const retained = this.newAgent(config, "error");
+        this.sessions.set(config.id, session);
+        this.agents.set(config.id, {
+          ...retained,
+          outputBuffer: [],
+          eventSubscribers: new Set(),
+        });
+        try {
+          await this.doTerminate(config.id, false);
+          this.agents.delete(config.id);
+        } catch {
+          throw new PartialAgentSpawnError(retained, error);
+        }
+      }
+      throw error;
+    }
+  }
 
-    // Create session state
-    const session: NtmAgentSession = {
+  private bindSpawnReceipt(
+    config: AgentConfig,
+    sessionName: string,
+    receipt?: NtmSpawnOutput,
+  ): NtmAgentSession | undefined {
+    if (
+      !receipt ||
+      receipt.session !== sessionName ||
+      receipt.dry_run ||
+      !receipt.working_dir ||
+      resolve(receipt.working_dir) !== resolve(config.workingDirectory)
+    )
+      return;
+    const agents = receipt.agents.filter((agent) => agent.type !== "user");
+    const launched = agents[0];
+    if (
+      agents.length !== 1 ||
+      !launched ||
+      launched.type !== config.provider ||
+      !launched.pane_id ||
+      !/^%\d+$/.test(launched.pane_id)
+    )
+      return;
+    return {
       config,
       sessionName,
-      paneId,
+      paneId: launched.pane_id,
+      paneAddress: launched.pane,
+      polling: false,
+      generation: 0,
+      terminating: false,
+      stopped: false,
+      monitorFailed: false,
+      previousLines: [],
       consecutiveErrors: 0,
       lastSuccessfulPoll: new Date(),
     };
+  }
 
-    this.sessions.set(config.id, session);
-
-    // Start output polling
-    this.startOutputPolling(config.id);
-
-    // Log spawn with full mapping info for end-to-end tracing
-    // Operators can correlate Gateway agentId with NTM sessionName/paneId
-    logDriver("info", this.driverType, "action=spawn", {
-      agentId: config.id,
-      sessionName,
-      paneId,
-      model: config.model,
-      workingDirectory: config.workingDirectory,
-      // Include mapping details for tracing documentation
-      ntmMapping: {
-        project: mapping.project,
-        agentLabel: mapping.agentLabel,
-        suffix: mapping.suffix,
-      },
-    });
-
-    // Return agent state
+  private newAgent(
+    config: AgentConfig,
+    activityState: "idle" | "error",
+  ): Agent {
     const now = new Date();
     return {
       id: config.id,
       config,
       driverId: this.driverId,
       driverType: this.driverType,
-      activityState: "idle",
+      activityState,
       tokenUsage: {
         promptTokens: 0,
         completionTokens: 0,
@@ -251,32 +313,25 @@ export class NtmDriver extends BaseDriver {
       throw new Error(`Session not found for agent: ${agentId}`);
     }
 
-    const messageId = generateSecureId("msg");
-
-    // Send keys to the NTM-managed pane
-    const sendResult = await this.runNtmCommand([
-      "send-keys",
-      "-t",
-      session.paneId,
-      "-l",
-      message,
-    ]);
-    if (sendResult.exitCode !== 0) {
+    if (session.terminating || session.stopped || session.monitorFailed) {
       throw new Error(
-        `Failed to send keys to NTM pane ${session.paneId}: ${sendResult.stderr || `exit code ${sendResult.exitCode}`}`,
+        "NTM agent admission is closed; reconcile or interrupt the original agent before sending again",
       );
     }
-
-    const enterResult = await this.runNtmCommand([
-      "send-keys",
-      "-t",
-      session.paneId,
-      "Enter",
-    ]);
-    if (enterResult.exitCode !== 0) {
-      throw new Error(
-        `Failed to send Enter key to NTM pane ${session.paneId}: ${enterResult.stderr || `exit code ${enterResult.exitCode}`}`,
+    const messageId = generateSecureId("msg");
+    try {
+      await this.runControl(session, () =>
+        this.client.send(session.sessionName, message, {
+          ...this.targetOptions(session),
+          provider: session.config.provider,
+          operationId: messageId,
+        }),
       );
+    } catch (error) {
+      // A lost receipt must not trigger automatic prompt replay.
+      session.monitorFailed = true;
+      this.stopOutputPolling(session);
+      throw error;
     }
 
     logDriver("info", this.driverType, "action=send", {
@@ -290,14 +345,6 @@ export class NtmDriver extends BaseDriver {
     // Update state to indicate we're processing
     this.updateState(agentId, { activityState: "working" });
 
-    // After sending, poll for output
-    this.pollOutput(agentId).catch((err) => {
-      logDriver("error", this.driverType, "poll_after_send_failed", {
-        agentId,
-        error: String(err),
-      });
-    });
-
     return { messageId, queued: false };
   }
 
@@ -306,69 +353,131 @@ export class NtmDriver extends BaseDriver {
     graceful: boolean,
   ): Promise<void> {
     const session = this.sessions.get(agentId);
-    if (!session) return;
-
-    // Stop output polling
-    if (session.pollInterval) {
-      clearInterval(session.pollInterval);
-    }
-
-    // Log termination
-    logDriver("info", this.driverType, "action=terminate", {
-      agentId,
-      sessionName: session.sessionName,
-      graceful,
-    });
-
-    if (graceful) {
+    if (!session) throw new Error(`Session not found for agent: ${agentId}`);
+    if (session.termination) return session.termination;
+    session.terminating = true;
+    session.generation++;
+    this.stopOutputPolling(session);
+    const termination = (async () => {
+      // Settle the bounded send/interrupt before removing its physical target.
+      if (session.inFlight) await session.inFlight.catch(() => undefined);
       try {
-        await this.runNtmCommand(["send-keys", "-t", session.paneId, "C-c"]);
-      } catch (err) {
-        logDriver("warn", this.driverType, "graceful_interrupt_failed", {
-          agentId,
-          paneId: session.paneId,
-          error: String(err),
-        });
+        let paneMissing = false;
+        if (!session.stopped) {
+          const receipt = await this.client.stop(session.sessionName, {
+            ...this.targetOptions(session),
+            graceful,
+          });
+          paneMissing = receipt.results[0]?.pane_state === "missing";
+          session.stopped = true;
+        }
+        if (!paneMissing) {
+          await this.client.removePane(
+            session.sessionName,
+            this.targetOptions(session),
+          );
+        }
+      } catch (error) {
+        // A removal may have completed before its receipt was lost. A fresh,
+        // successful inventory can prove the physical ID gone without acting
+        // on a replacement pane now occupying the old index.
+        let absent = false;
+        try {
+          const inventory = await this.client.paneAddresses(
+            session.sessionName,
+            this.targetOptions(session),
+          );
+          absent =
+            inventory.success &&
+            inventory.session === session.sessionName &&
+            !inventory.panes.some((pane) => pane.pane_id === session.paneId);
+        } catch {
+          /* Unavailable telemetry is not proof of process exit. */
+        }
+        if (!absent) throw error;
       }
-    }
-
-    try {
-      await this.runNtmCommand(["kill-session", "-t", session.sessionName]);
-    } catch (err) {
-      logDriver("warn", this.driverType, "kill_session_failed", {
+      this.sessions.delete(agentId);
+      logDriver("info", this.driverType, "action=terminate", {
         agentId,
         sessionName: session.sessionName,
-        error: String(err),
+        paneId: session.paneId,
+        graceful,
       });
+    })();
+    session.termination = termination;
+    try {
+      await termination;
+    } catch (error) {
+      session.monitorFailed = true;
+      this.updateState(agentId, { activityState: "error" });
+      throw error;
+    } finally {
+      delete session.termination;
+      session.terminating = false;
+      session.generation++;
     }
-
-    // Clean up session
-    this.sessions.delete(agentId);
   }
 
   protected async doInterrupt(agentId: string): Promise<void> {
     const session = this.sessions.get(agentId);
-    if (!session) {
-      throw new Error(`Session not found for agent: ${agentId}`);
+    if (!session || session.terminating || session.stopped) {
+      throw new Error(`NTM agent is unavailable for interruption: ${agentId}`);
     }
-
-    const result = await this.runNtmCommand([
-      "send-keys",
-      "-t",
-      session.paneId,
-      "C-c",
-    ]);
-    if (result.exitCode !== 0) {
-      throw new Error(
-        `Failed to send interrupt to NTM pane ${session.paneId}: ${result.stderr || `exit code ${result.exitCode}`}`,
+    try {
+      await this.runControl(session, () =>
+        this.client.interrupt(session.sessionName, {
+          ...this.targetOptions(session),
+          provider: session.config.provider,
+          operationId: generateSecureId("interrupt"),
+        }),
       );
+    } catch (error) {
+      session.monitorFailed = true;
+      this.stopOutputPolling(session);
+      this.updateState(agentId, { activityState: "error" });
+      throw error;
     }
-
+    session.monitorFailed = false;
+    session.consecutiveErrors = 0;
+    session.lastSuccessfulPoll = new Date();
+    this.startOutputPolling(agentId);
     logDriver("info", this.driverType, "action=interrupt", {
       agentId,
       sessionName: session.sessionName,
       paneId: session.paneId,
     });
+  }
+
+  private targetOptions(session: NtmAgentSession) {
+    return {
+      pane: session.paneId,
+      timeoutMs: this.commandTimeoutMs,
+      ...(this.cwd !== undefined && { cwd: this.cwd }),
+    };
+  }
+
+  private async runControl<T>(
+    session: NtmAgentSession,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    if (session.inFlight)
+      throw new Error("An NTM control operation is already in progress");
+    session.generation++;
+    const promise = Promise.resolve().then(operation);
+    session.inFlight = promise;
+    try {
+      return await promise;
+    } finally {
+      if (session.inFlight === promise) delete session.inFlight;
+      session.generation++;
+    }
+  }
+
+  private stopOutputPolling(session: NtmAgentSession): void {
+    if (session.pollInterval) {
+      clearInterval(session.pollInterval);
+      delete session.pollInterval;
+    }
   }
 
   // ============================================================================
@@ -380,7 +489,14 @@ export class NtmDriver extends BaseDriver {
    */
   private startOutputPolling(agentId: string): void {
     const session = this.sessions.get(agentId);
-    if (!session) return;
+    if (
+      !session ||
+      session.pollInterval ||
+      session.terminating ||
+      session.stopped ||
+      session.monitorFailed
+    )
+      return;
 
     session.pollInterval = setInterval(() => {
       this.pollOutput(agentId).catch((err) => {
@@ -398,12 +514,22 @@ export class NtmDriver extends BaseDriver {
    */
   private async pollOutput(agentId: string): Promise<void> {
     const session = this.sessions.get(agentId);
-    if (!session) return;
-
+    if (
+      !session ||
+      session.polling ||
+      session.inFlight ||
+      session.terminating ||
+      session.stopped ||
+      session.monitorFailed
+    )
+      return;
+    session.polling = true;
+    const generation = session.generation;
     try {
       // Build tail options
-      const tailOpts: { lines: number; cwd?: string } = {
+      const tailOpts: { lines: number; panes: string[]; cwd?: string } = {
         lines: this.tailLines,
+        panes: [session.paneId],
       };
       if (this.cwd !== undefined) {
         tailOpts.cwd = this.cwd;
@@ -411,34 +537,22 @@ export class NtmDriver extends BaseDriver {
 
       // Use tail to get recent output
       const tail = await this.client.tail(session.sessionName, tailOpts);
-
+      if (
+        session.generation !== generation ||
+        this.sessions.get(agentId) !== session
+      )
+        return;
       this.processOutputFromTail(agentId, tail);
-
-      // Build snapshot options
-      const snapshotOpts: { since?: string; cwd?: string } = {};
-      if (session.lastSnapshotTs !== undefined) {
-        snapshotOpts.since = session.lastSnapshotTs;
-      }
-      if (this.cwd !== undefined) {
-        snapshotOpts.cwd = this.cwd;
-      }
-
-      // Also get snapshot for state detection
-      const snapshot = await this.client.snapshot(
-        Object.keys(snapshotOpts).length > 0 ? snapshotOpts : undefined,
-      );
-
-      this.processStateFromSnapshot(agentId, snapshot);
-
-      // Update last snapshot timestamp for delta queries
-      if ("ts" in snapshot) {
-        session.lastSnapshotTs = snapshot.ts;
-      }
 
       // Reset error tracking on successful poll
       session.consecutiveErrors = 0;
       session.lastSuccessfulPoll = new Date();
     } catch (err) {
+      if (
+        session.generation !== generation ||
+        this.sessions.get(agentId) !== session
+      )
+        return;
       // Track consecutive errors for zombie detection
       session.consecutiveErrors++;
 
@@ -483,12 +597,14 @@ export class NtmDriver extends BaseDriver {
           `NTM agent stale - no successful poll for ${Math.round(staleMs / 1000)}s`,
         );
       }
+    } finally {
+      session.polling = false;
     }
   }
 
   /**
    * Mark an agent as failed due to persistent poll failures.
-   * Cleans up resources and emits terminated event.
+   * Stops failed telemetry without claiming that a live process has exited.
    */
   private async markAgentFailed(
     agentId: string,
@@ -503,11 +619,9 @@ export class NtmDriver extends BaseDriver {
       reason,
     });
 
-    // Clear poll interval to stop further polling
-    if (session.pollInterval) {
-      clearInterval(session.pollInterval);
-      delete session.pollInterval;
-    }
+    this.stopOutputPolling(session);
+    session.monitorFailed = true;
+    session.generation++;
 
     // Emit error event for observability
     this.emitEvent(agentId, {
@@ -515,25 +629,13 @@ export class NtmDriver extends BaseDriver {
       agentId,
       timestamp: new Date(),
       error: new Error(reason),
-      recoverable: false,
-    });
-
-    // Emit terminated event with error reason
-    // Note: The error details are in the preceding error event
-    this.emitEvent(agentId, {
-      type: "terminated",
-      agentId,
-      timestamp: new Date(),
-      reason: "error",
-      exitCode: 1,
+      recoverable: true,
     });
 
     // Update state to reflect failure
     this.updateState(agentId, { activityState: "error" });
 
-    // Clean up session from our tracking
-    // Note: We don't call doTerminate here as the NTM session may already be gone
-    this.sessions.delete(agentId);
+    // Retain its physical identity so interrupt/terminate can reconcile it.
   }
 
   /**
@@ -543,15 +645,55 @@ export class NtmDriver extends BaseDriver {
     const session = this.sessions.get(agentId);
     if (!session) return;
 
-    // Find the pane output for this agent
-    // The panes field is a record of pane outputs
-    const paneOutput = tail.panes[session.paneId] as
-      | { type: string; state: string; lines: string[]; truncated: boolean }
-      | undefined;
-    if (!paneOutput) return;
-
-    // Process output lines
-    for (const line of paneOutput.lines) {
+    // NTM keys this map by canonical address, even for a physical %N selector.
+    // The filtered request must return exactly the one requested provider pane.
+    const selected = Object.entries(tail.panes);
+    const entry = selected[0];
+    if (
+      !tail.success ||
+      tail.session !== session.sessionName ||
+      selected.length !== 1 ||
+      !entry ||
+      entry[1].type !== session.config.provider
+    ) {
+      throw new Error("NTM tail did not confirm the selected agent pane");
+    }
+    const [paneAddress, paneOutput] = entry;
+    const ntmState = paneOutput.observation_state ?? paneOutput.state;
+    if (
+      paneOutput.capture_provenance === "unavailable" ||
+      paneOutput.capture_error ||
+      (paneOutput.observation_freshness &&
+        paneOutput.observation_freshness !== "fresh") ||
+      ![
+        "idle",
+        "waiting",
+        "waiting_input",
+        "working",
+        "thinking",
+        "active",
+        "tool_calling",
+        "stalled",
+        "error",
+      ].includes(ntmState)
+    ) {
+      throw new Error("NTM agent telemetry is unavailable or stale");
+    }
+    session.paneAddress = paneAddress;
+    // Tail is a sliding window. Emit only its new suffix, not the same window
+    // every second (which previously inflated output and masked stalls).
+    let overlap = Math.min(
+      session.previousLines.length,
+      paneOutput.lines.length,
+    );
+    while (
+      overlap > 0 &&
+      !session.previousLines
+        .slice(-overlap)
+        .every((line, index) => line === paneOutput.lines[index])
+    )
+      overlap--;
+    for (const line of paneOutput.lines.slice(overlap)) {
       this.addOutput(agentId, {
         timestamp: new Date(),
         type: "text",
@@ -562,74 +704,38 @@ export class NtmDriver extends BaseDriver {
         },
       });
     }
+    session.previousLines = [...paneOutput.lines];
 
     // Update state based on pane state
-    const ntmState = paneOutput.state;
     let activityState = this.agents.get(agentId)?.activityState;
 
-    if (ntmState === "idle" || ntmState === "waiting") {
+    if (ntmState === "idle" && paneOutput.safe_to_dispatch !== false) {
       activityState = "idle";
-    } else if (ntmState === "working" || ntmState === "thinking") {
+    } else if (
+      ntmState === "idle" ||
+      ntmState === "waiting" ||
+      ntmState === "waiting_input"
+    ) {
+      activityState = "waiting_input";
+    } else if (
+      ntmState === "working" ||
+      ntmState === "thinking" ||
+      ntmState === "active"
+    ) {
       activityState = "working";
+    } else if (ntmState === "tool_calling") {
+      activityState = "tool_calling";
+    } else if (ntmState === "stalled") {
+      activityState = "stalled";
     } else if (ntmState === "error") {
       activityState = "error";
     }
 
-    if (activityState) {
+    if (
+      activityState &&
+      activityState !== this.agents.get(agentId)?.activityState
+    ) {
       this.updateState(agentId, { activityState });
-    }
-  }
-
-  /**
-   * Process state from NTM snapshot.
-   */
-  private processStateFromSnapshot(
-    agentId: string,
-    snapshot:
-      | NtmSnapshotOutput
-      | { ts: string; since: string; changes: unknown[] },
-  ): void {
-    const session = this.sessions.get(agentId);
-    if (!session) return;
-
-    // Handle full snapshot
-    if ("sessions" in snapshot) {
-      const fullSnapshot = snapshot as NtmSnapshotOutput;
-      const sessionData = fullSnapshot.sessions.find(
-        (s) => s.name === session.sessionName,
-      );
-
-      if (sessionData) {
-        const agent = sessionData.agents.find((a) => a.pane === session.paneId);
-        if (agent) {
-          // Update activity state based on NTM agent state
-          let activityState = this.agents.get(agentId)?.activityState;
-
-          switch (agent.state) {
-            case "idle":
-            case "waiting":
-              activityState = "idle";
-              break;
-            case "working":
-            case "thinking":
-              activityState = "working";
-              break;
-            case "tool_calling":
-              activityState = "tool_calling";
-              break;
-            case "error":
-              activityState = "error";
-              break;
-            case "stalled":
-              activityState = "stalled";
-              break;
-          }
-
-          if (activityState) {
-            this.updateState(agentId, { activityState });
-          }
-        }
-      }
     }
   }
 
@@ -656,9 +762,14 @@ export class NtmDriver extends BaseDriver {
         Object.keys(contextOpts).length > 0 ? contextOpts : undefined,
       );
 
-      const agentContext = context.agents.find(
-        (a) => a.pane === session.paneId,
-      );
+      const agentContext =
+        context.success && context.session === session.sessionName
+          ? context.agents.find(
+              (a) =>
+                a.pane === session.paneId &&
+                a.agent_type === session.config.provider,
+            )
+          : undefined;
 
       if (agentContext) {
         return {
@@ -668,21 +779,13 @@ export class NtmDriver extends BaseDriver {
         };
       }
 
-      return {
-        estimatedTokens: 0,
-        usagePercent: 0,
-        contextLimit: 100000,
-      };
+      throw new Error("NTM did not report context for the owned physical pane");
     } catch (err) {
       logDriver("warn", this.driverType, "get_context_failed", {
         agentId,
         error: String(err),
       });
-      return {
-        estimatedTokens: 0,
-        usagePercent: 0,
-        contextLimit: 100000,
-      };
+      throw err;
     }
   }
 
@@ -709,20 +812,44 @@ export class NtmDriver extends BaseDriver {
         Object.keys(healthOpts).length > 0 ? healthOpts : undefined,
       );
 
-      const agentHealth = health.agents.find(
-        (a) => a.agent_type === session.config.provider,
+      const inventory = await this.client.paneAddresses(
+        session.sessionName,
+        this.targetOptions(session),
       );
+      const ownedPane = inventory.panes.find(
+        (pane) => pane.pane_id === session.paneId,
+      );
+      // The health endpoint uses numeric indices. Only a fresh single-window
+      // inventory can bind that index to our original physical pane.
+      const agentHealth =
+        health.success &&
+        inventory.success &&
+        health.session === session.sessionName &&
+        inventory.session === session.sessionName &&
+        !inventory.multi_window &&
+        ownedPane &&
+        /^\d+$/.test(ownedPane.selector)
+          ? health.agents.find(
+              (a) =>
+                a.pane === Number(ownedPane.selector) &&
+                a.agent_type === session.config.provider,
+            )
+          : undefined;
 
       if (agentHealth) {
         return {
-          healthy: agentHealth.health === "healthy",
+          healthy:
+            agentHealth.health === "healthy" &&
+            !session.monitorFailed &&
+            !session.stopped &&
+            !session.terminating,
           idleSinceSeconds: agentHealth.idle_since_seconds,
           restarts: agentHealth.restarts,
         };
       }
 
       return {
-        healthy: true,
+        healthy: false,
         idleSinceSeconds: 0,
         restarts: 0,
       };

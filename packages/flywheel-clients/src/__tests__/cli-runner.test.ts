@@ -280,6 +280,30 @@ describe("CliCommandError", () => {
 // =============================================================================
 
 describe("createBunCliRunner", () => {
+  test("passes a large UTF-8 stdin payload without command-line interpolation", async () => {
+    const runner = createBunCliRunner();
+    const input = `$(do not execute)\n${"context 🧭\n".repeat(20000)}`;
+    const result = await runner.run(
+      process.execPath,
+      ["--eval", "process.stdout.write(await Bun.stdin.text())"],
+      { stdin: input },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(input);
+  });
+
+  test("closes explicitly empty stdin so consumers do not wait forever", async () => {
+    const result = await createBunCliRunner().run(
+      process.execPath,
+      [
+        "--eval",
+        "process.stdout.write(JSON.stringify(await Bun.stdin.text()))",
+      ],
+      { stdin: "", timeoutMs: 1000 },
+    );
+    expect(result.stdout).toBe('""');
+    expect(result.exitCode).toBe(0);
+  });
   test("runs simple command and captures stdout", async () => {
     const runner = createBunCliRunner();
     const result = await runner.run("echo", ["hello"]);
@@ -337,6 +361,20 @@ describe("createBunCliRunner", () => {
 // =============================================================================
 
 describe("createBunCliRunner timeouts", () => {
+  test("keeps the deadline active after a child exits with inherited output pipes still open", async () => {
+    const runner = createBunCliRunner({ timeoutMs: 50 });
+    const started = Date.now();
+    let failure: unknown;
+    try {
+      await runner.run("bash", ["-c", "sleep 1 &"]);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(CliCommandError);
+    expect((failure as CliCommandError).kind).toBe("timeout");
+    expect(Date.now() - started).toBeLessThan(900);
+  });
+
   test("times out on slow command", async () => {
     const runner = createBunCliRunner({ timeoutMs: 50 });
 

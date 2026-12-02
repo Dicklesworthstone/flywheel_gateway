@@ -138,6 +138,32 @@ export interface Agent extends AgentState {
   driverType: AgentDriverType;
 }
 
+/**
+ * A failed spawn created a new backend agent whose cleanup could not be
+ * confirmed. The matching caller must retain ownership and close admission.
+ * Ordinary spawn failures (including duplicate IDs) must never adopt an agent.
+ */
+export class PartialAgentSpawnError extends Error {
+  readonly agentId: string;
+  readonly driverId: string;
+  #agent: Agent;
+
+  constructor(agent: Agent, cause: unknown) {
+    super(
+      `Spawn failed and cleanup is unconfirmed for agent ${agent.id}: ${String(cause)}`,
+      { cause },
+    );
+    this.name = "PartialAgentSpawnError";
+    this.agentId = agent.id;
+    this.driverId = agent.driverId;
+    this.#agent = structuredClone(agent);
+  }
+
+  getRetainedAgent(): Agent {
+    return structuredClone(this.#agent);
+  }
+}
+
 // ============================================================================
 // Output Types
 // ============================================================================
