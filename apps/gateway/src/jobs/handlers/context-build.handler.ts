@@ -40,6 +40,8 @@ interface FileContent {
 export class ContextBuildHandler
   implements JobHandler<ContextBuildInput, ContextBuildOutput>
 {
+  readonly recovery = "retry" as const;
+
   // Simple token estimation (4 chars per token on average)
   private readonly CHARS_PER_TOKEN = 4;
 

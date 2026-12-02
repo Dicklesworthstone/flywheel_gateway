@@ -17,6 +17,7 @@ import {
   getJobService,
   JobControlUnsupportedError,
   JobNotFoundError,
+  JobOwnershipError,
   JobValidationError,
   NoHandlerError,
 } from "../services/job.service";
@@ -370,6 +371,12 @@ jobs.post("/:id/retry", async (c) => {
         hint: "Restore the job's handler before retrying. GET /jobs/types lists available handlers.",
       });
     }
+    if (error instanceof JobOwnershipError) {
+      return sendError(c, "JOB_EXECUTION_OWNED", error.message, 409, {
+        severity: "recoverable",
+        hint: "Wait for the owning worker to settle cancellation before retrying.",
+      });
+    }
     if (error instanceof Error && error.message.includes("Cannot retry")) {
       return sendError(c, "INVALID_STATE", error.message, 409, {
         severity: "recoverable",
@@ -408,6 +415,12 @@ jobs.post("/:id/pause", async (c) => {
         hint: "This execution cannot pause safely. Leave it running or cancel it.",
       });
     }
+    if (error instanceof JobOwnershipError) {
+      return sendError(c, "JOB_EXECUTION_OWNED", error.message, 409, {
+        severity: "recoverable",
+        hint: "Pause through the worker that owns the current execution.",
+      });
+    }
     if (error instanceof Error && error.message.includes("Cannot pause")) {
       return sendError(c, "INVALID_STATE", error.message, 409, {
         severity: "recoverable",
@@ -444,6 +457,12 @@ jobs.post("/:id/resume", async (c) => {
       return sendError(c, "JOB_RESUME_UNSUPPORTED", error.message, 409, {
         severity: "recoverable",
         hint: "This live execution has no supported resume operation. Cancel it before retrying.",
+      });
+    }
+    if (error instanceof JobOwnershipError) {
+      return sendError(c, "JOB_EXECUTION_OWNED", error.message, 409, {
+        severity: "recoverable",
+        hint: "Resume through the owning worker. A live or remote owner cannot be replaced safely.",
       });
     }
     if (error instanceof NoHandlerError) {

@@ -201,6 +201,9 @@ export interface JobContext<TInput = unknown> {
 }
 
 export interface JobHandler<TInput = unknown, TOutput = unknown> {
+  /** Retry interrupted work only when replaying it cannot repeat unsafe effects. */
+  recovery?: "manual" | "retry";
+
   // Validate input before execution
   validate(input: TInput): Promise<ValidationResult>;
 

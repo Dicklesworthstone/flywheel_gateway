@@ -50,6 +50,8 @@ interface ScanPattern {
 export class CodebaseScanHandler
   implements JobHandler<CodebaseScanInput, CodebaseScanOutput>
 {
+  readonly recovery = "retry" as const;
+
   async validate(input: CodebaseScanInput): Promise<ValidationResult> {
     const errors: string[] = [];
 

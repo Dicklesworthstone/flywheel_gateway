@@ -696,6 +696,9 @@ export const jobs = sqliteTable(
     checkpointState: blob("checkpoint_state", { mode: "json" }),
     checkpointAt: integer("checkpoint_at", { mode: "timestamp" }),
 
+    // Durable worker/attempt identity; never supplied by clients in metadata.
+    executionOwner: text("execution_owner"),
+
     // Metadata
     metadata: blob("metadata", { mode: "json" }),
     correlationId: text("correlation_id"),

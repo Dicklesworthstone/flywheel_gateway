@@ -10,11 +10,14 @@
  * - Checkpointing for resume
  */
 
+import { hostname } from "node:os";
 import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
 import {
   and,
   desc,
   eq,
+  inArray,
+  isNotNull,
   isNull,
   lt,
   lte,
@@ -45,9 +48,56 @@ import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
 import type { MessageType } from "../ws/messages";
 import { logger as baseLogger, createChildLogger } from "./logger";
+import { getMaintenanceState } from "./maintenance.service";
 import { withDbSpan, withJobSpan } from "./otel.service";
 
 const JOB_LIST_CURSOR_SHIFT = 10_000_000_000_000;
+
+const jobExecutor = {
+  processId: crypto.randomUUID(),
+  pid: process.pid,
+  hostname: hostname(),
+};
+
+interface JobExecutionOwner {
+  processId: string;
+  pid: number;
+  hostname: string;
+  attemptId: string;
+}
+
+/** A stale timestamp cannot prove work stopped; only reclaim a dead local owner. */
+function isJobOwnerGone(saved: string | null): boolean {
+  // Legacy attempts can be quarantined for explicit operator review, never replayed.
+  if (saved === null) return true;
+  let owner: Partial<JobExecutionOwner>;
+  try {
+    owner = JSON.parse(saved);
+  } catch {
+    return false;
+  }
+  if (
+    !owner ||
+    typeof owner !== "object" ||
+    typeof owner.processId !== "string" ||
+    owner.processId.length === 0 ||
+    typeof owner.attemptId !== "string" ||
+    owner.attemptId.length === 0 ||
+    !Number.isSafeInteger(owner.pid) ||
+    (owner.pid ?? 0) <= 0 ||
+    owner.hostname !== jobExecutor.hostname
+  )
+    return false;
+  if (owner.pid === jobExecutor.pid) {
+    return owner.processId !== jobExecutor.processId;
+  }
+  try {
+    process.kill(owner.pid!, 0);
+    return false;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "ESRCH";
+  }
+}
 
 // ============================================================================
 // Error Classes
@@ -101,6 +151,16 @@ export class JobControlUnsupportedError extends Error {
   }
 }
 
+export class JobOwnershipError extends Error {
+  public override name = "JobOwnershipError";
+
+  constructor(jobId: string) {
+    super(
+      `Job ${jobId} still belongs to another live or unverifiable execution`,
+    );
+  }
+}
+
 export class JobValidationError extends Error {
   public override name = "JobValidationError";
   public errors: string[];
@@ -123,6 +183,7 @@ class JobExecutionContext implements JobContext {
     public readonly job: Job,
     public readonly input: unknown,
     private readonly service: JobService,
+    private readonly owner: string,
   ) {}
 
   async updateProgress(
@@ -146,19 +207,23 @@ class JobExecutionContext implements JobContext {
         }),
     };
 
-    await this.service.updateJobProgress(this.job.id, this.job.progress);
+    await this.service.updateJobProgress(
+      this.job.id,
+      this.job.progress,
+      this.owner,
+    );
   }
 
   async setStage(stage: string): Promise<void> {
     this.throwIfCancelled();
     const progress = this.job.progress;
     progress.stage = stage;
-    await this.service.updateJobProgress(this.job.id, progress);
+    await this.service.updateJobProgress(this.job.id, progress, this.owner);
   }
 
   async checkpoint(state: unknown): Promise<void> {
     this.throwIfCancelled();
-    await this.service.saveCheckpoint(this.job.id, state);
+    await this.service.saveCheckpoint(this.job.id, state, this.owner);
   }
 
   async getCheckpoint(): Promise<unknown | null> {
@@ -166,7 +231,12 @@ class JobExecutionContext implements JobContext {
   }
 
   isCancelled(): boolean {
-    return this.cancelled || this.closed || !!this.job.cancellation;
+    return (
+      this.cancelled ||
+      this.closed ||
+      !!this.job.cancellation ||
+      !this.service.isExecutionCurrent(this.job.id, this.owner)
+    );
   }
 
   throwIfCancelled(): void {
@@ -202,14 +272,18 @@ class JobExecution {
   private stopError: Error | undefined;
   private rejectStop: ((error: Error) => void) | undefined;
   private finished = false;
+  private ownershipInterval: ReturnType<typeof setInterval> | undefined;
+  private operation: Promise<unknown> | undefined;
+  private cleanup: Promise<void> | undefined;
 
   constructor(
     public readonly job: Job,
     private readonly handler: JobHandler,
     readonly service: JobService,
     private readonly timeoutMs: number,
+    readonly owner: string,
   ) {
-    this.context = new JobExecutionContext(job, job.input, service);
+    this.context = new JobExecutionContext(job, job.input, service, owner);
   }
 
   async run(): Promise<void> {
@@ -219,28 +293,46 @@ class JobExecution {
     this.timeout = setTimeout(() => {
       this.stop(new JobTimeoutError(this.job.id, this.timeoutMs));
     }, this.timeoutMs);
+    // Observe cancellation accepted by another gateway even if the handler is
+    // waiting on an upstream call and is not reporting progress.
+    this.ownershipInterval = setInterval(() => {
+      try {
+        if (!this.service.isExecutionCurrent(this.job.id, this.owner)) {
+          this.stop(new JobCancelledException(this.job.id));
+        }
+      } catch (error) {
+        // Losing access to durable ownership must stop this attempt, not grant it
+        // permission to continue or schedule another copy.
+        this.stop(error instanceof Error ? error : new Error(String(error)));
+      }
+    }, 100);
+    this.ownershipInterval.unref();
 
+    this.operation = Promise.resolve().then(async () => {
+      this.context.throwIfCancelled();
+      const validation = await this.handler.validate(this.job.input);
+      this.context.throwIfCancelled();
+      if (!validation.valid) {
+        throw new JobValidationError(validation.errors);
+      }
+      return this.handler.execute(this.context);
+    });
     try {
       const output = await withJobSpan(this.job.type, this.job.id, () =>
-        Promise.race([
-          Promise.resolve().then(async () => {
-            this.context.throwIfCancelled();
-            const validation = await this.handler.validate(this.job.input);
-            this.context.throwIfCancelled();
-            if (!validation.valid) {
-              throw new JobValidationError(validation.errors);
-            }
-            return this.handler.execute(this.context);
-          }),
-          stopped,
-        ]),
+        Promise.race([this.operation!, stopped]),
       );
       this.context.throwIfCancelled();
       this.job.output = output as Record<string, unknown>;
+    } catch (error) {
+      // A cooperative handler may observe a remote cancellation before the
+      // ownership poll. Its cancellation cleanup still belongs to this attempt.
+      if (error instanceof JobCancelledException) this.stop(error);
+      throw error;
     } finally {
       this.finished = true;
       this.context.close();
       this.rejectStop = undefined;
+      clearInterval(this.ownershipInterval);
       if (this.timeout) {
         clearTimeout(this.timeout);
         this.timeout = null;
@@ -266,17 +358,34 @@ class JobExecution {
     this.rejectStop?.(error);
 
     if (this.handler.onCancel) {
-      // Cleanup must not keep the worker slot occupied. Promise.resolve also
-      // observes synchronous throws from handlers that violate their contract.
-      Promise.resolve()
-        .then(() => this.handler.onCancel?.(this.context))
-        .catch((err) => {
-          baseLogger.error(
-            { jobId: this.job.id, error: err },
-            "Job cancel handler error",
-          );
-        });
+      // Release capacity for unrelated jobs promptly, but retain this attempt's
+      // durable ownership until both operation and cleanup have actually settled.
+      this.cleanup = Promise.resolve().then(() =>
+        this.handler.onCancel?.(this.context),
+      );
+      void this.cleanup.catch((err) => {
+        baseLogger.error(
+          { jobId: this.job.id, error: err },
+          "Job cancel handler error",
+        );
+      });
     }
+  }
+
+  wasStopped(): boolean {
+    return this.stopError !== undefined;
+  }
+
+  canRetryInterruption(): boolean {
+    return this.handler.recovery === "retry";
+  }
+
+  async settled(): Promise<void> {
+    const [, cleanup] = await Promise.allSettled([
+      this.operation,
+      this.cleanup,
+    ]);
+    if (cleanup.status === "rejected") throw cleanup.reason;
   }
 
   supportsPause(): boolean {
@@ -305,6 +414,7 @@ class JobExecution {
 export class JobService {
   private handlers = new Map<JobType, JobHandler>();
   private running = new Map<string, JobExecution>();
+  private attemptOwners = new WeakMap<Job, string>();
   /** Track jobs that are starting but not yet in `running` with their type/session for concurrency checks */
   private starting = new Map<
     string,
@@ -328,12 +438,9 @@ export class JobService {
     if (this.started) return;
 
     baseLogger.info("Starting job service");
+    // Recovery is synchronous and finishes before the first queue admission.
+    this.recoverStaleJobs();
     this.started = true;
-
-    // Reset stuck jobs from previous run
-    this.recoverStaleJobs().catch((err) => {
-      baseLogger.error({ error: err }, "Error recovering stale jobs");
-    });
 
     const workerConfig = this.config.worker;
 
@@ -640,11 +747,12 @@ export class JobService {
       throw new JobNotFoundError(jobId);
     }
 
+    const retainedOwner = this.readExecutionOwner(jobId);
     if (
       job.status === "completed" ||
       job.status === "cancelled" ||
-      job.status === "failed" ||
-      job.status === "timeout"
+      ((job.status === "failed" || job.status === "timeout") &&
+        retainedOwner === null)
     ) {
       log.warn(
         { jobId, status: job.status },
@@ -664,6 +772,7 @@ export class JobService {
         cancelRequestedBy: "user",
         cancelReason: reason,
         completedAt: now,
+        errorRetryable: false,
       })
       .where(
         and(
@@ -672,6 +781,10 @@ export class JobService {
             eq(jobs.status, "pending"),
             eq(jobs.status, "running"),
             eq(jobs.status, "paused"),
+            and(
+              inArray(jobs.status, ["timeout", "failed"]),
+              isNotNull(jobs.executionOwner),
+            ),
           ),
         ),
       )
@@ -722,8 +835,11 @@ export class JobService {
       throw new NoHandlerError(job.type);
     }
 
+    const owner = this.readExecutionOwner(jobId);
+    if (!isJobOwnerGone(owner)) throw new JobOwnershipError(jobId);
+
     // Reset job state
-    await db
+    const retried = db
       .update(jobs)
       .set({
         status: "pending",
@@ -737,10 +853,22 @@ export class JobService {
         cancelRequestedBy: null,
         cancelReason: null,
         retryNextAt: null,
+        executionOwner: null,
         progressCurrent: 0,
         progressMessage: "Queued (retry)",
       })
-      .where(eq(jobs.id, jobId));
+      .where(
+        and(
+          eq(jobs.id, jobId),
+          eq(jobs.status, job.status),
+          owner === null
+            ? isNull(jobs.executionOwner)
+            : eq(jobs.executionOwner, owner),
+        ),
+      )
+      .returning({ id: jobs.id })
+      .all();
+    if (retried.length === 0) return (await this.getJob(jobId)) ?? job;
 
     job.status = "pending";
     delete job.error;
@@ -782,6 +910,9 @@ export class JobService {
     if (!execution?.supportsPause()) {
       throw new JobControlUnsupportedError(jobId, "pause");
     }
+    if (this.readExecutionOwner(jobId) !== execution.owner) {
+      throw new JobOwnershipError(jobId);
+    }
     await execution.pause();
 
     if (execution && this.running.get(jobId) !== execution) {
@@ -791,7 +922,13 @@ export class JobService {
     const paused = db
       .update(jobs)
       .set({ status: "paused" })
-      .where(and(eq(jobs.id, jobId), eq(jobs.status, "running")))
+      .where(
+        and(
+          eq(jobs.id, jobId),
+          eq(jobs.status, "running"),
+          eq(jobs.executionOwner, execution.owner),
+        ),
+      )
       .returning({ id: jobs.id })
       .all();
     if (paused.length === 0) return (await this.getJob(jobId)) ?? job;
@@ -818,11 +955,15 @@ export class JobService {
     }
 
     const execution = this.running.get(jobId);
+    const owner = this.readExecutionOwner(jobId);
     if (execution) {
+      if (owner !== execution.owner) throw new JobOwnershipError(jobId);
       await execution.resume();
     } else if (!this.handlers.has(job.type)) {
       // A recovered paused job can be requeued, but only to a usable worker.
       throw new NoHandlerError(job.type);
+    } else if (!isJobOwnerGone(owner)) {
+      throw new JobOwnershipError(jobId);
     }
     if (execution && this.running.get(jobId) !== execution) {
       return (await this.getJob(jobId)) ?? job;
@@ -833,13 +974,31 @@ export class JobService {
     const status = execution ? "running" : "pending";
     const resumed = db
       .update(jobs)
-      .set({ status })
-      .where(and(eq(jobs.id, jobId), eq(jobs.status, "paused")))
+      .set({
+        status,
+        executionOwner: execution ? execution.owner : null,
+        errorCode: null,
+        errorMessage: null,
+        errorStack: null,
+        errorRetryable: null,
+        retryNextAt: null,
+      })
+      .where(
+        and(
+          eq(jobs.id, jobId),
+          eq(jobs.status, "paused"),
+          owner === null
+            ? isNull(jobs.executionOwner)
+            : eq(jobs.executionOwner, owner),
+        ),
+      )
       .returning({ id: jobs.id })
       .all();
     if (resumed.length === 0) return (await this.getJob(jobId)) ?? job;
 
     job.status = status;
+    delete job.error;
+    delete job.retry.nextRetryAt;
     if (execution) execution.job.status = status;
 
     this.emitEvent("job.resumed", job, {});
@@ -893,10 +1052,48 @@ export class JobService {
   // Internal Methods
   // ==========================================================================
 
+  private readExecutionOwner(jobId: string): string | null {
+    return (
+      db
+        .select({ owner: jobs.executionOwner })
+        .from(jobs)
+        .where(eq(jobs.id, jobId))
+        .get()?.owner ?? null
+    );
+  }
+
+  /** Fence every callback by the attempt that produced it, not just job status. */
+  private ownsAttempt(job: Job) {
+    const owner = this.attemptOwners.get(job);
+    return owner === undefined
+      ? isNull(jobs.executionOwner)
+      : eq(jobs.executionOwner, owner);
+  }
+
+  isExecutionCurrent(jobId: string, owner: string): boolean {
+    return (
+      db
+        .select({ id: jobs.id })
+        .from(jobs)
+        .where(
+          and(
+            eq(jobs.id, jobId),
+            eq(jobs.executionOwner, owner),
+            or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
   /**
    * Update job progress in database and emit event.
    */
-  async updateJobProgress(jobId: string, progress: JobProgress): Promise<void> {
+  async updateJobProgress(
+    jobId: string,
+    progress: JobProgress,
+    owner: string,
+  ): Promise<void> {
     const updated = db
       .update(jobs)
       .set({
@@ -908,6 +1105,7 @@ export class JobService {
       .where(
         and(
           eq(jobs.id, jobId),
+          eq(jobs.executionOwner, owner),
           or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
         ),
       )
@@ -925,7 +1123,11 @@ export class JobService {
   /**
    * Save checkpoint state.
    */
-  async saveCheckpoint(jobId: string, state: unknown): Promise<void> {
+  async saveCheckpoint(
+    jobId: string,
+    state: unknown,
+    owner: string,
+  ): Promise<void> {
     db.update(jobs)
       .set({
         checkpointState: state,
@@ -934,6 +1136,7 @@ export class JobService {
       .where(
         and(
           eq(jobs.id, jobId),
+          eq(jobs.executionOwner, owner),
           or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
         ),
       )
@@ -983,13 +1186,18 @@ export class JobService {
    * Process pending jobs from the queue.
    */
   private async processQueue(): Promise<void> {
-    if (!this.started) return;
+    if (
+      !this.started ||
+      getMaintenanceState().mode !== "running" ||
+      this.handlers.size === 0
+    )
+      return;
 
     const globalLimit = this.config.concurrency.global;
     const blockedTypes = new Set<JobType>();
     const blockedSessions = new Set<string>();
 
-    while (this.started) {
+    while (this.started && getMaintenanceState().mode === "running") {
       const free = globalLimit - this.running.size - this.starting.size;
       if (free <= 0) return;
 
@@ -1001,6 +1209,8 @@ export class JobService {
         .where(
           and(
             eq(jobs.status, "pending"),
+            isNull(jobs.executionOwner),
+            inArray(jobs.type, [...this.handlers.keys()]),
             or(isNull(jobs.retryNextAt), lte(jobs.retryNextAt, new Date())),
             notInArray(jobs.type, [...blockedTypes]),
             or(
@@ -1023,6 +1233,7 @@ export class JobService {
         // Other queue polls can reserve slots while this select is pending.
         if (
           !this.started ||
+          getMaintenanceState().mode !== "running" ||
           this.running.size + this.starting.size >= globalLimit
         )
           return;
@@ -1097,37 +1308,75 @@ export class JobService {
   /**
    * Recover jobs that were left running when the service stopped.
    */
-  private async recoverStaleJobs(): Promise<void> {
-    const staleJobs = await db
+  private recoverStaleJobs(): void {
+    const staleJobs = db
       .select()
       .from(jobs)
-      .where(eq(jobs.status, "running"));
+      .where(or(eq(jobs.status, "running"), eq(jobs.status, "paused")))
+      .all();
 
     if (staleJobs.length === 0) return;
 
-    baseLogger.info(
-      { count: staleJobs.length },
-      "Recovering stale jobs from previous run",
-    );
-
-    // Reset them to pending so they can be picked up again
-    // OR mark them failed if we want manual intervention.
-    // "pending" is safer for auto-recovery of crashed pod.
     for (const row of staleJobs) {
-      await db
+      if (!isJobOwnerGone(row.executionOwner)) continue;
+      // A previously recovered or deliberately paused job remains paused across
+      // restarts. An ownerless legacy running row is never automatically replayed.
+      if (row.status === "paused" && row.executionOwner === null) continue;
+      const replaySafe =
+        row.executionOwner !== null &&
+        this.handlers.get(row.type as JobType)?.recovery === "retry";
+      const retry =
+        row.status === "running" &&
+        replaySafe &&
+        row.retryAttempts < row.retryMaxAttempts;
+      const exhausted = row.status === "running" && replaySafe && !retry;
+      const status = retry ? "pending" : exhausted ? "failed" : "paused";
+      const backoffMs = Math.min(
+        row.retryBackoffMs *
+          this.config.retry.backoffMultiplier ** row.retryAttempts,
+        this.config.retry.maxBackoffMs,
+      );
+      const nextRetryAt = retry
+        ? new Date(Math.ceil((Date.now() + backoffMs) / 1000) * 1000)
+        : null;
+      const message = retry
+        ? "Interrupted worker; replay-safe job queued for retry"
+        : exhausted
+          ? "Worker stopped during execution; automatic recovery retry budget exhausted"
+          : "Worker stopped during execution. Review saved progress and external effects before explicitly resuming or cancelling.";
+      const recovered = db
         .update(jobs)
         .set({
-          status: "pending",
-          progressMessage: "Recovered from crash",
-          startedAt: null,
-          // Don't increment retry count, treat as fresh attempt or maybe increment?
-          // Let's increment retry to avoid infinite crash loops if the job ITSELF caused the crash.
-          retryAttempts: row.retryAttempts + 1,
-          errorMessage: "System crash/restart during execution",
+          status,
+          executionOwner: null,
+          progressMessage: message,
+          completedAt: exhausted ? new Date() : null,
+          retryAttempts: row.retryAttempts + (retry ? 1 : 0),
+          retryBackoffMs: retry ? backoffMs : row.retryBackoffMs,
+          retryNextAt: nextRetryAt,
+          errorCode: "JOB_INTERRUPTED",
+          errorMessage: message,
+          errorRetryable: retry,
         })
-        .where(eq(jobs.id, row.id));
-
-      baseLogger.info({ jobId: row.id }, "Reset stale job to pending");
+        .where(
+          and(
+            eq(jobs.id, row.id),
+            eq(jobs.status, row.status),
+            row.executionOwner === null
+              ? isNull(jobs.executionOwner)
+              : eq(jobs.executionOwner, row.executionOwner),
+          ),
+        )
+        .returning()
+        .all();
+      if (!recovered[0]) continue;
+      const job = this.rowToJob(recovered[0]);
+      baseLogger.warn({ jobId: row.id, status, willRetry: retry }, message);
+      this.emitEvent(status === "paused" ? "job.paused" : "job.failed", job, {
+        error: job.error,
+        willRetry: retry,
+        ...(nextRetryAt && { nextRetryAt }),
+      });
     }
   }
 
@@ -1135,7 +1384,7 @@ export class JobService {
    * Start executing a job.
    */
   private async startJob(job: Job): Promise<void> {
-    if (!this.started) return;
+    if (!this.started || getMaintenanceState().mode !== "running") return;
     const log = createChildLogger({
       jobId: job.id,
       jobType: job.type,
@@ -1144,35 +1393,35 @@ export class JobService {
 
     // Get handler
     const handler = this.handlers.get(job.type);
-    if (!handler) {
-      await this.failJob(job, {
-        code: "NO_HANDLER",
-        message: `No handler registered for job type: ${job.type}`,
-        retryable: false,
-      });
-      return;
-    }
+    if (!handler) return;
 
     // Claim synchronously so cancellation cannot fall between the database
     // transition and registration of the execution's cancellation handler.
     const now = new Date();
+    const owner = JSON.stringify({
+      ...jobExecutor,
+      attemptId: crypto.randomUUID(),
+    });
     const claimed = db
       .update(jobs)
       .set({
         status: "running",
         startedAt: now,
         progressMessage: "Starting",
+        executionOwner: owner,
       })
       .where(
         and(
           eq(jobs.id, job.id),
           eq(jobs.status, "pending"),
+          isNull(jobs.executionOwner),
           or(isNull(jobs.retryNextAt), lte(jobs.retryNextAt, now)),
         ),
       )
       .returning({ id: jobs.id })
       .all();
     if (claimed.length === 0) return;
+    this.attemptOwners.set(job, owner);
 
     job.status = "running";
     job.startedAt = now;
@@ -1187,22 +1436,98 @@ export class JobService {
     // Create execution
     const { timeouts } = this.config;
     const timeoutMs = timeouts.perType[job.type] ?? timeouts.default;
-    const execution = new JobExecution(job, handler, this, timeoutMs);
+    const execution = new JobExecution(job, handler, this, timeoutMs, owner);
     this.running.set(job.id, execution);
     this.starting.delete(job.id);
 
-    // Run the job
+    // Run the job. A timeout bounds the API/worker wait, not the lifetime of the
+    // external operation. Defer same-job retries until that operation settles.
+    let interruptedError: unknown;
     try {
       await execution.run();
       if (!job.cancellation) await this.completeJob(job);
     } catch (error) {
       if (error instanceof JobCancelledException) {
         // Already handled
+      } else if (execution.wasStopped()) {
+        const retryable =
+          execution.canRetryInterruption() &&
+          job.retry.attempts < job.retry.maxAttempts;
+        await this.failJob(
+          job,
+          {
+            code:
+              error instanceof JobTimeoutError
+                ? "JOB_TIMEOUT"
+                : "JOB_INTERRUPTED",
+            message:
+              (error instanceof Error ? error.message : String(error)) +
+              ". Waiting for the original operation and cleanup to settle before releasing ownership.",
+            retryable,
+          },
+          error instanceof JobTimeoutError ? "timeout" : "failed",
+          true,
+        );
+        if (retryable) interruptedError = error;
       } else {
         await this.handleJobError(job, error);
       }
     } finally {
       this.running.delete(job.id);
+      void execution
+        .settled()
+        .then(async () => {
+          if (interruptedError !== undefined) {
+            await this.handleJobError(job, interruptedError, true);
+          }
+          // Also release cancellations accepted by another gateway. A newer
+          // attempt's owner must never be cleared by this old callback.
+          db.update(jobs)
+            .set({ executionOwner: null })
+            .where(
+              and(
+                eq(jobs.id, job.id),
+                eq(jobs.executionOwner, owner),
+                inArray(jobs.status, [
+                  "completed",
+                  "failed",
+                  "cancelled",
+                  "timeout",
+                ]),
+              ),
+            )
+            .run();
+          void this.processQueue().catch((error) => {
+            baseLogger.error(
+              { error },
+              "Error processing job queue after settlement",
+            );
+          });
+        })
+        .catch((error) => {
+          // Failed cleanup cannot certify stopped external effects. Preserve the
+          // owner and require review rather than quietly enabling another copy.
+          baseLogger.error(
+            { jobId: job.id, error },
+            "Job settlement failed; ownership retained",
+          );
+          try {
+            db.update(jobs)
+              .set({
+                errorCode: "JOB_CLEANUP_FAILED",
+                errorMessage:
+                  "The original execution or cancellation cleanup could not be settled safely. Review external effects before recovery.",
+                errorRetryable: false,
+              })
+              .where(and(eq(jobs.id, job.id), eq(jobs.executionOwner, owner)))
+              .run();
+          } catch (persistenceError) {
+            baseLogger.error(
+              { jobId: job.id, error: persistenceError },
+              "Could not persist unsettled job cleanup",
+            );
+          }
+        });
     }
   }
 
@@ -1229,10 +1554,12 @@ export class JobService {
         errorStack: null,
         errorRetryable: null,
         retryNextAt: null,
+        executionOwner: null,
       })
       .where(
         and(
           eq(jobs.id, job.id),
+          this.ownsAttempt(job),
           or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
         ),
       )
@@ -1268,6 +1595,7 @@ export class JobService {
     job: Job,
     error: JobError,
     status: "failed" | "timeout" = "failed",
+    retainOwner = false,
   ): Promise<void> {
     const now = new Date();
     const durationMs = job.startedAt
@@ -1285,10 +1613,12 @@ export class JobService {
         errorStack: error.stack,
         errorRetryable: error.retryable,
         retryNextAt: null,
+        ...(!retainOwner && { executionOwner: null }),
       })
       .where(
         and(
           eq(jobs.id, job.id),
+          this.ownsAttempt(job),
           or(
             eq(jobs.status, "pending"),
             eq(jobs.status, "running"),
@@ -1318,7 +1648,11 @@ export class JobService {
   /**
    * Handle a job execution error with potential retry.
    */
-  private async handleJobError(job: Job, error: unknown): Promise<void> {
+  private async handleJobError(
+    job: Job,
+    error: unknown,
+    settledInterruption = false,
+  ): Promise<void> {
     if (job.cancellation) return;
     const isRetryable =
       error instanceof Error &&
@@ -1370,12 +1704,20 @@ export class JobService {
           errorMessage: jobError.message,
           errorStack: jobError.stack,
           errorRetryable: jobError.retryable,
+          executionOwner: null,
           progressMessage: `Retry scheduled (${job.retry.attempts + 1}/${job.retry.maxAttempts})`,
         })
         .where(
           and(
             eq(jobs.id, job.id),
-            or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
+            this.ownsAttempt(job),
+            or(
+              eq(jobs.status, "running"),
+              eq(jobs.status, "paused"),
+              ...(settledInterruption
+                ? [eq(jobs.status, "timeout"), eq(jobs.status, "failed")]
+                : []),
+            ),
           ),
         )
         .returning({ id: jobs.id })
@@ -1539,7 +1881,7 @@ export class JobService {
     const deletedRows = await db
       .delete(jobs)
       .where(
-        sql`(status = 'completed' AND completed_at < ${completedCutoff}) OR (status = 'failed' AND completed_at < ${failedCutoff})`,
+        sql`execution_owner IS NULL AND ((status = 'completed' AND completed_at < ${completedCutoff}) OR (status = 'failed' AND completed_at < ${failedCutoff}))`,
       )
       .returning({ id: jobs.id });
 

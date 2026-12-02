@@ -5,15 +5,25 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
 import { sqlite } from "../db/connection";
 import {
   _clearJobService,
   initializeJobService,
   JobControlUnsupportedError,
   JobNotFoundError,
-  type JobService,
+  JobOwnershipError,
+  JobService,
   NoHandlerError,
 } from "../services/job.service";
+import {
+  enterMaintenance,
+  exitMaintenance,
+  startDraining,
+} from "../services/maintenance.service";
 import type {
   JobContext,
   JobHandler,
@@ -133,6 +143,7 @@ describe("JobService", () => {
   let service: JobService;
 
   beforeEach(() => {
+    exitMaintenance();
     _clearJobService();
     // Clean database tables
     sqlite.run("DELETE FROM job_logs");
@@ -159,7 +170,333 @@ describe("JobService", () => {
 
   afterEach(async () => {
     await service.stop();
+    exitMaintenance();
     _clearJobService();
+  });
+
+  describe("durable worker ownership", () => {
+    function interruptedOwner(overrides: Record<string, unknown> = {}): string {
+      return JSON.stringify({
+        processId: "previous-process-incarnation",
+        pid: process.pid,
+        hostname: hostname(),
+        attemptId: crypto.randomUUID(),
+        ...overrides,
+      });
+    }
+
+    test("starting another worker preserves a live attempt and rejects stealing its pause", async () => {
+      let finish!: () => void;
+      let executions = 0;
+      const handler: JobHandler = {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => {
+          executions++;
+          await new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          return { completed: true };
+        },
+        onPause: async () => {},
+        onResume: async () => {},
+      };
+      service.registerHandler("context_build", handler);
+      const job = await service.createJob({ type: "context_build", input: {} });
+      service.start();
+      await waitForJobStatus(service, job.id, "running");
+      const saved = sqlite
+        .query("SELECT execution_owner FROM jobs WHERE id = ?")
+        .get(job.id);
+      const other = new JobService();
+      other.registerHandler("context_build", handler);
+      try {
+        other.start();
+        await Bun.sleep(150);
+        expect(executions).toBe(1);
+        expect(
+          sqlite
+            .query("SELECT execution_owner FROM jobs WHERE id = ?")
+            .get(job.id),
+        ).toEqual(saved);
+        expect((await service.getJob(job.id))?.retry.attempts).toBe(0);
+        await service.pauseJob(job.id);
+        await expect(other.resumeJob(job.id)).rejects.toThrow(
+          JobOwnershipError,
+        );
+        expect((await service.getJob(job.id))?.status).toBe("paused");
+        await service.resumeJob(job.id);
+        finish();
+        await waitForJobStatus(service, job.id, "completed");
+        expect(executions).toBe(1);
+      } finally {
+        finish?.();
+        await other.stop();
+      }
+    });
+
+    test("another worker's cancellation stops the owned attempt and fences late state", async () => {
+      let finish!: () => void;
+      let context!: JobContext;
+      let cleanup = 0;
+      service.registerHandler("context_build", {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async (value) => {
+          context = value;
+          await value.updateProgress(3, 10, "Saved work");
+          await value.checkpoint({ cursor: 3 });
+          await new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          return { unexpected: true };
+        },
+        onCancel: async () => {
+          cleanup++;
+        },
+      });
+      const job = await service.createJob({ type: "context_build", input: {} });
+      service.start();
+      await waitForJobStatus(service, job.id, "running");
+      const other = new JobService();
+      await other.cancelJob(job.id, "Cancelled through another gateway");
+      await Bun.sleep(150);
+      expect(cleanup).toBe(1);
+      expect(context.isCancelled()).toBe(true);
+      await expect(context.checkpoint({ cursor: 99 })).rejects.toThrow(
+        "Job cancelled",
+      );
+      finish();
+      await Bun.sleep(20);
+      expect((await service.getJob(job.id))?.status).toBe("cancelled");
+      expect((await service.getJob(job.id))?.output).toBeUndefined();
+      expect(await service.getCheckpoint(job.id)).toEqual({ cursor: 3 });
+    });
+
+    test("interrupted work pauses with its checkpoint intact until explicitly resumed", async () => {
+      const job = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 9 },
+      });
+      sqlite.run(
+        "UPDATE jobs SET status = 'running', execution_owner = ?, progress_current = 40, checkpoint_state = ? WHERE id = ?",
+        [interruptedOwner(), JSON.stringify({ cursor: 40 }), job.id],
+      );
+      service.start();
+      await Bun.sleep(120);
+      const recovered = await service.getJob(job.id);
+      expect(recovered?.status).toBe("paused");
+      expect(recovered?.error?.code).toBe("JOB_INTERRUPTED");
+      expect(recovered?.retry.attempts).toBe(0);
+      expect(recovered?.progress.current).toBe(40);
+      expect(await service.getCheckpoint(job.id)).toEqual({ cursor: 40 });
+      await service.resumeJob(job.id);
+      await waitForJobStatus(service, job.id, "completed");
+      expect((await service.getJob(job.id))?.output).toEqual({ result: 18 });
+    });
+
+    test("replay-safe recovery honors backoff and the retry budget; legacy work stays paused", async () => {
+      const handler = new TestHandler();
+      service.registerHandler("codebase_scan", {
+        recovery: "retry",
+        validate: handler.validate,
+        execute: handler.execute,
+      });
+      const retry = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 4 },
+      });
+      const exhausted = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 5 },
+      });
+      const legacy = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 6 },
+      });
+      for (const id of [retry.id, exhausted.id]) {
+        sqlite.run(
+          "UPDATE jobs SET status = 'running', execution_owner = ?, retry_backoff_ms = 1000 WHERE id = ?",
+          [interruptedOwner(), id],
+        );
+      }
+      sqlite.run(
+        "UPDATE jobs SET retry_attempts = retry_max_attempts WHERE id = ?",
+        [exhausted.id],
+      );
+      sqlite.run("UPDATE jobs SET status = 'running' WHERE id = ?", [
+        legacy.id,
+      ]);
+      service.start();
+      expect((await service.getJob(retry.id))?.status).toBe("pending");
+      expect((await service.getJob(retry.id))?.retry.attempts).toBe(1);
+      await Bun.sleep(150);
+      expect((await service.getJob(retry.id))?.status).toBe("pending");
+      expect((await service.getJob(exhausted.id))?.status).toBe("failed");
+      expect((await service.getJob(exhausted.id))?.retry.attempts).toBe(2);
+      expect((await service.getJob(legacy.id))?.status).toBe("paused");
+      await waitForJobStatus(service, retry.id, "completed");
+    });
+
+    test("remote or malformed owners are never treated as expired leases", async () => {
+      for (const owner of [
+        interruptedOwner({ hostname: "another-host" }),
+        "invalid-json",
+      ]) {
+        const job = await service.createJob({
+          type: "codebase_scan",
+          input: { value: 1 },
+        });
+        sqlite.run(
+          "UPDATE jobs SET status = 'paused', execution_owner = ? WHERE id = ?",
+          [owner, job.id],
+        );
+        service.start();
+        await expect(service.resumeJob(job.id)).rejects.toThrow(
+          JobOwnershipError,
+        );
+        expect((await service.getJob(job.id))?.status).toBe("paused");
+        await service.stop();
+      }
+    });
+
+    test("maintenance and draining suspend admissions without losing queued work", async () => {
+      for (const suspend of [
+        () => enterMaintenance(),
+        () => startDraining({ deadlineSeconds: 30 }),
+      ]) {
+        suspend();
+        const job = await service.createJob({
+          type: "codebase_scan",
+          input: { value: 7 },
+        });
+        service.start();
+        await Bun.sleep(150);
+        expect((await service.getJob(job.id))?.status).toBe("pending");
+        exitMaintenance();
+        await waitForJobStatus(service, job.id, "completed");
+      }
+    });
+
+    test("workers leave unsupported queued types for their registered owner", async () => {
+      const job = await service.createJob({
+        type: "codebase_scan",
+        input: { value: 7 },
+      });
+      const other = new JobService();
+      other.registerHandler("context_build", new SlowHandler());
+      try {
+        other.start();
+        await Bun.sleep(150);
+        expect((await service.getJob(job.id))?.status).toBe("pending");
+        service.start();
+        await waitForJobStatus(service, job.id, "completed");
+      } finally {
+        await other.stop();
+      }
+    });
+
+    test("a separate process cannot replay live work and quarantines it after a crash", async () => {
+      const directory = mkdtempSync(join(tmpdir(), "flywheel-job-owner-"));
+      const databasePath = join(directory, "jobs.sqlite");
+      const readyPath = join(directory, "ready.json");
+      const serviceModule = new URL(
+        "../services/job.service.ts",
+        import.meta.url,
+      ).pathname;
+      const connectionModule = new URL("../db/connection.ts", import.meta.url)
+        .pathname;
+      const prelude = `
+        import assert from 'node:assert/strict';
+        import { JobService } from ${JSON.stringify(serviceModule)};
+        import { sqlite } from ${JSON.stringify(connectionModule)};
+        const service = new JobService();
+      `;
+      const env = {
+        ...process.env,
+        DB_FILE_NAME: databasePath,
+        NODE_ENV: "test",
+        LOG_LEVEL: "error",
+      };
+      const owner = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          prelude +
+            `
+        sqlite.exec('CREATE TABLE job_recovery_probe (execution INTEGER NOT NULL)');
+        service.registerHandler('context_build', {
+          validate: async () => ({ valid: true, errors: [] }),
+          execute: async context => {
+            sqlite.run('INSERT INTO job_recovery_probe VALUES (1)');
+            await context.checkpoint({ cursor: 17 });
+            await Bun.write(${JSON.stringify(readyPath)}, JSON.stringify({ id: context.job.id }));
+            await Bun.sleep(30000);
+            return { done: true };
+          }
+        });
+        await service.createJob({ type: 'context_build', input: {} });
+        service.start();
+        await Bun.sleep(30000);
+      `,
+        ],
+        { env, stdout: "pipe", stderr: "pipe" },
+      );
+      const ownerErrors = new Response(owner.stderr).text();
+      const probe = async (source: string) => {
+        const child = Bun.spawn([process.execPath, "-e", prelude + source], {
+          env,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [exitCode, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stderr).text(),
+        ]);
+        expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+      };
+      try {
+        const deadline = Date.now() + 5000;
+        while (!(await Bun.file(readyPath).exists()) && Date.now() < deadline)
+          await Bun.sleep(25);
+        expect(await Bun.file(readyPath).exists()).toBe(true);
+        const { id } = await Bun.file(readyPath).json();
+        const inspect = `
+          const jobId = ${JSON.stringify(id)};
+          service.registerHandler('context_build', {
+            validate: async () => ({ valid: true, errors: [] }),
+            execute: async () => {
+              sqlite.run('INSERT INTO job_recovery_probe VALUES (1)');
+              return {};
+            }
+          });
+          service.start();
+          await Bun.sleep(120);
+          assert.equal(sqlite.query('SELECT count(*) AS n FROM job_recovery_probe').get().n, 1);
+        `;
+        await probe(
+          inspect +
+            `
+          assert.equal((await service.getJob(jobId)).status, 'running');
+          await service.stop();
+        `,
+        );
+        owner.kill("SIGKILL");
+        await owner.exited;
+        await probe(
+          inspect +
+            `
+          const recovered = await service.getJob(jobId);
+          assert.equal(recovered.status, 'paused');
+          assert.equal(recovered.error.code, 'JOB_INTERRUPTED');
+          assert.deepEqual(await service.getCheckpoint(jobId), { cursor: 17 });
+          await service.stop();
+        `,
+        );
+      } finally {
+        if (owner.exitCode === null) owner.kill("SIGKILL");
+        await owner.exited;
+        expect(await ownerErrors).toBe("");
+      }
+    }, 15000);
   });
 
   // ==========================================================================
@@ -689,13 +1026,18 @@ describe("JobService", () => {
       });
     });
 
-    test("retries timeouts and isolates a successful retry from the old attempt", async () => {
+    test("retries opted-in timeouts only after the old operation and cleanup settle", async () => {
       let resolveOld!: (value: Record<string, unknown>) => void;
+      let finishCleanup!: () => void;
+      const cleanup = new Promise<void>((resolve) => {
+        finishCleanup = resolve;
+      });
       const oldResult = new Promise<Record<string, unknown>>((resolve) => {
         resolveOld = resolve;
       });
       const contexts: JobContext[] = [];
       service.registerHandler("context_build", {
+        recovery: "retry",
         validate: async () => ({ valid: true, errors: [] }),
         execute: async (context) => {
           contexts.push(context);
@@ -703,18 +1045,27 @@ describe("JobService", () => {
           await context.checkpoint({ attempt: 2 });
           return { attempt: 2 };
         },
+        onCancel: async () => cleanup,
       });
       const job = await service.createJob({ type: "context_build", input: {} });
       sqlite.run("UPDATE jobs SET retry_max_attempts = 1 WHERE id = ?", [
         job.id,
       ]);
       service.start();
+      await waitForJobStatus(service, job.id, "timeout", 2000);
+      await Bun.sleep(100);
+      expect(contexts).toHaveLength(1);
+      expect((await service.getJob(job.id))?.retry.attempts).toBe(0);
+      await expect(service.retryJob(job.id)).rejects.toThrow(JobOwnershipError);
+      resolveOld({ attempt: 1 });
+      await Bun.sleep(20);
+      expect(contexts).toHaveLength(1);
+      await expect(service.retryJob(job.id)).rejects.toThrow(JobOwnershipError);
+      finishCleanup();
       await waitForJobStatus(service, job.id, "completed", 2000);
       expect(contexts).toHaveLength(2);
       expect((await service.getJob(job.id))?.retry.attempts).toBe(1);
 
-      resolveOld({ attempt: 1 });
-      await Bun.sleep(10);
       await expect(
         contexts[0]!.updateProgress(0, 100, "Stale attempt"),
       ).rejects.toThrow("Job cancelled");
@@ -868,11 +1219,15 @@ describe("JobService", () => {
 
     test("stops retrying timeouts when the retry budget is exhausted", async () => {
       let attempts = 0;
+      let finishAttempt!: () => void;
       service.registerHandler("context_build", {
+        recovery: "retry",
         validate: async () => ({ valid: true, errors: [] }),
         execute: async () => {
           attempts++;
-          return new Promise(() => {});
+          return new Promise<void>((resolve) => {
+            finishAttempt = resolve;
+          });
         },
       });
       const job = await service.createJob({ type: "context_build", input: {} });
@@ -881,6 +1236,10 @@ describe("JobService", () => {
       ]);
       service.start();
       await waitForJobStatus(service, job.id, "timeout", 2000);
+      expect(attempts).toBe(1);
+      finishAttempt();
+      await waitForRetryAttempts(service, job.id, 1, 2000);
+      await waitForJobStatus(service, job.id, "timeout", 2000);
       const result = await service.getJob(job.id);
       expect(attempts).toBe(2);
       expect(result?.retry.attempts).toBe(1);
@@ -888,6 +1247,127 @@ describe("JobService", () => {
         code: "JOB_TIMEOUT",
         retryable: false,
       });
+      finishAttempt();
+    });
+
+    test("another worker cannot overlap a cancelled handler or its asynchronous cleanup", async () => {
+      const marker = join(
+        mkdtempSync(join(tmpdir(), "flywheel-job-effects-")),
+        "effects.log",
+      );
+      let finishOperation!: () => void;
+      let finishCleanup!: () => void;
+      const operation = new Promise<void>((resolve) => {
+        finishOperation = resolve;
+      });
+      const cleanup = new Promise<void>((resolve) => {
+        finishCleanup = resolve;
+      });
+      let attempts = 0;
+      const handler: JobHandler = {
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => {
+          const attempt = ++attempts;
+          await appendFile(marker, `execute:${attempt}:start\n`);
+          if (attempt === 1) await operation;
+          await appendFile(marker, `execute:${attempt}:done\n`);
+          return { attempt };
+        },
+        onCancel: async () => {
+          await cleanup;
+          await appendFile(marker, "cleanup:1:done\n");
+        },
+      };
+      service.registerHandler("codebase_scan", handler);
+      const other = new JobService();
+      other.registerHandler("codebase_scan", handler);
+      const job = await service.createJob({ type: "codebase_scan", input: {} });
+      service.start();
+      try {
+        await waitForJobStatus(service, job.id, "running", 2000);
+        await other.cancelJob(job.id);
+        // The original worker observes the remote cancel without relying on the handler.
+        await Bun.sleep(150);
+        await expect(other.retryJob(job.id)).rejects.toThrow(JobOwnershipError);
+        finishOperation();
+        await Bun.sleep(20);
+        await expect(other.retryJob(job.id)).rejects.toThrow(JobOwnershipError);
+        expect(attempts).toBe(1);
+        finishCleanup();
+        for (let i = 0; i < 100; i++) {
+          const row = sqlite
+            .query<{ owner: string | null }, [string]>(
+              "SELECT execution_owner AS owner FROM jobs WHERE id = ?",
+            )
+            .get(job.id);
+          if (row?.owner === null) break;
+          await Bun.sleep(10);
+        }
+        other.start();
+        await other.retryJob(job.id);
+        await waitForJobStatus(other, job.id, "completed", 2000);
+        expect(await Bun.file(marker).text()).toBe(
+          "execute:1:start\nexecute:1:done\ncleanup:1:done\nexecute:2:start\nexecute:2:done\n",
+        );
+      } finally {
+        finishOperation();
+        finishCleanup();
+        await other.stop();
+      }
+    });
+
+    test("cancelling a timed-out attempt prevents deferred automatic retry", async () => {
+      let finish!: () => void;
+      let attempts = 0;
+      service.registerHandler("context_build", {
+        recovery: "retry",
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () => {
+          attempts++;
+          await new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          return {};
+        },
+      });
+      const job = await service.createJob({ type: "context_build", input: {} });
+      sqlite.run("UPDATE jobs SET retry_max_attempts = 1 WHERE id = ?", [
+        job.id,
+      ]);
+      service.start();
+      await waitForJobStatus(service, job.id, "timeout", 2000);
+      expect((await service.cancelJob(job.id, "Do not retry")).status).toBe(
+        "cancelled",
+      );
+      finish();
+      await Bun.sleep(150);
+      expect(attempts).toBe(1);
+      expect((await service.getJob(job.id))?.status).toBe("cancelled");
+      expect((await service.getJob(job.id))?.retry.attempts).toBe(0);
+    });
+
+    test("failed cancellation cleanup retains ownership after the operation ends", async () => {
+      let finish!: () => void;
+      service.registerHandler("context_build", {
+        recovery: "retry",
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+        onCancel: async () => {
+          throw new Error("Upstream termination failed");
+        },
+      });
+      const job = await service.createJob({ type: "context_build", input: {} });
+      service.start();
+      await waitForJobStatus(service, job.id, "timeout", 2000);
+      finish();
+      await Bun.sleep(30);
+      const failed = await service.getJob(job.id);
+      expect(failed?.error?.code).toBe("JOB_CLEANUP_FAILED");
+      expect(failed?.error?.retryable).toBe(false);
+      await expect(service.retryJob(job.id)).rejects.toThrow(JobOwnershipError);
     });
 
     test("shutdown persists cancellation and does not start queued work", async () => {
