@@ -155,6 +155,13 @@
       "when": 1796234400000,
       "tag": "0021_durable_event_delivery",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1796238000000,
+      "tag": "0022_durable_gateway_capture",
+      "breakpoints": true
     }
   ]
 }

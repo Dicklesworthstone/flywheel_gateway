@@ -10,7 +10,10 @@
  */
 
 import type { ServerWebSocket } from "bun";
-import { captureGatewayStreamEvent } from "../services/event-stream.service";
+import {
+  captureGatewayStreamEvent,
+  shouldCaptureGatewayStreamEvent,
+} from "../services/event-stream.service";
 import { logger } from "../services/logger";
 import {
   clearConnectionRateLimits,
@@ -430,28 +433,32 @@ export class WebSocketHub {
       metadata,
     ) as HubMessage;
 
-    // Add to ring buffer
     const buffer = this.getOrCreateBuffer(channelStr);
-    message.cursor = buffer.push(message);
-
-    const cursorData = decodeCursor(message.cursor);
-    void persistEvent({
-      id: message.id,
-      channel: message.channel,
-      cursor: message.cursor,
-      sequence: cursorData?.sequence ?? 0,
-      messageType: message.type,
-      payload: message.payload,
-      ...(message.metadata !== undefined && { metadata: message.metadata }),
-    }).catch((error) => {
-      logger.warn(
-        { channel: channelStr, messageId: message.id, error },
-        "Failed to persist WebSocket message to event log",
+    const captureToStream = shouldCaptureGatewayStreamEvent(message);
+    message.cursor = buffer.push(message, (cursor) => {
+      const cursorData = decodeCursor(cursor);
+      const persisted = persistEvent(
+        {
+          id: message.id,
+          channel: message.channel,
+          cursor,
+          sequence: cursorData?.sequence ?? 0,
+          messageType: message.type,
+          payload: message.payload,
+          timestamp: message.timestamp,
+          ...(message.metadata !== undefined && { metadata: message.metadata }),
+        },
+        { captureToStream },
       );
+      if (captureToStream && !persisted)
+        throw new Error(
+          "Gateway control event was not durably accepted; inspect event capture storage and capacity",
+        );
+      return undefined;
     });
 
     // Fan out to subscribers
-    captureGatewayStreamEvent(message);
+    if (captureToStream) captureGatewayStreamEvent(message);
     const subs = this.subscribers.get(channelStr);
     if (subs && subs.size > 0) {
       const serverMessage: ChannelMessage = {

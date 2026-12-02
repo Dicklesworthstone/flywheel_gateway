@@ -58,6 +58,7 @@ export class RingBuffer<T> {
   private readonly ttlMs: number;
   private readonly buffer: BufferEntry<T>[] = [];
   private sequence: number;
+  private appending = false;
   private _dropStats: RingBufferDropStats = {
     capacityEvictions: 0,
     ttlExpirations: 0,
@@ -82,33 +83,39 @@ export class RingBuffer<T> {
   }
 
   /**
-   * Push an item to the buffer.
-   *
-   * @param item - Item to add
-   * @returns Cursor for the new entry
+   * Push an item after optional synchronous durable admission.
+   * A rejected admission neither consumes a sequence nor evicts accepted history.
+   * The hook must return undefined, not a Promise, and cannot mutate this buffer.
    */
-  push(item: T): string {
-    const now = Date.now();
-    const seq = this.sequence++;
-    const cursor = createCursor(seq, now);
+  push(item: T, beforeAppend?: (cursor: string) => undefined): string {
+    if (this.appending)
+      throw new Error("Cannot mutate a ring buffer during append admission");
+    this.appending = true;
+    try {
+      const now = Date.now();
+      const seq = this.sequence;
+      const cursor = createCursor(seq, now);
+      if (beforeAppend && beforeAppend(cursor) !== undefined)
+        throw new Error("Ring buffer admission must be synchronous");
+      this.sequence++;
 
-    const entry: BufferEntry<T> = {
-      item,
-      cursor,
-      timestamp: now,
-      sequence: seq,
-    };
+      const entry: BufferEntry<T> = {
+        item,
+        cursor,
+        timestamp: now,
+        sequence: seq,
+      };
+      this.buffer.push(entry);
 
-    this.buffer.push(entry);
-
-    // Evict oldest entries if over capacity
-    while (this.buffer.length > this.capacity) {
-      this.buffer.shift();
-      this._dropStats.capacityEvictions++;
-      this._dropStats.lastEvictionAt = now;
+      while (this.buffer.length > this.capacity) {
+        this.buffer.shift();
+        this._dropStats.capacityEvictions++;
+        this._dropStats.lastEvictionAt = now;
+      }
+      return cursor;
+    } finally {
+      this.appending = false;
     }
-
-    return cursor;
   }
 
   /**
@@ -238,6 +245,8 @@ export class RingBuffer<T> {
    * @returns Number of entries removed
    */
   prune(): number {
+    if (this.appending)
+      throw new Error("Cannot mutate a ring buffer during append admission");
     if (this.ttlMs <= 0) return 0;
 
     const now = Date.now();
@@ -267,6 +276,8 @@ export class RingBuffer<T> {
    * Clear all entries from the buffer.
    */
   clear(): void {
+    if (this.appending)
+      throw new Error("Cannot mutate a ring buffer during append admission");
     this.buffer.length = 0;
   }
 

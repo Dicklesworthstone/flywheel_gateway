@@ -19,6 +19,7 @@ import {
   claimDelivery,
   clearEventStoreForTesting,
   type DeliveryRow,
+  drainGatewayCaptures,
   dueDeliveries,
   eventBounds,
   eventBySequence,
@@ -35,6 +36,11 @@ import {
 } from "./event-stream.store";
 import { logger } from "./logger";
 import { getMaintenanceState } from "./maintenance.service";
+
+export {
+  getGatewayCaptureStatus,
+  reviewGatewayCapture,
+} from "./event-stream.store";
 
 // ============================================================================
 // Schemas & Types
@@ -97,6 +103,7 @@ export interface StreamEventEnvelope {
   source: string;
   timestamp: string;
   payload: Record<string, unknown>;
+  sourceEventId?: string;
 }
 
 export interface WebhookDeliveryReceipt {
@@ -693,6 +700,14 @@ export function startEventDeliveryWorker(): void {
   if (workerTimer) return;
   captureGatewayEvents = true;
   const tick = () => {
+    try {
+      drainGatewayCaptures();
+    } catch (error) {
+      logger.error(
+        { error },
+        "Gateway control capture retry failed; durable sources retained",
+      );
+    }
     void dispatchWebhookDeliveries().catch((error) =>
       logger.error({ error }, "Webhook outbox dispatch failed"),
     );
@@ -720,28 +735,25 @@ export async function stopEventDeliveryWorker(
   await Promise.allSettled(active.map((item) => item.promise));
 }
 
-/** Bridge control events; high-volume output chunks retain their dedicated WS transport. */
+export function shouldCaptureGatewayStreamEvent(message: HubMessage): boolean {
+  return (
+    captureGatewayEvents &&
+    !message.channel.startsWith("agent:output:") &&
+    message.channel !== "system:metrics"
+  );
+}
+
+/** Fast path after the hub durably recorded the source and its recipients. */
 export function captureGatewayStreamEvent(message: HubMessage): void {
-  if (
-    !captureGatewayEvents ||
-    message.channel.startsWith("agent:output:") ||
-    message.channel === "system:metrics"
-  )
-    return;
-  void publishStreamEvent({
-    type: message.type,
-    source: message.channel,
-    payload: {
-      data: message.payload,
-      ...(message.metadata && { metadata: message.metadata }),
-    },
-    waitForDelivery: false,
-  }).catch((error) =>
+  if (!shouldCaptureGatewayStreamEvent(message)) return;
+  try {
+    drainGatewayCaptures(1, message.id);
+  } catch (error) {
     logger.error(
       { eventId: message.id, error },
-      "Gateway event could not enter durable event stream",
-    ),
-  );
+      "Gateway event capture deferred; durable source retained for retry",
+    );
+  }
 }
 
 export function getEventStreamBounds(): {

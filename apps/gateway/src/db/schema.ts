@@ -1919,6 +1919,12 @@ export const wsEventLog = sqliteTable(
     // Event content
     messageType: text("message_type").notNull(),
     payload: text("payload").notNull(), // JSON stringified
+    // Pending control events survive replay retention until stream admission.
+    streamCaptureState: text("stream_capture_state")
+      .notNull()
+      .default("not_requested"),
+    streamCaptureJson: text("stream_capture_json"),
+    streamCaptureError: text("stream_capture_error"),
 
     // Metadata for tracing
     correlationId: text("correlation_id"),
@@ -1938,6 +1944,10 @@ export const wsEventLog = sqliteTable(
     index("ws_event_log_created_at_idx").on(table.createdAt),
     index("ws_event_log_expires_at_idx").on(table.expiresAt),
     index("ws_event_log_correlation_idx").on(table.correlationId),
+    index("ws_event_log_stream_capture_idx").on(
+      table.streamCaptureState,
+      table.createdAt,
+    ),
   ],
 );
 
@@ -2247,12 +2257,14 @@ export const streamEvents = sqliteTable(
   {
     sequence: integer("sequence").primaryKey({ autoIncrement: true }),
     id: text("id").notNull().unique(),
+    sourceEventId: text("source_event_id"),
     eventType: text("event_type").notNull(),
     source: text("source").notNull(),
     payloadJson: text("payload_json").notNull(),
     createdAt: integer("created_at").notNull(),
   },
   (table) => [
+    uniqueIndex("stream_events_source_event_idx").on(table.sourceEventId),
     index("stream_events_type_sequence_idx").on(
       table.eventType,
       table.sequence,

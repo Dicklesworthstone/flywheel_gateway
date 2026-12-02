@@ -15,6 +15,7 @@ import { db, wsChannelConfig, wsEventLog, wsReplayAuditLog } from "../db";
 import { decodeCursor } from "../ws/cursor";
 import type { HubMessage, MessageMetadata } from "../ws/messages";
 import { BUFFER_CONFIGS } from "../ws/ring-buffer";
+import { prepareGatewayCapture } from "./event-stream.store";
 import { logger } from "./logger";
 
 export interface PersistableEvent {
@@ -25,6 +26,7 @@ export interface PersistableEvent {
   messageType: string;
   payload: unknown;
   metadata?: MessageMetadata;
+  timestamp?: string;
 }
 
 export interface ReplayRequest {
@@ -197,11 +199,15 @@ function toHubMessage(row: typeof wsEventLog.$inferSelect): HubMessage | null {
   };
 }
 
-export async function persistEvent(event: PersistableEvent): Promise<boolean> {
-  if (!isEnabled()) return false;
-
+export function persistEvent(
+  event: PersistableEvent,
+  options: { captureToStream?: boolean } = {},
+): boolean {
+  if (!isEnabled() && !options.captureToStream) return false;
   const config = resolveChannelConfig(event.channel);
-  if (!config.persistEvents) return false;
+  // Webhook/SSE control capture is independent of optional WebSocket replay.
+  if ((!isEnabled() || !config.persistEvents) && !options.captureToStream)
+    return false;
 
   const cursorData = decodeCursor(event.cursor);
   if (!cursorData) {
@@ -219,32 +225,82 @@ export async function persistEvent(event: PersistableEvent): Promise<boolean> {
       : null;
 
   try {
-    db.insert(wsEventLog)
-      .values({
-        id: event.id,
-        channel: event.channel,
-        cursor: event.cursor,
-        sequence: event.sequence,
-        messageType: event.messageType,
-        payload: JSON.stringify(event.payload),
-        ...(event.metadata?.correlationId !== undefined && {
-          correlationId: event.metadata.correlationId,
-        }),
-        ...(event.metadata?.agentId !== undefined && {
-          agentId: event.metadata.agentId,
-        }),
-        ...(event.metadata?.workspaceId !== undefined && {
-          workspaceId: event.metadata.workspaceId,
-        }),
-        createdAt,
-        ...(expiresAt !== null && { expiresAt }),
-      })
-      .onConflictDoNothing()
-      .run();
+    db.transaction(
+      (tx) => {
+        // A retry of the same source never changes the original recipients or
+        // reopens a captured/discarded event, even after stream retention moves on.
+        const existing = tx
+          .select({
+            id: wsEventLog.id,
+            state: wsEventLog.streamCaptureState,
+            capture: wsEventLog.streamCaptureJson,
+          })
+          .from(wsEventLog)
+          .where(eq(wsEventLog.id, event.id))
+          .get();
+        if (existing) {
+          if (
+            options.captureToStream &&
+            (existing.capture === null ||
+              ![
+                "pending",
+                "captured",
+                "blocked",
+                "quarantined",
+                "discarded",
+              ].includes(existing.state))
+          )
+            throw new Error(
+              "Existing WebSocket source was not admitted for event capture",
+            );
+          return;
+        }
+        const capture = options.captureToStream
+          ? prepareGatewayCapture({
+              type: event.messageType,
+              payload: event.payload,
+              timestamp: event.timestamp
+                ? Date.parse(event.timestamp)
+                : cursorData.timestamp,
+              ...(event.metadata && { metadata: event.metadata }),
+            })
+          : undefined;
+        tx.insert(wsEventLog)
+          .values({
+            id: event.id,
+            channel: event.channel,
+            cursor: event.cursor,
+            sequence: event.sequence,
+            messageType: event.messageType,
+            payload: JSON.stringify(event.payload),
+            ...(capture && {
+              streamCaptureState: "pending",
+              streamCaptureJson: capture,
+            }),
+            ...(event.metadata?.correlationId !== undefined && {
+              correlationId: event.metadata.correlationId,
+            }),
+            ...(event.metadata?.agentId !== undefined && {
+              agentId: event.metadata.agentId,
+            }),
+            ...(event.metadata?.workspaceId !== undefined && {
+              workspaceId: event.metadata.workspaceId,
+            }),
+            createdAt,
+            ...(expiresAt !== null && { expiresAt }),
+          })
+          .run();
+      },
+      { behavior: "immediate" },
+    );
     return true;
   } catch (error) {
     logger.warn(
-      { channel: event.channel, error },
+      {
+        channel: event.channel,
+        captureToStream: options.captureToStream === true,
+        error,
+      },
       "ws_event_log: persist failed",
     );
     return false;
@@ -473,12 +529,15 @@ function writeReplayAuditLog(options: {
 }
 
 export async function cleanupExpiredEvents(): Promise<number> {
-  if (!isEnabled()) return 0;
-
   const now = new Date();
   const deleted = await db
     .delete(wsEventLog)
-    .where(lt(wsEventLog.expiresAt, now))
+    .where(
+      and(
+        lt(wsEventLog.expiresAt, now),
+        sql`${wsEventLog.streamCaptureState} NOT IN ('pending', 'blocked', 'quarantined')`,
+      ),
+    )
     .returning({ id: wsEventLog.id })
     .catch((error) => {
       logger.error({ error }, "ws_event_log: cleanupExpiredEvents failed");
@@ -489,8 +548,6 @@ export async function cleanupExpiredEvents(): Promise<number> {
 }
 
 export async function trimChannelEvents(channel: string): Promise<number> {
-  if (!isEnabled()) return 0;
-
   const config = resolveChannelConfig(channel);
   if (config.maxEvents <= 0) return 0;
 
@@ -506,7 +563,12 @@ export async function trimChannelEvents(channel: string): Promise<number> {
   const ids = await db
     .select({ id: wsEventLog.id })
     .from(wsEventLog)
-    .where(eq(wsEventLog.channel, channel))
+    .where(
+      and(
+        eq(wsEventLog.channel, channel),
+        sql`${wsEventLog.streamCaptureState} NOT IN ('pending', 'blocked', 'quarantined')`,
+      ),
+    )
     .orderBy(sql`rowid`)
     .limit(excess);
 
@@ -581,7 +643,6 @@ let cleanupInterval: ReturnType<typeof setInterval> | null = null;
 
 export function startCleanupJob(): void {
   if (cleanupInterval) return;
-  if (!isEnabled()) return;
 
   cleanupInterval = setInterval(() => {
     cleanupExpiredEvents().catch((error) => {

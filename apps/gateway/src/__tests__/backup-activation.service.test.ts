@@ -300,6 +300,88 @@ describe("staged database activation quarantine", () => {
     expect(row("jobs", "active")["error_code"]).toBeNull();
   });
 
+  test("quarantines unmaterialized gateway captures while preserving source snapshots and legacy replay history", () => {
+    const migration = (name: string) =>
+      database.exec(
+        readFileSync(
+          new URL("../db/migrations/" + name, import.meta.url),
+          "utf8",
+        ),
+      );
+    migration("0011_durable_ws_replay.sql");
+    database
+      .query(
+        "INSERT INTO ws_event_log (id,channel,cursor,sequence,message_type,payload,created_at) VALUES ('legacy','system:jobs','old-cursor',0,'job.completed','{}',1000)",
+      )
+      .run();
+    // An older staged database remains recoverable before capture columns exist.
+    expect(() => quarantineStagedDatabase(database)).not.toThrow();
+    migration("0021_durable_event_delivery.sql");
+    migration("0022_durable_gateway_capture.sql");
+    expect(row("ws_event_log", "legacy")["stream_capture_state"]).toBe(
+      "not_requested",
+    );
+
+    const snapshot = JSON.stringify({
+      timestamp: 1000123,
+      recipients: [{ id: "original-recipient", status: "pending" }],
+      metadata: { correlationId: "original-correlation" },
+    });
+    for (const state of [
+      "pending",
+      "blocked",
+      "captured",
+      "quarantined",
+      "discarded",
+    ]) {
+      database
+        .query(
+          "INSERT INTO ws_event_log (id,channel,cursor,sequence,message_type,payload,created_at,stream_capture_state,stream_capture_json,stream_capture_error) VALUES (?,'system:jobs',?,1,'job.completed',?,1000,?,?,?)",
+        )
+        .run(
+          state,
+          "cursor-" + state,
+          '{"jobId":"retained-source"}',
+          state,
+          snapshot,
+          "prior-" + state,
+        );
+    }
+    const settled = ["captured", "quarantined", "discarded", "legacy"].map(
+      (id) => row("ws_event_log", id),
+    );
+    const report = quarantineStagedDatabase(database);
+    expect(report.quarantined["ws_event_log"]).toBe(2);
+    for (const id of ["pending", "blocked"]) {
+      expect(row("ws_event_log", id)).toMatchObject({
+        id,
+        stream_capture_state: "quarantined",
+        stream_capture_json: snapshot,
+        payload: '{"jobId":"retained-source"}',
+        cursor: "cursor-" + id,
+      });
+      expect(row("ws_event_log", id)["stream_capture_error"]).toContain(
+        "SNAPSHOT_RECOVERY_REVIEW_REQUIRED",
+      );
+    }
+    expect(
+      ["captured", "quarantined", "discarded", "legacy"].map((id) =>
+        row("ws_event_log", id),
+      ),
+    ).toEqual(settled);
+    expect(
+      database
+        .query(
+          "SELECT count(*) AS count FROM ws_event_log WHERE stream_capture_state = 'pending'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(quarantineStagedDatabase(database).quarantined["ws_event_log"]).toBe(
+      0,
+    );
+    expect(report.instructions.join(" ")).toContain("/events/capture");
+  });
+
   test("quarantines restored webhooks without replaying uncertain receiver effects", () => {
     createFixture();
     createWebhookFixture();

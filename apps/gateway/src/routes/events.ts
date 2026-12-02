@@ -15,19 +15,22 @@
 
 import { Hono } from "hono";
 import { z } from "zod";
-import { requireAdminMiddleware } from "../middleware/auth";
+import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
+import { getCorrelationId } from "../middleware/correlation";
 import {
   CreateWebhookSubscriptionSchema,
   createLiveEventStream,
   createWebhookSubscription,
   deleteWebhookSubscription,
   getEventStreamBounds,
+  getGatewayCaptureStatus,
   getSseStreamBackfill,
   listDeadLetterQueue,
   listWebhookReceipts,
   listWebhookSubscriptions,
   publishStreamEvent,
   retryWebhookDelivery,
+  reviewGatewayCapture,
   setWebhookMaintenanceWindow,
   setWebhookSubscriptionEnabled,
   verifyWebhookSubscription,
@@ -42,7 +45,7 @@ import {
 } from "../utils/response";
 import { transformZodError } from "../utils/validation";
 
-const events = new Hono();
+const events = new Hono<{ Variables: { auth: AuthContext | undefined } }>();
 events.use("*", requireAdminMiddleware());
 
 const VerifySubscriptionSchema = z.object({
@@ -61,6 +64,44 @@ const PublishEventSchema = z.object({
   type: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),
   source: z.string().min(1).max(256).optional(),
   payload: z.record(z.string(), z.unknown()).default({}),
+});
+
+const CaptureReviewSchema = z
+  .object({
+    action: z.enum(["retry", "discard"]),
+    reason: z.string().trim().min(1).max(1000),
+  })
+  .strict();
+
+events.get("/capture", (c) =>
+  sendResource(c, "gateway_event_capture", getGatewayCaptureStatus()),
+);
+
+events.post("/capture/:id/review", async (c) => {
+  const parsed = CaptureReviewSchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  const id = c.req.param("id");
+  const auth = c.get("auth");
+  const reviewed = reviewGatewayCapture({
+    id,
+    ...parsed.data,
+    actor: auth?.userId ?? auth?.apiKeyId ?? "local-admin",
+    correlationId: getCorrelationId(),
+  });
+  if (!reviewed)
+    return sendError(
+      c,
+      "CAPTURE_NOT_REVIEWABLE",
+      "Capture is missing or does not support this review action",
+      409,
+    );
+  return sendResource(c, "gateway_event_capture_review", {
+    id,
+    state: parsed.data.action === "retry" ? "pending" : "discarded",
+  });
 });
 
 events.get("/subscriptions", (c) => {

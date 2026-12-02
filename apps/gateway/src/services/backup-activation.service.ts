@@ -213,6 +213,22 @@ export function quarantineStagedDatabase(
       `${REVIEW_CODE}: ${REVIEW_REASON}`,
       Date.now(),
     );
+    // A pre-stream source can also represent an effect delivered after the
+    // snapshot. Do not turn it into new outbound work during recovery.
+    if (
+      tables.has("ws_event_log") &&
+      (
+        database.query("PRAGMA table_info(ws_event_log)").all() as Array<{
+          name: string;
+        }>
+      ).some((column) => column.name === "stream_capture_state")
+    ) {
+      update(
+        "ws_event_log",
+        "UPDATE ws_event_log SET stream_capture_state = 'quarantined', stream_capture_error = ? WHERE stream_capture_state IN ('pending', 'blocked')",
+        `${REVIEW_CODE}: ${REVIEW_REASON}`,
+      );
+    }
   })();
 
   return {
@@ -225,6 +241,7 @@ export function quarantineStagedDatabase(
       "Restore agents explicitly from verified checkpoints; saved session IDs have been detached from external backends.",
       "Review and re-enable pipeline triggers, schedules, runbooks, context automation, and alert channels individually.",
       "Webhook subscriptions are disabled. Review receiver effects before re-enabling subscriptions or explicitly redriving quarantined dead-letter deliveries; delivery IDs are preserved for receiver deduplication.",
+      "Pending gateway event captures are quarantined. Review them through /events/capture before explicitly retrying or discarding them with an audit reason.",
       "Pending authorizations have been invalidated. Obtain new approval for any operation that still needs to run.",
       "This database recovery does not rewind repository files, external processes, provider usage, or external secret stores.",
     ],

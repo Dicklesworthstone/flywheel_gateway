@@ -7,6 +7,8 @@ import {
 import { readFileSync, writeFileSync } from "node:fs";
 import { ulid } from "ulid";
 import { sqlite } from "../db";
+import type { MessageMetadata } from "../ws/messages";
+import { redactSensitiveData } from "./audit-redaction.service";
 import type {
   StreamEventEnvelope,
   WebhookSubscription,
@@ -31,6 +33,7 @@ export interface DeliveryRow {
 interface EventRow {
   sequence: number;
   id: string;
+  source_event_id: string | null;
   event_type: string;
   source: string;
   payload_json: string;
@@ -38,7 +41,82 @@ interface EventRow {
 }
 
 const MAX_EVENTS = 10_000;
+export const MAX_PENDING_GATEWAY_CAPTURES = 10_000;
 const memoryKey = randomBytes(32);
+
+export class EventStreamCapacityError extends Error {}
+class GatewayCaptureValidationError extends Error {}
+
+type InitialDeliveryStatus =
+  | "pending"
+  | "skipped_disabled"
+  | "skipped_unverified"
+  | "suppressed_maintenance";
+
+interface CaptureRecipient {
+  id: string;
+  status: InitialDeliveryStatus;
+}
+
+interface GatewayCaptureSnapshot {
+  timestamp: number;
+  recipients: CaptureRecipient[];
+  metadata?: MessageMetadata;
+}
+
+function captureRecipients(type: string, now: number): CaptureRecipient[] {
+  return readSubscriptions().flatMap((sub): CaptureRecipient[] => {
+    if (!sub.eventTypes.includes("*") && !sub.eventTypes.includes(type))
+      return [];
+    return [
+      {
+        id: sub.id,
+        status: !sub.enabled
+          ? "skipped_disabled"
+          : !sub.verified
+            ? "skipped_unverified"
+            : (sub.maintenanceUntilMs ?? 0) > now
+              ? "suppressed_maintenance"
+              : "pending",
+      },
+    ];
+  });
+}
+
+/** Called within the source insert transaction: eligibility is fixed at publication. */
+export function prepareGatewayCapture(input: {
+  type: string;
+  payload: unknown;
+  metadata?: MessageMetadata;
+  timestamp: number;
+}): string {
+  if (!Number.isFinite(input.timestamp) || Math.abs(input.timestamp) > 8.64e15)
+    throw new Error("Invalid gateway capture timestamp");
+  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(input.type))
+    throw new Error("Invalid gateway capture event type");
+  const payload = JSON.stringify({
+    data: input.payload,
+    ...(input.metadata && { metadata: input.metadata }),
+  });
+  if (Buffer.byteLength(payload) > 262_144)
+    throw new Error("Gateway capture payload exceeds 256 KiB");
+  const count =
+    sqlite
+      .query<{ count: number }, []>(
+        "SELECT count(*) AS count FROM ws_event_log WHERE stream_capture_state IN ('pending', 'blocked', 'quarantined')",
+      )
+      .get()?.count ?? 0;
+  if (count >= MAX_PENDING_GATEWAY_CAPTURES)
+    throw new Error(
+      "Gateway capture backlog is full; resolve pending or quarantined captures before publishing more control events",
+    );
+  const snapshot: GatewayCaptureSnapshot = {
+    timestamp: input.timestamp,
+    recipients: captureRecipients(input.type, Date.now()),
+    ...(input.metadata && { metadata: input.metadata }),
+  };
+  return JSON.stringify(snapshot);
+}
 
 /** A database-local key survives restarts without a shared, predictable default. */
 function signingKey(create: boolean): Buffer {
@@ -178,6 +256,7 @@ function envelope(row: EventRow): StreamEventEnvelope {
     source: row.source,
     timestamp: new Date(row.created_at).toISOString(),
     payload: JSON.parse(row.payload_json) as Record<string, unknown>,
+    ...(row.source_event_id && { sourceEventId: row.source_event_id }),
   };
 }
 
@@ -196,9 +275,19 @@ export function appendEvent(input: {
   source: string;
   payload: Record<string, unknown>;
   now: number;
+  sourceEventId?: string;
+  recipients?: CaptureRecipient[];
 }): StreamEventEnvelope {
   return sqlite
     .transaction(() => {
+      if (input.sourceEventId) {
+        const existing = sqlite
+          .query<EventRow, [string]>(
+            "SELECT * FROM stream_events WHERE source_event_id = ?",
+          )
+          .get(input.sourceEventId);
+        if (existing) return envelope(existing);
+      }
       // Retire only settled history; pending deliveries and the DLQ remain recoverable.
       const count =
         sqlite
@@ -230,15 +319,18 @@ export function appendEvent(input: {
             )
             .get()?.count ?? 0) >= MAX_EVENTS
         ) {
-          throw new Error(
+          throw new EventStreamCapacityError(
             "Event history is full of pending deliveries; resolve or remove subscriptions before publishing more events",
           );
         }
       }
       const id = `evt_${ulid()}`;
       const row = sqlite
-        .query<EventRow, [string, string, string, string, number]>(
-          "INSERT INTO stream_events (id, event_type, source, payload_json, created_at) VALUES (?, ?, ?, ?, ?) RETURNING *",
+        .query<
+          EventRow,
+          [string, string, string, string, number, string | null]
+        >(
+          "INSERT INTO stream_events (id, event_type, source, payload_json, created_at, source_event_id) VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
         )
         .get(
           id,
@@ -246,35 +338,218 @@ export function appendEvent(input: {
           input.source,
           JSON.stringify(input.payload),
           input.now,
+          input.sourceEventId ?? null,
         )!;
-      for (const sub of readSubscriptions()) {
-        if (
-          !sub.eventTypes.includes("*") &&
-          !sub.eventTypes.includes(input.type)
-        )
-          continue;
-        const status = !sub.enabled
-          ? "skipped_disabled"
-          : !sub.verified
-            ? "skipped_unverified"
-            : (sub.maintenanceUntilMs ?? 0) > input.now
-              ? "suppressed_maintenance"
-              : "pending";
+      for (const recipient of input.recipients ??
+        captureRecipients(input.type, input.now)) {
+        // A deleted subscription revokes even an earlier durable capture.
+        if (!readSubscription(recipient.id)) continue;
         sqlite
           .query(`INSERT INTO webhook_deliveries
         (id, subscription_id, event_sequence, status, next_attempt_at, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)`)
           .run(
             `dlv_${ulid()}`,
-            sub.id,
+            recipient.id,
             row.sequence,
-            status,
+            recipient.status,
             input.now,
             input.now,
             input.now,
           );
       }
       return envelope(row);
+    })
+    .immediate();
+}
+
+interface GatewayCaptureRow {
+  id: string;
+  channel: string;
+  message_type: string;
+  payload: string;
+  stream_capture_state: string;
+  stream_capture_json: string | null;
+  stream_capture_error: string | null;
+  created_at: number;
+}
+
+function parseGatewayCapture(row: GatewayCaptureRow): {
+  snapshot: GatewayCaptureSnapshot;
+  payload: Record<string, unknown>;
+} {
+  try {
+    const snapshot = JSON.parse(
+      row.stream_capture_json ?? "null",
+    ) as GatewayCaptureSnapshot;
+    if (
+      !snapshot ||
+      !Number.isFinite(snapshot.timestamp) ||
+      Math.abs(snapshot.timestamp) > 8.64e15 ||
+      !Array.isArray(snapshot.recipients) ||
+      snapshot.recipients.length > 1000 ||
+      snapshot.recipients.some(
+        (recipient) =>
+          !recipient ||
+          typeof recipient.id !== "string" ||
+          recipient.id.length === 0 ||
+          recipient.id.length > 128 ||
+          ![
+            "pending",
+            "skipped_disabled",
+            "skipped_unverified",
+            "suppressed_maintenance",
+          ].includes(recipient.status),
+      ) ||
+      !/^[A-Za-z0-9_.:-]{1,128}$/.test(row.message_type)
+    ) {
+      throw new Error("Invalid capture snapshot");
+    }
+    if (
+      new Set(snapshot.recipients.map((recipient) => recipient.id)).size !==
+      snapshot.recipients.length
+    )
+      throw new Error("Duplicate capture recipients");
+    const payload = {
+      data: JSON.parse(row.payload),
+      ...(snapshot.metadata && { metadata: snapshot.metadata }),
+    };
+    if (Buffer.byteLength(JSON.stringify(payload)) > 262_144)
+      throw new Error("Capture payload exceeds 256 KiB");
+    return { snapshot, payload };
+  } catch {
+    throw new GatewayCaptureValidationError(
+      "Stored gateway capture is invalid; inspect the source before retrying or discarding it",
+    );
+  }
+}
+
+/** Source acknowledgement, stream admission and recipient creation commit together. */
+export function drainGatewayCaptures(limit = 64, sourceId?: string): number {
+  const ids =
+    sourceId === undefined
+      ? sqlite
+          .query<{ id: string }, [number]>(
+            "SELECT id FROM ws_event_log WHERE stream_capture_state = 'pending' ORDER BY rowid LIMIT ?",
+          )
+          .all(Math.max(1, Math.min(limit, 256)))
+      : [{ id: sourceId }];
+  let captured = 0;
+  for (const { id } of ids) {
+    try {
+      captured += sqlite
+        .transaction(() => {
+          const row = sqlite
+            .query<GatewayCaptureRow, [string]>(
+              "SELECT * FROM ws_event_log WHERE id = ? AND stream_capture_state = 'pending'",
+            )
+            .get(id);
+          if (!row) return 0;
+          const { snapshot, payload } = parseGatewayCapture(row);
+          appendEvent({
+            type: row.message_type,
+            source: row.channel,
+            sourceEventId: row.id,
+            payload,
+            now: snapshot.timestamp,
+            recipients: snapshot.recipients,
+          });
+          sqlite
+            .query(
+              "UPDATE ws_event_log SET stream_capture_state = 'captured', stream_capture_error = NULL WHERE id = ? AND stream_capture_state = 'pending'",
+            )
+            .run(id);
+          return 1;
+        })
+        .immediate();
+    } catch (error) {
+      if (error instanceof EventStreamCapacityError) break;
+      if (!(error instanceof GatewayCaptureValidationError)) throw error;
+      sqlite
+        .query(
+          "UPDATE ws_event_log SET stream_capture_state = 'blocked', stream_capture_error = ? WHERE id = ? AND stream_capture_state = 'pending'",
+        )
+        .run(error.message, id);
+    }
+  }
+  return captured;
+}
+
+export function getGatewayCaptureStatus() {
+  const rows = sqlite
+    .query<{ state: string; count: number }, []>(
+      "SELECT stream_capture_state AS state, count(*) AS count FROM ws_event_log WHERE stream_capture_state IN ('pending', 'blocked', 'quarantined') GROUP BY stream_capture_state",
+    )
+    .all();
+  const counts = { pending: 0, blocked: 0, quarantined: 0 };
+  for (const row of rows) counts[row.state as keyof typeof counts] = row.count;
+  const entries = sqlite
+    .query<GatewayCaptureRow, []>(
+      "SELECT * FROM ws_event_log WHERE stream_capture_state IN ('pending', 'blocked', 'quarantined') ORDER BY rowid LIMIT 100",
+    )
+    .all()
+    .map((row) => ({
+      id: row.id,
+      type: row.message_type,
+      source: row.channel,
+      state: row.stream_capture_state,
+      recordedAt: new Date(row.created_at * 1000).toISOString(),
+      error: row.stream_capture_error,
+    }));
+  return { ...counts, limit: MAX_PENDING_GATEWAY_CAPTURES, entries };
+}
+
+/** Review actions and their audit evidence are inseparable, even if storage fails. */
+export function reviewGatewayCapture(input: {
+  id: string;
+  action: "retry" | "discard";
+  reason: string;
+  actor: string;
+  correlationId?: string;
+}): boolean {
+  const reason = input.reason.trim();
+  if (!reason || reason.length > 1000)
+    throw new Error("A review reason of 1–1000 characters is required");
+  return sqlite
+    .transaction(() => {
+      const row = sqlite
+        .query<GatewayCaptureRow, [string]>(
+          "SELECT * FROM ws_event_log WHERE id = ? AND stream_capture_state IN ('pending', 'blocked', 'quarantined')",
+        )
+        .get(input.id);
+      if (
+        !row ||
+        (input.action === "retry" && row.stream_capture_state === "pending")
+      )
+        return false;
+      sqlite
+        .query(
+          "INSERT INTO audit_logs (id, action, resource, resource_type, outcome, correlation_id, metadata, created_at) VALUES (?, ?, ?, 'event_capture', 'success', ?, ?, ?)",
+        )
+        .run(
+          `aud_${ulid()}`,
+          `events.capture.${input.action}`,
+          input.id,
+          input.correlationId ?? null,
+          Buffer.from(
+            JSON.stringify(
+              redactSensitiveData({
+                actor: input.actor,
+                reason,
+                previousState: row.stream_capture_state,
+                eventType: row.message_type,
+                source: row.channel,
+              }),
+            ),
+          ),
+          Math.floor(Date.now() / 1000),
+        );
+      sqlite
+        .query(
+          "UPDATE ws_event_log SET stream_capture_state = ?, stream_capture_error = NULL WHERE id = ?",
+        )
+        .run(input.action === "retry" ? "pending" : "discarded", input.id);
+      return true;
     })
     .immediate();
 }
@@ -441,7 +716,7 @@ export function clearEventStoreForTesting(): void {
   sqlite
     .transaction(() => {
       sqlite.exec(
-        "DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions; DELETE FROM stream_events;",
+        "DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions; DELETE FROM stream_events; DELETE FROM ws_event_log WHERE stream_capture_state <> 'not_requested';",
       );
       sqlite
         .query("DELETE FROM sqlite_sequence WHERE name = 'stream_events'")
