@@ -10,6 +10,7 @@ import { scanner } from "../routes/scanner";
 import {
   _resetUBSStore,
   type Finding,
+  FindingBeadError,
   type ScanResult,
   setUBSService,
   type UBSService,
@@ -87,6 +88,20 @@ function createMockService(): UBSService {
       finding.dismissReason = reason;
       return true;
     }),
+    createBead: mock(async (id: string, options) => ({
+      beadId: "bd-created",
+      findingId: id,
+      title: "UBS finding",
+      type: "bug" as const,
+      priority: options?.priority ?? 1,
+    })),
+    linkBead: mock(async (id: string, beadId: string) => ({
+      beadId,
+      findingId: id,
+      title: "Recovered UBS finding",
+      type: "bug" as const,
+      priority: 1,
+    })),
     getScanHistory: mock(() => [
       {
         scanId: "scan_test123",
@@ -326,6 +341,182 @@ describe("Scanner Routes", () => {
       });
 
       expect(res.status).toBe(400);
+    });
+  });
+
+  describe("finding bead workflow", () => {
+    test("malformed JSON is rejected without starting scans or review mutations", async () => {
+      for (const path of [
+        "/scanner/run",
+        "/scanner/findings/fnd_test123/create-bead",
+        "/scanner/findings/fnd_test123/dismiss",
+        "/scanner/findings/fnd_test123/link-bead",
+      ]) {
+        const response = await app.request(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{",
+        });
+        expect(response.status).toBe(400);
+        expect((await response.json()).error.code).toBe("INVALID_JSON");
+      }
+      expect(mockService.runScan).not.toHaveBeenCalled();
+      expect(mockService.createBead).not.toHaveBeenCalled();
+      expect(mockService.dismissFinding).not.toHaveBeenCalled();
+      expect(mockService.linkBead).not.toHaveBeenCalled();
+    });
+
+    test("returns a confirmed bead ID and passes creation options to the service", async () => {
+      const response = await app.request(
+        "/scanner/findings/fnd_test123/create-bead",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ priority: 0, agentId: "Reviewer" }),
+        },
+      );
+      expect(response.status).toBe(201);
+      const body = await response.json();
+      expect(body.data).toMatchObject({
+        beadId: "bd-created",
+        findingId: "fnd_test123",
+        priority: 0,
+      });
+      expect(body.links.self).toBe("/beads/bd-created");
+      expect(mockService.createBead).toHaveBeenCalledWith("fnd_test123", {
+        priority: 0,
+        agentId: "Reviewer",
+      });
+    });
+
+    test.each([
+      "BEAD_CREATION_IN_PROGRESS",
+      "BEAD_CREATION_UNCERTAIN",
+    ] as const)("returns 409 for %s instead of retrying the CLI", async (code) => {
+      (mockService.createBead as ReturnType<typeof mock>).mockRejectedValue(
+        new FindingBeadError(code, "Inspect the recorded creation"),
+      );
+      const response = await app.request(
+        "/scanner/findings/fnd_test123/create-bead",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        },
+      );
+      expect(response.status).toBe(409);
+      expect((await response.json()).error.code).toBe(code);
+      expect(mockService.createBead).toHaveBeenCalledTimes(1);
+    });
+
+    test("returns 404 for a missing finding and rejects invalid priority before a mutation", async () => {
+      (mockService.createBead as ReturnType<typeof mock>).mockRejectedValue(
+        new FindingBeadError("FINDING_NOT_FOUND", "Finding not found"),
+      );
+      const missing = await app.request(
+        "/scanner/findings/fnd_missing/create-bead",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        },
+      );
+      expect(missing.status).toBe(404);
+      const invalid = await app.request(
+        "/scanner/findings/fnd_test123/create-bead",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ priority: 5 }),
+        },
+      );
+      expect(invalid.status).toBe(400);
+      expect(mockService.createBead).toHaveBeenCalledTimes(1);
+    });
+
+    test("exposes durable bead receipt state and dismissal dates in findings responses", async () => {
+      const finding = createMockFinding({
+        beadId: "bd-linked",
+        beadCreationStatus: "created",
+        dismissedAt: new Date("2026-12-02T00:00:00Z"),
+      });
+      (mockService.getFindings as ReturnType<typeof mock>).mockReturnValue([
+        finding,
+      ]);
+      (mockService.getFinding as ReturnType<typeof mock>).mockReturnValue(
+        finding,
+      );
+      for (const path of [
+        "/scanner/findings",
+        "/scanner/findings/fnd_test123",
+      ]) {
+        const response = await app.request(path);
+        const body = await response.json();
+        expect(
+          Array.isArray(body.data) ? body.data[0] : body.data,
+        ).toMatchObject({
+          beadId: "bd-linked",
+          beadCreationStatus: "created",
+          dismissedAt: "2026-12-02T00:00:00.000Z",
+        });
+      }
+    });
+
+    test("links an existing bead through the verifying service without creation", async () => {
+      const response = await app.request(
+        "/scanner/findings/fnd_test123/link-bead",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ beadId: " bd-existing " }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect((await response.json()).data.beadId).toBe("bd-existing");
+      expect(mockService.linkBead).toHaveBeenCalledWith(
+        "fnd_test123",
+        "bd-existing",
+      );
+      expect(mockService.createBead).not.toHaveBeenCalled();
+    });
+
+    test("preserves a mismatched bead link as a 409 and rejects blank recovery IDs", async () => {
+      (mockService.linkBead as ReturnType<typeof mock>).mockRejectedValue(
+        new FindingBeadError("BEAD_LINK_MISMATCH", "Wrong finding"),
+      );
+      const response = await app.request(
+        "/scanner/findings/fnd_test123/link-bead",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ beadId: "bd-unrelated" }),
+        },
+      );
+      expect(response.status).toBe(409);
+      expect((await response.json()).error.code).toBe("BEAD_LINK_MISMATCH");
+      const invalid = await app.request(
+        "/scanner/findings/fnd_test123/link-bead",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ beadId: "  " }),
+        },
+      );
+      expect(invalid.status).toBe(400);
+      expect(mockService.linkBead).toHaveBeenCalledTimes(1);
+    });
+
+    test("requires a nonblank reviewer and dismissal reason", async () => {
+      const response = await app.request(
+        "/scanner/findings/fnd_test123/dismiss",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dismissedBy: "reviewer", reason: "  " }),
+        },
+      );
+      expect(response.status).toBe(400);
+      expect(mockService.dismissFinding).not.toHaveBeenCalled();
     });
   });
 

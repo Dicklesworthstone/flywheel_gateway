@@ -2190,3 +2190,53 @@ export const pipelineBeadDeliveries = sqliteTable(
     ),
   ],
 );
+
+/** Retained scan results, bounded independently for each project root. */
+export const scannerScans = sqliteTable(
+  "scanner_scans",
+  {
+    id: text("id").primaryKey(),
+    projectRoot: text("project_root").notNull(),
+    startedAt: integer("started_at").notNull(),
+    resultJson: text("result_json").notNull(),
+  },
+  (table) => [
+    index("scanner_scans_project_started_idx").on(
+      table.projectRoot,
+      table.startedAt,
+      table.id,
+    ),
+  ],
+);
+
+/** Stable finding identities keep repeated scans attached to their review history. */
+export const scannerFindings = sqliteTable(
+  "scanner_findings",
+  {
+    id: text("id").primaryKey(),
+    projectRoot: text("project_root").notNull(),
+    scanId: text("scan_id").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+    findingJson: text("finding_json").notNull(),
+  },
+  (table) => [
+    index("scanner_findings_project_idx").on(table.projectRoot, table.scanId),
+  ],
+);
+
+/** Review decisions and bead delivery evidence outlive bounded scan history. */
+export const scannerTriage = sqliteTable(
+  "scanner_triage",
+  {
+    findingId: text("finding_id").primaryKey(),
+    projectRoot: text("project_root").notNull(),
+    status: text("status").notNull().default("open"),
+    dismissedBy: text("dismissed_by"),
+    dismissedAt: integer("dismissed_at"),
+    dismissReason: text("dismiss_reason"),
+    beadJson: text("bead_json"),
+    beadCreationStatus: text("bead_creation_status"),
+    beadCreationError: text("bead_creation_error"),
+  },
+  (table) => [index("scanner_triage_project_idx").on(table.projectRoot)],
+);

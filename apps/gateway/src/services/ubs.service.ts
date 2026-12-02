@@ -9,8 +9,14 @@
  * - Bead creation from findings
  */
 
+import type { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
+import { sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
 import { createToolLogger } from "../utils/cli-logging";
+import { createBrIssue, getBrProjectRoot, getBrShow } from "./br.service";
+import { type NormalizedUBSOutput, parseUBSOutput } from "./ubs-output";
 
 // Create a scoped logger for ubs operations
 const ubsLogger = createToolLogger("ubs");
@@ -25,6 +31,9 @@ export type FindingStatus = "open" | "dismissed" | "fixed";
 
 export interface Finding {
   id: string;
+  language?: string;
+  scope?: "project" | "project_aggregate";
+  count?: number;
   type: FindingType;
   severity: FindingSeverity;
   file: string;
@@ -33,12 +42,38 @@ export interface Finding {
   message: string;
   suggestion?: string;
   category: string;
-  confidence: number;
+  confidence?: number;
+  confidenceLabel?: string;
+  suppressed?: boolean;
   status: FindingStatus;
   ruleId?: string;
   dismissedBy?: string;
   dismissedAt?: Date;
   dismissReason?: string;
+  beadId?: string;
+  beadCreationStatus?: "pending" | "created" | "uncertain";
+}
+
+export interface FindingBead {
+  beadId: string;
+  findingId: string;
+  title: string;
+  type: "bug" | "task";
+  priority: number;
+}
+
+export class FindingBeadError extends Error {
+  constructor(
+    public readonly code:
+      | "FINDING_NOT_FOUND"
+      | "BEAD_CREATION_UNCERTAIN"
+      | "BEAD_CREATION_IN_PROGRESS"
+      | "BEAD_LINK_MISMATCH",
+    message: string,
+  ) {
+    super(message);
+    this.name = "FindingBeadError";
+  }
 }
 
 export interface ScanOptions {
@@ -109,75 +144,66 @@ export interface ScanHistoryEntry {
 }
 
 // ============================================================================
-// Internal Storage (in-memory for now, could be persisted to SQLite)
+// Durable project-scoped storage
 // ============================================================================
 
-interface ScanStore {
-  scans: Map<string, ScanResult>;
-  findings: Map<string, Finding>;
-  dismissals: Map<string, { by: string; at: Date; reason: string }>;
-}
-
-const store: ScanStore = {
-  scans: new Map(),
-  findings: new Map(),
-  dismissals: new Map(),
-};
-
-// Cap in-memory storage to prevent unbounded growth in long-running gateway processes.
 const MAX_STORED_SCANS = 50;
 
-function pruneOldScans(): void {
-  while (store.scans.size > MAX_STORED_SCANS) {
-    const oldestScanId = store.scans.keys().next().value as string | undefined;
-    if (!oldestScanId) break;
+function ensureScannerStorage(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS scanner_scans (
+      id TEXT PRIMARY KEY, project_root TEXT NOT NULL,
+      started_at INTEGER NOT NULL, result_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS scanner_scans_project_started_idx
+      ON scanner_scans(project_root, started_at, id);
+    CREATE TABLE IF NOT EXISTS scanner_findings (
+      id TEXT PRIMARY KEY, project_root TEXT NOT NULL, scan_id TEXT NOT NULL,
+      last_seen_at INTEGER NOT NULL, finding_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS scanner_findings_project_idx
+      ON scanner_findings(project_root, scan_id);
+    CREATE TABLE IF NOT EXISTS scanner_triage (
+      finding_id TEXT PRIMARY KEY, project_root TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open', dismissed_by TEXT,
+      dismissed_at INTEGER, dismiss_reason TEXT, bead_json TEXT,
+      bead_creation_status TEXT, bead_creation_error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS scanner_triage_project_idx
+      ON scanner_triage(project_root);
+  `);
+}
 
-    const oldestScan = store.scans.get(oldestScanId);
-    store.scans.delete(oldestScanId);
+interface TriageRow {
+  status: FindingStatus;
+  dismissed_by: string | null;
+  dismissed_at: number | null;
+  dismiss_reason: string | null;
+  bead_json: string | null;
+  bead_creation_status: Finding["beadCreationStatus"] | null;
+}
 
-    if (oldestScan) {
-      for (const finding of oldestScan.findings) {
-        store.findings.delete(finding.id);
-      }
-    }
-  }
+function applyTriage(finding: Finding, triage: TriageRow | null): Finding {
+  if (!triage) return finding;
+  const updated: Finding = {
+    ...finding,
+    status: triage.status === "open" ? finding.status : triage.status,
+  };
+  if (triage.dismissed_by !== null) updated.dismissedBy = triage.dismissed_by;
+  if (triage.dismissed_at !== null)
+    updated.dismissedAt = new Date(triage.dismissed_at);
+  if (triage.dismiss_reason !== null)
+    updated.dismissReason = triage.dismiss_reason;
+  if (triage.bead_json !== null)
+    updated.beadId = (JSON.parse(triage.bead_json) as FindingBead).beadId;
+  if (triage.bead_creation_status)
+    updated.beadCreationStatus = triage.bead_creation_status;
+  return updated;
 }
 
 // ============================================================================
 // UBS CLI Interface
 // ============================================================================
-
-interface UBSJsonOutput {
-  findings: Array<{
-    file: string;
-    line: number;
-    column?: number;
-    message: string;
-    category: string;
-    severity: string;
-    suggestion?: string;
-    rule_id?: string;
-    confidence?: number;
-  }>;
-  summary: {
-    files_scanned: number;
-    total: number;
-    critical: number;
-    high: number;
-    medium: number;
-    low: number;
-    by_category?: Record<string, number>;
-  };
-  exit_code: number;
-}
-
-function mapSeverity(severity: string): FindingSeverity {
-  const lower = severity.toLowerCase();
-  if (lower === "critical" || lower === "error") return "critical";
-  if (lower === "high" || lower === "warning") return "high";
-  if (lower === "medium") return "medium";
-  return "low";
-}
 
 function mapType(category: string): FindingType {
   const lower = category.toLowerCase();
@@ -198,12 +224,7 @@ function mapType(category: string): FindingType {
 }
 
 function generateId(prefix: string): string {
-  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-  const randomPart = Array.from(
-    { length: 12 },
-    () => chars[Math.floor(Math.random() * chars.length)],
-  ).join("");
-  return `${prefix}_${randomPart}`;
+  return `${prefix}_${randomUUID()}`;
 }
 
 // ============================================================================
@@ -222,6 +243,15 @@ export interface UBSService {
 
   /** Dismiss a finding */
   dismissFinding(id: string, dismissedBy: string, reason: string): boolean;
+
+  /** Create at most one bead for a finding, preserving uncertain deliveries. */
+  createBead(
+    id: string,
+    options?: { priority?: number; agentId?: string },
+  ): Promise<FindingBead>;
+
+  /** Recover a lost creation response by verifying an existing issue in this project. */
+  linkBead(id: string, beadId: string): Promise<FindingBead>;
 
   /** Get scan history */
   getScanHistory(limit?: number): ScanHistoryEntry[];
@@ -245,8 +275,116 @@ export interface UBSService {
   }>;
 }
 
-export function createUBSService(projectRoot?: string): UBSService {
-  const cwd = projectRoot || process.cwd();
+export function createUBSService(
+  projectRoot?: string,
+  dependencies: {
+    database?: Database;
+    createBead?: typeof createBrIssue;
+    showBead?: typeof getBrShow;
+  } = {},
+): UBSService {
+  const cwd = path.resolve(projectRoot ?? getBrProjectRoot());
+  const database = dependencies.database ?? sqlite;
+  const createBead = dependencies.createBead ?? createBrIssue;
+  const showBead = dependencies.showBead ?? getBrShow;
+  ensureScannerStorage(database);
+
+  const getTriage = (id: string): TriageRow | null =>
+    database
+      .query<TriageRow, [string, string]>(
+        "SELECT * FROM scanner_triage WHERE finding_id = ? AND project_root = ?",
+      )
+      .get(id, cwd);
+
+  const getFinding = (id: string): Finding | undefined => {
+    const row = database
+      .query<{ finding_json: string }, [string, string]>(
+        "SELECT finding_json FROM scanner_findings WHERE id = ? AND project_root = ?",
+      )
+      .get(id, cwd);
+    return row
+      ? applyTriage(JSON.parse(row.finding_json) as Finding, getTriage(id))
+      : undefined;
+  };
+
+  const confirmBead = database.transaction(
+    (result: FindingBead): FindingBead => {
+      const current = getTriage(result.findingId);
+      if (current?.bead_json) {
+        const linked = JSON.parse(current.bead_json) as FindingBead;
+        if (linked.beadId !== result.beadId) {
+          throw new FindingBeadError(
+            "BEAD_LINK_MISMATCH",
+            "A different bead is already linked to this finding",
+          );
+        }
+        return linked;
+      }
+      database
+        .query(`INSERT INTO scanner_triage
+      (finding_id, project_root, bead_json, bead_creation_status)
+      VALUES (?, ?, ?, 'created') ON CONFLICT(finding_id) DO UPDATE SET
+        bead_json = excluded.bead_json, bead_creation_status = 'created', bead_creation_error = NULL
+    `)
+        .run(result.findingId, cwd, JSON.stringify(result));
+      return result;
+    },
+  );
+
+  const persistScan = database.transaction((result: ScanResult) => {
+    database
+      .query(
+        "INSERT INTO scanner_scans (id, project_root, started_at, result_json) VALUES (?, ?, ?, ?)",
+      )
+      .run(
+        result.scanId,
+        cwd,
+        result.startedAt.getTime(),
+        JSON.stringify(result),
+      );
+    const insertFinding = database.query(`
+      INSERT INTO scanner_findings (id, project_root, scan_id, last_seen_at, finding_json)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET scan_id = excluded.scan_id,
+        last_seen_at = excluded.last_seen_at, finding_json = excluded.finding_json
+      WHERE excluded.last_seen_at >= scanner_findings.last_seen_at
+    `);
+    for (const finding of result.findings) {
+      // Review state lives separately so an overlapping scan cannot undo a dismissal or bead link.
+      const {
+        dismissedBy: _by,
+        dismissedAt: _at,
+        dismissReason: _reason,
+        beadId: _bead,
+        beadCreationStatus: _creation,
+        ...details
+      } = finding;
+      insertFinding.run(
+        finding.id,
+        cwd,
+        result.scanId,
+        result.startedAt.getTime(),
+        JSON.stringify({
+          ...details,
+          status: finding.suppressed ? "dismissed" : "open",
+          ...(finding.suppressed
+            ? { dismissReason: "Suppressed by UBS configuration" }
+            : {}),
+        }),
+      );
+    }
+    database
+      .query(`DELETE FROM scanner_scans WHERE project_root = ? AND id IN (
+      SELECT id FROM scanner_scans WHERE project_root = ?
+      ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET ?
+    )`)
+      .run(cwd, cwd, MAX_STORED_SCANS);
+    database
+      .query(`DELETE FROM scanner_findings WHERE project_root = ?
+      AND scan_id NOT IN (SELECT id FROM scanner_scans WHERE project_root = ?)`)
+      .run(cwd, cwd);
+    // Keep review decisions independently of bounded history; a later rescan must not lose them.
+  });
 
   return {
     async runScan(options?: ScanOptions): Promise<ScanResult> {
@@ -308,18 +446,21 @@ export function createUBSService(projectRoot?: string): UBSService {
           env: { ...process.env, NO_COLOR: "1" },
         });
 
-        const stdout = await new Response(proc.stdout).text();
-        const stderr = await new Response(proc.stderr).text();
-        await proc.exited;
+        // Drain both pipes concurrently; a verbose stderr must not deadlock stdout.
+        const [stdout, stderr] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
 
         const completedAt = new Date();
         const durationMs = completedAt.getTime() - startedAt.getTime();
         const exitCode = proc.exitCode ?? -1;
 
         // Parse JSON output
-        let ubsOutput: UBSJsonOutput;
+        let ubsOutput: NormalizedUBSOutput;
         try {
-          ubsOutput = JSON.parse(stdout);
+          ubsOutput = parseUBSOutput(JSON.parse(stdout));
         } catch {
           // If JSON parsing fails, UBS might have errored
           log.error({ scanId, stderr, stdout }, "Failed to parse UBS output");
@@ -343,67 +484,81 @@ export function createUBSService(projectRoot?: string): UBSService {
             paths: scanPaths,
             error: stderr || "Failed to parse UBS output",
           };
-          store.scans.set(scanId, errorResult);
-          pruneOldScans();
+          persistScan(errorResult);
           return errorResult;
         }
 
         // Convert findings
         const findings: Finding[] = ubsOutput.findings.map((f) => {
+          const file = f.file
+            ? path.relative(cwd, path.resolve(cwd, f.file)) || "."
+            : "";
+          // Stable identity prevents rescans from reopening dismissed findings or
+          // creating a second bead for the same rule and source location.
+          const fingerprint = createHash("sha256")
+            .update(
+              JSON.stringify([
+                cwd,
+                f.language,
+                f.scope ?? "",
+                file,
+                f.line,
+                f.column,
+                f.ruleId ?? "",
+                f.category,
+                f.message,
+              ]),
+            )
+            .digest("hex");
           const finding: Finding = {
-            id: generateId("fnd"),
+            id: `fnd_${fingerprint}`,
+            language: f.language,
             type: mapType(f.category),
-            severity: mapSeverity(f.severity),
-            file: f.file,
+            severity: f.severity,
+            file,
             line: f.line,
-            column: f.column ?? 1,
+            column: f.column,
             message: f.message,
             category: f.category,
-            confidence: f.confidence ?? 1.0,
-            status: "open",
+            status: f.suppressed ? "dismissed" : "open",
           };
           if (f.suggestion) finding.suggestion = f.suggestion;
-          if (f.rule_id) finding.ruleId = f.rule_id;
-
-          // Check if previously dismissed
-          const dismissal = store.dismissals.get(
-            `${f.file}:${f.line}:${f.message}`,
-          );
-          if (dismissal) {
-            finding.status = "dismissed";
-            finding.dismissedBy = dismissal.by;
-            finding.dismissedAt = dismissal.at;
-            finding.dismissReason = dismissal.reason;
+          if (f.ruleId) finding.ruleId = f.ruleId;
+          if (f.scope !== undefined) finding.scope = f.scope;
+          if (f.count !== undefined) finding.count = f.count;
+          if (f.confidence !== undefined) finding.confidence = f.confidence;
+          if (f.confidenceLabel !== undefined)
+            finding.confidenceLabel = f.confidenceLabel;
+          if (f.suppressed) {
+            finding.suppressed = true;
+            finding.dismissReason = "Suppressed by UBS configuration";
           }
 
-          // Store finding
-          store.findings.set(finding.id, finding);
-          return finding;
+          return applyTriage(finding, getTriage(finding.id));
         });
 
         const result: ScanResult = {
           scanId,
           status:
-            exitCode === 0 ? "success" : exitCode === 2 ? "error" : "failed",
+            ubsOutput.status !== "ok"
+              ? "error"
+              : exitCode === 0
+                ? "success"
+                : exitCode === 1
+                  ? "failed"
+                  : "error",
           exitCode,
           startedAt,
           completedAt,
           durationMs,
-          filesScanned: ubsOutput.summary.files_scanned,
+          filesScanned: ubsOutput.filesScanned,
           findings,
-          summary: {
-            total: ubsOutput.summary.total,
-            critical: ubsOutput.summary.critical,
-            high: ubsOutput.summary.high,
-            medium: ubsOutput.summary.medium,
-            low: ubsOutput.summary.low,
-            byCategory: ubsOutput.summary.by_category ?? {},
-          },
+          summary: ubsOutput.summary,
           paths: scanPaths,
+          ...(ubsOutput.error ? { error: ubsOutput.error } : {}),
         };
 
-        store.scans.set(scanId, result);
-        pruneOldScans();
+        persistScan(result);
 
         ubsLogger.result("ubs scan", durationMs, "ubs scan completed", {
           scanId,
@@ -436,66 +591,67 @@ export function createUBSService(projectRoot?: string): UBSService {
           paths: scanPaths,
           error: error instanceof Error ? error.message : String(error),
         };
-        store.scans.set(scanId, errorResult);
-        pruneOldScans();
+        persistScan(errorResult);
         log.error({ scanId, error }, "UBS scan failed");
         return errorResult;
       }
     },
 
     getFindings(filter?: FindingFilter): Finding[] {
-      let findings = Array.from(store.findings.values());
-
-      if (filter?.severity) {
-        findings = findings.filter((f) => f.severity === filter.severity);
-      }
-      if (filter?.type) {
-        findings = findings.filter((f) => f.type === filter.type);
+      const conditions = ["f.project_root = ?"];
+      const params: Array<string | number> = [cwd];
+      for (const key of ["severity", "type", "category"] as const) {
+        if (filter?.[key]) {
+          conditions.push(`json_extract(f.finding_json, '$.${key}') = ?`);
+          params.push(filter[key]);
+        }
       }
       if (filter?.status) {
-        findings = findings.filter((f) => f.status === filter.status);
+        conditions.push(
+          "COALESCE(NULLIF(t.status, 'open'), json_extract(f.finding_json, '$.status'), 'open') = ?",
+        );
+        params.push(filter.status);
       }
       if (filter?.file) {
-        findings = findings.filter((f) => f.file.includes(filter.file!));
+        conditions.push("instr(json_extract(f.finding_json, '$.file'), ?) > 0");
+        params.push(filter.file);
       }
-      if (filter?.category) {
-        findings = findings.filter((f) => f.category === filter.category);
-      }
-
-      // Sort by severity (critical first) then by file
-      findings.sort((a, b) => {
-        const severityOrder = { critical: 0, high: 1, medium: 2, low: 3 };
-        const sevDiff = severityOrder[a.severity] - severityOrder[b.severity];
-        if (sevDiff !== 0) return sevDiff;
-        return a.file.localeCompare(b.file);
-      });
-
-      // Apply pagination
-      const offset = filter?.offset ?? 0;
-      const limit = filter?.limit ?? 100;
-      return findings.slice(offset, offset + limit);
+      params.push(filter?.limit ?? 100, filter?.offset ?? 0);
+      const rows = database
+        .query<TriageRow & { finding_json: string }, Array<string | number>>(`
+        SELECT f.finding_json,
+          COALESCE(NULLIF(t.status, 'open'), json_extract(f.finding_json, '$.status'), 'open') AS status,
+          t.dismissed_by, t.dismissed_at, t.dismiss_reason, t.bead_json, t.bead_creation_status
+        FROM scanner_findings f LEFT JOIN scanner_triage t
+          ON t.finding_id = f.id AND t.project_root = f.project_root
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY CASE json_extract(f.finding_json, '$.severity')
+          WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+          json_extract(f.finding_json, '$.file'), json_extract(f.finding_json, '$.line'), f.id
+        LIMIT ? OFFSET ?
+      `)
+        .all(...params);
+      return rows.map((row) =>
+        applyTriage(JSON.parse(row.finding_json) as Finding, row),
+      );
     },
 
-    getFinding(id: string): Finding | undefined {
-      return store.findings.get(id);
-    },
+    getFinding,
 
     dismissFinding(id: string, dismissedBy: string, reason: string): boolean {
-      const finding = store.findings.get(id);
+      const finding = getFinding(id);
       if (!finding) return false;
-
-      finding.status = "dismissed";
-      finding.dismissedBy = dismissedBy;
-      finding.dismissedAt = new Date();
-      finding.dismissReason = reason;
-
-      // Track dismissal by location for future scans
-      const key = `${finding.file}:${finding.line}:${finding.message}`;
-      store.dismissals.set(key, {
-        by: dismissedBy,
-        at: finding.dismissedAt,
-        reason,
-      });
+      if (!dismissedBy.trim() || !reason.trim())
+        throw new Error("A reviewer and dismissal reason are required");
+      database
+        .query(`INSERT INTO scanner_triage
+        (finding_id, project_root, status, dismissed_by, dismissed_at, dismiss_reason)
+        VALUES (?, ?, 'dismissed', ?, ?, ?)
+        ON CONFLICT(finding_id) DO UPDATE SET status = 'dismissed',
+          dismissed_by = excluded.dismissed_by, dismissed_at = excluded.dismissed_at,
+          dismiss_reason = excluded.dismiss_reason
+      `)
+        .run(id, cwd, dismissedBy.trim(), Date.now(), reason.trim());
 
       const log = getLogger();
       log.info({ findingId: id, dismissedBy, reason }, "Finding dismissed");
@@ -503,15 +659,143 @@ export function createUBSService(projectRoot?: string): UBSService {
       return true;
     },
 
+    async createBead(id, options = {}): Promise<FindingBead> {
+      const finding = getFinding(id);
+      if (!finding)
+        throw new FindingBeadError(
+          "FINDING_NOT_FOUND",
+          `Finding ${id} was not found`,
+        );
+      if (
+        options.priority !== undefined &&
+        (!Number.isInteger(options.priority) ||
+          options.priority < 0 ||
+          options.priority > 4)
+      ) {
+        throw new Error("Bead priority must be an integer from 0 to 4");
+      }
+      const claim = database
+        .transaction(() => {
+          const existing = getTriage(id);
+          if (existing?.bead_json)
+            return JSON.parse(existing.bead_json) as FindingBead;
+          if (existing?.bead_creation_status) {
+            throw new FindingBeadError(
+              existing.bead_creation_status === "pending"
+                ? "BEAD_CREATION_IN_PROGRESS"
+                : "BEAD_CREATION_UNCERTAIN",
+              "A bead creation attempt is already recorded for this finding. Inspect Beads and the mutation audit before retrying; the command may have completed.",
+            );
+          }
+          database
+            .query(`INSERT INTO scanner_triage (finding_id, project_root, bead_creation_status)
+          VALUES (?, ?, 'pending')
+          ON CONFLICT(finding_id) DO UPDATE SET bead_creation_status = 'pending', bead_creation_error = NULL
+        `)
+            .run(id, cwd);
+          return undefined;
+        })
+        .immediate();
+      if (claim) return claim;
+
+      const priorityMap = { critical: 0, high: 1, medium: 2, low: 3 };
+      const type =
+        finding.type === "bug" || finding.type === "security" ? "bug" : "task";
+      const priority = options.priority ?? priorityMap[finding.severity];
+      const title = `[UBS] ${finding.category}: ${finding.message.slice(0, 80)}`;
+      const description = [
+        "## UBS Finding",
+        "",
+        finding.scope
+          ? "**Location:** Project-level finding"
+          : `**File:** \`${finding.file}:${finding.line}:${finding.column}\``,
+        finding.count === undefined ? "" : `**Occurrences:** ${finding.count}`,
+        finding.language ? `**Language:** ${finding.language}` : "",
+        `**Category:** ${finding.category}`,
+        `**Severity:** ${finding.severity}`,
+        `**Confidence:** ${finding.confidenceLabel ?? (finding.confidence === undefined ? "Not reported" : `${(finding.confidence * 100).toFixed(0)}%`)}`,
+        "",
+        "### Message",
+        finding.message,
+        finding.suggestion ? `\n### Suggestion\n${finding.suggestion}` : "",
+        "",
+        "---",
+        `*Auto-generated from UBS finding \`${id}\`*`,
+      ].join("\n");
+      try {
+        const bead = await createBead(
+          { title, type, priority, description, externalRef: `ubs:${id}` },
+          { cwd, ...(options.agentId ? { actor: options.agentId } : {}) },
+        );
+        if (!bead.id?.trim())
+          throw new Error("Beads did not return a confirmed issue ID");
+        const result: FindingBead = {
+          beadId: bead.id,
+          findingId: id,
+          title,
+          type,
+          priority,
+        };
+        return confirmBead.immediate(result);
+      } catch (error) {
+        // The external command may have committed before its response was lost.
+        // Persist uncertainty instead of allowing an automatic duplicate creation.
+        database
+          .query(`UPDATE scanner_triage SET bead_creation_status = 'uncertain',
+          bead_creation_error = ? WHERE finding_id = ? AND project_root = ?
+          AND bead_json IS NULL AND bead_creation_status = 'pending'`)
+          .run(error instanceof Error ? error.message : String(error), id, cwd);
+        const reconciled = getTriage(id);
+        if (reconciled?.bead_json && !(error instanceof FindingBeadError))
+          return JSON.parse(reconciled.bead_json) as FindingBead;
+        if (error instanceof FindingBeadError) throw error;
+        throw new FindingBeadError(
+          "BEAD_CREATION_UNCERTAIN",
+          "Bead creation could not be confirmed. Inspect Beads and the mutation audit before retrying; the command may have completed.",
+        );
+      }
+    },
+
+    async linkBead(id, beadId): Promise<FindingBead> {
+      const finding = getFinding(id);
+      if (!finding)
+        throw new FindingBeadError(
+          "FINDING_NOT_FOUND",
+          `Finding ${id} was not found`,
+        );
+      const issues = await showBead(beadId, { cwd });
+      const bead = issues.find((issue) => issue.id === beadId);
+      if (!bead || bead.external_ref !== `ubs:${id}`) {
+        throw new FindingBeadError(
+          "BEAD_LINK_MISMATCH",
+          "The selected bead does not identify this scanner finding in this project. No link was changed.",
+        );
+      }
+      const priorityMap = { critical: 0, high: 1, medium: 2, low: 3 };
+      return confirmBead.immediate({
+        beadId,
+        findingId: id,
+        title: bead.title,
+        type:
+          finding.type === "bug" || finding.type === "security"
+            ? "bug"
+            : "task",
+        priority: bead.priority ?? priorityMap[finding.severity],
+      });
+    },
+
     getScanHistory(limit = 50): ScanHistoryEntry[] {
-      const scans = Array.from(store.scans.values())
-        .sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())
-        .slice(0, limit);
+      const scans = database
+        .query<{ result_json: string }, [string, number]>(
+          "SELECT result_json FROM scanner_scans WHERE project_root = ? ORDER BY started_at DESC, rowid DESC LIMIT ?",
+        )
+        .all(cwd, limit)
+        .map((row) => JSON.parse(row.result_json) as ScanResult);
 
       return scans.map((scan) => ({
         scanId: scan.scanId,
-        startedAt: scan.startedAt,
-        completedAt: scan.completedAt,
+        startedAt: new Date(scan.startedAt),
+        completedAt: new Date(scan.completedAt),
         durationMs: scan.durationMs,
         exitCode: scan.exitCode,
         filesScanned: scan.filesScanned,
@@ -522,7 +806,21 @@ export function createUBSService(projectRoot?: string): UBSService {
     },
 
     getScan(scanId: string): ScanResult | undefined {
-      return store.scans.get(scanId);
+      const row = database
+        .query<{ result_json: string }, [string, string]>(
+          "SELECT result_json FROM scanner_scans WHERE id = ? AND project_root = ?",
+        )
+        .get(scanId, cwd);
+      if (!row) return undefined;
+      const scan = JSON.parse(row.result_json) as ScanResult;
+      return {
+        ...scan,
+        startedAt: new Date(scan.startedAt),
+        completedAt: new Date(scan.completedAt),
+        findings: scan.findings.map((finding) =>
+          applyTriage(finding, getTriage(finding.id)),
+        ),
+      };
     },
 
     getStats(): {
@@ -531,14 +829,17 @@ export function createUBSService(projectRoot?: string): UBSService {
       openFindings: number;
       dismissedFindings: number;
     } {
-      const findings = Array.from(store.findings.values());
-      return {
-        totalScans: store.scans.size,
-        totalFindings: findings.length,
-        openFindings: findings.filter((f) => f.status === "open").length,
-        dismissedFindings: findings.filter((f) => f.status === "dismissed")
-          .length,
-      };
+      return database
+        .query<ReturnType<UBSService["getStats"]>, [string, string]>(`
+        SELECT (SELECT count(*) FROM scanner_scans WHERE project_root = ?) AS totalScans,
+          count(*) AS totalFindings,
+          COALESCE(sum(CASE WHEN COALESCE(NULLIF(t.status, 'open'), json_extract(f.finding_json, '$.status'), 'open') = 'open' THEN 1 ELSE 0 END), 0) AS openFindings,
+          COALESCE(sum(CASE WHEN COALESCE(NULLIF(t.status, 'open'), json_extract(f.finding_json, '$.status'), 'open') = 'dismissed' THEN 1 ELSE 0 END), 0) AS dismissedFindings
+        FROM scanner_findings f LEFT JOIN scanner_triage t
+          ON t.finding_id = f.id AND t.project_root = f.project_root
+        WHERE f.project_root = ?
+      `)
+        .get(cwd, cwd)!;
     },
 
     async checkHealth(): Promise<{
@@ -595,8 +896,6 @@ export function setUBSService(service: UBSService): void {
 // ============================================================================
 
 export function _resetUBSStore(): void {
-  store.scans.clear();
-  store.findings.clear();
-  store.dismissals.clear();
+  // Reset the injectable singleton only; persisted review decisions are not a cache.
   ubsServiceInstance = null;
 }

@@ -14,6 +14,8 @@ import { z } from "zod";
 import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
+  type Finding,
+  FindingBeadError,
   type FindingFilter,
   getUBSService,
   type ScanOptions,
@@ -50,8 +52,8 @@ const RunScanSchema = z.object({
 });
 
 const DismissFindingSchema = z.object({
-  dismissedBy: z.string().min(1),
-  reason: z.string().min(1).max(500),
+  dismissedBy: z.string().trim().min(1),
+  reason: z.string().trim().min(1).max(500),
 });
 
 const FindingsQuerySchema = z.object({
@@ -69,9 +71,13 @@ const CreateBeadSchema = z.object({
   priority: z.number().int().min(0).max(4).optional(),
 });
 
+const LinkBeadSchema = z.object({ beadId: z.string().trim().min(1).max(200) });
+
 // ============================================================================
 // Error Handler
 // ============================================================================
+
+class InvalidScannerRequestBody extends Error {}
 
 function handleError(error: unknown, c: Context) {
   const log = getLogger();
@@ -80,8 +86,39 @@ function handleError(error: unknown, c: Context) {
     return sendValidationError(c, transformZodError(error));
   }
 
+  if (error instanceof InvalidScannerRequestBody) {
+    return sendError(
+      c,
+      "INVALID_JSON",
+      "Request body must contain valid JSON",
+      400,
+    );
+  }
+
+  if (error instanceof FindingBeadError) {
+    return sendError(
+      c,
+      error.code,
+      error.message,
+      error.code === "FINDING_NOT_FOUND" ? 404 : 409,
+    );
+  }
+
   log.error({ error }, "Unexpected error in scanner route");
   return sendInternalError(c);
+}
+
+function serializeFinding(finding: Finding) {
+  return { ...finding, dismissedAt: finding.dismissedAt?.toISOString() };
+}
+
+async function readOptionalJson(c: Context): Promise<unknown> {
+  const body = await c.req.text();
+  try {
+    return body.trim() ? JSON.parse(body) : {};
+  } catch {
+    throw new InvalidScannerRequestBody();
+  }
 }
 
 // ============================================================================
@@ -96,7 +133,7 @@ function handleError(error: unknown, c: Context) {
  */
 scanner.post("/run", async (c) => {
   try {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readOptionalJson(c);
     const validated = RunScanSchema.parse(body);
     const log = getLogger();
 
@@ -138,20 +175,7 @@ scanner.post("/run", async (c) => {
         filesScanned: result.filesScanned,
         findingsCount: result.findings.length,
         summary: result.summary,
-        findings: result.findings.map((f) => ({
-          id: f.id,
-          type: f.type,
-          severity: f.severity,
-          file: f.file,
-          line: f.line,
-          column: f.column,
-          message: f.message,
-          suggestion: f.suggestion,
-          category: f.category,
-          confidence: f.confidence,
-          status: f.status,
-          ruleId: f.ruleId,
-        })),
+        findings: result.findings.map(serializeFinding),
         error: result.error,
       },
       `/scanner/scans/${result.scanId}`,
@@ -207,29 +231,9 @@ scanner.get("/findings", async (c) => {
       ? findings.slice(0, requestedLimit)
       : findings;
 
-    return sendList(
-      c,
-      resultFindings.map((f) => ({
-        id: f.id,
-        type: f.type,
-        severity: f.severity,
-        file: f.file,
-        line: f.line,
-        column: f.column,
-        message: f.message,
-        suggestion: f.suggestion,
-        category: f.category,
-        confidence: f.confidence,
-        status: f.status,
-        ruleId: f.ruleId,
-        dismissedBy: f.dismissedBy,
-        dismissedAt: f.dismissedAt?.toISOString(),
-        dismissReason: f.dismissReason,
-      })),
-      {
-        hasMore,
-      },
-    );
+    return sendList(c, resultFindings.map(serializeFinding), {
+      hasMore,
+    });
   } catch (error) {
     return handleError(error, c);
   }
@@ -248,23 +252,7 @@ scanner.get("/findings/:id", async (c) => {
       return sendNotFound(c, "finding", id);
     }
 
-    return sendResource(c, "finding", {
-      id: finding.id,
-      type: finding.type,
-      severity: finding.severity,
-      file: finding.file,
-      line: finding.line,
-      column: finding.column,
-      message: finding.message,
-      suggestion: finding.suggestion,
-      category: finding.category,
-      confidence: finding.confidence,
-      status: finding.status,
-      ruleId: finding.ruleId,
-      dismissedBy: finding.dismissedBy,
-      dismissedAt: finding.dismissedAt?.toISOString(),
-      dismissReason: finding.dismissReason,
-    });
+    return sendResource(c, "finding", serializeFinding(finding));
   } catch (error) {
     return handleError(error, c);
   }
@@ -276,7 +264,7 @@ scanner.get("/findings/:id", async (c) => {
 scanner.post("/findings/:id/dismiss", async (c) => {
   try {
     const id = c.req.param("id");
-    const body = await c.req.json();
+    const body = await readOptionalJson(c);
     const validated = DismissFindingSchema.parse(body);
 
     const service = getUBSService();
@@ -296,13 +284,7 @@ scanner.post("/findings/:id/dismiss", async (c) => {
       return sendNotFound(c, "finding", id);
     }
 
-    return sendResource(c, "finding", {
-      id: finding.id,
-      status: finding.status,
-      dismissedBy: finding.dismissedBy,
-      dismissedAt: finding.dismissedAt?.toISOString(),
-      dismissReason: finding.dismissReason,
-    });
+    return sendResource(c, "finding", serializeFinding(finding));
   } catch (error) {
     return handleError(error, c);
   }
@@ -316,106 +298,31 @@ scanner.post("/findings/:id/dismiss", async (c) => {
 scanner.post("/findings/:id/create-bead", async (c) => {
   try {
     const id = c.req.param("id");
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readOptionalJson(c);
     const validated = CreateBeadSchema.parse(body);
 
     const service = getUBSService();
-    const finding = service.getFinding(id);
-
-    if (!finding) {
-      return sendNotFound(c, "finding", id);
-    }
-
-    // Map severity to priority
-    const priorityMap = { critical: 0, high: 1, medium: 2, low: 3 };
-    const priority = validated.priority ?? priorityMap[finding.severity];
-
-    // Create bead using br CLI
-    const typeMap = {
-      bug: "bug",
-      security: "bug",
-      performance: "task",
-      style: "task",
-    };
-    const beadType = typeMap[finding.type];
-
-    const title = `[UBS] ${finding.category}: ${finding.message.slice(0, 80)}`;
-    const description = [
-      `## UBS Finding`,
-      ``,
-      `**File:** \`${finding.file}:${finding.line}:${finding.column}\``,
-      `**Category:** ${finding.category}`,
-      `**Severity:** ${finding.severity}`,
-      `**Confidence:** ${(finding.confidence * 100).toFixed(0)}%`,
-      ``,
-      `### Message`,
-      finding.message,
-      finding.suggestion ? `\n### Suggestion\n${finding.suggestion}` : "",
-      ``,
-      `---`,
-      `*Auto-generated from UBS finding \`${finding.id}\`*`,
-    ].join("\n");
-
-    const args = [
-      "br",
-      "create",
-      title,
-      "-t",
-      beadType,
-      "-p",
-      String(priority),
-      "-d",
-      description,
-      "--json",
-    ];
-
-    const proc = Bun.spawn(args, {
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, NO_COLOR: "1" },
+    const result = await service.createBead(id, {
+      ...(validated.priority !== undefined && { priority: validated.priority }),
+      ...(validated.agentId !== undefined && { agentId: validated.agentId }),
     });
-
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-    await proc.exited;
-
-    if (proc.exitCode !== 0) {
-      const log = getLogger();
-      log.error(
-        { stderr, exitCode: proc.exitCode },
-        "Failed to create bead from finding",
-      );
-      return sendError(
-        c,
-        "BEAD_CREATION_FAILED",
-        stderr || "Failed to create bead",
-        500,
-      );
-    }
-
-    // Parse bead ID from output
-    let beadId: string | undefined;
-    try {
-      const result = JSON.parse(stdout);
-      beadId = result.id || result.issue_id;
-    } catch {
-      // Try to extract from text output
-      const match = stdout.match(/Created issue: (flywheel_\w+-\w+)/);
-      beadId = match?.[1];
-    }
-
     return sendCreated(
       c,
       "bead",
-      {
-        beadId,
-        findingId: finding.id,
-        title,
-        type: beadType,
-        priority,
-      },
-      beadId ? `/beads/${beadId}` : "/beads",
+      result,
+      `/beads/${encodeURIComponent(result.beadId)}`,
     );
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+/** Verify an existing bead after an interrupted creation; this never runs br create. */
+scanner.post("/findings/:id/link-bead", async (c) => {
+  try {
+    const { beadId } = LinkBeadSchema.parse(await readOptionalJson(c));
+    const result = await getUBSService().linkBead(c.req.param("id"), beadId);
+    return sendResource(c, "bead", result);
   } catch (error) {
     return handleError(error, c);
   }
@@ -474,18 +381,7 @@ scanner.get("/scans/:id", async (c) => {
       filesScanned: scan.filesScanned,
       findingsCount: scan.findings.length,
       summary: scan.summary,
-      findings: scan.findings.map((f) => ({
-        id: f.id,
-        type: f.type,
-        severity: f.severity,
-        file: f.file,
-        line: f.line,
-        column: f.column,
-        message: f.message,
-        suggestion: f.suggestion,
-        category: f.category,
-        status: f.status,
-      })),
+      findings: scan.findings.map(serializeFinding),
       error: scan.error,
     });
   } catch (error) {
