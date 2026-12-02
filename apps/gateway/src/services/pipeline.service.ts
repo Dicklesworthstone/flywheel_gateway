@@ -57,6 +57,7 @@ import {
 
 const UNSAFE_CONTEXT_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const MAX_PARALLEL_LOOP_CONCURRENCY = 64;
+const MAX_STEP_TIMEOUT_MS = 2_147_483_647;
 
 export const TRANSFORM_MAP_ALLOWED_IDENTIFIERS = ["$item", "$index"] as const;
 export const TRANSFORM_REDUCE_ALLOWED_IDENTIFIERS = [
@@ -3641,6 +3642,48 @@ async function executeStep(
     runDefinitions.get(run.id)?.retryPolicy ??
     DEFAULT_RETRY_POLICY;
 
+  // One budget covers the whole step, including retries and nested work. Abort
+  // the executor cooperatively and await its cleanup; racing a timeout promise
+  // would leave agents or subprocesses running after a terminal run receipt.
+  const controller = new AbortController();
+  const stepSignal = controller.signal;
+  const onAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  const deadline =
+    step.timeout === undefined ? undefined : startTime + step.timeout;
+  let timeoutError: PipelineExecutionError | undefined;
+  const expireDeadline = (): void => {
+    if (stepSignal.aborted) return;
+    timeoutError = new PipelineExecutionError(
+      "STEP_TIMEOUT",
+      `Step ${step.id} exceeded its ${step.timeout}ms execution timeout`,
+    );
+    controller.abort(timeoutError);
+  };
+  const enforceDeadline = (): void => {
+    if (deadline !== undefined && Date.now() >= deadline) expireDeadline();
+  };
+  const timeoutId =
+    deadline === undefined || stepSignal.aborted
+      ? undefined
+      : setTimeout(expireDeadline, Math.max(0, deadline - Date.now()));
+  const executeChildren: ExecuteSteps = async (
+    ids,
+    childSignal,
+    childScope,
+  ) => {
+    // Check the clock as well as the timer so a series of synchronous transforms
+    // cannot starve the timer and dispatch more children beyond the deadline.
+    for (const id of ids) {
+      enforceDeadline();
+      if (stepSignal.aborted) {
+        throw timeoutError ?? new Error("Execution cancelled");
+      }
+      await executeStepsById([id], childSignal ?? stepSignal, childScope);
+    }
+  };
+
   // Determine if error is retryable
   const isRetryable = (error: unknown): boolean => {
     // Leaf steps own their retries. Retrying a control-flow container repeats
@@ -3653,6 +3696,7 @@ async function executeStep(
         error.code === "AGENT_TASK_INTERRUPTED" ||
         error.code === "WEBHOOK_WAIT_TIMEOUT" ||
         error.code === "INVALID_WEBHOOK_WAIT" ||
+        error.code === "STEP_TIMEOUT" ||
         error.code === "RUN_CLEANUP_FAILED")
     ) {
       return false;
@@ -3671,13 +3715,22 @@ async function executeStep(
   try {
     const { result: output, retryCount } = await withRetry(
       async () => {
+        enforceDeadline();
+        if (stepSignal.aborted) {
+          throw timeoutError ?? new Error("Execution cancelled");
+        }
         switch (step.type) {
           case "agent_task": {
             const config = step.config as {
               type: "agent_task";
               config: AgentTaskConfig;
             };
-            return executeAgentTask(config.config, scope.context, run, signal);
+            return executeAgentTask(
+              config.config,
+              scope.context,
+              run,
+              stepSignal,
+            );
           }
           case "conditional": {
             const config = step.config as {
@@ -3687,7 +3740,7 @@ async function executeStep(
             return executeConditional(
               config.config,
               scope.context,
-              executeStepsById,
+              executeChildren,
             );
           }
           case "parallel": {
@@ -3700,8 +3753,8 @@ async function executeStep(
               run,
               step.id,
               scope,
-              executeStepsById,
-              signal,
+              executeChildren,
+              stepSignal,
             );
           }
           case "approval": {
@@ -3714,7 +3767,7 @@ async function executeStep(
               run,
               config.config,
               scope,
-              signal,
+              stepSignal,
             );
             if (!approval.approved) {
               throw new PipelineExecutionError(
@@ -3732,7 +3785,7 @@ async function executeStep(
             const result = await executeScript(
               config.config,
               scope.context,
-              signal,
+              stepSignal,
             );
             if (result.exitCode !== 0) {
               throw new Error(
@@ -3747,13 +3800,19 @@ async function executeStep(
               config.config,
               step.id,
               scope,
-              executeStepsById,
-              signal,
+              executeChildren,
+              stepSignal,
             );
           }
           case "wait": {
             const config = step.config as { type: "wait"; config: WaitConfig };
-            return executeWait(config.config, scope.context, run, step, signal);
+            return executeWait(
+              config.config,
+              scope.context,
+              run,
+              step,
+              stepSignal,
+            );
           }
           case "transform": {
             const config = step.config as {
@@ -3767,7 +3826,7 @@ async function executeStep(
               type: "webhook";
               config: WebhookConfig;
             };
-            return executeWebhook(config.config, scope.context, signal);
+            return executeWebhook(config.config, scope.context, stepSignal);
           }
           case "sub_pipeline": {
             const config = step.config as {
@@ -3778,7 +3837,7 @@ async function executeStep(
               config.config,
               scope.context,
               run,
-              signal,
+              stepSignal,
             );
           }
           default:
@@ -3787,8 +3846,11 @@ async function executeStep(
       },
       retryPolicy,
       isRetryable,
-      signal,
+      stepSignal,
     );
+
+    enforceDeadline();
+    if (timeoutError) throw new RetryError(timeoutError, retryCount);
 
     log.info(
       {
@@ -3815,8 +3877,16 @@ async function executeStep(
 
     // Extract retry count and original error from RetryError
     const actualRetryCount = error instanceof RetryError ? error.retryCount : 0;
-    const originalError =
+    const executionError =
       error instanceof RetryError ? error.originalCause : error;
+    // Cleanup uncertainty and failed approval decisions take precedence over a
+    // deadline. Never turn either into a failure a caller could safely ignore.
+    const originalError =
+      executionError instanceof PipelineExecutionError &&
+      (executionError.code === "RUN_CLEANUP_FAILED" ||
+        APPROVAL_FAILURE_CODES.has(executionError.code))
+        ? executionError
+        : (timeoutError ?? executionError);
 
     return {
       success: false,
@@ -3834,6 +3904,9 @@ async function executeStep(
       durationMs: Date.now() - startTime,
       retryCount: actualRetryCount,
     };
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -3863,6 +3936,17 @@ function getRootStepIds(steps: PipelineStep[]): string[] {
       throw new PipelineExecutionError(
         "INVALID_PIPELINE",
         `Step ${step.id} has a mismatched configuration type`,
+      );
+    }
+    if (
+      step.timeout !== undefined &&
+      (!Number.isSafeInteger(step.timeout) ||
+        step.timeout < 1 ||
+        step.timeout > MAX_STEP_TIMEOUT_MS)
+    ) {
+      throw new PipelineExecutionError(
+        "INVALID_PIPELINE",
+        `Step ${step.id} timeout must be an integer between 1 and ${MAX_STEP_TIMEOUT_MS} milliseconds`,
       );
     }
     if (
@@ -4198,6 +4282,7 @@ async function executePipeline(
       // Mark step as executed (avoid duplicates from loop iterations)
       const requiresStop =
         APPROVAL_FAILURE_CODES.has(result.error?.code ?? "") ||
+        result.error?.code === "STEP_TIMEOUT" ||
         result.error?.code === "RUN_CLEANUP_FAILED" ||
         result.error?.code === "PARALLEL_CONTEXT_CONFLICT";
       if (result.success || (step.continueOnFailure && !requiresStop)) {

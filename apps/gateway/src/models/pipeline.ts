@@ -478,7 +478,8 @@ export interface PipelineStep {
   condition?: string | undefined;
   /** Continue pipeline on failure (default: false) */
   continueOnFailure?: boolean | undefined;
-  /** Step timeout in milliseconds */
+  /** Hard execution budget in milliseconds, including retries and nested steps.
+   * Expiry stops the run even with continueOnFailure; cleanup is awaited. */
   timeout?: number | undefined;
 }
 

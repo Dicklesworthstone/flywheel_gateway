@@ -34,6 +34,7 @@ import {
   submitApproval,
   submitWebhook,
   updatePipeline,
+  validatePipelineSteps,
 } from "../services/pipeline.service";
 
 // ============================================================================
@@ -123,6 +124,204 @@ async function waitForPipeline(check: () => boolean): Promise<void> {
     await Bun.sleep(1);
   }
 }
+
+describe("Pipeline step execution deadlines", () => {
+  function slowStep(id = "wait"): CreatePipelineInput["steps"][number] {
+    return {
+      id,
+      name: id,
+      type: "wait",
+      config: {
+        type: "wait",
+        config: { mode: "duration", duration: 10_000, timeout: 20_000 },
+      },
+    };
+  }
+
+  test("rejects unusable deadlines before accepting a definition", async () => {
+    for (const timeout of [0, -1, 0.5, 2_147_483_648, Infinity, NaN]) {
+      expect(() => validatePipelineSteps([{ ...slowStep(), timeout }])).toThrow(
+        "timeout must be an integer between 1 and 2147483647",
+      );
+    }
+    const response = await app.request("/pipelines", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        executionPipeline([{ ...slowStep(), timeout: 2_147_483_648 }]),
+      ),
+    });
+    expect(response.status).toBe(400);
+  });
+
+  test("persists timeout failure and cannot continue past an expired hard budget", async () => {
+    const run = await runPipeline(
+      createPipeline(
+        executionPipeline([
+          { ...slowStep(), timeout: 25, continueOnFailure: true },
+          markerStep("after_wait"),
+        ]),
+      ).id,
+    );
+    await waitForPipeline(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.code).toBe("STEP_TIMEOUT");
+    expect(run.steps[0]?.result).toMatchObject({
+      success: false,
+      retryCount: 0,
+      error: { code: "STEP_TIMEOUT" },
+    });
+    expect(run.context["after_wait"]).toBeUndefined();
+    expect(run.executedStepIds).toEqual([]);
+    _evictPipelineCacheForTesting();
+    const saved = getRun(run.id);
+    expect(saved?.status).toBe("failed");
+    expect(saved?.error?.code).toBe("STEP_TIMEOUT");
+    expect(saved?.steps[0]?.result?.error?.code).toBe("STEP_TIMEOUT");
+  });
+
+  test("includes retry backoff in the deadline without dispatching another command", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-step-retry-"));
+    const attemptsPath = join(directory, "attempts.txt");
+    const run = await runPipeline(
+      createPipeline(
+        executionPipeline([
+          {
+            id: "retry",
+            name: "Retry within budget",
+            type: "script",
+            timeout: 100,
+            retryPolicy: { maxRetries: 5, initialDelay: 1000, maxDelay: 1000 },
+            config: {
+              type: "script",
+              config: {
+                script: 'printf "attempt\\n" >> "$ATTEMPTS_PATH"; exit 1',
+                env: { ATTEMPTS_PATH: attemptsPath },
+              },
+            },
+          },
+        ]),
+      ).id,
+    );
+    await waitForPipeline(() => run.status !== "running");
+    expect(run.error?.code).toBe("STEP_TIMEOUT");
+    expect(readFileSync(attemptsPath, "utf8")).toBe("attempt\n");
+    expect(run.steps[0]?.result?.retryCount).toBe(1);
+  });
+
+  test("stops a real subprocess before publishing timeout completion", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-step-process-"));
+    const pidPath = join(directory, "child.pid");
+    const run = await runPipeline(
+      createPipeline(
+        executionPipeline([
+          {
+            id: "script",
+            name: "Long script",
+            type: "script",
+            timeout: 150,
+            config: {
+              type: "script",
+              config: {
+                script:
+                  'printf "%s" "$$" > "$CHILD_PID_PATH"\nwhile :; do sleep 0.01; done',
+                env: { CHILD_PID_PATH: pidPath },
+                timeout: 30_000,
+              },
+            },
+          },
+          markerStep("after_script"),
+        ]),
+      ).id,
+    );
+    await waitForPipeline(() => run.status !== "running");
+    expect(run.error?.code).toBe("STEP_TIMEOUT");
+    expect(existsSync(pidPath)).toBe(true);
+    const pid = Number(readFileSync(pidPath, "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(run.context["after_script"]).toBeUndefined();
+  });
+
+  for (const type of ["conditional", "parallel", "loop"] as const) {
+    test(`${type} deadlines abort nested work and preserve approval gates`, async () => {
+      const config: CreatePipelineInput["steps"][number]["config"] =
+        type === "conditional"
+          ? {
+              type,
+              config: { condition: "true", thenSteps: ["gate"] },
+            }
+          : type === "parallel"
+            ? { type, config: { steps: ["gate", "sibling"] } }
+            : {
+                type,
+                config: {
+                  mode: "times",
+                  count: 3,
+                  maxIterations: 3,
+                  steps: ["gate"],
+                  itemVariable: "item",
+                  indexVariable: "index",
+                  outputVariable: "iterations",
+                },
+              };
+      const run = await runPipeline(
+        createPipeline(
+          executionPipeline([
+            {
+              id: "parent",
+              name: "Bounded container",
+              type,
+              config,
+              timeout: 25,
+              continueOnFailure: true,
+            },
+            {
+              id: "gate",
+              name: "Approve deployment",
+              type: "approval",
+              continueOnFailure: true,
+              config: {
+                type: "approval",
+                config: { approvers: ["alice"], message: "Deploy?" },
+              },
+            },
+            ...(type === "parallel" ? [slowStep("sibling")] : []),
+            markerStep("deployed"),
+          ]),
+        ).id,
+      );
+      await waitForPipeline(() => run.status !== "running");
+      expect(run.status).toBe("failed");
+      expect(run.error?.code).toBe("STEP_TIMEOUT");
+      expect(run.context["deployed"]).toBeUndefined();
+      expect(run.steps.find((step) => step.id === "gate")?.status).toBe(
+        "cancelled",
+      );
+      if (type === "parallel") {
+        expect(run.steps.find((step) => step.id === "sibling")?.status).toBe(
+          "cancelled",
+        );
+      }
+      expect(
+        submitApproval(run.id, "gate", {
+          userId: "alice",
+          decision: "approved",
+        }),
+      ).toBe(false);
+    });
+  }
+
+  test("operator cancellation wins over a later deadline", async () => {
+    const run = await runPipeline(
+      createPipeline(executionPipeline([{ ...slowStep(), timeout: 25 }])).id,
+    );
+    cancelRun(run.id);
+    await waitForPipeline(() => run.steps[0]?.status === "cancelled");
+    await Bun.sleep(35);
+    expect(run.status).toBe("cancelled");
+    expect(run.error?.code).toBe("CANCELLED");
+  });
+});
 
 describe("Durable pipeline recovery", () => {
   function approvalStep(): CreatePipelineInput["steps"][number] {
@@ -2542,6 +2741,57 @@ describe("Pipeline agent tasks", () => {
     expect(subscriptionClosed).toBe(true);
   });
 
+  test("a step deadline waits for agent termination before publishing durable failure", async () => {
+    let finishTermination: (() => void) | undefined;
+    terminate.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishTermination = () => resolve({ agentId, state: "terminating" });
+        }),
+    );
+    const pipeline = createTaskPipeline();
+    updatePipeline(pipeline.id, {
+      steps: pipeline.steps.map((step) =>
+        step.id === "task" ? { ...step, timeout: 25 } : step,
+      ),
+      retryPolicy: { maxRetries: 3, initialDelay: 1, maxDelay: 1 },
+    });
+    const run = await runPipeline(pipeline.id);
+    try {
+      await waitUntil(() => terminate.mock.calls.length === 1);
+      expect(run.status).toBe("running");
+      expect(run.steps[0]?.result).toBeUndefined();
+      expect(subscriptionClosed).toBe(true);
+    } finally {
+      finishTermination?.();
+    }
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.code).toBe("STEP_TIMEOUT");
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(terminate).toHaveBeenCalledWith(agentId, false);
+    expect(run.steps[1]?.status).toBe("pending");
+    _evictPipelineCacheForTesting();
+    expect(getRun(run.id)?.steps[0]?.result?.error?.code).toBe("STEP_TIMEOUT");
+  });
+
+  test("failed agent cleanup takes precedence over a step deadline", async () => {
+    terminate.mockRejectedValue(new Error("Cannot verify remote termination"));
+    const pipeline = createTaskPipeline();
+    updatePipeline(pipeline.id, {
+      steps: pipeline.steps.map((step) =>
+        step.id === "task" ? { ...step, timeout: 25 } : step,
+      ),
+    });
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("paused");
+    expect(run.error?.code).toBe("RUN_CLEANUP_FAILED");
+    expect(run.steps[0]?.result?.error?.code).toBe("RUN_CLEANUP_FAILED");
+    expect(run.steps[1]?.status).toBe("pending");
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
   test("cancels a task while its prompt submission is still pending", async () => {
     let accept: ((value: typeof receipt) => void) | undefined;
     send.mockImplementation(
@@ -3679,6 +3929,25 @@ describe("Owned sub-pipeline cancellation", () => {
     const ids = childIds(child.id);
     expect(ids).toHaveLength(1);
     expect(getRun(ids[0]!)?.status).toBe("cancelled");
+    expect(isSettled(ids[0]!)).toBe(true);
+  });
+
+  test("a step deadline settles its owned sub-pipeline before recording failure", async () => {
+    const child = slowChild();
+    const input = executionPipeline([
+      { ...invokeChild(child.id), timeout: 25 },
+      markerStep("after_parent"),
+    ]);
+    input.retryPolicy = { maxRetries: 3, initialDelay: 1, maxDelay: 1 };
+    const run = await runPipeline(createPipeline(input).id);
+    await waitForPipeline(() => isSettled(run.id));
+    expect(run.status).toBe("failed");
+    expect(run.error?.code).toBe("STEP_TIMEOUT");
+    expect(run.context["after_parent"]).toBeUndefined();
+    const ids = childIds(child.id);
+    expect(ids).toHaveLength(1);
+    expect(getRun(ids[0]!)?.status).toBe("cancelled");
+    expect(getRun(ids[0]!)?.context["after_child"]).toBeUndefined();
     expect(isSettled(ids[0]!)).toBe(true);
   });
 

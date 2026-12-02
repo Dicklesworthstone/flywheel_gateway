@@ -376,7 +376,7 @@ const StepSchema = z.object({
   retryPolicy: RetryPolicySchema.optional(),
   condition: z.string().optional(),
   continueOnFailure: z.boolean().optional(),
-  timeout: z.number().positive().optional(),
+  timeout: z.number().int().positive().max(2_147_483_647).optional(),
 });
 
 const StepsSchema = z
