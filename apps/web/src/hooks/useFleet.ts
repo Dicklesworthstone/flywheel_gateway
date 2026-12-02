@@ -5,6 +5,11 @@
  * Also includes mutation hooks for sync, sweep, and plan operations.
  */
 
+import {
+  useMutation,
+  useQueryClient,
+  useQuery as useServerQuery,
+} from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "../components/ui/Toaster";
 import { useUiStore } from "../stores/ui";
@@ -41,18 +46,14 @@ export type PlanExecutionStatus =
   | "skipped";
 
 export interface FleetStats {
-  totalRepos: number;
-  clonedRepos: number;
-  healthyRepos: number;
-  dirtyRepos: number;
-  behindRepos: number;
-  aheadRepos: number;
-  divergedRepos: number;
-  unknownRepos: number;
-  totalGroups: number;
-  reposNeedingSync: number;
-  reposWithUncommitted: number;
-  reposWithUnpushed: number;
+  total: number;
+  cloned: number;
+  healthy: number;
+  dirty: number;
+  behind: number;
+  ahead: number;
+  diverged: number;
+  unknown: number;
 }
 
 export interface FleetRepo {
@@ -138,18 +139,14 @@ export interface SweepPlan {
 // ============================================================================
 
 const mockFleetStats: FleetStats = {
-  totalRepos: 24,
-  clonedRepos: 20,
-  healthyRepos: 15,
-  dirtyRepos: 3,
-  behindRepos: 2,
-  aheadRepos: 2,
-  divergedRepos: 1,
-  unknownRepos: 1,
-  totalGroups: 4,
-  reposNeedingSync: 5,
-  reposWithUncommitted: 3,
-  reposWithUnpushed: 2,
+  total: 24,
+  cloned: 20,
+  healthy: 15,
+  dirty: 3,
+  behind: 2,
+  ahead: 2,
+  diverged: 1,
+  unknown: 1,
 };
 
 const mockFleetRepos: FleetRepo[] = [
@@ -379,6 +376,7 @@ const API_BASE = "/api/ru";
 async function fetchAPI<T>(
   endpoint: string,
   options?: RequestInit,
+  preserveEnvelope = false,
 ): Promise<T> {
   const response = await fetch(`${API_BASE}${endpoint}`, {
     headers: {
@@ -392,11 +390,13 @@ async function fetchAPI<T>(
     const error = await response
       .json()
       .catch(() => ({ message: "Request failed" }));
-    throw new Error(error.message || `HTTP ${response.status}`);
+    throw new Error(
+      error.error?.message || error.message || `HTTP ${response.status}`,
+    );
   }
 
   const json = await response.json();
-  return json.data ?? json;
+  return preserveEnvelope ? json : (json.data ?? json);
 }
 
 // ============================================================================
@@ -412,45 +412,50 @@ interface UseQueryResult<T> {
   refetch: () => void;
 }
 
-function useQuery<T>(
-  endpoint: string,
-  mockData: T,
-  deps: unknown[] = [],
-): UseQueryResult<T> {
+function useQuery<T>(endpoint: string, mockData: T): UseQueryResult<T> {
   "use no memo";
 
   const mockMode = useUiStore((state) => state.mockMode);
   const allowMockFallback = useAllowMockFallback();
   const toastStateRef = useRef<"none" | "mock" | "error">("none");
+  const mockDataRef = useRef(mockData);
+  mockDataRef.current = mockData;
+  const requestRef = useRef<AbortController | null>(null);
   const [data, setData] = useState<T | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
   const [usingMockData, setUsingMockData] = useState(false);
 
   const fetch = useCallback(async () => {
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
     setIsLoading(true);
     setError(null);
 
     if (mockMode) {
       await new Promise((r) => setTimeout(r, 300));
-      setData(mockData);
+      if (controller.signal.aborted) return;
+      setData(mockDataRef.current);
       setUsingMockData(true);
       setIsLoading(false);
       return;
     }
 
     try {
-      const result = await fetchAPI<T>(endpoint);
+      const result = await fetchAPI<T>(endpoint, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       setData(result);
       setUsingMockData(false);
       toastStateRef.current = "none";
     } catch (e) {
+      if (controller.signal.aborted) return;
       const err = e instanceof Error ? e : new Error("Unknown error");
       setError(err);
 
       if (allowMockFallback) {
         // Development mode: fall back to mock data but indicate it
-        setData(mockData);
+        setData(mockDataRef.current);
         setUsingMockData(true);
         if (toastStateRef.current !== "mock") {
           toast.warning("Using mock data - API unavailable");
@@ -466,13 +471,14 @@ function useQuery<T>(
         }
       }
     } finally {
-      setIsLoading(false);
+      if (!controller.signal.aborted) setIsLoading(false);
     }
-  }, [endpoint, mockData, mockMode, allowMockFallback]);
+  }, [endpoint, mockMode, allowMockFallback]);
 
   useEffect(() => {
-    fetch();
-  }, [fetch, ...deps]);
+    void fetch();
+    return () => requestRef.current?.abort();
+  }, [fetch]);
 
   return { data, isLoading, error, usingMockData, refetch: fetch };
 }
@@ -501,11 +507,7 @@ export function useFleetRepos(options?: {
   if (options?.group) params.set("group", options.group);
   if (options?.limit) params.set("limit", String(options.limit));
   const query = params.toString() ? `?${params.toString()}` : "";
-  return useQuery(`/fleet${query}`, mockFleetRepos, [
-    options?.status,
-    options?.group,
-    options?.limit,
-  ]);
+  return useQuery(`/fleet${query}`, mockFleetRepos);
 }
 
 /**
@@ -547,10 +549,7 @@ export function useSweepSessions(options?: {
   if (options?.status) params.set("status", options.status);
   if (options?.limit) params.set("limit", String(options.limit));
   const query = params.toString() ? `?${params.toString()}` : "";
-  return useQuery(`/sweeps${query}`, mockSweepSessions, [
-    options?.status,
-    options?.limit,
-  ]);
+  return useQuery(`/sweeps${query}`, mockSweepSessions);
 }
 
 /**
@@ -562,7 +561,7 @@ export function useSweepSession(
   "use no memo";
 
   const session = mockSweepSessions.find((s) => s.id === sessionId) ?? null;
-  return useQuery(`/sweeps/${sessionId}`, session, [sessionId]);
+  return useQuery(`/sweeps/${sessionId}`, session);
 }
 
 /**
@@ -581,10 +580,7 @@ export function useSweepPlans(
     params.set("approvalStatus", options.approvalStatus);
   const query = params.toString() ? `?${params.toString()}` : "";
   const plans = mockSweepPlans.filter((p) => p.sessionId === sessionId);
-  return useQuery(`/sweeps/${sessionId}/plans${query}`, plans, [
-    sessionId,
-    options?.approvalStatus,
-  ]);
+  return useQuery(`/sweeps/${sessionId}/plans${query}`, plans);
 }
 
 // ============================================================================
@@ -829,6 +825,7 @@ export function useAddRepo() {
       url: string;
       group?: string;
       description?: string;
+      localPath?: string;
     }): Promise<FleetRepo> => {
       setIsLoading(true);
       setError(null);
@@ -842,6 +839,7 @@ export function useAddRepo() {
           name: repo.name,
           fullName: `${repo.owner}/${repo.name}`,
           url: repo.url,
+          ...(repo.localPath && { localPath: repo.localPath }),
           isCloned: false,
           status: "unknown",
           hasUncommittedChanges: false,
@@ -912,4 +910,184 @@ export function useRemoveRepo() {
   );
 
   return { remove, isLoading, error };
+}
+
+// ============================================================================
+// Durable Fleet Sync Lifecycle
+// ============================================================================
+
+export type FleetSyncStatus =
+  | "pending"
+  | "running"
+  | "success"
+  | "failed"
+  | "cancelled";
+
+export interface FleetSyncSession {
+  sessionId: string;
+  status: FleetSyncStatus;
+  total: number;
+  pending: number;
+  running: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  preview: boolean;
+  localOwner: boolean;
+  triggeredBy: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface FleetSyncOperation {
+  id: string;
+  repoId: string | null;
+  repoFullName: string;
+  operation: "clone" | "pull" | "fetch" | "push" | "preview";
+  status: FleetSyncStatus;
+  startedAt: string | null;
+  completedAt: string | null;
+  durationMs: number | null;
+  fromCommit: string | null;
+  toCommit: string | null;
+  error: string | null;
+  errorCode: string | null;
+  correlationId: string | null;
+  createdAt: string;
+}
+
+export interface FleetSyncAdmission {
+  sessionId: string;
+  targets: Array<{ repoId: string; fullName: string; path: string }>;
+}
+
+export interface FleetSyncStartOptions {
+  dryRun: boolean;
+  parallelism: number;
+  timeoutSeconds: number;
+  filter?: { repos: string[] };
+}
+
+interface FleetSyncPage<T> {
+  items: T[];
+  total: number;
+  hasMore: boolean;
+}
+
+export const FLEET_SYNC_PAGE_SIZE = 20;
+
+async function fetchSyncPage<T>(
+  endpoint: string,
+  signal: AbortSignal,
+): Promise<FleetSyncPage<T>> {
+  const page = await fetchAPI<{ data: T[]; total: number; hasMore: boolean }>(
+    endpoint,
+    { signal },
+    true,
+  );
+  return { items: page.data, total: page.total, hasMore: page.hasMore };
+}
+
+export function useFleetSyncSessions(options: {
+  sessionId?: string;
+  offset?: number;
+  enabled: boolean;
+}) {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const offset = options.offset ?? 0;
+  const params = new URLSearchParams({
+    limit: String(FLEET_SYNC_PAGE_SIZE),
+    offset: String(offset),
+  });
+  if (options.sessionId) params.set("sessionId", options.sessionId);
+  return useServerQuery({
+    queryKey: ["fleet-sync", "sessions", options.sessionId ?? null, offset],
+    queryFn: ({ signal }) =>
+      fetchSyncPage<FleetSyncSession>(`/sync/sessions?${params}`, signal),
+    enabled: options.enabled && !mockMode,
+    retry: false,
+    refetchInterval: (query) => {
+      const sessions = query.state.data?.items;
+      if (sessions?.some((session) => session.pending + session.running > 0))
+        return 1000;
+      return options.sessionId && sessions?.length ? false : 5000;
+    },
+  });
+}
+
+export function useFleetSyncHistory(
+  sessionId: string | null,
+  offset: number,
+  enabled: boolean,
+  poll: boolean,
+) {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const params = new URLSearchParams({
+    sessionId: sessionId ?? "",
+    limit: String(FLEET_SYNC_PAGE_SIZE),
+    offset: String(offset),
+  });
+  return useServerQuery({
+    queryKey: ["fleet-sync", "operations", sessionId, offset],
+    queryFn: ({ signal }) =>
+      fetchSyncPage<FleetSyncOperation>(`/sync/history?${params}`, signal),
+    enabled: enabled && !mockMode && !!sessionId,
+    retry: false,
+    refetchInterval: poll ? 1000 : false,
+  });
+}
+
+export function useFleetSyncStats(enabled: boolean) {
+  const mockMode = useUiStore((state) => state.mockMode);
+  return useServerQuery({
+    queryKey: ["fleet-sync", "stats"],
+    queryFn: ({ signal }) =>
+      fetchAPI<{
+        total: number;
+        success: number;
+        failed: number;
+        avgDurationMs: number;
+      }>("/sync/stats", { signal }),
+    enabled: enabled && !mockMode,
+    retry: false,
+    refetchInterval: 5000,
+  });
+}
+
+export function useStartFleetSync(enabled: boolean) {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (options: FleetSyncStartOptions) => {
+      if (!enabled || mockMode)
+        throw new Error("Connect to the live fleet before starting a sync");
+      return fetchAPI<FleetSyncAdmission>("/sync", {
+        method: "POST",
+        body: JSON.stringify(options),
+      });
+    },
+    retry: false,
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["fleet-sync"] });
+    },
+  });
+}
+
+export function useCancelFleetSync(enabled: boolean) {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (sessionId: string) => {
+      if (!enabled || mockMode)
+        throw new Error("Connect to the live fleet before cancelling a sync");
+      return fetchAPI<{ sessionId: string; cancelled: boolean }>(
+        `/sync/${encodeURIComponent(sessionId)}/cancel`,
+        { method: "POST" },
+      );
+    },
+    retry: false,
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["fleet-sync"] });
+    },
+  });
 }

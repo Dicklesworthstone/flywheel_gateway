@@ -25,7 +25,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useState } from "react";
+import { FleetSyncPanel } from "../components/fleet/FleetSyncPanel";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
   type FleetRepo,
@@ -50,7 +51,7 @@ import {
 // Tab Types
 // ============================================================================
 
-type TabId = "repos" | "sweeps" | "add";
+type TabId = "repos" | "sync" | "sweeps" | "add";
 
 interface Tab {
   id: TabId;
@@ -861,29 +862,38 @@ interface AddRepoTabProps {
     name: string;
     url: string;
     group?: string;
-  }) => void;
+    localPath?: string;
+  }) => Promise<void>;
   isAdding: boolean;
   groups: string[];
+  error: Error | null;
 }
 
-function AddRepoTab({ onAdd, isAdding, groups }: AddRepoTabProps) {
+function AddRepoTab({ onAdd, isAdding, groups, error }: AddRepoTabProps) {
   const [owner, setOwner] = useState("");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [group, setGroup] = useState("");
+  const [localPath, setLocalPath] = useState("");
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (!owner || !name || !url) return;
-    onAdd({
-      owner,
-      name,
-      url,
-      ...(group && { group }),
-    });
-    setOwner("");
-    setName("");
-    setUrl("");
-    setGroup("");
+    try {
+      await onAdd({
+        owner,
+        name,
+        url,
+        ...(group && { group }),
+        ...(localPath.trim() && { localPath: localPath.trim() }),
+      });
+      setOwner("");
+      setName("");
+      setUrl("");
+      setGroup("");
+      setLocalPath("");
+    } catch {
+      // Keep the submitted values available to correct or retry the visible error.
+    }
   };
 
   // Auto-generate URL from owner/name
@@ -978,6 +988,26 @@ function AddRepoTab({ onAdd, isAdding, groups }: AddRepoTabProps) {
           </select>
         </div>
 
+        <div>
+          <label htmlFor="fleet-repo-path" className="eyebrow">
+            Checkout path (optional)
+          </label>
+          <input
+            id="fleet-repo-path"
+            type="text"
+            className="data-table__search-input"
+            style={{ width: "100%", marginTop: "4px" }}
+            placeholder="/data/projects/repository"
+            value={localPath}
+            onChange={(event) => setLocalPath(event.target.value)}
+          />
+          <p className="muted">
+            Leave empty to use RU’s configured projects directory and layout.
+            Preview a sync to see the resolved location.
+          </p>
+        </div>
+
+        {error && <p role="alert">Could not add repository: {error.message}</p>}
         <button
           type="button"
           className="btn btn--primary"
@@ -1000,22 +1030,18 @@ function AddRepoTab({ onAdd, isAdding, groups }: AddRepoTabProps) {
 // Main Fleet Page Component
 // ============================================================================
 
-interface RuSyncStatsSummary {
-  totalOperations?: number;
-  successCount?: number;
-  failureCount?: number;
-  conflictCount?: number;
-  activeSessionCount?: number;
-}
-
 export function FleetPage() {
   const [activeTab, setActiveTab] = useState<TabId>("repos");
-  const [syncStats, setSyncStats] = useState<RuSyncStatsSummary | null>(null);
-  const [syncingFleet, setSyncingFleet] = useState(false);
 
   // Data hooks
-  const { data: stats } = useFleetStats();
-  const { data: repos, refetch: refetchRepos } = useFleetRepos();
+  const { data: stats, refetch: refetchStats } = useFleetStats();
+  const {
+    data: repos,
+    refetch: refetchRepos,
+    isLoading: reposLoading,
+    usingMockData,
+    error: reposError,
+  } = useFleetRepos({ limit: 1000 });
   const { data: reposNeedingSync } = useReposNeedingSync();
   const { data: groups } = useFleetGroups();
   const { data: sessions, refetch: refetchSessions } = useSweepSessions();
@@ -1025,35 +1051,13 @@ export function FleetPage() {
   const { approve: approveSweep, isLoading: isApprovingSweep } =
     useApproveSweep();
   const { cancel: cancelSweep, isLoading: isCancelling } = useCancelSweep();
-  const { add: addRepo, isLoading: isAdding } = useAddRepo();
+  const { add: addRepo, isLoading: isAdding, error: addError } = useAddRepo();
   const { remove: removeRepo, isLoading: isRemoving } = useRemoveRepo();
 
-  const handleCheckSyncStats = async () => {
-    try {
-      const res = await fetch("/api/ru/sync/stats");
-      if (res.ok) {
-        const json = await res.json();
-        setSyncStats(json.data ?? null);
-      }
-    } catch {
-      // Optional RU sync stats
-    }
-  };
-
-  const handleRunFleetSync = async () => {
-    setSyncingFleet(true);
-    try {
-      await fetch("/api/ru/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ triggeredBy: "web-ui", parallelism: 2 }),
-      });
-      await handleCheckSyncStats();
-      refetchRepos();
-    } finally {
-      setSyncingFleet(false);
-    }
-  };
+  const refreshFleet = useCallback(() => {
+    refetchRepos();
+    refetchStats();
+  }, [refetchRepos, refetchStats]);
 
   // Handler functions
   const handleStartSweep = async () => {
@@ -1076,9 +1080,10 @@ export function FleetPage() {
     name: string;
     url: string;
     group?: string;
+    localPath?: string;
   }) => {
     await addRepo(repo);
-    refetchRepos();
+    refreshFleet();
   };
 
   const handleRemoveRepo = async (id: string) => {
@@ -1092,9 +1097,7 @@ export function FleetPage() {
       .length ?? 0;
   const reposCount = repos?.length;
   const needsAttention =
-    (stats?.dirtyRepos ?? 0) +
-    (stats?.behindRepos ?? 0) +
-    (stats?.divergedRepos ?? 0);
+    (stats?.dirty ?? 0) + (stats?.behind ?? 0) + (stats?.diverged ?? 0);
   const tabs: Tab[] = [
     {
       id: "repos",
@@ -1104,6 +1107,7 @@ export function FleetPage() {
           badge: reposCount,
         }),
     },
+    { id: "sync", label: "Sync & history" },
     {
       id: "sweeps",
       label: "Sweeps",
@@ -1126,29 +1130,13 @@ export function FleetPage() {
               {reposNeedingSync.length} need sync
             </StatusPill>
           )}
-          {syncStats && (
-            <StatusPill
-              tone={(syncStats.conflictCount ?? 0) > 0 ? "warning" : "positive"}
-            >
-              Syncs: {syncStats.successCount ?? 0}/
-              {syncStats.totalOperations ?? 0} ok
-            </StatusPill>
-          )}
-          <button
-            type="button"
-            className="btn btn--sm btn--secondary"
-            onClick={handleCheckSyncStats}
-          >
-            RU Sync Stats
-          </button>
           <button
             type="button"
             className="btn btn--sm btn--primary"
-            onClick={handleRunFleetSync}
-            disabled={syncingFleet}
+            onClick={() => setActiveTab("sync")}
           >
             <RefreshCw size={14} />
-            {syncingFleet ? "Syncing Fleet..." : "Sync Fleet"}
+            Sync Fleet
           </button>
           {activeSweeps > 0 && (
             <StatusPill tone="warning">{activeSweeps} sweep active</StatusPill>
@@ -1163,12 +1151,12 @@ export function FleetPage() {
       >
         <QuickStatCard
           title="Total Repos"
-          value={stats?.totalRepos ?? "-"}
+          value={stats?.total ?? "-"}
           icon={<GitBranch size={18} />}
         />
         <QuickStatCard
           title="Healthy"
-          value={stats?.healthyRepos ?? "-"}
+          value={stats?.healthy ?? "-"}
           icon={<Check size={18} />}
           variant="positive"
         />
@@ -1226,12 +1214,25 @@ export function FleetPage() {
 
       {/* Tab Content */}
       <section>
+        {reposError && (
+          <p role="alert">Fleet repositories: {reposError.message}</p>
+        )}
         {activeTab === "repos" && repos && groups && (
           <RepoList
             repos={repos}
             groups={groups}
             onRemove={handleRemoveRepo}
             isRemoving={isRemoving}
+          />
+        )}
+
+        {activeTab === "sync" && (
+          <FleetSyncPanel
+            repos={repos ?? []}
+            totalRepos={stats?.total}
+            loading={reposLoading}
+            usingMockData={usingMockData}
+            onSettled={refreshFleet}
           />
         )}
 
@@ -1260,6 +1261,7 @@ export function FleetPage() {
             onAdd={handleAddRepo}
             isAdding={isAdding}
             groups={groups}
+            error={addError}
           />
         )}
       </section>
