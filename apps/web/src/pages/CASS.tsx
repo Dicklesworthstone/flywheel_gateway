@@ -1,17 +1,12 @@
 /**
- * CASS Page - Cross-Agent Session Search.
- *
- * Provides a search interface for querying agent session histories,
- * viewing session content, and expanding context around matches.
+ * CASS Page - Search prior agent sessions and inspect the original conversation.
  */
 
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { type FormEvent, useRef, useState } from "react";
 import { StatusPill } from "../components/ui/StatusPill";
 
-// ============================================================================
-// Types
-// ============================================================================
+type SearchMode = "lexical" | "semantic" | "hybrid";
 
 interface CassSearchResult {
   file?: string;
@@ -22,7 +17,6 @@ interface CassSearchResult {
   snippet?: string;
   agent?: string;
   workspace?: string;
-  timestamp?: string;
   score?: number;
 }
 
@@ -32,19 +26,22 @@ interface CassSearchResponse {
     hits?: CassSearchResult[];
     total?: number;
     totalMatches?: number;
-    count?: number;
+    count: number;
     query: string;
     mode?: string;
+    limit: number;
+    offset: number;
+    hitsClamped?: boolean;
   };
 }
 
 interface CassHealthResponse {
   data: {
     available: boolean;
-    healthy?: boolean;
-    version?: string;
-    indexedSessions?: number;
-    lastIndexed?: string;
+    healthy: boolean;
+    latencyMs?: number;
+    error?: string;
+    timestamp?: string;
   };
 }
 
@@ -57,347 +54,645 @@ interface CassViewResponse {
     contextBefore?: string[];
     contextAfter?: string[];
     lines?: Array<{ line: number; content: string }>;
-    startLine?: number;
-    endLine?: number;
   };
-}
-
-interface CassExpandedMessage {
-  lineNumber: number;
-  role: string;
-  content: string;
-  timestamp?: string;
 }
 
 interface CassExpandResponse {
   data: {
     path: string;
     targetLine: number;
-    messages: CassExpandedMessage[];
-    totalMessages: number;
+    messages: Array<{
+      lineNumber: number;
+      role: string;
+      content: string;
+      timestamp?: number;
+    }>;
+    totalMessages?: number;
   };
 }
 
-// ============================================================================
-// API
-// ============================================================================
-
-const API_BASE = "/api";
-
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${url}`, init);
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error?.message ?? body.error ?? `HTTP ${res.status}`);
-  }
-  return res.json();
+interface SearchCriteria {
+  query: string;
+  mode: SearchMode;
+  limit: number;
+  agent?: string;
+  workspace?: string;
+  days?: number;
+  since?: string;
+  until?: string;
 }
 
-// ============================================================================
-// Components
-// ============================================================================
+interface SubmittedSearch extends SearchCriteria {
+  id: number;
+}
+
+interface SelectedMatch {
+  searchId: number;
+  kind: "view" | "expand";
+  file: string;
+  line: number;
+}
+
+type ViewerResult =
+  | {
+      kind: "view";
+      file: string;
+      targetLine: number;
+      lines: Array<{ line: number; content: string }>;
+    }
+  | { kind: "expand"; data: CassExpandResponse["data"] };
+
+function responseError(body: unknown, status: number): Error {
+  if (body && typeof body === "object" && "error" in body) {
+    const error = body.error;
+    if (typeof error === "string") return new Error(error);
+    if (
+      error &&
+      typeof error === "object" &&
+      "message" in error &&
+      typeof error.message === "string"
+    )
+      return new Error(error.message);
+  }
+  return new Error(`HTTP ${status}`);
+}
+
+async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T> {
+  const response = await fetch(`/api${url}`, { signal });
+  const body: unknown = await response.json();
+  if (!response.ok) throw responseError(body, response.status);
+  return body as T;
+}
+
+async function fetchHealth(signal: AbortSignal): Promise<CassHealthResponse> {
+  const response = await fetch("/api/cass/health", { signal });
+  const body = (await response.json()) as CassHealthResponse;
+  // A degraded health response is useful status data, not a failed search.
+  if (
+    response.ok ||
+    (response.status === 503 &&
+      typeof body.data?.available === "boolean" &&
+      typeof body.data?.healthy === "boolean")
+  )
+    return body;
+  throw responseError(body, response.status);
+}
+
+function pageResults(page: CassSearchResponse): CassSearchResult[] {
+  return page.data.results ?? page.data.hits ?? [];
+}
+
+function resultLocation(result: CassSearchResult) {
+  return {
+    file: result.file ?? result.source_path ?? "",
+    line: result.line ?? result.line_number ?? 0,
+  };
+}
+
+function viewLines(data: CassViewResponse["data"]) {
+  if (Array.isArray(data.lines)) return data.lines;
+  const line = data.lineNumber ?? 1;
+  const before = data.contextBefore ?? [];
+  const start = Math.max(1, line - before.length);
+  return [
+    ...before.map((content, index) => ({ line: start + index, content })),
+    { line, content: data.content ?? "" },
+    ...(data.contextAfter ?? []).map((content, index) => ({
+      line: line + index + 1,
+      content,
+    })),
+  ];
+}
 
 function SearchResultRow({
   result,
-  onView,
-  onExpand,
+  onOpen,
 }: {
   result: CassSearchResult;
-  onView: (file: string, line: number) => void;
-  onExpand: (file: string, line: number) => void;
+  onOpen: (kind: SelectedMatch["kind"], file: string, line: number) => void;
 }) {
-  const filePath = result.file ?? result.source_path ?? "unknown";
-  const lineNum = result.line ?? result.line_number ?? 1;
-  const textContent = result.content ?? result.snippet ?? "";
-
+  const { file, line } = resultLocation(result);
+  const canOpen = Boolean(file) && Number.isInteger(line) && line > 0;
   return (
     <div className="table__row">
-      <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
+      <span>
         <button
           className="ghost-button mono"
           type="button"
-          onClick={() => onView(filePath, lineNum)}
+          aria-label={`View ${file}:${line}`}
+          title={file}
+          disabled={!canOpen}
+          onClick={() => onOpen("view", file, line)}
         >
-          {filePath.split("/").slice(-2).join("/")}:{lineNum}
+          {file.split("/").slice(-2).join("/") || "Unknown session"}:{line}
         </button>
         <button
           className="ghost-button"
           type="button"
-          onClick={() => onExpand(filePath, lineNum)}
-          title="Expand surrounding conversation messages"
+          aria-label={`Expand ${file}:${line}`}
+          disabled={!canOpen}
+          onClick={() => onOpen("expand", file, line)}
         >
           Expand
         </button>
+        {result.workspace && (
+          <small className="muted" style={{ display: "block" }}>
+            {result.workspace}
+          </small>
+        )}
       </span>
       <span>{result.agent ?? "—"}</span>
-      <span className="result-text">{textContent.slice(0, 200)}</span>
-      <span className="muted">
-        {result.score !== null && result.score !== undefined
-          ? result.score.toFixed(2)
-          : "—"}
+      <span className="result-text">
+        {(result.content ?? result.snippet ?? "").slice(0, 300)}
       </span>
+      <span className="muted">{result.score?.toFixed(2) ?? "—"}</span>
     </div>
   );
 }
 
-function SessionViewer({
-  file,
-  lines,
-}: {
-  file: string;
-  lines: Array<{ line: number; content: string }>;
-}) {
-  return (
-    <div className="card" style={{ marginTop: 16 }}>
-      <div className="card__header">
-        <h3 className="mono">{file.split("/").slice(-3).join("/")}</h3>
-      </div>
-      <pre className="code-block">
-        {lines.map((l) => (
-          <div key={l.line} className="code-line">
-            <span className="code-line__number">{l.line}</span>
-            <span>{l.content}</span>
-          </div>
-        ))}
-      </pre>
-    </div>
-  );
-}
-
-function ExpandedContextViewer({ data }: { data: CassExpandResponse["data"] }) {
-  return (
-    <div className="card" style={{ marginTop: 16 }}>
-      <div className="card__header">
-        <h3 className="mono">
-          Expanded Context: {data.path.split("/").slice(-3).join("/")} (line{" "}
-          {data.targetLine})
-        </h3>
-        <StatusPill tone="info">{data.totalMessages} messages</StatusPill>
-      </div>
-      <div className="result-list">
-        {data.messages.map((m) => (
-          <div key={`${m.lineNumber}:${m.role}`} className="result-item">
-            <StatusPill
-              tone={
-                m.lineNumber === data.targetLine
-                  ? "positive"
-                  : m.role === "assistant"
-                    ? "info"
-                    : "muted"
-              }
+function SessionContent({ result }: { result: ViewerResult }) {
+  if (result.kind === "expand") {
+    const data = result.data;
+    return (
+      <>
+        <h3>Conversation around line {data.targetLine}</h3>
+        <p className="mono">{data.path}</p>
+        <p className="muted">{data.messages.length} messages shown</p>
+        {data.messages.length === 0 && (
+          <p className="muted">No surrounding messages were returned.</p>
+        )}
+        <div className="result-list">
+          {data.messages.map((message) => (
+            <div
+              key={`${message.lineNumber}:${message.role}`}
+              className="result-item"
             >
-              L{m.lineNumber} · {m.role}
-            </StatusPill>
-            <span className="result-text">{m.content}</span>
+              <StatusPill
+                tone={
+                  message.lineNumber === data.targetLine ? "positive" : "info"
+                }
+              >
+                L{message.lineNumber} · {message.role}
+              </StatusPill>
+              <pre className="result-text" style={{ whiteSpace: "pre-wrap" }}>
+                {message.content}
+              </pre>
+            </div>
+          ))}
+        </div>
+      </>
+    );
+  }
+  return (
+    <>
+      <h3>Session at line {result.targetLine}</h3>
+      <p className="mono">{result.file}</p>
+      <div className="code-block">
+        {result.lines.map((line) => (
+          <div
+            key={line.line}
+            className="code-line"
+            aria-current={line.line === result.targetLine ? "true" : undefined}
+          >
+            <span className="code-line__number">{line.line}</span>
+            <pre style={{ display: "inline", whiteSpace: "pre-wrap" }}>
+              {line.content}
+            </pre>
           </div>
         ))}
       </div>
-    </div>
+    </>
   );
 }
-
-// ============================================================================
-// Page
-// ============================================================================
-
-type SearchMode = "lexical" | "semantic" | "hybrid";
 
 export function CASSPage() {
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<SearchMode>("lexical");
-  const [agentFilter, setAgentFilter] = useState("");
+  const [agent, setAgent] = useState("");
+  const [workspace, setWorkspace] = useState("");
   const [limit, setLimit] = useState(20);
-  const [viewerData, setViewerData] = useState<{
-    file: string;
-    lines: Array<{ line: number; content: string }>;
-  } | null>(null);
-  const [expandedData, setExpandedData] = useState<
-    CassExpandResponse["data"] | null
-  >(null);
+  const [timeRange, setTimeRange] = useState("all");
+  const [sinceDate, setSinceDate] = useState("");
+  const [untilDate, setUntilDate] = useState("");
+  const [submitted, setSubmitted] = useState<SubmittedSearch | null>(null);
+  const [selected, setSelected] = useState<SelectedMatch | null>(null);
+  const nextSearchId = useRef(0);
+  const invalidDates =
+    timeRange === "custom" && sinceDate && untilDate && sinceDate > untilDate;
+  const validForm =
+    query.trim().length > 0 &&
+    Number.isInteger(limit) &&
+    limit >= 1 &&
+    limit <= 100 &&
+    !invalidDates;
 
-  const { data: health } = useQuery({
+  const health = useQuery({
     queryKey: ["cass", "health"],
-    queryFn: () => fetchJson<CassHealthResponse>("/cass/health"),
+    queryFn: ({ signal }) => fetchHealth(signal),
     staleTime: 30_000,
+    retry: false,
   });
 
-  const searchMutation = useMutation({
-    mutationFn: () => {
+  const search = useInfiniteQuery({
+    queryKey: ["cass", "search", submitted],
+    enabled: submitted !== null,
+    initialPageParam: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ pageParam, signal }) => {
+      if (!submitted) throw new Error("Submit a search first");
       const params = new URLSearchParams({
-        q: query,
-        mode,
-        limit: String(limit),
+        q: submitted.query,
+        mode: submitted.mode,
+        limit: String(submitted.limit),
+        offset: String(pageParam),
       });
-      if (agentFilter) params.set("agent", agentFilter);
-      return fetchJson<CassSearchResponse>(`/cass/search?${params.toString()}`);
-    },
-  });
-
-  const viewMutation = useMutation({
-    mutationFn: ({ file, line }: { file: string; line: number }) =>
-      fetchJson<CassViewResponse>(
-        `/cass/view/${encodeURIComponent(file)}?line=${line}&context=10`,
-      ),
-    onSuccess: (res) => {
-      const d = res.data;
-      const file = d.file ?? d.path ?? "unknown";
-      if (Array.isArray(d.lines) && d.lines.length > 0) {
-        setViewerData({ file, lines: d.lines });
-        return;
+      for (const key of [
+        "agent",
+        "workspace",
+        "days",
+        "since",
+        "until",
+      ] as const) {
+        const value = submitted[key];
+        if (value !== undefined) params.set(key, String(value));
       }
-      const lineNumber = d.lineNumber ?? 1;
-      const before = d.contextBefore ?? [];
-      const after = d.contextAfter ?? [];
-      const start = Math.max(1, lineNumber - before.length);
-      const lines = [
-        ...before.map((c, idx) => ({ line: start + idx, content: c })),
-        { line: lineNumber, content: d.content ?? "" },
-        ...after.map((c, idx) => ({ line: lineNumber + idx + 1, content: c })),
-      ];
-      setViewerData({ file, lines });
+      const page = await fetchJson<CassSearchResponse>(
+        `/cass/search?${params}`,
+        signal,
+      );
+      if (page.data.offset !== pageParam) {
+        throw new Error(
+          "CASS returned a different page than requested. Run the search again.",
+        );
+      }
+      return page;
+    },
+    getNextPageParam: (lastPage) => {
+      const count = pageResults(lastPage).length;
+      const nextOffset = lastPage.data.offset + count;
+      const total =
+        lastPage.data.totalMatches ??
+        lastPage.data.total ??
+        lastPage.data.count;
+      return count > 0 && nextOffset < total ? nextOffset : undefined;
     },
   });
 
-  const expandMutation = useMutation({
-    mutationFn: ({ file, line }: { file: string; line: number }) =>
-      fetchJson<CassExpandResponse>(
-        `/cass/expand/${encodeURIComponent(file)}?line=${line}&context=3`,
-      ),
-    onSuccess: (res) => setExpandedData(res.data),
+  const viewer = useQuery({
+    queryKey: ["cass", "session", selected],
+    enabled: selected !== null,
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal }): Promise<ViewerResult> => {
+      if (!selected) throw new Error("Choose a session first");
+      const path = encodeURIComponent(selected.file);
+      if (selected.kind === "expand") {
+        const response = await fetchJson<CassExpandResponse>(
+          `/cass/expand/${path}?line=${selected.line}&context=3`,
+          signal,
+        );
+        return { kind: "expand", data: response.data };
+      }
+      const response = await fetchJson<CassViewResponse>(
+        `/cass/view/${path}?line=${selected.line}&context=10`,
+        signal,
+      );
+      return {
+        kind: "view",
+        file: response.data.file ?? response.data.path ?? selected.file,
+        targetLine: response.data.lineNumber ?? selected.line,
+        lines: viewLines(response.data),
+      };
+    },
   });
 
-  const searchPayload = searchMutation.data?.data;
-  const results = searchPayload?.results ?? searchPayload?.hits ?? [];
-  const totalMatches =
-    searchPayload?.total ??
-    searchPayload?.totalMatches ??
-    searchPayload?.count ??
-    results.length;
-  const searchMode = searchPayload?.mode ?? mode;
-  const available = health?.data?.available ?? false;
+  function submitSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!validForm || (search.isFetching && !search.isFetchingNextPage)) return;
+    setSelected(null);
+    setSubmitted({
+      id: ++nextSearchId.current,
+      query: query.trim(),
+      mode,
+      limit,
+      ...(agent.trim() && { agent: agent.trim() }),
+      ...(workspace.trim() && { workspace: workspace.trim() }),
+      ...(timeRange !== "all" &&
+        timeRange !== "custom" && { days: Number(timeRange) }),
+      ...(timeRange === "custom" &&
+        sinceDate && { since: `${sinceDate}T00:00:00.000Z` }),
+      ...(timeRange === "custom" &&
+        untilDate && { until: `${untilDate}T23:59:59.999Z` }),
+    });
+  }
+
+  const pages = search.data?.pages ?? [];
+  // An index can change between pages; avoid rendering the same match twice.
+  const matches = new Map<string, CassSearchResult>();
+  for (const page of pages) {
+    for (const result of pageResults(page)) {
+      const { file, line } = resultLocation(result);
+      matches.set(`${file}:${line}:${result.agent ?? ""}`, result);
+    }
+  }
+  const lastPage = pages.at(-1)?.data;
+  const total =
+    lastPage?.totalMatches ?? lastPage?.total ?? lastPage?.count ?? 0;
+  const status = health.data?.data;
+  const healthLabel = health.isPending
+    ? "Checking CASS"
+    : health.isError
+      ? "Status unknown"
+      : !status?.available
+        ? "Unavailable"
+        : status.healthy
+          ? "Ready"
+          : "Degraded";
 
   return (
     <div className="page">
       <div className="page__header">
         <h2>Session Search</h2>
-        <StatusPill tone={available ? "positive" : "warning"}>
-          {available
-            ? `CASS v${health?.data?.version ?? "ready"}`
-            : "unavailable"}
+        <StatusPill tone={status?.healthy ? "positive" : "warning"}>
+          {healthLabel}
         </StatusPill>
       </div>
-
-      {/* Health info */}
-      {health?.data && available && (
-        <div className="card card--compact" style={{ marginBottom: 16 }}>
-          <p className="muted">
-            {health.data.indexedSessions ?? 0} sessions indexed
-            {health.data.lastIndexed && (
-              <>
-                {" "}
-                | Last indexed:{" "}
-                {new Date(health.data.lastIndexed).toLocaleString()}
-              </>
-            )}
-          </p>
-        </div>
+      {health.isError && (
+        <p className="error-text" role="alert">
+          CASS health: {health.error.message}
+        </p>
+      )}
+      {status?.error && (
+        <p className="error-text" role="alert">
+          {status.error}
+        </p>
+      )}
+      {status?.latencyMs !== undefined && (
+        <p className="muted">Health check latency: {status.latencyMs} ms</p>
       )}
 
-      {/* Search controls */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3>Search</h3>
+      <form
+        className="card"
+        style={{ marginBottom: 16 }}
+        onSubmit={submitSearch}
+      >
+        <h3>Search prior sessions</h3>
         <div className="form-row">
-          <input
-            type="text"
-            className="text-input"
-            placeholder="Search sessions..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && query) searchMutation.mutate();
-            }}
-          />
-          <select
-            className="select-input"
-            value={mode}
-            onChange={(e) => setMode(e.target.value as SearchMode)}
-          >
-            <option value="lexical">Lexical</option>
-            <option value="semantic">Semantic</option>
-            <option value="hybrid">Hybrid</option>
-          </select>
-          <input
-            type="text"
-            className="text-input text-input--small"
-            placeholder="Agent filter"
-            value={agentFilter}
-            onChange={(e) => setAgentFilter(e.target.value)}
-            style={{ width: 140 }}
-          />
-          <input
-            type="number"
-            className="text-input text-input--small"
-            min={1}
-            max={100}
-            value={limit}
-            onChange={(e) => setLimit(Number(e.target.value))}
-            style={{ width: 80 }}
-          />
+          <label htmlFor="cass-query">
+            Search query
+            <input
+              id="cass-query"
+              className="text-input"
+              type="text"
+              value={query}
+              placeholder="Search sessions, code, and conversations"
+              required
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <label htmlFor="cass-mode">
+            Search mode
+            <select
+              id="cass-mode"
+              className="select-input"
+              value={mode}
+              onChange={(event) => setMode(event.target.value as SearchMode)}
+            >
+              <option value="lexical">Lexical</option>
+              <option value="semantic">Semantic</option>
+              <option value="hybrid">Hybrid</option>
+            </select>
+          </label>
+          <label htmlFor="cass-limit">
+            Results per page
+            <input
+              id="cass-limit"
+              className="text-input text-input--small"
+              type="number"
+              min={1}
+              max={100}
+              required
+              value={limit}
+              onChange={(event) => setLimit(Number(event.target.value))}
+            />
+          </label>
+        </div>
+        <div className="form-row">
+          <label htmlFor="cass-agent">
+            Agent filter
+            <input
+              id="cass-agent"
+              className="text-input"
+              type="text"
+              value={agent}
+              placeholder="All agents"
+              onChange={(event) => setAgent(event.target.value)}
+            />
+          </label>
+          <label htmlFor="cass-workspace">
+            Project directory
+            <input
+              id="cass-workspace"
+              className="text-input"
+              type="text"
+              value={workspace}
+              placeholder="All projects"
+              onChange={(event) => setWorkspace(event.target.value)}
+            />
+          </label>
+          <label htmlFor="cass-time">
+            Date range
+            <select
+              id="cass-time"
+              className="select-input"
+              value={timeRange}
+              onChange={(event) => setTimeRange(event.target.value)}
+            >
+              <option value="all">All dates</option>
+              <option value="7">Last 7 days</option>
+              <option value="30">Last 30 days</option>
+              <option value="90">Last 90 days</option>
+              <option value="custom">Custom dates</option>
+            </select>
+          </label>
+          {timeRange === "custom" && (
+            <>
+              <label htmlFor="cass-since">
+                From date (UTC)
+                <input
+                  id="cass-since"
+                  className="text-input"
+                  type="date"
+                  value={sinceDate}
+                  onChange={(event) => setSinceDate(event.target.value)}
+                />
+              </label>
+              <label htmlFor="cass-until">
+                Through date (UTC)
+                <input
+                  id="cass-until"
+                  className="text-input"
+                  type="date"
+                  value={untilDate}
+                  onChange={(event) => setUntilDate(event.target.value)}
+                />
+              </label>
+            </>
+          )}
+        </div>
+        {invalidDates && (
+          <p className="error-text" role="alert">
+            The end date must be on or after the start date.
+          </p>
+        )}
+        <button
+          className="primary-button"
+          type="submit"
+          disabled={
+            !validForm || (search.isFetching && !search.isFetchingNextPage)
+          }
+        >
+          {search.isFetching && !search.isFetchingNextPage
+            ? "Searching..."
+            : "Search"}
+        </button>
+      </form>
+
+      {submitted && search.isPending && (
+        <output>Searching prior sessions...</output>
+      )}
+      {submitted && search.isError && !search.data && (
+        <div role="alert" className="error-text">
+          <p>Search failed: {search.error.message}</p>
           <button
-            className="primary-button"
             type="button"
-            onClick={() => searchMutation.mutate()}
-            disabled={searchMutation.isPending || !query}
+            className="ghost-button"
+            onClick={() => void search.refetch()}
           >
-            {searchMutation.isPending ? "Searching..." : "Search"}
+            Retry search
           </button>
         </div>
-      </div>
-
-      {/* Results */}
-      {searchMutation.isError && (
-        <p className="error-text">{(searchMutation.error as Error).message}</p>
       )}
-
-      {searchMutation.isSuccess && (
-        <div className="card">
+      {submitted && search.data && (
+        <section className="card" aria-label="Search results">
           <div className="card__header">
-            <h3>Results</h3>
+            <h3>Results for: {submitted.query}</h3>
             <StatusPill tone="muted">
-              {totalMatches} matches ({searchMode})
+              {matches.size} of {total} matches ({submitted.mode})
             </StatusPill>
           </div>
-          {results.length === 0 && <p className="muted">No results found.</p>}
-          {results.length > 0 && (
+          <p className="muted">
+            {submitted.workspace
+              ? `Project: ${submitted.workspace}`
+              : "All projects"}
+            {submitted.agent ? ` · Agent: ${submitted.agent}` : ""}
+            {submitted.days ? ` · Last ${submitted.days} days` : ""}
+            {submitted.since
+              ? ` · From ${submitted.since.slice(0, 10)} UTC`
+              : ""}
+            {submitted.until
+              ? ` · Through ${submitted.until.slice(0, 10)} UTC`
+              : ""}
+          </p>
+          {matches.size === 0 && (
+            <p className="muted">
+              No matching sessions found. Try a broader query or date range.
+            </p>
+          )}
+          {matches.size > 0 && (
             <div className="table">
               <div className="table__row table__row--header">
-                <span>Location</span>
+                <span>Location / project</span>
                 <span>Agent</span>
                 <span>Content</span>
                 <span>Score</span>
               </div>
-              {results.map((r, i) => (
+              {[...matches.entries()].map(([key, result]) => (
                 <SearchResultRow
-                  key={`${r.file ?? r.source_path ?? "hit"}:${r.line ?? r.line_number ?? i}:${i}`}
-                  result={r}
-                  onView={(file, line) => viewMutation.mutate({ file, line })}
-                  onExpand={(file, line) =>
-                    expandMutation.mutate({ file, line })
+                  key={key}
+                  result={result}
+                  onOpen={(kind, file, line) =>
+                    setSelected({ searchId: submitted.id, kind, file, line })
                   }
                 />
               ))}
             </div>
           )}
-        </div>
+          {pages.some((page) => page.data.hitsClamped) && (
+            <p className="muted">
+              CASS limited this response size. Load more to continue.
+            </p>
+          )}
+          {search.isFetchNextPageError && (
+            <p role="alert" className="error-text">
+              More results could not be loaded: {search.error?.message}
+            </p>
+          )}
+          {search.hasNextPage && (
+            <button
+              type="button"
+              className="ghost-button"
+              disabled={search.isFetching}
+              onClick={() =>
+                void search.fetchNextPage({ cancelRefetch: false })
+              }
+            >
+              {search.isFetchingNextPage
+                ? "Loading more..."
+                : search.isFetchNextPageError
+                  ? "Retry loading more"
+                  : "Load more"}
+            </button>
+          )}
+        </section>
       )}
 
-      {/* Session viewer */}
-      {viewerData && (
-        <SessionViewer file={viewerData.file} lines={viewerData.lines} />
+      {selected && (
+        <section
+          className="card"
+          aria-label="Session details"
+          style={{ marginTop: 16 }}
+        >
+          <div className="card__header">
+            <p className="mono">
+              {selected.file}:{selected.line}
+            </p>
+            <button
+              className="ghost-button"
+              type="button"
+              onClick={() => setSelected(null)}
+            >
+              Close session
+            </button>
+          </div>
+          {viewer.isPending && (
+            <output>
+              Loading{" "}
+              {selected.kind === "expand"
+                ? "conversation context"
+                : "session content"}
+              ...
+            </output>
+          )}
+          {viewer.isError && (
+            <div role="alert" className="error-text">
+              <p>
+                Unable to {selected.kind === "expand" ? "expand" : "view"}{" "}
+                session: {viewer.error.message}
+              </p>
+              <button
+                className="ghost-button"
+                type="button"
+                onClick={() => void viewer.refetch()}
+              >
+                Retry session
+              </button>
+            </div>
+          )}
+          {viewer.data && <SessionContent result={viewer.data} />}
+        </section>
       )}
-
-      {/* Expanded context viewer */}
-      {expandedData && <ExpandedContextViewer data={expandedData} />}
     </div>
   );
 }

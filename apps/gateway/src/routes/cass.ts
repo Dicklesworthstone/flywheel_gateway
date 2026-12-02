@@ -110,19 +110,30 @@ const booleanQueryParam = z
     return undefined;
   });
 
-const SearchQuerySchema = z.object({
-  q: z.string().min(1, "Query is required"),
-  limit: z.coerce.number().int().positive().max(100).optional(),
-  offset: z.coerce.number().int().nonnegative().optional(),
-  agent: z.string().optional(),
-  workspace: z.string().optional(),
-  days: z.coerce.number().int().positive().optional(),
-  since: z.string().optional(),
-  until: z.string().optional(),
-  fields: z.enum(["minimal", "summary"]).or(z.string()).optional(),
-  mode: z.enum(["lexical", "semantic", "hybrid"]).optional(),
-  highlight: booleanQueryParam,
-});
+const dateFilter = z.union([
+  z.string().date(),
+  z.string().datetime({ offset: true }),
+]);
+
+const SearchQuerySchema = z
+  .object({
+    q: z.string().trim().min(1, "Query is required"),
+    limit: z.coerce.number().int().positive().max(100).optional(),
+    offset: z.coerce.number().int().nonnegative().optional(),
+    agent: z.string().trim().min(1).optional(),
+    workspace: z.string().trim().min(1).optional(),
+    days: z.coerce.number().int().positive().optional(),
+    since: dateFilter.optional(),
+    until: dateFilter.optional(),
+    fields: z.enum(["minimal", "summary"]).or(z.string()).optional(),
+    mode: z.enum(["lexical", "semantic", "hybrid"]).optional(),
+    highlight: booleanQueryParam,
+  })
+  .refine(
+    ({ since, until }) =>
+      !since || !until || Date.parse(since) <= Date.parse(until),
+    { message: "Since must be at or before until", path: ["until"] },
+  );
 
 const ViewQuerySchema = z.object({
   line: z.coerce.number().int().positive(),
@@ -241,6 +252,7 @@ cass.get("/search", async (c) => {
       limit: result.limit,
       offset: result.offset,
       cursor: result.cursor,
+      hitsClamped: result.hits_clamped ?? false,
     });
   } catch (error) {
     return handleError(error, c);
@@ -257,11 +269,12 @@ cass.get("/search", async (c) => {
  * - line: Line number (required)
  * - context: Context lines before/after (default: 5)
  */
-cass.get("/view/*", async (c) => {
+cass.get("/view/:path{.+}", async (c) => {
   try {
-    // Extract wildcard path parameter
-    const path = c.req.param("*");
-    if (!path) {
+    // Hono only captures named parameters and decodes them once. Decoding a
+    // second time corrupts filenames containing literal percent escapes.
+    const path = c.req.param("path");
+    if (!path || path.includes("\0")) {
       return sendError(c, "INVALID_REQUEST", "Path is required", 400);
     }
 
@@ -280,7 +293,7 @@ cass.get("/view/*", async (c) => {
       viewOptions.context = parsed.data.context;
     }
 
-    const result = await viewSessionLine(decodeURIComponent(path), viewOptions);
+    const result = await viewSessionLine(path, viewOptions);
 
     const beforeLines = result.context_before ?? [];
     const afterLines = result.context_after ?? [];
@@ -325,11 +338,10 @@ cass.get("/view/*", async (c) => {
  * - line: Line number (required)
  * - context: Number of messages before/after (default: 3)
  */
-cass.get("/expand/*", async (c) => {
+cass.get("/expand/:path{.+}", async (c) => {
   try {
-    // Extract wildcard path parameter
-    const path = c.req.param("*");
-    if (!path) {
+    const path = c.req.param("path");
+    if (!path || path.includes("\0")) {
       return sendError(c, "INVALID_REQUEST", "Path is required", 400);
     }
 
@@ -348,10 +360,7 @@ cass.get("/expand/*", async (c) => {
       expandOptions.context = parsed.data.context;
     }
 
-    const result = await expandSessionContext(
-      decodeURIComponent(path),
-      expandOptions,
-    );
+    const result = await expandSessionContext(path, expandOptions);
 
     return sendResource(c, "cass_expand_result", {
       path: result.path,
