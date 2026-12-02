@@ -9,7 +9,19 @@ import { mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type Subprocess, spawn } from "bun";
-import { and, count, desc, eq, inArray, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  countDistinct,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNotNull,
+  isNull,
+  or,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db";
 import { fleetRepos, fleetSyncOps } from "../db/schema";
@@ -94,6 +106,27 @@ export interface SyncResult {
   operations: SyncOpRecord[];
 }
 
+export interface SyncSessionSummary {
+  sessionId: string;
+  status: SyncStatus;
+  total: number;
+  pending: number;
+  running: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  preview: boolean;
+  localOwner: boolean;
+  triggeredBy: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface SyncAdmission {
+  sessionId: string;
+  targets: Array<{ repoId: string; fullName: string; path: string }>;
+}
+
 // ============================================================================
 // State
 // ============================================================================
@@ -101,7 +134,7 @@ export interface SyncResult {
 interface SyncTarget {
   repo: FleetRepo;
   operationId: string;
-  path?: string;
+  path: string;
   ownershipKeys: string[];
 }
 
@@ -114,6 +147,9 @@ interface ActiveSyncSession {
 }
 
 const activeSessions = new Map<string, ActiveSyncSession>();
+// Configuration reads have no journaled mutation yet, but shutdown still owns
+// their subprocesses until they settle.
+const activePreparations = new Set<ActiveSyncSession>();
 // Reserve pending repositories too, before any worker yields to the event loop.
 const repositoryOwners = new Map<string, string>();
 
@@ -328,6 +364,82 @@ const ruSyncReportSchema = z.object({
   _meta: z.object({ exit_code: z.number().int().optional() }).optional(),
 });
 
+const ruConfigurationSchema = z.object({
+  command: z.literal("config"),
+  data: z.object({
+    resolved: z.object({
+      PROJECTS_DIR: z.string().min(1).max(4096),
+      LAYOUT: z.enum(["flat", "owner-repo", "full"]),
+    }),
+  }),
+  _meta: z.object({ exit_code: z.number().int().optional() }).optional(),
+});
+
+type CheckoutConfiguration = z.infer<
+  typeof ruConfigurationSchema
+>["data"]["resolved"];
+
+/** Ask RU for its resolved settings instead of guessing its file/env defaults. */
+async function readCheckoutConfiguration(): Promise<CheckoutConfiguration> {
+  const preparation: ActiveSyncSession = {
+    controller: new AbortController(),
+    completion: Promise.resolve(),
+    processes: new Set(),
+    startTime: Date.now(),
+    targets: [],
+  };
+  const operation = runSyncCommand(
+    preparation,
+    ["ru", "config", "--json", "--non-interactive"],
+    syncEnvironment(),
+    10_000,
+  );
+  preparation.completion = operation.then(
+    () => undefined,
+    () => undefined,
+  );
+  activePreparations.add(preparation);
+  try {
+    const result = await operation;
+    const parsed = ruConfigurationSchema.parse(JSON.parse(result.stdout));
+    if (
+      result.exitCode !== 0 ||
+      (parsed._meta?.exit_code !== undefined &&
+        parsed._meta.exit_code !== result.exitCode) ||
+      !parsed.data.resolved.PROJECTS_DIR.trim() ||
+      /[\r\n\0]/.test(parsed.data.resolved.PROJECTS_DIR)
+    )
+      throw new Error("Invalid resolved checkout configuration");
+    return parsed.data.resolved;
+  } catch {
+    throw new SyncUnavailableError(
+      "RU checkout configuration could not be resolved; check ru config --json or register explicit checkout paths before syncing",
+    );
+  } finally {
+    activePreparations.delete(preparation);
+  }
+}
+
+function defaultCheckoutPath(
+  fullName: string,
+  configuration: CheckoutConfiguration,
+): string {
+  if (
+    !/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(fullName)
+  )
+    throw new SyncValidationError("Invalid fleet repository name for RU");
+  const [owner, name] = fullName.split("/") as [string, string];
+  const root = resolve(configuration.PROJECTS_DIR);
+  switch (configuration.LAYOUT) {
+    case "flat":
+      return join(root, name);
+    case "owner-repo":
+      return join(root, owner, name);
+    case "full":
+      return join(root, "github.com", owner, name);
+  }
+}
+
 function syncEnvironment(): Record<string, string | undefined> {
   const env = { ...process.env };
   // RU gives these environment settings precedence over its config file.
@@ -370,36 +482,32 @@ async function canonicalCheckoutPath(localPath: string): Promise<string> {
 /** Keep a registered checkout independent of RU's default path and layout. */
 async function prepareSyncCommand(sessionId: string, target: SyncTarget) {
   const env = syncEnvironment();
-  let spec = target.repo.fullName;
-  if (target.path) {
-    const name = basename(target.path);
-    const stateRoot = resolve(
-      process.env["FLYWHEEL_RU_STATE_DIR"]?.trim() ||
-        join(
-          process.env["XDG_STATE_HOME"]?.trim() ||
-            join(homedir(), ".local", "state"),
-          "flywheel-gateway",
-          "ru-syncs",
-        ),
-    );
-    const directory = join(
-      stateRoot,
-      "sync-sessions",
-      sessionId,
-      target.operationId,
-    );
-    const configDir = join(directory, "config");
-    await mkdir(configDir, { recursive: true });
-    await Bun.write(
-      join(configDir, "config"),
-      `PROJECTS_DIR=${dirname(target.path)}\nLAYOUT=flat\nUPDATE_STRATEGY=ff-only\nAUTOSTASH=false\n`,
-    );
-    env["RU_CONFIG_DIR"] = configDir;
-    env["RU_STATE_DIR"] = join(directory, "state");
-    env["RU_PROJECTS_DIR"] = dirname(target.path);
-    env["RU_LAYOUT"] = "flat";
-    spec = `${target.repo.fullName} as ${name}`;
-  }
+  const stateRoot = resolve(
+    process.env["FLYWHEEL_RU_STATE_DIR"]?.trim() ||
+      join(
+        process.env["XDG_STATE_HOME"]?.trim() ||
+          join(homedir(), ".local", "state"),
+        "flywheel-gateway",
+        "ru-syncs",
+      ),
+  );
+  const directory = join(
+    stateRoot,
+    "sync-sessions",
+    sessionId,
+    target.operationId,
+  );
+  const configDir = join(directory, "config");
+  await mkdir(configDir, { recursive: true });
+  await Bun.write(
+    join(configDir, "config"),
+    `PROJECTS_DIR=${dirname(target.path)}\nLAYOUT=flat\nUPDATE_STRATEGY=ff-only\nAUTOSTASH=false\n`,
+  );
+  env["RU_CONFIG_DIR"] = configDir;
+  env["RU_STATE_DIR"] = join(directory, "state");
+  env["RU_PROJECTS_DIR"] = dirname(target.path);
+  env["RU_LAYOUT"] = "flat";
+  const spec = `${target.repo.fullName} as ${basename(target.path)}`;
   return { env, spec };
 }
 
@@ -492,7 +600,7 @@ function generateId(prefix: string, length = 12): string {
 export async function startFleetSync(
   triggeredBy: string,
   options?: SyncOptions,
-): Promise<{ sessionId: string }> {
+): Promise<SyncAdmission> {
   requireSyncAdmission();
   const correlationId = getCorrelationId();
   const sessionId = generateId("sync_");
@@ -556,84 +664,81 @@ export async function startFleetSync(
   // Snapshot all aliases before asynchronous filesystem resolution. The
   // immediate transaction below rechecks this snapshot before claiming work.
   const registered = db
-    .select({ id: fleetRepos.id, localPath: fleetRepos.localPath })
+    .select({
+      id: fleetRepos.id,
+      localPath: fleetRepos.localPath,
+      fullName: fleetRepos.fullName,
+    })
     .from(fleetRepos)
     .all();
-  const registeredPaths = new Map(
-    registered.map((repo) => [repo.id, repo.localPath]),
-  );
+  const registrations = new Map(registered.map((repo) => [repo.id, repo]));
+  // Ask RU for its resolved configuration instead of guessing its defaults.
+  // Resolve unselected registrations too: they may alias a selected checkout.
+  const configuration = registered.some((repo) => !repo.localPath)
+    ? await readCheckoutConfiguration()
+    : undefined;
   const canonicalPaths = new Map(
     await Promise.all(
       registered.map(async (repo) => {
-        if (repo.localPath && /[\r\n\0]/.test(repo.localPath))
+        const path =
+          repo.localPath ??
+          (configuration && defaultCheckoutPath(repo.fullName, configuration));
+        if (!path || /[\r\n\0]/.test(path))
           throw new SyncValidationError(
             "Invalid registered checkout path for RU",
           );
-        return [
-          repo.id,
-          repo.localPath
-            ? await canonicalCheckoutPath(repo.localPath)
-            : undefined,
-        ] as const;
+        return [repo.id, await canonicalCheckoutPath(path)] as const;
       }),
     ),
   );
 
-  const targets = await Promise.all(
-    repos.map(async (repo): Promise<SyncTarget> => {
-      if (
-        !registeredPaths.has(repo.id) ||
-        registeredPaths.get(repo.id) !== repo.localPath
+  const targets = repos.map((repo): SyncTarget => {
+    const registration = registrations.get(repo.id);
+    if (
+      !registration ||
+      registration.localPath !== repo.localPath ||
+      registration.fullName !== repo.fullName
+    )
+      throw new SyncStateError(
+        "Fleet checkout registration changed during sync admission; retry the request",
+      );
+    if (
+      !/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(
+        repo.fullName,
       )
-        throw new SyncStateError(
-          "Fleet checkout registration changed during sync admission; retry the request",
-        );
-      if (
-        !/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(
-          repo.fullName,
-        )
+    )
+      throw new SyncValidationError("Invalid fleet repository name for RU");
+    const path = canonicalPaths.get(repo.id);
+    if (!path)
+      throw new SyncStateError(
+        "Fleet checkout registration changed during sync admission; retry the request",
+      );
+    const name = basename(path);
+    if (
+      !name ||
+      /\s/.test(name) ||
+      name.includes("\\") ||
+      name.startsWith("-") ||
+      [...name].some(
+        (character) =>
+          character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
       )
-        throw new SyncValidationError("Invalid fleet repository name for RU");
-      const target: SyncTarget = {
-        repo,
-        operationId: generateId("syncop_"),
-        ownershipKeys: [`repo:${repo.id}`],
-      };
-      if (repo.localPath) {
-        if (/[\r\n\0]/.test(repo.localPath))
-          throw new SyncValidationError("Invalid checkout path for RU");
-        const canonicalPath = canonicalPaths.get(repo.id);
-        if (!canonicalPath)
-          throw new SyncStateError(
-            "Fleet checkout registration changed during sync admission; retry the request",
-          );
-        const name = basename(canonicalPath);
-        if (
-          !name ||
-          /\s/.test(name) ||
-          name.includes("\\") ||
-          name.startsWith("-") ||
-          [...name].some(
-            (character) =>
-              character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-          )
-        )
-          throw new SyncValidationError(
-            "RU requires a checkout directory name without whitespace, control characters, or a leading dash",
-          );
-        target.path = canonicalPath;
-        target.ownershipKeys.push(`path:${canonicalPath}`);
-      }
-      return target;
-    }),
-  );
+    )
+      throw new SyncValidationError(
+        "RU requires a checkout directory name without whitespace, control characters, or a leading dash",
+      );
+    return {
+      repo,
+      path,
+      operationId: generateId("syncop_"),
+      ownershipKeys: [`repo:${repo.id}`, `path:${path}`],
+    };
+  });
 
-  const targetPaths = new Set(
-    targets.flatMap((target) => (target.path ? [target.path] : [])),
-  );
+  const targetPaths = new Set(targets.map((target) => target.path));
   const conflictRepoIds = new Set(targets.map((target) => target.repo.id));
   for (const [repoId, path] of canonicalPaths) {
-    if (path && targetPaths.has(path)) conflictRepoIds.add(repoId);
+    if (targetPaths.has(path)) conflictRepoIds.add(repoId);
   }
 
   requireSyncAdmission();
@@ -660,15 +765,19 @@ export async function startFleetSync(
     db.transaction(
       (tx) => {
         const currentRegistrations = tx
-          .select({ id: fleetRepos.id, localPath: fleetRepos.localPath })
+          .select({
+            id: fleetRepos.id,
+            localPath: fleetRepos.localPath,
+            fullName: fleetRepos.fullName,
+          })
           .from(fleetRepos)
           .all();
         if (
           currentRegistrations.length !== registered.length ||
           currentRegistrations.some(
             (repo) =>
-              !registeredPaths.has(repo.id) ||
-              registeredPaths.get(repo.id) !== repo.localPath,
+              registrations.get(repo.id)?.localPath !== repo.localPath ||
+              registrations.get(repo.id)?.fullName !== repo.fullName,
           )
         ) {
           throw new SyncStateError(
@@ -679,19 +788,40 @@ export async function startFleetSync(
           .select({
             repoFullName: fleetSyncOps.repoFullName,
             sessionId: fleetSyncOps.correlationId,
+            localPath: fleetRepos.localPath,
           })
           .from(fleetSyncOps)
+          .leftJoin(fleetRepos, eq(fleetSyncOps.repoId, fleetRepos.id))
           .where(
             and(
-              inArray(fleetSyncOps.repoId, [...conflictRepoIds]),
+              or(
+                inArray(fleetSyncOps.repoId, [...conflictRepoIds]),
+                // Historical work and default-path previews have no durable
+                // checkout identity. Today's RU config cannot prove where a
+                // different owner started them, so no new claim may bypass it.
+                isNull(fleetRepos.localPath),
+                eq(fleetRepos.localPath, ""),
+              ),
               inArray(fleetSyncOps.status, ["pending", "running"]),
             ),
           )
           .get();
         if (outstanding)
           throw new SyncStateError(
-            `${outstanding.repoFullName} has unfinished sync ${outstanding.sessionId}; confirm its process outcome before starting another sync`,
+            `${outstanding.repoFullName} has unfinished sync ${outstanding.sessionId}${outstanding.localPath ? "" : " without a recorded checkout path"}; confirm its process outcome before starting another sync`,
           );
+        // Commit default-path ownership with the journal claim. A preview
+        // records its own operation, but never edits checkout registration.
+        if (!options?.dryRun) {
+          for (const target of targets) {
+            if (!target.repo.localPath) {
+              tx.update(fleetRepos)
+                .set({ localPath: target.path, updatedAt: now })
+                .where(eq(fleetRepos.id, target.repo.id))
+                .run();
+            }
+          }
+        }
         tx.insert(fleetSyncOps)
           .values(
             targets.map(({ repo, operationId }) => ({
@@ -747,7 +877,14 @@ export async function startFleetSync(
     "Starting fleet sync",
   );
 
-  return { sessionId };
+  return {
+    sessionId,
+    targets: targets.map((target) => ({
+      repoId: target.repo.id,
+      fullName: target.repo.fullName,
+      path: target.path,
+    })),
+  };
 }
 
 /**
@@ -832,8 +969,7 @@ async function runSyncProcess(
                 report._meta.exit_code !== result.exitCode) ||
               !outcome.path ||
               !isAbsolute(outcome.path) ||
-              (target.path !== undefined &&
-                resolve(outcome.path) !== target.path)
+              resolve(outcome.path) !== target.path
             ) {
               throw new SyncExecutionError(
                 "RU_INVALID_RESPONSE",
@@ -1044,7 +1180,7 @@ export async function cancelSync(sessionId: string): Promise<void> {
 
 /** Fence every session before waiting, so shutdown cannot launch queued work. */
 export async function stopFleetSyncs(): Promise<void> {
-  const sessions = [...activeSessions.values()];
+  const sessions = [...activeSessions.values(), ...activePreparations];
   for (const session of sessions) session.controller.abort();
   const results = await Promise.allSettled(
     sessions.map((session) => session.completion),
@@ -1094,7 +1230,7 @@ export async function getSyncHistory(options?: {
     .select()
     .from(fleetSyncOps)
     .where(conditions.length > 0 ? and(...conditions) : undefined)
-    .orderBy(desc(fleetSyncOps.createdAt))
+    .orderBy(desc(fleetSyncOps.createdAt), desc(fleetSyncOps.id))
     .limit(options?.limit || 50)
     .offset(options?.offset || 0);
 
@@ -1111,6 +1247,84 @@ export async function getSyncHistory(options?: {
     operations: operations as SyncOpRecord[],
     total: totalResult?.count || 0,
   };
+}
+
+/** Aggregate the durable journal, including work owned by another gateway. */
+export function getSyncSessions(options?: {
+  sessionId?: string;
+  limit?: number;
+  offset?: number;
+}): { sessions: SyncSessionSummary[]; total: number } {
+  const where = and(
+    isNotNull(fleetSyncOps.correlationId),
+    options?.sessionId
+      ? eq(fleetSyncOps.correlationId, options.sessionId)
+      : undefined,
+  );
+  return db.transaction((tx) => {
+    const total =
+      tx
+        .select({ count: countDistinct(fleetSyncOps.correlationId) })
+        .from(fleetSyncOps)
+        .where(where)
+        .get()?.count ?? 0;
+    const rows = tx
+      .select({
+        sessionId: fleetSyncOps.correlationId,
+        total: count(),
+        pending: sql<number>`SUM(CASE WHEN ${fleetSyncOps.status} = 'pending' THEN 1 ELSE 0 END)`,
+        running: sql<number>`SUM(CASE WHEN ${fleetSyncOps.status} = 'running' THEN 1 ELSE 0 END)`,
+        completed: sql<number>`SUM(CASE WHEN ${fleetSyncOps.status} = 'success' THEN 1 ELSE 0 END)`,
+        failed: sql<number>`SUM(CASE WHEN ${fleetSyncOps.status} = 'failed' THEN 1 ELSE 0 END)`,
+        cancelled: sql<number>`SUM(CASE WHEN ${fleetSyncOps.status} = 'cancelled' THEN 1 ELSE 0 END)`,
+        previews: sql<number>`SUM(CASE WHEN ${fleetSyncOps.operation} = 'preview' THEN 1 ELSE 0 END)`,
+        createdAt: sql<number>`MIN(${fleetSyncOps.createdAt})`,
+        completedAt: sql<number | null>`MAX(${fleetSyncOps.completedAt})`,
+        triggeredBy: sql<string | null>`MIN(${fleetSyncOps.triggeredBy})`,
+      })
+      .from(fleetSyncOps)
+      .where(where)
+      .groupBy(fleetSyncOps.correlationId)
+      .orderBy(
+        sql`MIN(${fleetSyncOps.createdAt}) DESC`,
+        desc(fleetSyncOps.correlationId),
+      )
+      .limit(options?.limit ?? 20)
+      .offset(options?.offset ?? 0)
+      .all();
+    const sessions = rows.map((row): SyncSessionSummary => {
+      const unfinished = row.pending + row.running > 0;
+      const sessionId = row.sessionId as string;
+      return {
+        sessionId,
+        total: row.total,
+        pending: row.pending,
+        running: row.running,
+        completed: row.completed,
+        failed: row.failed,
+        cancelled: row.cancelled,
+        status:
+          row.running > 0
+            ? "running"
+            : row.pending > 0
+              ? "pending"
+              : row.failed > 0
+                ? "failed"
+                : row.cancelled > 0
+                  ? "cancelled"
+                  : "success",
+        preview: row.previews === row.total,
+        localOwner: activeSessions.has(sessionId),
+        triggeredBy: row.triggeredBy,
+        createdAt: new Date(row.createdAt * 1000).toISOString(),
+        completedAt:
+          !unfinished && row.completedAt !== null
+            ? new Date(row.completedAt * 1000).toISOString()
+            : null,
+      };
+    });
+    return { sessions, total };
+  });
 }
 
 /**
@@ -1167,7 +1381,7 @@ export async function syncSingleRepo(
   repoId: string,
   triggeredBy: string,
   options?: { force?: boolean; dryRun?: boolean; timeoutSeconds?: number },
-): Promise<{ sessionId: string }> {
+): Promise<SyncAdmission> {
   return startFleetSync(triggeredBy, {
     ...options,
     filter: { repos: [repoId] },
@@ -1183,9 +1397,7 @@ export async function getSyncStats(since?: Date): Promise<{
   failed: number;
   avgDurationMs: number;
 }> {
-  const conditions = since
-    ? [sql`${fleetSyncOps.createdAt} >= ${since.getTime()}`]
-    : [];
+  const conditions = since ? [gte(fleetSyncOps.createdAt, since)] : [];
 
   const [stats] = await db
     .select({

@@ -59,10 +59,10 @@ import {
   getActiveSyncSessions,
   getSyncHistory,
   getSyncOperation,
+  getSyncSessions,
   getSyncStats,
   type SyncOptions,
   SyncStateError,
-  type SyncStatus,
   SyncUnavailableError,
   SyncValidationError,
   startFleetSync,
@@ -101,6 +101,13 @@ const AddRepoSchema = z.object({
   name: z.string().min(1).max(100),
   url: z.string().url(),
   sshUrl: z.string().optional(),
+  localPath: z
+    .string()
+    .trim()
+    .min(1)
+    .max(4096)
+    .regex(/^[^\r\n\0]+$/)
+    .optional(),
   group: z.string().max(50).optional(),
   description: z.string().max(500).optional(),
   language: z.string().max(50).optional(),
@@ -407,6 +414,8 @@ ru.post("/fleet", async (c) => {
       url: validated.url,
     };
     if (validated.sshUrl !== undefined) params.sshUrl = validated.sshUrl;
+    if (validated.localPath !== undefined)
+      params.localPath = validated.localPath;
     if (validated.group !== undefined) params.group = validated.group;
     if (validated.description !== undefined)
       params.description = validated.description;
@@ -1022,6 +1031,23 @@ const StartFleetSyncSchema = z
   })
   .strict();
 
+const SyncHistoryQuerySchema = z.object({
+  repoId: z.string().min(1).optional(),
+  sessionId: z.string().min(1).optional(),
+  status: z
+    .enum(["pending", "running", "success", "failed", "cancelled"])
+    .optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+});
+
+const SyncSessionsQuerySchema = SyncHistoryQuerySchema.pick({
+  sessionId: true,
+  offset: true,
+}).extend({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
 async function readSyncRequestBody(c: Context): Promise<unknown> {
   const body = await c.req.text();
   if (!body.trim()) return {};
@@ -1054,7 +1080,7 @@ ru.post("/sync", async (c) => {
       options.filter = filter;
     }
 
-    const result = await startFleetSync(parsed.triggeredBy, options);
+    const result = await startFleetSync(resolveSweepActor(c), options);
     return sendCreated(
       c,
       "fleet_sync_session",
@@ -1079,7 +1105,7 @@ ru.post("/sync/repo/:repoId", async (c) => {
       dryRun: true,
       timeoutSeconds: true,
     }).parse(body);
-    const triggeredBy = parsed.triggeredBy;
+    const triggeredBy = resolveSweepActor(c);
     const options: {
       force?: boolean;
       dryRun?: boolean;
@@ -1123,20 +1149,15 @@ ru.post("/sync/:sessionId/cancel", async (c) => {
  */
 ru.get("/sync/history", async (c) => {
   try {
-    const repoId = c.req.query("repoId");
-    const sessionId = c.req.query("sessionId");
-    const status = c.req.query("status") as SyncStatus | undefined;
-    const limitParam = c.req.query("limit");
-    const offsetParam = c.req.query("offset");
-    const limit = limitParam ? parseInt(limitParam, 10) : 50;
-    const offset = offsetParam ? parseInt(offsetParam, 10) : 0;
+    const { repoId, sessionId, status, limit, offset } =
+      SyncHistoryQuerySchema.parse(c.req.query());
 
     const history = await getSyncHistory({
       ...(repoId && { repoId }),
       ...(sessionId && { sessionId }),
       ...(status && { status }),
-      limit: Number.isNaN(limit) ? 50 : limit,
-      offset: Number.isNaN(offset) ? 0 : offset,
+      limit,
+      offset,
     });
 
     return sendList(
@@ -1147,8 +1168,31 @@ ru.get("/sync/history", async (c) => {
         completedAt: op.completedAt?.toISOString?.() ?? op.completedAt,
         createdAt: op.createdAt?.toISOString?.() ?? op.createdAt,
       })),
-      { total: history.total },
+      {
+        total: history.total,
+        hasMore: offset + history.operations.length < history.total,
+      },
     );
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+/** List persisted session summaries, including unresolved sessions after restart. */
+ru.get("/sync/sessions", (c) => {
+  try {
+    const { sessionId, limit, offset } = SyncSessionsQuerySchema.parse(
+      c.req.query(),
+    );
+    const result = getSyncSessions({
+      ...(sessionId && { sessionId }),
+      limit,
+      offset,
+    });
+    return sendList(c, result.sessions, {
+      total: result.total,
+      hasMore: offset + result.sessions.length < result.total,
+    });
   } catch (error) {
     return handleError(error, c);
   }
@@ -1160,10 +1204,8 @@ ru.get("/sync/history", async (c) => {
 ru.get("/sync/stats", async (c) => {
   try {
     const sinceParam = c.req.query("since");
-    const since = sinceParam ? new Date(sinceParam) : undefined;
-    const stats = await getSyncStats(
-      since && !Number.isNaN(since.getTime()) ? since : undefined,
-    );
+    const since = sinceParam ? z.coerce.date().parse(sinceParam) : undefined;
+    const stats = await getSyncStats(since);
     const activeSessions = getActiveSyncSessions();
     return sendResource(c, "fleet_sync_stats", {
       ...stats,

@@ -24,12 +24,20 @@ const scenarios = [
   "request-validation",
   "shutdown-journal-failure",
   "cross-worker-alias",
+  "default-layouts",
+  "default-preview",
+  "invalid-config",
+  "default-path-collision",
+  "cross-worker-default-alias",
+  "config-shutdown",
+  "session-history",
+  "unresolved-path-owner",
 ] as const;
 type Scenario = (typeof scenarios)[number];
 
 async function exerciseSync(scenario: Scenario): Promise<void> {
   const directory = mkdtempSync(join(tmpdir(), "flywheel-ru-sync-"));
-  if (scenario === "cross-worker-alias")
+  if (["cross-worker-alias", "cross-worker-default-alias"].includes(scenario))
     process.env["DB_FILE_NAME"] = join(directory, "gateway.sqlite");
   const { db, sqlite, fleetRepos, fleetSyncOps } = await import("../db");
   const { eq } = await import("drizzle-orm");
@@ -46,6 +54,8 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
   process.env["RU_LAYOUT"] = "owner";
   process.env["RU_UPDATE_STRATEGY"] = "rebase";
   process.env["RU_AUTOSTASH"] = "true";
+  process.env["RU_SYNC_TEST_PROJECTS_DIR"] = join(directory, "native projects");
+  process.env["RU_SYNC_TEST_LAYOUT"] = "flat";
   const gitEnv = { ...process.env };
   delete gitEnv["GIT_DIR"];
 
@@ -116,6 +126,13 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
       'import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";',
       'import { join } from "node:path";',
       "const args = process.argv.slice(2);",
+      'if (args[0] === "config") {',
+      '  assert.deepEqual(args, ["config", "--json", "--non-interactive"]);',
+      '  appendFileSync(process.env.RU_SYNC_TEST_CALLS, JSON.stringify({ command: "config", configPid: process.pid }) + "\\n");',
+      '  if (process.env.RU_SYNC_TEST_MODE === "config-shutdown") await Bun.sleep(30000);',
+      '  console.log(JSON.stringify({ command: "config", data: { resolved: { PROJECTS_DIR: process.env.RU_SYNC_TEST_PROJECTS_DIR, LAYOUT: process.env.RU_SYNC_TEST_MODE === "invalid-config" ? "invalid" : process.env.RU_SYNC_TEST_LAYOUT } }, _meta: { exit_code: 0 } }));',
+      "  process.exit(0);",
+      "}",
       'assert.deepEqual(args.slice(0, 5), ["sync", "--json", "--non-interactive", "--parallel", "1"]);',
       'const dryRun = args.includes("--dry-run");',
       "assert.equal(args.length, dryRun ? 7 : 6);",
@@ -136,7 +153,7 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
       'const record = value => appendFileSync(process.env.RU_SYNC_TEST_CALLS, JSON.stringify(value) + "\\n");',
       "const mode = process.env.RU_SYNC_TEST_MODE;",
       "record({ repo, spec, path, pid: process.pid, args });",
-      'if (["cancel-isolation", "cancel-force", "deadline", "ownership", "shutdown", "maintenance-admission", "shutdown-journal-failure", "cross-worker-alias"].includes(mode)) {',
+      'if (["cancel-isolation", "cancel-force", "deadline", "ownership", "shutdown", "maintenance-admission", "shutdown-journal-failure", "cross-worker-alias", "cross-worker-default-alias"].includes(mode)) {',
       '  const ignoreTerm = mode === "cancel-force" || (mode === "shutdown-journal-failure" && repo === "test/second");',
       '  process.on("SIGTERM", () => { if (ignoreTerm) return; writeFileSync(join(directory, name + "-cleanup"), "settled"); process.exit(0); });',
       '  const descendant = Bun.spawn([process.execPath, "--eval", ' +
@@ -161,6 +178,8 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
 
   type Call = {
     repo: string;
+    command?: string;
+    configPid?: number;
     pid?: number;
     descendant?: number;
     path?: string;
@@ -590,11 +609,20 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
       } finally {
         sqlite.exec("DROP TRIGGER fail_first_sync_cancellation");
       }
-    } else if (scenario === "cross-worker-alias") {
-      const alias = join(directory, "remote-alias");
+    } else if (
+      ["cross-worker-alias", "cross-worker-default-alias"].includes(scenario)
+    ) {
+      const defaultAlias = scenario === "cross-worker-default-alias";
+      const alias = defaultAlias
+        ? join(process.env["RU_SYNC_TEST_PROJECTS_DIR"]!, "third")
+        : join(directory, "remote-alias");
+      if (defaultAlias)
+        mkdirSync(process.env["RU_SYNC_TEST_PROJECTS_DIR"]!, {
+          recursive: true,
+        });
       symlinkSync(paths.get("first")!, alias, "dir");
       db.update(fleetRepos)
-        .set({ localPath: alias })
+        .set({ localPath: defaultAlias ? null : alias })
         .where(eq(fleetRepos.id, "third"))
         .run();
       const owned = await sync.syncSingleRepo("first", "local-worker");
@@ -639,6 +667,250 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
       assert.equal(sync.isSyncSessionActive(owned.sessionId), true);
       assert.equal(first().localPath, paths.get("first"));
       await sync.cancelSync(owned.sessionId);
+    } else if (scenario === "unresolved-path-owner") {
+      for (const id of ["first", "third"])
+        db.update(fleetRepos)
+          .set({ localPath: null })
+          .where(eq(fleetRepos.id, id))
+          .run();
+      db.insert(fleetSyncOps)
+        .values({
+          id: "unknown-checkout-operation",
+          repoId: "third",
+          repoFullName: "test/third",
+          operation: "preview",
+          status: "running",
+          correlationId: "other-gateway-unknown-path",
+          createdAt: new Date(),
+        })
+        .run();
+      // The current native defaults resolve first and third to distinct paths.
+      // They cannot establish which path a previous process actually owns.
+      await assert.rejects(
+        sync.syncSingleRepo("first", "operator"),
+        /without a recorded checkout path/,
+      );
+      await assert.rejects(
+        sync.syncSingleRepo("second", "operator"),
+        sync.SyncStateError,
+      );
+      assert.equal(
+        first().localPath,
+        null,
+        "Rejected admission must not persist a guessed path",
+      );
+      assert.equal((await sync.getSyncHistory()).total, 1);
+      assert.equal(
+        (await calls()).some((call) => call.pid),
+        false,
+      );
+      // A terminal journal outcome, rather than a guessed PID or timeout,
+      // releases the guard. This test supplies that recorded outcome directly.
+      db.update(fleetSyncOps)
+        .set({ status: "failed", completedAt: new Date() })
+        .where(eq(fleetSyncOps.id, "unknown-checkout-operation"))
+        .run();
+      const admitted = await sync.syncSingleRepo("second", "operator");
+      assert.equal((await finished(admitted.sessionId))[0]?.status, "success");
+    } else if (scenario === "default-layouts") {
+      const root = process.env["RU_SYNC_TEST_PROJECTS_DIR"]!;
+      for (const layout of ["flat", "owner-repo", "full"]) {
+        process.env["RU_SYNC_TEST_LAYOUT"] = layout;
+        const expectedPath =
+          layout === "flat"
+            ? join(root, "first")
+            : layout === "owner-repo"
+              ? join(root, "test", "first")
+              : join(root, "github.com", "test", "first");
+        mkdirSync(expectedPath, { recursive: true });
+        await git(expectedPath, "init", "-q", "-b", "main");
+        await git(
+          expectedPath,
+          "-c",
+          "user.name=Sync Test",
+          "-c",
+          "user.email=sync@example.invalid",
+          "commit",
+          "-q",
+          "--allow-empty",
+          "-m",
+          "native layout",
+        );
+        await git(expectedPath, "branch", "baseline");
+        await git(expectedPath, "branch", "--set-upstream-to=baseline", "main");
+        db.update(fleetRepos)
+          .set({ localPath: null })
+          .where(eq(fleetRepos.id, "first"))
+          .run();
+        const admitted = await sync.syncSingleRepo("first", "operator");
+        assert.equal(
+          first().localPath,
+          expectedPath,
+          "Path ownership is persisted at admission, before process completion",
+        );
+        assert.deepEqual(admitted.targets, [
+          { repoId: "first", fullName: "test/first", path: expectedPath },
+        ]);
+        assert.equal(
+          (await finished(admitted.sessionId))[0]?.status,
+          "success",
+        );
+        assert.equal(
+          (await calls()).filter((call) => call.pid).at(-1)?.path,
+          expectedPath,
+        );
+      }
+      assert.equal(
+        (await calls()).filter((call) => call.command === "config").length,
+        3,
+      );
+    } else if (scenario === "default-preview") {
+      db.update(fleetRepos)
+        .set({ localPath: null, isCloned: false })
+        .where(eq(fleetRepos.id, "first"))
+        .run();
+      const before = first();
+      const admitted = await sync.syncSingleRepo("first", "operator", {
+        dryRun: true,
+      });
+      const path = join(process.env["RU_SYNC_TEST_PROJECTS_DIR"]!, "first");
+      assert.deepEqual(admitted.targets, [
+        { repoId: "first", fullName: "test/first", path },
+      ]);
+      assert.deepEqual(first(), before);
+      const [operation] = await finished(admitted.sessionId);
+      assert.equal(operation?.operation, "preview");
+      assert.equal(operation?.status, "success");
+      assert.deepEqual(
+        first(),
+        before,
+        "Preview must not persist a path or checkout metadata",
+      );
+      assert.equal(await Bun.file(join(path, ".git", "HEAD")).exists(), false);
+    } else if (scenario === "invalid-config") {
+      db.update(fleetRepos)
+        .set({ localPath: null })
+        .where(eq(fleetRepos.id, "first"))
+        .run();
+      await assert.rejects(
+        sync.syncSingleRepo("first", "operator"),
+        sync.SyncUnavailableError,
+      );
+      assert.equal((await sync.getSyncHistory()).total, 0);
+      assert.equal(first().localPath, null);
+      assert.equal(
+        (await calls()).some((call) => call.pid),
+        false,
+      );
+    } else if (scenario === "default-path-collision") {
+      const root = process.env["RU_SYNC_TEST_PROJECTS_DIR"]!;
+      mkdirSync(root, { recursive: true });
+      symlinkSync(paths.get("second")!, join(root, "first"), "dir");
+      db.update(fleetRepos)
+        .set({ localPath: null })
+        .where(eq(fleetRepos.id, "first"))
+        .run();
+      await assert.rejects(
+        sync.startFleetSync("operator", {
+          filter: { repos: ["first", "second"] },
+        }),
+        sync.SyncValidationError,
+      );
+      assert.equal(first().localPath, null);
+      assert.equal((await sync.getSyncHistory()).total, 0);
+      assert.equal(
+        (await calls()).some((call) => call.pid),
+        false,
+      );
+    } else if (scenario === "config-shutdown") {
+      db.update(fleetRepos)
+        .set({ localPath: null })
+        .where(eq(fleetRepos.id, "first"))
+        .run();
+      const pending = assert.rejects(
+        sync.syncSingleRepo("first", "operator"),
+        sync.SyncUnavailableError,
+      );
+      await waitFor(
+        async () => (await calls()).some((call) => call.configPid),
+        "configuration preparation process",
+      );
+      await sync.stopFleetSyncs();
+      await pending;
+      assert.equal((await sync.getSyncHistory()).total, 0);
+      assert.equal(first().localPath, null);
+      for (const call of await calls())
+        if (call.configPid)
+          assert.throws(() => process.kill(call.configPid!, 0));
+    } else if (scenario === "session-history") {
+      const { ru } = await import("../routes/ru");
+      const preview = await sync.startFleetSync("preview-operator", {
+        dryRun: true,
+        filter: { repos: ["first", "second"] },
+      });
+      await finished(preview.sessionId);
+      const old = new Date(Date.now() - 86_400_000);
+      db.insert(fleetSyncOps)
+        .values({
+          id: "unresolved-operation",
+          repoId: "third",
+          repoFullName: "test/third",
+          operation: "pull",
+          status: "running",
+          correlationId: "other-gateway",
+          triggeredBy: "remote",
+          createdAt: old,
+        })
+        .run();
+      const summaries = sync.getSyncSessions({ limit: 1 });
+      assert.equal(summaries.total, 2);
+      assert.equal(summaries.sessions.length, 1);
+      assert.equal(summaries.sessions[0]?.sessionId, preview.sessionId);
+      assert.equal(summaries.sessions[0]?.completed, 2);
+      assert.equal(summaries.sessions[0]?.preview, true);
+      assert.equal(summaries.sessions[0]?.localOwner, false);
+      assert.ok(summaries.sessions[0]?.completedAt);
+      const unresolved = sync.getSyncSessions({ sessionId: "other-gateway" })
+        .sessions[0];
+      assert.equal(unresolved?.running, 1);
+      assert.equal(unresolved?.localOwner, false);
+      assert.equal(unresolved?.completedAt, null);
+      assert.equal(
+        (await sync.getSyncStats(new Date(Date.now() - 60_000))).total,
+        2,
+      );
+      const response = await ru.request("/sync/sessions?limit=1");
+      assert.equal(response.status, 200);
+      const page = await response.json();
+      assert.equal(page.total, 2);
+      assert.equal(page.hasMore, true);
+      const operationPage = await (
+        await ru.request(`/sync/history?sessionId=${preview.sessionId}&limit=1`)
+      ).json();
+      assert.equal(operationPage.total, 2);
+      assert.equal(operationPage.hasMore, true);
+      for (const query of [
+        "limit=0",
+        "limit=1junk",
+        "offset=-1",
+        "status=unsupported",
+      ]) {
+        assert.equal((await ru.request(`/sync/history?${query}`)).status, 400);
+      }
+      assert.equal((await ru.request("/sync/sessions?limit=101")).status, 400);
+      assert.equal(
+        (await ru.request("/sync/stats?since=invalid-date")).status,
+        400,
+      );
+      const cancel = await ru.request("/sync/other-gateway/cancel", {
+        method: "POST",
+      });
+      assert.equal(cancel.status, 409);
+      assert.equal(
+        sync.getSyncSessions({ sessionId: "other-gateway" }).sessions[0]
+          ?.status,
+        "running",
+      );
     } else if (scenario === "validation") {
       const invalidOptions: NonNullable<
         Parameters<typeof sync.startFleetSync>[1]

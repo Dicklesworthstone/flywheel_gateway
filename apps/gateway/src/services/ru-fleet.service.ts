@@ -78,6 +78,7 @@ export interface AddRepoParams {
   name: string;
   url: string;
   sshUrl?: string;
+  localPath?: string;
   group?: string;
   description?: string;
   language?: string;
@@ -291,6 +292,7 @@ export async function addRepoToFleet(
     fullName: `${params.owner}/${params.name}`,
     url: params.url,
     sshUrl: params.sshUrl,
+    localPath: params.localPath,
     ruGroup: params.group,
     description: params.description,
     language: params.language,
