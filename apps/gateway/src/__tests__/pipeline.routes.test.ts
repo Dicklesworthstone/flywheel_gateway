@@ -5,6 +5,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import type { LookupAddress, LookupAllOptions } from "node:dns";
+import * as dns from "node:dns/promises";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -320,6 +322,92 @@ describe("Pipeline step execution deadlines", () => {
     await Bun.sleep(35);
     expect(run.status).toBe("cancelled");
     expect(run.error?.code).toBe("CANCELLED");
+  });
+});
+
+describe("Outbound pipeline webhook safety", () => {
+  const resolver: {
+    lookup: (
+      hostname: string,
+      options: LookupAllOptions,
+    ) => Promise<LookupAddress[]>;
+  } = dns;
+  let lookup: ReturnType<typeof spyOn<typeof resolver, "lookup">>;
+  let transport: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
+
+  beforeEach(() => {
+    lookup = spyOn(resolver, "lookup").mockResolvedValue([
+      { address: "93.184.216.34", family: 4 },
+    ]);
+    transport = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ accepted: true }),
+    );
+  });
+
+  afterEach(() => {
+    transport.mockRestore();
+    lookup.mockRestore();
+  });
+
+  function webhookPipeline() {
+    return createPipeline(
+      executionPipeline([
+        {
+          id: "send",
+          name: "Notify receiver",
+          type: "webhook",
+          config: {
+            type: "webhook",
+            config: {
+              url: "https://receiver.example.com/events",
+              method: "POST",
+              body: { event: "pipeline.started" },
+              outputVariable: "response",
+              timeout: 1000,
+            },
+          },
+        },
+      ]),
+    );
+  }
+
+  test("a public receiver still completes and records its response", async () => {
+    const run = await runPipeline(webhookPipeline().id);
+    await waitForPipeline(() => run.status === "completed");
+    expect(transport).toHaveBeenCalledTimes(1);
+    const [url, options] = transport.mock.calls[0]!;
+    expect(url).toBe("https://93.184.216.34/events");
+    expect(new Headers(options?.headers).get("host")).toBe(
+      "receiver.example.com",
+    );
+    expect(run.context["response"]).toMatchObject({
+      status: 200,
+      data: { accepted: true },
+    });
+  });
+
+  test("private DNS answers fail the step before any request is sent", async () => {
+    lookup.mockResolvedValue([{ address: "169.254.169.254", family: 4 }]);
+    const run = await runPipeline(webhookPipeline().id);
+    await waitForPipeline(() => run.status === "failed");
+    expect(run.steps[0]?.result?.error?.message).toContain("DNS resolved");
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  test("redirected webhooks fail instead of forwarding pipeline data", async () => {
+    transport.mockResolvedValue(
+      new Response(null, {
+        status: 307,
+        headers: { Location: "http://127.0.0.1/private" },
+      }),
+    );
+    const run = await runPipeline(webhookPipeline().id);
+    await waitForPipeline(() => run.status === "failed");
+    expect(run.steps[0]?.result?.error?.message).toContain(
+      "redirects are not allowed",
+    );
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0]?.[1]?.redirect).toBe("manual");
   });
 });
 

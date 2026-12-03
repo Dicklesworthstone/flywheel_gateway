@@ -1,4 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  mock,
+  spyOn,
+} from "bun:test";
+import type { LookupAddress, LookupAllOptions } from "node:dns";
+import * as dns from "node:dns/promises";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { db } from "../db/connection";
@@ -32,14 +42,25 @@ import { fireAlert } from "../services/alerts";
 
 describe("Alert Channels Service & Adapters (bd-3c0o3)", () => {
   const originalFetch = globalThis.fetch;
+  const resolver: {
+    lookup: (
+      hostname: string,
+      options: LookupAllOptions,
+    ) => Promise<LookupAddress[]>;
+  } = dns;
+  let lookupSpy: ReturnType<typeof spyOn<typeof resolver, "lookup">>;
 
   beforeEach(() => {
+    lookupSpy = spyOn(resolver, "lookup").mockResolvedValue([
+      { address: "93.184.216.34", family: 4 },
+    ]);
     clearAllDeliveries();
     clearAllRules();
     clearAllChannels();
   });
 
   afterEach(() => {
+    lookupSpy.mockRestore();
     globalThis.fetch = originalFetch;
     clearAllDeliveries();
     clearAllRules();
@@ -123,12 +144,14 @@ describe("Alert Channels Service & Adapters (bd-3c0o3)", () => {
       expect(result.responseStatus).toBe(200);
       expect(calls.length).toBe(1);
 
-      const headers = calls[0]?.init?.headers as Record<string, string>;
-      expect(headers["X-Flywheel-Alert-Id"]).toBe("alert_123");
-      expect(headers["X-Flywheel-Event"]).toBe("alert.fired");
-      expect(headers["X-Custom-Header"]).toBe("custom-val");
-      expect(headers["X-Flywheel-Timestamp"]).toBeDefined();
-      expect(headers["X-Flywheel-Signature"]).toMatch(/^sha256=[0-9a-f]{64}$/);
+      const headers = new Headers(calls[0]?.init?.headers);
+      expect(headers.get("X-Flywheel-Alert-Id")).toBe("alert_123");
+      expect(headers.get("X-Flywheel-Event")).toBe("alert.fired");
+      expect(headers.get("X-Custom-Header")).toBe("custom-val");
+      expect(headers.get("X-Flywheel-Timestamp")).not.toBeNull();
+      expect(headers.get("X-Flywheel-Signature")).toMatch(
+        /^sha256=[0-9a-f]{64}$/,
+      );
     });
 
     it("supports custom payloadTemplate variable substitution", async () => {
@@ -253,7 +276,7 @@ describe("Alert Channels Service & Adapters (bd-3c0o3)", () => {
 
       expect(result.success).toBe(true);
       expect(capturedUrl).toBe(
-        "https://discord.com/api/webhooks/123/abc?thread_id=thread_99",
+        "https://93.184.216.34/api/webhooks/123/abc?thread_id=thread_99",
       );
       const embeds = capturedBody["embeds"] as Array<Record<string, unknown>>;
       expect(embeds.length).toBe(1);

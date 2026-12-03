@@ -10,7 +10,10 @@
  */
 
 import { getLogger } from "../../middleware/correlation";
-import { isPrivateNetworkUrl } from "../../utils/url-security";
+import {
+  fetchSafeExternalUrl,
+  isPrivateNetworkUrl,
+} from "../../utils/url-security";
 import type {
   AlertPayload,
   ChannelAdapter,
@@ -228,7 +231,7 @@ export const slackAdapter: ChannelAdapter<SlackConfig> = {
       );
 
       try {
-        const response = await fetch(config.webhookUrl, {
+        const response = await fetchSafeExternalUrl(config.webhookUrl, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",

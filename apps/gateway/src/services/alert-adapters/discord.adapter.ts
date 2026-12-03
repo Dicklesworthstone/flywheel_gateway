@@ -9,7 +9,10 @@
  */
 
 import { getLogger } from "../../middleware/correlation";
-import { isPrivateNetworkUrl } from "../../utils/url-security";
+import {
+  fetchSafeExternalUrl,
+  isPrivateNetworkUrl,
+} from "../../utils/url-security";
 import type {
   AlertPayload,
   ChannelAdapter,
@@ -226,7 +229,7 @@ export const discordAdapter: ChannelAdapter<DiscordConfig> = {
       );
 
       try {
-        const response = await fetch(url, {
+        const response = await fetchSafeExternalUrl(url, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",

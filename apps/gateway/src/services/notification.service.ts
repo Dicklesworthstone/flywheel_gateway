@@ -26,7 +26,10 @@ import {
   PRIORITY_ORDER,
   type PreferencesUpdateRequest,
 } from "../models/notification";
-import { isPrivateNetworkUrl } from "../utils/url-security";
+import {
+  fetchSafeExternalUrl,
+  isPrivateNetworkUrl,
+} from "../utils/url-security";
 import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
 import type { MessageType } from "../ws/messages";
@@ -498,7 +501,7 @@ async function sendSlackNotification(
     const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
 
     try {
-      const response = await fetch(webhookUrl, {
+      const response = await fetchSafeExternalUrl(webhookUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -638,7 +641,7 @@ async function sendWebhookNotification(
     const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
 
     try {
-      const response = await fetch(webhookUrl, {
+      const response = await fetchSafeExternalUrl(webhookUrl, {
         method: "POST",
         headers,
         body: payloadJson,

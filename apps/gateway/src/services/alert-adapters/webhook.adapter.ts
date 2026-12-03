@@ -8,7 +8,10 @@
  */
 
 import { getLogger } from "../../middleware/correlation";
-import { isPrivateNetworkUrl } from "../../utils/url-security";
+import {
+  fetchSafeExternalUrl,
+  isPrivateNetworkUrl,
+} from "../../utils/url-security";
 import type {
   AlertPayload,
   ChannelAdapter,
@@ -173,7 +176,7 @@ export const webhookAdapter: ChannelAdapter<WebhookConfig> = {
       );
 
       try {
-        const response = await fetch(config.url, {
+        const response = await fetchSafeExternalUrl(config.url, {
           method: config.method ?? "POST",
           headers,
           body: payloadJson,

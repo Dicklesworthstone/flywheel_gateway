@@ -5,7 +5,17 @@
  * and channel delivery behaviors per bead flywheel_gateway-59c requirements.
  */
 
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+import type { LookupAddress, LookupAllOptions } from "node:dns";
+import * as dns from "node:dns/promises";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,8 +47,18 @@ import {
 // ============================================================================
 
 let previousEncryptionKey: string | undefined;
+const resolver: {
+  lookup: (
+    hostname: string,
+    options: LookupAllOptions,
+  ) => Promise<LookupAddress[]>;
+} = dns;
+let lookupSpy: ReturnType<typeof spyOn<typeof resolver, "lookup">>;
 
 beforeEach(() => {
+  lookupSpy = spyOn(resolver, "lookup").mockResolvedValue([
+    { address: "93.184.216.34", family: 4 },
+  ]);
   previousEncryptionKey = process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
   process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = "notification-test-key";
   clearNotifications();
@@ -46,6 +66,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  lookupSpy.mockRestore();
   clearNotifications();
   clearPreferences();
   if (previousEncryptionKey === undefined) {
@@ -641,6 +662,61 @@ describe("Slack Payload", () => {
     expect(typeof contextText).toBe("string");
     expect(contextText as string).toContain("*Source:* system");
     expect(contextText as string).not.toContain("undefined");
+  });
+});
+
+describe("Outbound notification request safety", () => {
+  test.each([
+    "slack",
+    "webhook",
+  ] as const)("records %s redirects as failed without sending to their destination", async (channel) => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = mock(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        expect(init?.redirect).toBe("manual");
+        return new Response(null, {
+          status: 307,
+          headers: { Location: "http://[::ffff:127.0.0.1]/internal" },
+        });
+      },
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      updatePreferences("user_001", {
+        channelConfig: {
+          slack: { webhookUrl: "https://hooks.slack.com/services/example" },
+          webhook: { url: "https://receiver.example.com/notifications" },
+        },
+      });
+      const notification = await createNotification({
+        type: "test",
+        category: "system",
+        priority: "normal",
+        title: "Redirect safety",
+        body: "Must remain at the configured receiver",
+        recipientId: "user_001",
+        source: { type: "system" },
+        forceChannels: [channel],
+      });
+      const deadline = Date.now() + 1000;
+      while (
+        getNotification("user_001", notification.id)?.channelStatus?.[
+          channel
+        ] === undefined
+      ) {
+        if (Date.now() >= deadline) throw new Error("Delivery did not settle");
+        await Bun.sleep(5);
+      }
+      expect(
+        getNotification("user_001", notification.id)?.channelStatus?.[channel],
+      ).toBe("failed");
+      expect(getNotification("user_001", notification.id)?.status).toBe(
+        "failed",
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

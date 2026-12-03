@@ -177,6 +177,23 @@ ru status            # View fleet status
 ru agent-sweep       # Run automated maintenance
 ```
 
+## Outbound webhook connections
+
+Pipeline webhook steps, notification webhooks, and Slack/Discord alert channels
+require a direct HTTP(S) connection to a public receiver. The gateway validates
+all DNS answers, connects to the checked address while preserving the receiver's
+HTTP Host and TLS certificate identity, and rejects redirects. Configure the
+receiver's final URL; internal, loopback, metadata, and local-file destinations
+are blocked.
+
+These integrations fail with a configuration error when `HTTP_PROXY`,
+`HTTPS_PROXY`, or `ALL_PROXY` (including lowercase variants) is configured.
+Bun 1.3.9 cannot reliably disable ambient proxies for an individual request, so
+start the gateway without those variables when using outbound webhooks. A
+`NO_PROXY` setting does not bypass this restriction. Request timeouts also cover
+DNS resolution, and delivery failures remain visible in pipeline results or
+notification/channel delivery status.
+
 ## Integration Direction (2026)
 
 - **ACFS manifest registry (in progress)** — Setup/detection will read tool metadata from the ACFS manifest to keep UI, readiness, and CLI inventory in sync.

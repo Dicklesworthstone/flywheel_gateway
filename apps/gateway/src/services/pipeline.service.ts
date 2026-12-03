@@ -41,7 +41,10 @@ import {
   type WaitConfig,
   type WebhookConfig,
 } from "../models/pipeline";
-import { isPrivateNetworkUrl } from "../utils/url-security";
+import {
+  fetchSafeExternalUrl,
+  isPrivateNetworkUrl,
+} from "../utils/url-security";
 import {
   releaseAgentContextRotationBlocker,
   sendMessage,
@@ -3250,10 +3253,11 @@ async function executeWebhook(
 
   // Combine signals
   const abortHandler = () => controller.abort();
-  signal?.addEventListener("abort", abortHandler, { once: true });
+  if (signal?.aborted) abortHandler();
+  else signal?.addEventListener("abort", abortHandler, { once: true });
 
   try {
-    const response = await fetch(url, {
+    const response = await fetchSafeExternalUrl(url, {
       method: config.method,
       headers,
       body: body ?? null, // Convert undefined to null for fetch compatibility
