@@ -7,14 +7,18 @@ import {
   expect,
   test,
 } from "bun:test";
+import { createHmac } from "node:crypto";
 import type {
   AcpPermissionRequest,
   AgentConfig,
   ClaudeToolRequest,
 } from "@flywheel/agent-drivers";
 import { eq } from "drizzle-orm";
+import { Hono } from "hono";
 import { authorizeAcpTool, authorizeClaudeTool } from "../config/drivers";
 import { agents, db } from "../db";
+import { authMiddleware } from "../middleware/auth";
+import { safety } from "../routes/safety";
 import {
   _clearAllApprovalData,
   decideApproval,
@@ -153,6 +157,256 @@ describe("Native agent gateway tool authorization", () => {
     const authorization = startAuthorization();
     expect(await authorization.promise).toEqual({ allowed: true });
     expect(await listApprovals({ workspaceId })).toEqual([]);
+  });
+
+  describe("HTTP safety operator authorization", () => {
+    const jwtSecret = "safety-route-test-secret";
+    const adminKey = "safety-route-test-admin-key";
+    const app = new Hono().use("*", authMiddleware()).route("/safety", safety);
+    let previousJwtSecret: string | undefined;
+    let previousAdminKey: string | undefined;
+
+    function bearer(payload: Record<string, unknown>): string {
+      const header = Buffer.from(
+        JSON.stringify({ alg: "HS256", typ: "JWT" }),
+      ).toString("base64url");
+      const claims = Buffer.from(
+        JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + 60 }),
+      ).toString("base64url");
+      const data = `${header}.${claims}`;
+      return `Bearer ${data}.${createHmac("sha256", jwtSecret).update(data).digest("base64url")}`;
+    }
+
+    beforeEach(() => {
+      previousJwtSecret = process.env["JWT_SECRET"];
+      previousAdminKey = process.env["GATEWAY_ADMIN_KEY"];
+      process.env["JWT_SECRET"] = jwtSecret;
+      process.env["GATEWAY_ADMIN_KEY"] = adminKey;
+    });
+
+    afterEach(() => {
+      if (previousJwtSecret === undefined) delete process.env["JWT_SECRET"];
+      else process.env["JWT_SECRET"] = previousJwtSecret;
+      if (previousAdminKey === undefined)
+        delete process.env["GATEWAY_ADMIN_KEY"];
+      else process.env["GATEWAY_ADMIN_KEY"] = previousAdminKey;
+    });
+
+    test("requires authenticated operator authority even when the router is mounted without global auth", async () => {
+      expect((await app.request("/safety/approvals")).status).toBe(401);
+      const bare = new Hono().route("/safety", safety);
+      expect(
+        (
+          await bare.request("/safety/approvals", {
+            headers: { Authorization: `Bearer ${adminKey}` },
+          })
+        ).status,
+      ).toBe(401);
+    });
+
+    test("workspace tokens cannot inspect approvals or change execution guardrails", async () => {
+      const authorization = startAuthorization({ permissionPrompt: true });
+      const approval = await waitForPendingApproval();
+      const initialConfig = await getConfig(workspaceId);
+      const requests: Array<{ method: string; path: string; body?: object }> = [
+        { method: "GET", path: "/approvals" },
+        { method: "GET", path: "/approvals/stats" },
+        { method: "GET", path: `/approvals/${approval.id}` },
+        {
+          method: "POST",
+          path: `/approvals/${approval.id}/decide`,
+          body: { decision: "approved", decidedBy: "spoofed-owner" },
+        },
+        {
+          method: "POST",
+          path: `/approvals/${approval.id}/cancel`,
+          body: { cancelledBy: "spoofed-owner" },
+        },
+        {
+          method: "POST",
+          path: "/approvals",
+          body: {
+            agentId: agent.id,
+            sessionId: agent.id,
+            workspaceId,
+            operation: { type: "execution", description: "Forged approval" },
+          },
+        },
+        { method: "GET", path: `/config?workspaceId=${workspaceId}` },
+        {
+          method: "PUT",
+          path: `/config?workspaceId=${workspaceId}`,
+          body: { enabled: false },
+        },
+        {
+          method: "POST",
+          path: "/rules",
+          body: { workspaceId, action: "allow" },
+        },
+        {
+          method: "PATCH",
+          path: "/rules/unknown/toggle",
+          body: { workspaceId, enabled: false },
+        },
+        { method: "DELETE", path: `/rules/unknown?workspaceId=${workspaceId}` },
+        { method: "POST", path: "/emergency-stop", body: { workspaceId } },
+        {
+          method: "DELETE",
+          path: `/emergency-stop?workspaceId=${workspaceId}`,
+        },
+        {
+          method: "POST",
+          path: "/usage",
+          body: {
+            workspaceId,
+            agentId: agent.id,
+            sessionId: agent.id,
+            tokens: 1,
+            dollars: 1,
+          },
+        },
+        { method: "GET", path: `/violations?workspaceId=${workspaceId}` },
+      ];
+      for (const scope of [workspaceId, "another-workspace"]) {
+        const token = bearer({ sub: "scoped-reader", workspaceIds: [scope] });
+        for (const request of requests) {
+          const response = await app.request(`/safety${request.path}`, {
+            method: request.method,
+            headers: {
+              Authorization: token,
+              "Content-Type": "application/json",
+            },
+            ...(request.body && { body: JSON.stringify(request.body) }),
+          });
+          expect(response.status).toBe(403);
+        }
+      }
+      expect((await getApproval(approval.id))?.status).toBe("pending");
+      expect(authorization.isSettled()).toBe(false);
+      const finalConfig = await getConfig(workspaceId);
+      expect(finalConfig.enabled).toBe(initialConfig.enabled);
+      expect(finalConfig.rules).toEqual(initialConfig.rules);
+    });
+
+    for (const decision of ["approved", "denied"] as const) {
+      test(`only an authenticated operator can release the live SDK request as ${decision}`, async () => {
+        const authorization = startAuthorization({ permissionPrompt: true });
+        const approval = await waitForPendingApproval();
+        const response = await app.request(
+          `/safety/approvals/${approval.id}/decide`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: bearer({
+                sub: "verified-operator",
+                isAdmin: true,
+              }),
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              decision,
+              decidedBy: "forged-person",
+              reason: "Reviewed this operation",
+            }),
+          },
+        );
+        expect(response.status).toBe(200);
+        expect((await authorization.promise).allowed).toBe(
+          decision === "approved",
+        );
+        expect((await getApproval(approval.id))?.decidedBy).toBe(
+          "verified-operator",
+        );
+      });
+    }
+
+    test("records the API key identity when cancelling a real ACP request", async () => {
+      const authorization = startAcpAuthorization();
+      const approval = await waitForPendingApproval();
+      const response = await app.request(
+        `/safety/approvals/${approval.id}/cancel`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: bearer({
+              isAdmin: true,
+              apiKeyId: "operator-key-17",
+            }),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            cancelledBy: "forged-person",
+            reason: "Stop this operation",
+          }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect((await authorization.promise).allowed).toBe(false);
+      expect((await getApproval(approval.id))?.decidedBy).toBe(
+        "api-key:operator-key-17",
+      );
+    });
+
+    test("binds emergency-stop changes to the authenticated operator instead of request-supplied names", async () => {
+      const response = await app.request("/safety/emergency-stop", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          workspaceId,
+          reason: "Operator drill",
+          initiatedBy: "forged-person",
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect((await response.json()).data.initiatedBy).toBe("gateway-admin");
+      const config = await getConfig(workspaceId);
+      const stopRules = Object.values(config.categories)
+        .flatMap((category) => category.rules)
+        .filter((rule) => rule.name === "Emergency Stop");
+      expect(stopRules).toHaveLength(4);
+      expect(
+        stopRules.every((rule) => rule.description.includes("gateway-admin")),
+      ).toBe(true);
+      const cleared = await app.request(
+        `/safety/emergency-stop?workspaceId=${workspaceId}&clearedBy=forged-person`,
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: bearer({ sub: "verified-operator", isAdmin: true }),
+          },
+        },
+      );
+      expect(cleared.status).toBe(200);
+      expect((await cleared.json()).data.clearedBy).toBe("verified-operator");
+      expect(
+        Object.values((await getConfig(workspaceId)).categories)
+          .flatMap((category) => category.rules)
+          .some((rule) => rule.name === "Emergency Stop"),
+      ).toBe(false);
+    });
+
+    test("preserves explicitly unauthenticated local mode with an honest local actor", async () => {
+      delete process.env["JWT_SECRET"];
+      delete process.env["GATEWAY_ADMIN_KEY"];
+      const authorization = startAuthorization({ permissionPrompt: true });
+      const approval = await waitForPendingApproval();
+      const response = await app.request(
+        `/safety/approvals/${approval.id}/decide`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "denied" }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect((await authorization.promise).allowed).toBe(false);
+      expect((await getApproval(approval.id))?.decidedBy).toBe(
+        "local-operator",
+      );
+    });
   });
 
   for (const decision of ["approved", "denied"] as const) {

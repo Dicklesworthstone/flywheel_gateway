@@ -6,7 +6,7 @@
  * Persists state to SQLite database.
  */
 
-import { and, desc, eq, gt, gte, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, lte, sql } from "drizzle-orm";
 import { db } from "../db";
 import { approvalRequests } from "../db/schema";
 import { logger } from "./logger";
@@ -404,20 +404,8 @@ export async function decideApproval(
     };
   }
 
-  // Check if expired
-  if (request.expiresAt < new Date()) {
-    await db
-      .update(approvalRequests)
-      .set({ status: "expired" })
-      .where(eq(approvalRequests.id, decision.requestId));
-
-    return {
-      success: false,
-      error: "Approval request has expired",
-    };
-  }
-
-  // Apply decision atomically - include status check in WHERE to prevent race condition
+  // Status and deadline are checked by the same write. A stale read must not
+  // authorize an expired operation or overwrite a concurrent cancellation.
   const status = decision.decision === "approved" ? "approved" : "denied";
   const decidedAt = new Date();
 
@@ -433,16 +421,29 @@ export async function decideApproval(
       and(
         eq(approvalRequests.id, decision.requestId),
         eq(approvalRequests.status, "pending"),
+        gt(approvalRequests.expiresAt, sql`unixepoch()`),
       ),
     )
     .returning({ id: approvalRequests.id });
 
-  // If no row was updated, another decision was made concurrently
   if (updated.length === 0) {
+    await db
+      .update(approvalRequests)
+      .set({ status: "expired" })
+      .where(
+        and(
+          eq(approvalRequests.id, decision.requestId),
+          eq(approvalRequests.status, "pending"),
+          lte(approvalRequests.expiresAt, sql`unixepoch()`),
+        ),
+      );
     const currentRequest = await getApproval(decision.requestId);
     return {
       success: false,
-      error: `Request was already decided: ${currentRequest?.status ?? "unknown"}`,
+      error:
+        currentRequest?.status === "expired"
+          ? "Approval request has expired"
+          : `Request was already decided: ${currentRequest?.status ?? "unknown"}`,
     };
   }
 
@@ -499,7 +500,7 @@ export async function cancelApproval(
   const decidedAt = new Date();
   const decisionReason = reason ?? "Cancelled by requestor";
 
-  await db
+  const updated = await db
     .update(approvalRequests)
     .set({
       status: "cancelled",
@@ -507,7 +508,21 @@ export async function cancelApproval(
       decidedAt,
       decisionReason,
     })
-    .where(eq(approvalRequests.id, requestId));
+    .where(
+      and(
+        eq(approvalRequests.id, requestId),
+        eq(approvalRequests.status, "pending"),
+      ),
+    )
+    .returning({ id: approvalRequests.id });
+
+  if (updated.length === 0) {
+    const current = await getApproval(requestId);
+    return {
+      success: false,
+      error: `Cannot cancel request with status: ${current?.status ?? "unknown"}`,
+    };
+  }
 
   logger.info(
     {
@@ -711,30 +726,16 @@ export async function getApprovalStats(
  * Process expired approvals.
  */
 export async function processExpiredApprovals(): Promise<number> {
-  const now = new Date();
-
-  // Find pending requests that have expired
   const expired = await db
-    .select({ id: approvalRequests.id })
-    .from(approvalRequests)
-    .where(
-      and(
-        eq(approvalRequests.status, "pending"),
-        lt(approvalRequests.expiresAt, now),
-      ),
-    );
-
-  if (expired.length === 0) return 0;
-
-  const _result = await db
     .update(approvalRequests)
     .set({ status: "expired" })
     .where(
       and(
         eq(approvalRequests.status, "pending"),
-        lt(approvalRequests.expiresAt, now),
+        lte(approvalRequests.expiresAt, sql`unixepoch()`),
       ),
-    );
+    )
+    .returning({ id: approvalRequests.id });
 
   if (expired.length > 0) {
     logger.warn({ count: expired.length }, "Expired pending approval requests");

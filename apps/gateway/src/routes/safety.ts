@@ -9,8 +9,9 @@
  */
 
 import type { ToolDefinition } from "@flywheel/shared/types";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { z } from "zod";
+import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
   type ApprovalStatus,
@@ -63,6 +64,18 @@ import {
 import { transformZodError } from "../utils/validation";
 
 const safety = new Hono();
+
+// These routes authorize actual tool execution and can disable workspace
+// guardrails. Match the operator boundary used by agent control routes;
+// workspace subscription access alone must never grant approval authority.
+safety.use("*", requireAdminMiddleware());
+
+function getSafetyActor(c: Context): string {
+  const auth = c.get("auth") as AuthContext | undefined;
+  if (auth?.userId) return auth.userId;
+  if (auth?.apiKeyId) return `api-key:${auth.apiKeyId}`;
+  return auth?.isAdmin ? "gateway-admin" : "local-operator";
+}
 
 // ============================================================================
 // Types
@@ -654,12 +667,10 @@ const CreateApprovalRequestSchema = z.object({
 
 const DecideApprovalSchema = z.object({
   decision: z.enum(["approved", "denied"]),
-  decidedBy: z.string().min(1),
   reason: z.string().optional(),
 });
 
 const CancelApprovalSchema = z.object({
-  cancelledBy: z.string().min(1).default("operator"),
   reason: z.string().optional(),
 });
 
@@ -763,7 +774,7 @@ safety.post("/approvals/:id/decide", async (c) => {
   const result = await decideApproval({
     requestId: id,
     decision: parsed.data.decision,
-    decidedBy: parsed.data.decidedBy,
+    decidedBy: getSafetyActor(c),
     ...(parsed.data.reason !== undefined && { reason: parsed.data.reason }),
   });
   if (!result.success) {
@@ -789,7 +800,7 @@ safety.post("/approvals/:id/cancel", async (c) => {
   }
   const result = await cancelApproval(
     id,
-    parsed.data.cancelledBy,
+    getSafetyActor(c),
     parsed.data.reason,
   );
   if (!result.success) {
@@ -876,7 +887,6 @@ const RecordSafetyUsageSchema = z.object({
 const EmergencyStopSchema = z.object({
   workspaceId: z.string().default("default"),
   reason: z.string().min(1).default("Operator initiated emergency stop"),
-  initiatedBy: z.string().min(1).default("operator"),
 });
 
 safety.get("/config", async (c) => {
@@ -1065,7 +1075,8 @@ safety.post("/emergency-stop", async (c) => {
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-  const { workspaceId, reason, initiatedBy } = parsed.data;
+  const { workspaceId, reason } = parsed.data;
+  const initiatedBy = getSafetyActor(c);
   await emergencyStop(workspaceId, reason, initiatedBy);
   return sendResource(c, "emergency_stop", {
     active: true,
@@ -1078,7 +1089,7 @@ safety.post("/emergency-stop", async (c) => {
 
 safety.delete("/emergency-stop", async (c) => {
   const workspaceId = c.req.query("workspaceId") ?? "default";
-  const clearedBy = c.req.query("clearedBy") ?? "operator";
+  const clearedBy = getSafetyActor(c);
   await clearEmergencyStop(workspaceId, clearedBy);
   return sendResource(c, "emergency_stop", {
     active: false,

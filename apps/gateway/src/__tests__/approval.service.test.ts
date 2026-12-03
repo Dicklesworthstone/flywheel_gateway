@@ -171,6 +171,65 @@ describe("Approval Service", () => {
   });
 
   describe("Making Decisions", () => {
+    for (const competingOperation of ["approval", "cancellation"] as const) {
+      test(`commits only one outcome when ${competingOperation} races with cancellation`, async () => {
+        const approval = await createApprovalRequest({
+          agentId: TEST_AGENT_ID,
+          sessionId: TEST_SESSION_ID,
+          workspaceId: TEST_WORKSPACE_ID,
+          operation: {
+            type: "git",
+            description: "Concurrent operator decisions",
+          },
+          rule: mockRule,
+        });
+        const first =
+          competingOperation === "approval"
+            ? decideApproval({
+                requestId: approval.id,
+                decision: "approved",
+                decidedBy: "first-operator",
+              })
+            : cancelApproval(approval.id, "first-operator");
+        const outcomes = await Promise.all([
+          first,
+          cancelApproval(approval.id, "second-operator"),
+        ]);
+        const successful = outcomes.filter((outcome) => outcome.success);
+        expect(successful).toHaveLength(1);
+        expect(outcomes.filter((outcome) => !outcome.success)).toHaveLength(1);
+        const stored = await getApproval(approval.id);
+        expect(stored?.status).toBe(successful[0]?.request?.status);
+        expect(stored?.decidedBy).toBe(successful[0]?.request?.decidedBy);
+        expect(await processExpiredApprovals()).toBe(0);
+        expect((await getApproval(approval.id))?.status).toBe(stored?.status);
+      });
+    }
+
+    test("cannot approve an expired request while expiration is processed concurrently", async () => {
+      const approval = await createApprovalRequest({
+        agentId: TEST_AGENT_ID,
+        sessionId: TEST_SESSION_ID,
+        workspaceId: TEST_WORKSPACE_ID,
+        operation: { type: "git", description: "Expired operation" },
+        rule: mockRule,
+      });
+      await _setApprovalExpiration(approval.id, new Date(Date.now() - 1000));
+      const [decision] = await Promise.all([
+        decideApproval({
+          requestId: approval.id,
+          decision: "approved",
+          decidedBy: "late-operator",
+        }),
+        processExpiredApprovals(),
+      ]);
+      expect(decision.success).toBe(false);
+      const stored = await getApproval(approval.id);
+      expect(stored?.status).toBe("expired");
+      expect(stored?.decidedBy).toBeUndefined();
+      expect(await processExpiredApprovals()).toBe(0);
+    });
+
     test("approves request", async () => {
       const approval = await createApprovalRequest({
         agentId: TEST_AGENT_ID,
