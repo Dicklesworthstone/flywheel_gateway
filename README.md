@@ -194,6 +194,30 @@ start the gateway without those variables when using outbound webhooks. A
 DNS resolution, and delivery failures remain visible in pipeline results or
 notification/channel delivery status.
 
+## Operator notifications
+
+The notification worker automatically turns pending safety approvals and current,
+unacknowledged budget threshold alerts into inbox entries and durable delivery
+jobs. It recovers existing actionable requests after downtime and prevents
+duplicate notifications across workers, restarts and inbox deletion. Approvals
+link to the Agents review queue; budget warnings link to Cost Analytics. Raw
+commands, tool parameters and task text stay in the authenticated review UI.
+
+Set `GATEWAY_NOTIFICATION_RECIPIENTS` to a comma-separated list of trusted
+operator recipient IDs (at most 50), for example `alice,bob`. These are the same
+IDs used by `/notifications` and `/notifications/preferences`, not email
+addresses. This server setting grants that audience visibility into approvals
+and budgets across the gateway's workspaces; do not include ordinary scoped
+users. Each recipient's categories, channels, quiet hours and digest settings
+still apply. Configure their email or webhook destination in their preferences.
+
+With authentication enabled, there is no implicit audience: configure the
+operator IDs explicitly. Without authentication, the default audience is
+`default`, matching the local UI. An explicitly empty setting disables automatic
+operator notifications. Saving preferences alone never subscribes a user to
+gateway-wide events. External delivery rechecks the source and cancels obsolete
+warnings, resolved or expired approvals, and recipients removed from the setting.
+
 ## SMTP notification delivery
 
 The gateway can submit notification and digest emails through a standard SMTP

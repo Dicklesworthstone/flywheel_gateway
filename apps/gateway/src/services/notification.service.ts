@@ -52,6 +52,10 @@ import {
   removeNotificationDigestInput,
 } from "./notification-digest.service";
 import { deliverNotificationEmail } from "./notification-email.service";
+import {
+  generateOperatorNotifications,
+  operatorNotificationIsActionable,
+} from "./notification-events.service";
 
 // ============================================================================
 // Durable storage
@@ -924,6 +928,14 @@ async function deliverClaim(
     .get(row.notification_id) as { payload: string } | null;
   if (!stored) return "cancelled";
   const notification = restoreNotification(stored.payload);
+  if (!operatorNotificationIsActionable(notification.id, clock())) {
+    return releaseDelivery(
+      row,
+      "cancelled",
+      clock(),
+      "The source no longer needs attention or the recipient is no longer an operator",
+    );
+  }
   let prefs: NotificationPreferences;
   let quiet = false;
   try {
@@ -1025,6 +1037,7 @@ export interface NotificationWorkResult {
   cancelled: number;
   deferred: number;
   digestsGenerated: number;
+  operatorNotificationsGenerated: number;
 }
 
 /** A bounded pass is also useful for deterministic recovery and operational tests. */
@@ -1040,6 +1053,9 @@ export async function processNotificationWork(
     failed: 0,
     cancelled: 0,
     deferred: 0,
+    operatorNotificationsGenerated: options.signal?.aborted
+      ? 0
+      : processOperatorNotifications(clock()).length,
     digestsGenerated: options.signal?.aborted
       ? 0
       : processNotificationDigests(clock()).length,
@@ -1282,6 +1298,27 @@ export async function createNotification(
   emitCreatedNotification(notification, true);
   wakeNotificationWorker();
   return notification;
+}
+
+/** Publish only after source receipts and delivery work have committed. These
+ * are recipient-specific; global routing would duplicate or widen the audience. */
+export function processOperatorNotifications(now = new Date()): Notification[] {
+  const generated = generateOperatorNotifications({
+    now,
+    persist: (request, createdAt) =>
+      persistNotification(
+        request,
+        [
+          ...new Set(
+            resolveChannels(request, getPreferences(request.recipientId)),
+          ),
+        ],
+        createdAt,
+      ),
+  });
+  for (const notification of generated)
+    emitCreatedNotification(notification, false);
+  return generated;
 }
 
 /** Scheduled summaries are private to their recipient's chosen channels; they
@@ -1760,6 +1797,7 @@ export function clearNotifications(): void {
   for (const active of activeDeliveries.values()) active.controller.abort();
   sqlite.query("DELETE FROM gateway_notifications").run();
   sqlite.query("DELETE FROM gateway_notification_digest_receipts").run();
+  sqlite.query("DELETE FROM gateway_notification_source_receipts").run();
 }
 
 /**

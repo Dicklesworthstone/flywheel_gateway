@@ -2218,6 +2218,26 @@ export const gatewayNotificationDigestReceipts = sqliteTable(
   ],
 );
 
+/** Source receipts survive inbox deletion so operator events are delivered once. */
+export const gatewayNotificationSourceReceipts = sqliteTable(
+  "gateway_notification_source_receipts",
+  {
+    sourceKind: text("source_kind").notNull(),
+    sourceId: text("source_id").notNull(),
+    recipientId: text("recipient_id").notNull(),
+    notificationId: text("notification_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.sourceKind, table.sourceId, table.recipientId],
+    }),
+    uniqueIndex("gateway_notification_source_receipts_notification_idx").on(
+      table.notificationId,
+    ),
+  ],
+);
+
 /** Written before invoking the external CLI; unresolved commands are never replayed automatically. */
 export const brMutationIntents = sqliteTable(
   "br_mutation_intents",
