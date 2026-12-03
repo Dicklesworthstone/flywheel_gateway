@@ -190,7 +190,8 @@ function getStrategyOpeningDetail(input: RationaleInput): string {
       const waitTime = formatDuration(waitParams.estimatedWaitMs ?? 0);
       return (
         `Agent ${input.holdingAgentId ?? "holder"} currently holds the reservation. ` +
-        `Estimated wait time: ${waitTime}.`
+        `Observed time until the reservation expires: ${waitTime}. ` +
+        "The holder may release it sooner or renew it; expiry does not measure task completion."
       );
     }
 
@@ -198,8 +199,8 @@ function getStrategyOpeningDetail(input: RationaleInput): string {
       const splitParams = params as { proposedPartitions?: unknown[] };
       const partitionCount = splitParams.proposedPartitions?.length ?? 0;
       return (
-        `Resource can be divided into ${partitionCount} non-overlapping segments ` +
-        `allowing both agents to proceed in parallel.`
+        `The recorded paths form ${partitionCount} proposed non-overlapping groups. ` +
+        "Both agents must confirm the partition and update their reservations before proceeding."
       );
     }
 
@@ -217,7 +218,7 @@ function getStrategyOpeningDetail(input: RationaleInput): string {
     case "coordinate": {
       const coordParams = params as { coordinationProtocol?: string };
       const protocol = coordParams.coordinationProtocol ?? "turn-based";
-      return `Both agents can work on this resource using ${protocol} coordination protocol.`;
+      return `Ask the recorded participants to agree on a ${protocol} access plan before changing their work or reservations.`;
     }
 
     case "escalate": {
@@ -227,7 +228,7 @@ function getStrategyOpeningDetail(input: RationaleInput): string {
       };
       const target = escParams.escalationTarget ?? "project-lead";
       const urgency = escParams.urgency ?? "normal";
-      return `Escalating to ${target} with ${urgency} urgency due to conflict complexity.`;
+      return `Recommend review by ${target} with ${urgency} urgency due to conflict complexity. No escalation message has been sent.`;
     }
   }
 }

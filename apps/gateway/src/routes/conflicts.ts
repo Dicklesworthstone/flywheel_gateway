@@ -12,12 +12,11 @@
 import type { ResourceIdentifier } from "@flywheel/shared/types";
 import { Hono } from "hono";
 import { z } from "zod";
+import type { AuthContext } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import { globalErrorHandler } from "../middleware/error-handler";
 import {
   type ConflictSeverity,
-  type ConflictType,
-  checkReservationConflicts,
   detectGitConflicts,
   detectPotentialGitConflicts,
   detectResourceContention,
@@ -73,6 +72,10 @@ import {
   queueSyncOperation,
 } from "../services/git-sync.service";
 import {
+  checkReservationConflictsForProject,
+  reconcileReservationConflicts,
+} from "../services/reservation.service";
+import {
   sendConflict,
   sendCreated,
   sendError,
@@ -83,11 +86,28 @@ import {
 } from "../utils/response";
 import { transformZodError } from "../utils/validation";
 
-const conflicts = new Hono();
+const conflicts = new Hono<{ Variables: { auth: AuthContext | undefined } }>();
+
+function getCurrentConflict(conflictId: string) {
+  const conflict = getConflict(conflictId);
+  if (conflict?.type === "reservation_overlap") {
+    reconcileReservationConflicts(conflict.projectId);
+    return getConflict(conflictId);
+  }
+  return conflict;
+}
 
 conflicts.onError((error, c) => {
   if (error instanceof GitAnalysisError) {
     return sendError(c, error.code, error.message, error.status);
+  }
+  if (error instanceof SyntaxError) {
+    return sendError(
+      c,
+      "INVALID_REQUEST",
+      "Request body must be valid JSON",
+      400,
+    );
   }
   return globalErrorHandler(error, c);
 });
@@ -96,28 +116,40 @@ conflicts.onError((error, c) => {
 // Validation Schemas
 // ============================================================================
 
-const _ConflictFilterSchema = z.object({
+const ConflictScopeSchema = z.object({
+  projectId: z.string().trim().min(1).optional(),
+  agentId: z.string().trim().min(1).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  starting_after: z.string().min(1).optional(),
+  ending_before: z.string().min(1).optional(),
+});
+
+const ConflictFilterSchema = ConflictScopeSchema.extend({
   type: z
-    .array(
-      z.enum([
-        "reservation_overlap",
-        "git_merge_conflict",
-        "git_potential_conflict",
-        "resource_contention",
-        "deadlock_detected",
-      ]),
+    .string()
+    .transform((value) => value.split(","))
+    .pipe(
+      z.array(
+        z.enum([
+          "reservation_overlap",
+          "git_merge_conflict",
+          "git_potential_conflict",
+          "resource_contention",
+          "deadlock_detected",
+        ]),
+      ),
     )
     .optional(),
   severity: z
-    .array(z.enum(["info", "warning", "error", "critical"]))
+    .string()
+    .transform((value) => value.split(","))
+    .pipe(z.array(z.enum(["info", "warning", "error", "critical"])))
     .optional(),
-  projectId: z.string().optional(),
-  agentId: z.string().optional(),
 });
 
 const ResolveConflictSchema = z.object({
   type: z.enum(["wait", "manual", "auto", "override", "abort"]),
-  description: z.string().max(500),
+  description: z.string().trim().min(1).max(500),
   resolvedBy: z.string().optional(),
 });
 
@@ -180,16 +212,20 @@ const AutoResolutionCriteriaSchema = z.object({
  * GET /conflicts - List active conflicts
  */
 conflicts.get("/", async (c) => {
-  const query = c.req.query();
+  const parsed = ConflictFilterSchema.safeParse(c.req.query());
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  const query = parsed.data;
+  reconcileReservationConflicts(query.projectId);
 
   // Build params conditionally (for exactOptionalPropertyTypes)
   const params: ListActiveConflictsParams = {};
 
-  if (query["type"]) {
-    params.type = query["type"].split(",") as ConflictType[];
+  if (query.type) {
+    params.type = query.type;
   }
-  if (query["severity"]) {
-    params.severity = query["severity"].split(",") as ConflictSeverity[];
+  if (query.severity) {
+    params.severity = query.severity;
   }
   if (query["projectId"]) {
     params.projectId = query["projectId"];
@@ -197,9 +233,8 @@ conflicts.get("/", async (c) => {
   if (query["agentId"]) {
     params.agentId = query["agentId"];
   }
-  if (query["limit"]) {
-    const limit = parseInt(query["limit"], 10);
-    if (!Number.isNaN(limit)) params.limit = Math.min(limit, 100);
+  if (query.limit !== undefined) {
+    params.limit = query.limit;
   }
   if (query["starting_after"]) {
     params.startingAfter = query["starting_after"];
@@ -235,14 +270,17 @@ conflicts.get("/", async (c) => {
  * GET /conflicts/history - Get conflict history
  */
 conflicts.get("/history", async (c) => {
+  const parsed = ConflictScopeSchema.safeParse(c.req.query());
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  const query = parsed.data;
+  reconcileReservationConflicts(query.projectId);
   // Build params conditionally (for exactOptionalPropertyTypes)
   const params: ListConflictHistoryParams = {};
 
-  const limitParam = c.req.query("limit");
-  if (limitParam) {
-    const limit = parseInt(limitParam, 10);
-    if (!Number.isNaN(limit)) params.limit = Math.min(limit, 100);
-  }
+  if (query.limit !== undefined) params.limit = query.limit;
+  if (query.projectId !== undefined) params.projectId = query.projectId;
+  if (query.agentId !== undefined) params.agentId = query.agentId;
 
   const startingAfter = c.req.query("starting_after");
   if (startingAfter) params.startingAfter = startingAfter;
@@ -291,7 +329,13 @@ conflicts.get("/history", async (c) => {
  * GET /conflicts/stats - Get conflict statistics
  */
 conflicts.get("/stats", async (c) => {
-  const stats = getConflictStats();
+  const parsed = ConflictScopeSchema.pick({ projectId: true }).safeParse(
+    c.req.query(),
+  );
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  reconcileReservationConflicts(parsed.data.projectId);
+  const stats = getConflictStats(parsed.data.projectId);
 
   return sendResource(c, "conflict_stats", stats);
 });
@@ -354,16 +398,20 @@ conflicts.patch("/config", async (c) => {
  * NOTE: Must be defined before /:conflictId to avoid route conflict
  */
 conflicts.get("/resolution/audit", async (c) => {
-  const limitParam = c.req.query("limit");
-  const parsedLimit = limitParam ? parseInt(limitParam, 10) : 50;
-  const limit = Number.isNaN(parsedLimit) ? 50 : parsedLimit;
-
-  const records = getAuditRecords(Math.min(limit, 100));
+  const parsed = ConflictScopeSchema.pick({
+    projectId: true,
+    limit: true,
+  }).safeParse(c.req.query());
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  const limit = parsed.data.limit ?? 50;
+  const records = getAuditRecords(limit, parsed.data.projectId);
 
   const transformedRecords = records.map((r) => ({
     id: r.id,
     correlationId: r.correlationId,
     conflictId: r.conflictId,
+    projectId: r.projectId,
     suggestionId: r.suggestionId,
     recommendedStrategy: r.recommendedStrategy,
     appliedStrategy: r.appliedStrategy,
@@ -957,7 +1005,7 @@ conflicts.get("/git/patterns/:repositoryId", async (c) => {
  */
 conflicts.get("/:conflictId", async (c) => {
   const conflictId = c.req.param("conflictId");
-  const conflict = getConflict(conflictId);
+  const conflict = getCurrentConflict(conflictId);
 
   if (!conflict) {
     return sendNotFound(c, "conflict", conflictId);
@@ -996,7 +1044,7 @@ conflicts.post("/:conflictId/resolve", async (c) => {
 
   try {
     // First check if the conflict exists and its current state
-    const existingConflict = getConflict(conflictId);
+    const existingConflict = getCurrentConflict(conflictId);
     if (!existingConflict) {
       return sendNotFound(c, "conflict", conflictId);
     }
@@ -1007,7 +1055,7 @@ conflicts.post("/:conflictId/resolve", async (c) => {
         c,
         "CONFLICT_ALREADY_RESOLVED",
         `Conflict ${conflictId} has already been resolved`,
-        400,
+        409,
         {
           hint: "This conflict was already resolved. Check the conflict history for details.",
           details: {
@@ -1030,15 +1078,29 @@ conflicts.post("/:conflictId/resolve", async (c) => {
       type: validated.type,
       description: validated.description,
     };
-    if (validated.resolvedBy) {
-      resolution.resolvedBy = validated.resolvedBy;
+    const auth = c.get("auth");
+    const actor =
+      auth?.userId ??
+      (auth?.apiKeyId
+        ? `api-key:${auth.apiKeyId}`
+        : auth?.isAdmin
+          ? "gateway-admin"
+          : validated.resolvedBy);
+    if (actor) {
+      resolution.resolvedBy = actor;
     }
 
     const resolved = resolveConflict(conflictId, resolution);
 
     if (!resolved) {
-      // This shouldn't happen since we checked existence above,
-      // but handle it just in case
+      if (getConflict(conflictId)?.resolvedAt) {
+        return sendError(
+          c,
+          "CONFLICT_ALREADY_RESOLVED",
+          "Another operator already resolved this conflict",
+          409,
+        );
+      }
       return sendNotFound(c, "conflict", conflictId);
     }
 
@@ -1074,7 +1136,7 @@ conflicts.post("/check/reservation", async (c) => {
     const body = await c.req.json();
     const validated = CheckReservationSchema.parse(body);
 
-    const result = checkReservationConflicts(
+    const result = checkReservationConflictsForProject(
       validated.projectId,
       validated.requesterId,
       validated.patterns,
@@ -1220,7 +1282,7 @@ conflicts.post("/:conflictId/suggest", async (c) => {
 
   try {
     // Check if conflict exists
-    const existingConflict = getConflict(conflictId);
+    const existingConflict = getCurrentConflict(conflictId);
     if (!existingConflict) {
       return sendNotFound(c, "conflict", conflictId);
     }
@@ -1231,7 +1293,7 @@ conflicts.post("/:conflictId/suggest", async (c) => {
         c,
         "CONFLICT_ALREADY_RESOLVED",
         `Conflict ${conflictId} has already been resolved`,
-        400,
+        409,
         {
           hint: "Cannot suggest resolution for an already resolved conflict.",
         },
@@ -1263,11 +1325,20 @@ conflicts.post("/:conflictId/suggest", async (c) => {
     });
 
     if (!result.success) {
+      const code = result.errorCode ?? "RESOLUTION_FAILED";
+      const status =
+        code === "CONFLICT_NOT_FOUND"
+          ? 404
+          : code === "CONFLICT_ALREADY_RESOLVED"
+            ? 409
+            : code === "CONFLICT_SCOPE_MISMATCH"
+              ? 400
+              : 503;
       return sendError(
         c,
-        "RESOLUTION_FAILED",
+        code,
         result.error ?? "Failed to generate resolution suggestion",
-        500,
+        status,
       );
     }
 

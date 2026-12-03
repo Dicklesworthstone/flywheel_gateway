@@ -6,7 +6,9 @@
 
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { FileOperationEvent } from "@flywheel/agent-drivers";
+import { sqlite } from "../db";
 import {
+  _evictConflictCacheForTesting,
   type ConflictSeverity,
   type ConflictType,
   checkReservationConflicts,
@@ -18,13 +20,16 @@ import {
   getConflictHistory,
   getConflictStats,
   getRecommendedActions,
+  getRecordedReservationConflicts,
   recordAgentFileOperation,
+  recordReservationConflict,
   recordResourceAccess,
   registerReservation,
   removeReservation,
   resolveConflict,
   updateAlertConfig,
 } from "../services/conflict.service";
+import type { ReservationConflict } from "../services/reservation-conflicts";
 
 // Reset state before each test
 beforeEach(() => {
@@ -32,6 +37,163 @@ beforeEach(() => {
 });
 
 describe("Conflict Service", () => {
+  describe("Durable observations and decisions", () => {
+    const reservationConflict = (
+      id: string,
+      projectId = "persisted-project",
+    ): ReservationConflict => ({
+      conflictId: id,
+      projectId,
+      overlappingPattern: "src/main.ts",
+      existingReservation: {
+        id: `reservation-${id}`,
+        projectId,
+        requesterId: "holder",
+        patterns: ["src/**"],
+        exclusive: true,
+        createdAt: new Date(Date.now() - 1000),
+        expiresAt: new Date(Date.now() + 300_000),
+      },
+      requestedPatterns: ["src/main.ts"],
+      resolutions: [{ type: "wait", description: "Wait for the holder" }],
+      detectedAt: new Date(),
+    });
+
+    test("rehydrates active reservations and preserves their original identity and evidence", () => {
+      const observation = reservationConflict("durable-reservation");
+      const recorded = recordReservationConflict(observation, "requester");
+      recorded.involvedAgents.push("not-a-participant");
+      recorded.metadata["existingReservationId"] = "not-the-reservation";
+      _evictConflictCacheForTesting();
+
+      const restored = getConflict(observation.conflictId)!;
+      expect(restored.detectedAt).toEqual(observation.detectedAt);
+      expect(restored.involvedAgents).toEqual(["requester", "holder"]);
+      expect(restored.metadata["existingReservationId"]).toBe(
+        observation.existingReservation.id,
+      );
+      expect(restored.metadata["reservationConflict"]).toEqual(
+        JSON.parse(JSON.stringify(observation)),
+      );
+      expect(
+        getRecordedReservationConflicts("persisted-project").map(
+          (conflict) => conflict.id,
+        ),
+      ).toEqual([observation.conflictId]);
+      expect(getRecordedReservationConflicts("unrelated-project")).toEqual([]);
+      expect(
+        getActiveConflicts({ projectId: "persisted-project" }).conflicts,
+      ).toHaveLength(1);
+    });
+
+    test("a resolved record is immutable across replay, repeat decisions, and cache eviction", () => {
+      const observation = reservationConflict("immutable-resolution");
+      recordReservationConflict(observation, "requester");
+      const resolved = resolveConflict(observation.conflictId, {
+        type: "manual",
+        description: "Agents agreed on separate files",
+        resolvedBy: "operator",
+      })!;
+      const expected = structuredClone(resolved);
+      resolved.resolution!.description = "mutated caller copy";
+      _evictConflictCacheForTesting();
+
+      expect(
+        resolveConflict(observation.conflictId, {
+          type: "override",
+          description: "second decision",
+          resolvedBy: "someone-else",
+        }),
+      ).toBeUndefined();
+      expect(recordReservationConflict(observation, "requester")).toEqual(
+        expected,
+      );
+      expect(getConflict(observation.conflictId)).toEqual(expected);
+      expect(getActiveConflicts().conflicts).toEqual([]);
+      expect(getConflictStats("persisted-project").resolved24h).toBe(1);
+    });
+
+    test("keeps full scoped history beyond the old in-memory retention limit", () => {
+      for (let index = 0; index < 505; index++) {
+        recordReservationConflict(
+          reservationConflict(`retained-${index}`),
+          "requester",
+        );
+      }
+      recordReservationConflict(
+        reservationConflict("other-project", "other"),
+        "another-requester",
+      );
+      resolveConflict("retained-0", {
+        type: "manual",
+        description: "First conflict resolved",
+      });
+      _evictConflictCacheForTesting();
+
+      expect(getConflictHistory({ projectId: "persisted-project" }).total).toBe(
+        505,
+      );
+      expect(getConflictHistory({ agentId: "another-requester" }).total).toBe(
+        1,
+      );
+      expect(getRecordedReservationConflicts("persisted-project")).toHaveLength(
+        505,
+      );
+      expect(getConflict("retained-0")!.resolution!.description).toBe(
+        "First conflict resolved",
+      );
+      expect(getConflictStats("persisted-project")).toMatchObject({
+        activeCount: 504,
+        last24h: 505,
+        resolved24h: 1,
+      });
+      expect(getConflictStats("other").activeCount).toBe(1);
+    });
+
+    test("does not expose an uncommitted observation when SQLite rejects the write", () => {
+      getConflict("initialize-kv-storage");
+      sqlite.exec(`CREATE TEMP TRIGGER IF NOT EXISTS reject_conflict_test_write
+        BEFORE INSERT ON gateway_kv_store
+        WHEN NEW.namespace = 'coordination_conflicts' AND NEW.key = 'rejected-durable-observation'
+        BEGIN SELECT RAISE(ABORT, 'conflict persistence unavailable'); END`);
+      expect(() =>
+        recordReservationConflict(
+          reservationConflict("rejected-durable-observation"),
+          "requester",
+        ),
+      ).toThrow("conflict persistence unavailable");
+      expect(getConflict("rejected-durable-observation")).toBeUndefined();
+      expect(getConflictStats().activeCount).toBe(0);
+    });
+
+    test("rehydrates alert configuration and live contention updates", () => {
+      updateAlertConfig({ cooldownMs: 12_345, minSeverity: "error" });
+      const config = {
+        workingDirectory: "/workspace/durable",
+        workspaceId: "durable",
+      };
+      const operation = (agentId: string): FileOperationEvent => ({
+        type: "file_write",
+        agentId,
+        path: "index.ts",
+        operation: "write",
+        success: true,
+        timestamp: new Date(),
+      });
+      recordAgentFileOperation(config, operation("a"));
+      const first = recordAgentFileOperation(config, operation("b"))[0]!;
+      _evictConflictCacheForTesting();
+      expect(getAlertConfig().cooldownMs).toBe(12_345);
+      recordAgentFileOperation(config, operation("b"));
+      const updated = recordAgentFileOperation(config, operation("c"))[0]!;
+      expect(updated.id).toBe(first.id);
+      expect(updated.involvedAgents).toEqual(["a", "b", "c"]);
+      _evictConflictCacheForTesting();
+      expect(getConflict(first.id)!.involvedAgents).toEqual(["a", "b", "c"]);
+      expect(getConflictHistory().total).toBe(1);
+    });
+  });
+
   describe("Reservation Conflict Detection", () => {
     test("detects no conflicts when no reservations exist", () => {
       const result = checkReservationConflicts(

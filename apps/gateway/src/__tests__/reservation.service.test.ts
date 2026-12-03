@@ -15,6 +15,11 @@ import {
   test,
 } from "bun:test";
 import { sqlite } from "../db";
+import {
+  _evictConflictCacheForTesting,
+  getActiveConflicts,
+  getConflict as getRecordedConflict,
+} from "../services/conflict.service";
 
 // Mock the logger with child method
 const mockLogger = {
@@ -38,6 +43,7 @@ import {
   _evictReservationCacheForTesting,
   checkReservation,
   createReservation,
+  getAgentConflictStats,
   getReservation,
   getReservationStats,
   listConflicts,
@@ -122,6 +128,37 @@ describe("Reservation Service", () => {
           })
         ).released,
       ).toBe(true);
+    });
+
+    test("allows the durable holder to hand off a lease transferred by another worker", async () => {
+      const { reservation } = await createReservation({
+        projectId: "project-1",
+        agentId: "original-holder",
+        patterns: ["src/**"],
+        mode: "exclusive",
+      });
+      expect(reservation).toBeDefined();
+      if (!reservation) throw new Error("Expected a created lease");
+      sqlite
+        .query("UPDATE file_reservations SET agent_id = ? WHERE id = ?")
+        .run("current-holder", reservation.id);
+
+      const result = await transferReservation({
+        reservationId: reservation.id,
+        projectId: "project-1",
+        sourceAgentId: "current-holder",
+        targetAgentId: "next-holder",
+      });
+
+      expect(result.transferred).toBe(true);
+      expect(
+        sqlite
+          .query("SELECT agent_id FROM file_reservations WHERE id = ?")
+          .get(reservation.id),
+      ).toEqual({ agent_id: "next-holder" });
+      expect((await getReservation(reservation.id))?.agentId).toBe(
+        "next-holder",
+      );
     });
 
     test("rejects wrong owners and projects without altering the reservation", async () => {
@@ -421,6 +458,140 @@ describe("Reservation Service", () => {
     });
   });
 
+  describe("shared SQLite lease authority", () => {
+    const insertExternalLease = (projectId: string, agentId: string) => {
+      const id = `external-${projectId}`;
+      const now = Date.now();
+      sqlite
+        .query(`INSERT INTO file_reservations (
+        id, project_id, agent_id, patterns, mode, ttl, created_at, expires_at, renew_count, metadata
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          id,
+          projectId,
+          agentId,
+          JSON.stringify(["src/**/*.ts"]),
+          "exclusive",
+          300,
+          now,
+          now + 300_000,
+          0,
+          JSON.stringify({ reason: "Acquired by another gateway" }),
+        );
+      return id;
+    };
+
+    test("rejects acquisition against a lease committed by another worker after hydration", async () => {
+      const projectId = "external-admission";
+      await listReservations({ projectId });
+      const externalId = insertExternalLease(projectId, "remote-holder");
+
+      const blocked = await createReservation({
+        projectId,
+        agentId: "requester",
+        patterns: ["src/main.ts"],
+        mode: "exclusive",
+      });
+      expect(blocked.granted).toBe(false);
+      expect(blocked.reservation).toBeNull();
+      expect(blocked.conflicts).toHaveLength(1);
+      expect(blocked.conflicts[0]!.existingReservation).toMatchObject({
+        id: externalId,
+        requesterId: "remote-holder",
+        projectId,
+      });
+      const recorded = getRecordedConflict(blocked.conflicts[0]!.conflictId)!;
+      expect(recorded.involvedAgents).toEqual(["requester", "remote-holder"]);
+      expect(recorded.metadata["existingReservationId"]).toBe(externalId);
+      const persisted = sqlite
+        .query("SELECT id FROM file_reservations WHERE project_id = ?")
+        .all(projectId);
+      expect(persisted).toEqual([{ id: externalId }]);
+    });
+
+    test("file checks observe externally inserted, transferred and expired leases without cache eviction", async () => {
+      const projectId = "external-file-check";
+      const input = {
+        projectId,
+        agentId: "requester",
+        filePath: "src/main.ts",
+      };
+      expect((await checkReservation(input)).allowed).toBe(true);
+      const externalId = insertExternalLease(projectId, "remote-holder");
+      expect(await checkReservation(input)).toMatchObject({
+        allowed: false,
+        heldBy: "remote-holder",
+        mode: "exclusive",
+      });
+      expect(
+        (await checkReservation({ ...input, projectId: "other-project" }))
+          .allowed,
+      ).toBe(true);
+
+      sqlite
+        .query("UPDATE file_reservations SET agent_id = ? WHERE id = ?")
+        .run("requester", externalId);
+      expect(await checkReservation(input)).toMatchObject({
+        allowed: true,
+        heldBy: "requester",
+        mode: "exclusive",
+      });
+      expect(
+        await checkReservation({ ...input, agentId: "remote-holder" }),
+      ).toMatchObject({ allowed: false, heldBy: "requester" });
+
+      sqlite
+        .query("UPDATE file_reservations SET expires_at = ? WHERE id = ?")
+        .run(Date.now() - 1, externalId);
+      const expired = await checkReservation(input);
+      expect(expired.allowed).toBe(true);
+      expect(expired.heldBy).toBeUndefined();
+      expect(expired.expiresAt).toBeUndefined();
+    });
+
+    test("admission respects external ownership and expiry changes to a cached lease", async () => {
+      const projectId = "external-cached-lease";
+      const created = await createReservation({
+        projectId,
+        agentId: "requester",
+        patterns: ["src/**"],
+        mode: "exclusive",
+        ttl: 300,
+      });
+      const leaseId = created.reservation!.id;
+      sqlite
+        .query("UPDATE file_reservations SET agent_id = ? WHERE id = ?")
+        .run("remote-holder", leaseId);
+
+      const blocked = await createReservation({
+        projectId,
+        agentId: "requester",
+        patterns: ["src/main.ts"],
+        mode: "exclusive",
+      });
+      expect(blocked.granted).toBe(false);
+      expect(blocked.conflicts).toHaveLength(1);
+      expect(blocked.conflicts[0]!.existingReservation.requesterId).toBe(
+        "remote-holder",
+      );
+
+      sqlite
+        .query("UPDATE file_reservations SET expires_at = ? WHERE id = ?")
+        .run(Date.now() - 1, leaseId);
+      const granted = await createReservation({
+        projectId,
+        agentId: "another-requester",
+        patterns: ["src/main.ts"],
+        mode: "exclusive",
+      });
+      expect(granted.granted).toBe(true);
+      expect(granted.conflicts).toEqual([]);
+      expect((await getReservation(granted.reservation!.id))?.agentId).toBe(
+        "another-requester",
+      );
+    });
+  });
+
   describe("checkReservation", () => {
     test("allows access to file not covered by any reservation", async () => {
       const result = await checkReservation({
@@ -511,6 +682,42 @@ describe("Reservation Service", () => {
   });
 
   describe("releaseReservation", () => {
+    test("allows the durable holder to release after another worker transfers the lease", async () => {
+      const { reservation } = await createReservation({
+        projectId: "project-1",
+        agentId: "original-holder",
+        patterns: ["src/**"],
+        mode: "exclusive",
+      });
+      expect(reservation).toBeDefined();
+      if (!reservation) throw new Error("Expected a created lease");
+      sqlite
+        .query("UPDATE file_reservations SET agent_id = ? WHERE id = ?")
+        .run("current-holder", reservation.id);
+
+      const result = await releaseReservation({
+        reservationId: reservation.id,
+        agentId: "current-holder",
+      });
+
+      expect(result.released).toBe(true);
+      expect(
+        sqlite
+          .query("SELECT id FROM file_reservations WHERE id = ?")
+          .get(reservation.id),
+      ).toBeNull();
+      expect(
+        (
+          await createReservation({
+            projectId: "project-1",
+            agentId: "next-holder",
+            patterns: ["src/**"],
+            mode: "exclusive",
+          })
+        ).granted,
+      ).toBe(true);
+    });
+
     test("releases reservation successfully", async () => {
       const createResult = await createReservation({
         projectId: "project-1",
@@ -1047,6 +1254,201 @@ describe("Reservation Service", () => {
   });
 
   describe("conflict tracking", () => {
+    async function createBlockedReservation(projectId = "project-1") {
+      const { reservation } = await createReservation({
+        projectId,
+        agentId: "holder",
+        patterns: ["src/**"],
+        mode: "exclusive",
+        ttl: 120,
+      });
+      const denied = await createReservation({
+        projectId,
+        agentId: "waiting",
+        patterns: ["src/index.ts"],
+        mode: "exclusive",
+      });
+      expect(denied.granted).toBe(false);
+      expect(denied.conflicts).toHaveLength(1);
+      return {
+        reservation: reservation!,
+        conflictId: denied.conflicts[0]!.conflictId,
+      };
+    }
+
+    test("live reservation failures share durable conflict IDs and release history after restart", async () => {
+      const { reservation, conflictId } = await createBlockedReservation();
+      expect(getRecordedConflict(conflictId)).toMatchObject({
+        projectId: "project-1",
+        involvedAgents: ["waiting", "holder"],
+      });
+      _evictReservationCacheForTesting();
+      _evictConflictCacheForTesting();
+      const listed = await listConflicts({
+        projectId: "project-1",
+        status: "open",
+      });
+      expect(listed.conflicts.map((row) => row.conflictId)).toEqual([
+        conflictId,
+      ]);
+      expect(
+        listed.conflicts[0]!.conflict.existingReservation.expiresAt,
+      ).toBeInstanceOf(Date);
+      expect(
+        listed.conflicts[0]!.conflict.resolutions[0]!.expiresAt,
+      ).toBeInstanceOf(Date);
+      expect(
+        await releaseReservation({
+          reservationId: reservation.id,
+          agentId: "holder",
+        }),
+      ).toEqual({ released: true });
+      _evictConflictCacheForTesting();
+      expect(getRecordedConflict(conflictId)?.resolution).toMatchObject({
+        type: "auto",
+        description: "reservation_released",
+        resolvedBy: "holder",
+      });
+      expect(
+        getActiveConflicts({ projectId: "project-1" }).conflicts,
+      ).toHaveLength(0);
+      expect(
+        (await listConflicts({ projectId: "project-1", status: "resolved" }))
+          .conflicts,
+      ).toHaveLength(1);
+    });
+
+    test("reconciles offline expiry from the durable lease instead of its original snapshot", async () => {
+      const { reservation, conflictId } = await createBlockedReservation();
+      const originalExpiry = reservation.expiresAt.getTime();
+      await renewReservation({
+        reservationId: reservation.id,
+        agentId: "holder",
+        additionalTtl: 60,
+      });
+      expect(getRecordedConflict(conflictId)?.resolvedAt).toBeUndefined();
+      expect(
+        (await listConflicts({ projectId: "project-1", status: "open" }))
+          .conflicts,
+      ).toHaveLength(1);
+      const stored = sqlite
+        .query("SELECT expires_at FROM file_reservations WHERE id = ?")
+        .get(reservation.id) as { expires_at: number };
+      expect(stored.expires_at).toBeGreaterThan(originalExpiry);
+      sqlite
+        .query("UPDATE file_reservations SET expires_at = ? WHERE id = ?")
+        .run(Date.now() - 1, reservation.id);
+      _evictReservationCacheForTesting();
+      _evictConflictCacheForTesting();
+      expect(
+        (await listConflicts({ projectId: "project-1", status: "open" }))
+          .conflicts,
+      ).toHaveLength(0);
+      expect(getRecordedConflict(conflictId)?.resolution?.description).toBe(
+        "reservation_expired",
+      );
+    });
+
+    test("transferring to a requester settles only that requester's conflict", async () => {
+      const { reservation, conflictId } = await createBlockedReservation();
+      const other = await createReservation({
+        projectId: "project-1",
+        agentId: "other-waiting",
+        patterns: ["src/index.ts"],
+        mode: "exclusive",
+      });
+      const otherId = other.conflicts[0]!.conflictId;
+      expect(
+        await transferReservation({
+          reservationId: reservation.id,
+          projectId: "project-1",
+          sourceAgentId: "holder",
+          targetAgentId: "waiting",
+        }),
+      ).toMatchObject({ transferred: true });
+      expect(getRecordedConflict(conflictId)?.resolution?.description).toBe(
+        "reservation_transferred",
+      );
+      expect(getRecordedConflict(otherId)?.resolvedAt).toBeUndefined();
+      expect(
+        (
+          await listConflicts({ projectId: "project-1", status: "open" })
+        ).conflicts.map((row) => row.conflictId),
+      ).toEqual([otherId]);
+    });
+
+    test("manual resolution remains immutable when followed by release or a repeated request", async () => {
+      const { reservation, conflictId } = await createBlockedReservation();
+      const first = await resolveConflict({
+        conflictId,
+        resolvedBy: "operator",
+        reason: "work reassigned",
+      });
+      const second = await resolveConflict({
+        conflictId,
+        resolvedBy: "someone-else",
+        reason: "replacement",
+      });
+      expect(second).toEqual(first);
+      await releaseReservation({
+        reservationId: reservation.id,
+        agentId: "holder",
+      });
+      _evictConflictCacheForTesting();
+      expect(getRecordedConflict(conflictId)?.resolution).toMatchObject({
+        type: "manual",
+        resolvedBy: "operator",
+        description: "work reassigned",
+        resolvedAt: first.conflict!.resolvedAt,
+      });
+    });
+
+    test("failed durable release cannot close a conflict or remove the lease from memory", async () => {
+      const { reservation, conflictId } = await createBlockedReservation();
+      sqlite.exec(`CREATE TEMP TRIGGER reject_conflict_lease_release
+        BEFORE DELETE ON file_reservations BEGIN SELECT RAISE(ABORT, 'release unavailable'); END;`);
+      try {
+        await expect(
+          releaseReservation({
+            reservationId: reservation.id,
+            agentId: "holder",
+          }),
+        ).rejects.toThrow("release unavailable");
+        expect((await getReservation(reservation.id))?.agentId).toBe("holder");
+        expect(getRecordedConflict(conflictId)?.resolvedAt).toBeUndefined();
+      } finally {
+        sqlite.exec("DROP TRIGGER reject_conflict_lease_release");
+      }
+    });
+
+    test("a stale owner cannot release or renew a lease transferred by another gateway", async () => {
+      const { reservation, conflictId } = await createBlockedReservation();
+      sqlite
+        .query("UPDATE file_reservations SET agent_id = ? WHERE id = ?")
+        .run("new-holder", reservation.id);
+      expect(
+        (
+          await releaseReservation({
+            reservationId: reservation.id,
+            agentId: "holder",
+          })
+        ).released,
+      ).toBe(false);
+      expect(
+        (
+          await renewReservation({
+            reservationId: reservation.id,
+            agentId: "holder",
+          })
+        ).renewed,
+      ).toBe(false);
+      _evictReservationCacheForTesting();
+      expect((await getReservation(reservation.id))?.agentId).toBe(
+        "new-holder",
+      );
+      expect(getRecordedConflict(conflictId)?.resolvedAt).toBeUndefined();
+    });
+
     test("records conflicts and lists them by project", async () => {
       await createReservation({
         projectId: "project-1",
@@ -1193,6 +1595,401 @@ describe("Reservation Service", () => {
       expect(check.allowed).toBe(false);
       expect(check.heldBy).toBe("agent-persist");
       expect(check.reservationId).toBe(reservationId);
+    });
+  });
+});
+
+describe("Reservation renewal preserves durable lease ownership", () => {
+  test("cannot revive an expired exclusive lease after another agent acquires its files", async () => {
+    const { setSystemTime } = await import("bun:test");
+    const initialTime = new Date("2026-01-01T00:00:00.000Z");
+    setSystemTime(initialTime);
+    try {
+      const original = await createReservation({
+        projectId: "renewal-expiry-project",
+        agentId: "previous-owner",
+        patterns: ["src/**"],
+        mode: "exclusive",
+        ttl: 60,
+      });
+      expect(original.granted).toBe(true);
+      const originalLease = original.reservation!;
+      const originalExpiry = originalLease.expiresAt.getTime();
+
+      // Let the lease expire without running cleanup, leaving its original
+      // row and process cache present while another owner acquires the files.
+      setSystemTime(new Date(initialTime.getTime() + 61_000));
+      const replacement = await createReservation({
+        projectId: "renewal-expiry-project",
+        agentId: "current-owner",
+        patterns: ["src/**"],
+        mode: "exclusive",
+        ttl: 60,
+      });
+      expect(replacement.granted).toBe(true);
+
+      const renewal = await renewReservation({
+        reservationId: originalLease.id,
+        agentId: "previous-owner",
+        additionalTtl: 60,
+      });
+      expect(renewal.renewed).toBe(false);
+      expect(renewal.error).toContain("expired");
+      expect(
+        sqlite
+          .query(
+            "SELECT id, agent_id FROM file_reservations WHERE project_id = ? AND expires_at > ?",
+          )
+          .all("renewal-expiry-project", Date.now()),
+      ).toEqual([
+        { id: replacement.reservation!.id, agent_id: "current-owner" },
+      ]);
+      expect(
+        sqlite
+          .query(
+            "SELECT expires_at, renew_count FROM file_reservations WHERE id = ?",
+          )
+          .get(originalLease.id),
+      ).toEqual({ expires_at: originalExpiry, renew_count: 0 });
+      expect(
+        await checkReservation({
+          projectId: "renewal-expiry-project",
+          agentId: "previous-owner",
+          filePath: "src/index.ts",
+        }),
+      ).toMatchObject({ allowed: false, heldBy: "current-owner" });
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("renews a transferred owner's latest committed lease terms despite a stale cache", async () => {
+    const created = await createReservation({
+      projectId: "renewal-transfer-project",
+      agentId: "cached-owner",
+      patterns: ["src/**"],
+      mode: "exclusive",
+      ttl: 60,
+    });
+    const lease = created.reservation!;
+    const durableExpiry = lease.expiresAt.getTime() + 120_000;
+    sqlite
+      .query(
+        "UPDATE file_reservations SET agent_id = ?, expires_at = ?, renew_count = ? WHERE id = ?",
+      )
+      .run("durable-owner", durableExpiry, 2, lease.id);
+
+    const renewal = await renewReservation({
+      reservationId: lease.id,
+      agentId: "durable-owner",
+      additionalTtl: 60,
+    });
+    expect(renewal).toEqual({
+      renewed: true,
+      newExpiresAt: new Date(durableExpiry + 60_000),
+    });
+    expect(await getReservation(lease.id)).toMatchObject({
+      agentId: "durable-owner",
+      expiresAt: new Date(durableExpiry + 60_000),
+      renewCount: 3,
+    });
+  });
+
+  test("renews an externally inserted lease that is absent from the hydrated cache", async () => {
+    const now = Date.now();
+    sqlite
+      .query(
+        `INSERT INTO file_reservations
+         (id, project_id, agent_id, patterns, mode, ttl, created_at, expires_at, renew_count, metadata)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "rsv_external_renewal",
+        "renewal-external-project",
+        "external-owner",
+        JSON.stringify(["src/**"]),
+        "exclusive",
+        60,
+        now,
+        now + 60_000,
+        0,
+        "{}",
+      );
+
+    const renewal = await renewReservation({
+      reservationId: "rsv_external_renewal",
+      agentId: "external-owner",
+      additionalTtl: 60,
+    });
+    expect(renewal).toEqual({
+      renewed: true,
+      newExpiresAt: new Date(now + 120_000),
+    });
+    expect(await getReservation("rsv_external_renewal")).toMatchObject({
+      agentId: "external-owner",
+      renewCount: 1,
+      expiresAt: new Date(now + 120_000),
+    });
+  });
+});
+
+describe("Reservation lists and statistics use committed leases", () => {
+  function insertExternalLease(params: {
+    id: string;
+    projectId: string;
+    agentId: string;
+    patterns?: string[];
+    mode?: "exclusive" | "shared";
+    renewCount?: number;
+    createdAt?: number;
+    expiresAt?: number;
+  }): void {
+    const now = Date.now();
+    sqlite
+      .query(`INSERT INTO file_reservations (
+      id, project_id, agent_id, patterns, mode, ttl, created_at, expires_at, renew_count, metadata
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        params.id,
+        params.projectId,
+        params.agentId,
+        JSON.stringify(params.patterns ?? [`src/${params.id}.ts`]),
+        params.mode ?? "exclusive",
+        300,
+        params.createdAt ?? now,
+        params.expiresAt ?? now + 300_000,
+        params.renewCount ?? 0,
+        JSON.stringify({ reason: "Committed by another gateway" }),
+      );
+  }
+
+  test("lists external inserts and changed lease terms with current filters and isolated returned data", async () => {
+    const projectId = "durable-list-project";
+    const created = await createReservation({
+      projectId,
+      agentId: "original-owner",
+      patterns: ["src/local.ts"],
+      mode: "exclusive",
+      ttl: 120,
+    });
+    const localId = created.reservation!.id;
+    expect(
+      (await listReservations({ projectId })).reservations.map(
+        (lease) => lease.id,
+      ),
+    ).toEqual([localId]);
+    insertExternalLease({
+      id: "external-list",
+      projectId,
+      agentId: "external-owner",
+      patterns: ["docs/**"],
+    });
+    insertExternalLease({
+      id: "other-project-list",
+      projectId: "other-project",
+      agentId: "external-owner",
+    });
+    const extendedExpiry = Date.now() + 600_000;
+    sqlite
+      .query(
+        "UPDATE file_reservations SET agent_id = ?, expires_at = ?, renew_count = ? WHERE id = ?",
+      )
+      .run("current-owner", extendedExpiry, 3, localId);
+
+    const filtered = await listReservations({
+      projectId,
+      agentId: "current-owner",
+      filePath: "src/local.ts",
+    });
+    expect(filtered.reservations).toHaveLength(1);
+    expect(filtered.reservations[0]).toMatchObject({
+      id: localId,
+      agentId: "current-owner",
+      renewCount: 3,
+      expiresAt: new Date(extendedExpiry),
+    });
+    expect(
+      (await listReservations({ projectId, agentId: "original-owner" }))
+        .reservations,
+    ).toEqual([]);
+    expect(
+      (
+        await listReservations({ projectId, filePath: "docs/README.md" })
+      ).reservations.map((lease) => lease.id),
+    ).toEqual(["external-list"]);
+
+    filtered.reservations[0]!.patterns.push("uncommitted/**");
+    filtered.reservations[0]!.agentId = "caller-mutation";
+    const fresh = await listReservations({
+      projectId,
+      agentId: "current-owner",
+    });
+    expect(fresh.reservations[0]).toMatchObject({
+      agentId: "current-owner",
+      patterns: ["src/local.ts"],
+    });
+
+    sqlite
+      .query("UPDATE file_reservations SET expires_at = ? WHERE id = ?")
+      .run(Date.now() - 1, "external-list");
+    sqlite.query("DELETE FROM file_reservations WHERE id = ?").run(localId);
+    expect((await listReservations({ projectId })).reservations).toEqual([]);
+    expect(
+      (await listReservations({ projectId: "other-project" })).reservations,
+    ).toHaveLength(1);
+  });
+
+  test("paginates current committed rows when another worker inserts between requests", async () => {
+    const projectId = "durable-list-pagination";
+    const now = Date.now();
+    expect((await listReservations({ projectId })).reservations).toEqual([]);
+    insertExternalLease({
+      id: "external-older",
+      projectId,
+      agentId: "owner",
+      createdAt: now - 3000,
+    });
+    insertExternalLease({
+      id: "external-middle",
+      projectId,
+      agentId: "owner",
+      createdAt: now - 2000,
+    });
+    const first = await listReservations({ projectId, limit: 1 });
+    expect(first.reservations.map((lease) => lease.id)).toEqual([
+      "external-middle",
+    ]);
+    expect(first.hasMore).toBe(true);
+    expect(first.nextCursor).toBeDefined();
+
+    insertExternalLease({
+      id: "external-newer",
+      projectId,
+      agentId: "owner",
+      createdAt: now - 1000,
+    });
+    const next = await listReservations({
+      projectId,
+      limit: 1,
+      startingAfter: first.nextCursor!,
+    });
+    expect(next.reservations.map((lease) => lease.id)).toEqual([
+      "external-older",
+    ]);
+    expect(next.hasMore).toBe(false);
+    const previous = await listReservations({
+      projectId,
+      limit: 1,
+      endingBefore: first.nextCursor!,
+    });
+    expect(previous.reservations.map((lease) => lease.id)).toEqual([
+      "external-newer",
+    ]);
+  });
+
+  test("global statistics reflect external inserts, renewal counts, expiry and release", () => {
+    expect(getReservationStats().totalActive).toBe(0);
+    insertExternalLease({
+      id: "stats-exclusive",
+      projectId: "stats-a",
+      agentId: "owner-a",
+      renewCount: 2,
+    });
+    insertExternalLease({
+      id: "stats-shared",
+      projectId: "stats-b",
+      agentId: "owner-b",
+      mode: "shared",
+      renewCount: 4,
+    });
+    expect(getReservationStats()).toEqual({
+      totalActive: 2,
+      byProject: { "stats-a": 1, "stats-b": 1 },
+      byMode: { exclusive: 1, shared: 1 },
+      averageRenewCount: 3,
+    });
+    sqlite
+      .query("UPDATE file_reservations SET renew_count = ? WHERE id = ?")
+      .run(6, "stats-shared");
+    expect(getReservationStats().averageRenewCount).toBe(4);
+    insertExternalLease({
+      id: "stats-added",
+      projectId: "stats-a",
+      agentId: "owner-c",
+      mode: "shared",
+    });
+    expect(getReservationStats()).toMatchObject({
+      totalActive: 3,
+      byProject: { "stats-a": 2, "stats-b": 1 },
+    });
+
+    sqlite
+      .query("UPDATE file_reservations SET expires_at = ? WHERE id = ?")
+      .run(Date.now() - 1, "stats-exclusive");
+    expect(getReservationStats()).toEqual({
+      totalActive: 2,
+      byProject: { "stats-a": 1, "stats-b": 1 },
+      byMode: { exclusive: 0, shared: 2 },
+      averageRenewCount: 3,
+    });
+    sqlite
+      .query("DELETE FROM file_reservations WHERE id = ?")
+      .run("stats-shared");
+    expect(getReservationStats()).toEqual({
+      totalActive: 1,
+      byProject: { "stats-a": 1 },
+      byMode: { exclusive: 0, shared: 1 },
+      averageRenewCount: 0,
+    });
+  });
+
+  test("agent statistics follow durable ownership and distinguish retained from active leases", () => {
+    insertExternalLease({
+      id: "agent-stats-active",
+      projectId: "agent-stats",
+      agentId: "original-owner",
+    });
+    expect(getAgentConflictStats("original-owner")).toMatchObject({
+      totalReservations: 1,
+      activeReservations: 1,
+    });
+    sqlite
+      .query("UPDATE file_reservations SET agent_id = ? WHERE id = ?")
+      .run("current-owner", "agent-stats-active");
+    expect(getAgentConflictStats("original-owner")).toMatchObject({
+      totalReservations: 0,
+      activeReservations: 0,
+    });
+    expect(getAgentConflictStats("current-owner")).toMatchObject({
+      totalReservations: 1,
+      activeReservations: 1,
+    });
+    insertExternalLease({
+      id: "agent-stats-expired",
+      projectId: "agent-stats",
+      agentId: "current-owner",
+      expiresAt: Date.now() - 1,
+    });
+    expect(getAgentConflictStats("current-owner")).toMatchObject({
+      totalReservations: 2,
+      activeReservations: 1,
+    });
+    sqlite
+      .query("UPDATE file_reservations SET expires_at = ? WHERE id = ?")
+      .run(Date.now() - 1, "agent-stats-active");
+    expect(getAgentConflictStats("current-owner")).toMatchObject({
+      totalReservations: 2,
+      activeReservations: 0,
+    });
+    sqlite
+      .query("DELETE FROM file_reservations WHERE agent_id = ?")
+      .run("current-owner");
+    expect(getAgentConflictStats("current-owner")).toEqual({
+      totalReservations: 0,
+      activeReservations: 0,
+      conflictsCaused: 0,
+      conflictsResolved: 0,
+      conflictRate: 0,
     });
   });
 });

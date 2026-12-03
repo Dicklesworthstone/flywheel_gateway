@@ -19,6 +19,14 @@ import { getCorrelationId } from "../middleware/correlation";
 import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
 import type { MessageType } from "../ws/messages";
+import {
+  _clearRecordedReservationConflictsForTesting,
+  type Conflict,
+  getConflict,
+  getRecordedReservationConflicts,
+  recordReservationConflict,
+  resolveConflict as resolveRecordedConflict,
+} from "./conflict.service";
 import { logger } from "./logger";
 import {
   createReservationConflictEngine,
@@ -46,9 +54,6 @@ const CLEANUP_INTERVAL_MS = 10_000;
 
 /** Warning threshold before expiration (30 seconds) */
 const EXPIRATION_WARNING_MS = 30_000;
-
-/** Retention period for resolved conflicts (24 hours) */
-const RESOLVED_CONFLICT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 // ============================================================================
 // Types
@@ -215,7 +220,6 @@ export interface ResolveConflictResult {
 
 /** In-memory storage for reservations (keyed by reservation ID) */
 const reservationStore: Map<string, FileReservation> = new Map();
-const conflictStore: Map<string, ReservationConflictRecord> = new Map();
 
 /** The conflict detection engine */
 const conflictEngine = createReservationConflictEngine();
@@ -290,97 +294,92 @@ function toConflictReservation(res: FileReservation): Reservation {
 }
 
 function persistReservationToDb(res: FileReservation): void {
-  try {
-    ensureReservationTable();
-    sqlite
-      .query(
-        `INSERT OR REPLACE INTO file_reservations (
+  ensureReservationTable();
+  sqlite
+    .query(
+      `INSERT OR REPLACE INTO file_reservations (
           id, project_id, agent_id, patterns, mode, ttl, created_at, expires_at, renew_count, metadata
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        res.id,
-        res.projectId,
-        res.agentId,
-        JSON.stringify(res.patterns),
-        res.mode,
-        res.ttl,
-        res.createdAt.getTime(),
-        res.expiresAt.getTime(),
-        res.renewCount,
-        JSON.stringify(res.metadata ?? {}),
-      );
-  } catch {
-    // Ignore if sqlite is mocked in unit tests
-  }
+    )
+    .run(
+      res.id,
+      res.projectId,
+      res.agentId,
+      JSON.stringify(res.patterns),
+      res.mode,
+      res.ttl,
+      res.createdAt.getTime(),
+      res.expiresAt.getTime(),
+      res.renewCount,
+      JSON.stringify(res.metadata ?? {}),
+    );
 }
 
-function deleteReservationFromDb(reservationId: string): void {
-  try {
-    ensureReservationTable();
+function deleteExpiredReservationFromDb(
+  reservationId: string,
+  nowMs: number,
+): boolean {
+  ensureReservationTable();
+  return (
     sqlite
-      .query(`DELETE FROM file_reservations WHERE id = ?`)
-      .run(reservationId);
-  } catch {
-    // Ignore if sqlite is mocked
+      .query(`DELETE FROM file_reservations WHERE id = ? AND expires_at <= ?`)
+      .run(reservationId, nowMs).changes === 1
+  );
+}
+
+interface StoredReservation {
+  id: string;
+  project_id: string;
+  agent_id: string;
+  patterns: string;
+  mode: string;
+  ttl: number;
+  created_at: number;
+  expires_at: number;
+  renew_count: number;
+  metadata: string | null;
+}
+
+function restoreReservation(row: StoredReservation): FileReservation {
+  const patterns: unknown = JSON.parse(row.patterns);
+  const metadata: unknown = row.metadata ? JSON.parse(row.metadata) : {};
+  if (
+    !Array.isArray(patterns) ||
+    !patterns.every((pattern) => typeof pattern === "string") ||
+    !metadata ||
+    typeof metadata !== "object" ||
+    Array.isArray(metadata)
+  ) {
+    throw new Error(`Invalid persisted reservation: ${row.id}`);
   }
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    agentId: row.agent_id,
+    patterns,
+    mode: row.mode === "shared" ? "shared" : "exclusive",
+    ttl: row.ttl,
+    createdAt: new Date(row.created_at),
+    expiresAt: new Date(row.expires_at),
+    renewCount: row.renew_count,
+    metadata: metadata as FileReservation["metadata"],
+  };
 }
 
 function hydrateReservationsFromDb(): void {
   if (reservationsHydrated) return;
-  reservationsHydrated = true;
-  try {
-    ensureReservationTable();
-    const nowMs = Date.now();
-    const rows = sqlite
-      .query(`SELECT * FROM file_reservations WHERE expires_at > ?`)
-      .all(nowMs) as Array<{
-      id: string;
-      project_id: string;
-      agent_id: string;
-      patterns: string;
-      mode: string;
-      ttl: number;
-      created_at: number;
-      expires_at: number;
-      renew_count: number;
-      metadata: string | null;
-    }>;
-
-    for (const row of rows) {
-      if (reservationStore.has(row.id)) continue;
-      let patterns: string[] = [];
-      try {
-        patterns = JSON.parse(row.patterns);
-      } catch {
-        patterns = [];
-      }
-      let metadata: { reason?: string; taskId?: string } = {};
-      if (row.metadata) {
-        try {
-          metadata = JSON.parse(row.metadata);
-        } catch {
-          metadata = {};
-        }
-      }
-      const res: FileReservation = {
-        id: row.id,
-        projectId: row.project_id,
-        agentId: row.agent_id,
-        patterns,
-        mode: row.mode === "shared" ? "shared" : "exclusive",
-        ttl: row.ttl,
-        createdAt: new Date(row.created_at),
-        expiresAt: new Date(row.expires_at),
-        renewCount: row.renew_count,
-        metadata,
-      };
-      reservationStore.set(res.id, res);
-      conflictEngine.registerReservation(toConflictReservation(res));
-    }
-  } catch {
-    // Ignore if sqlite is mocked
+  ensureReservationTable();
+  const rows = sqlite
+    .query(`SELECT * FROM file_reservations WHERE expires_at > ?`)
+    .all(Date.now()) as StoredReservation[];
+  for (const row of rows) {
+    if (reservationStore.has(row.id)) continue;
+    const reservation = restoreReservation(row);
+    reservationStore.set(reservation.id, reservation);
+    conflictEngine.registerReservation(toConflictReservation(reservation));
   }
+  // A failed read must remain retryable and must not admit unverified work.
+  reservationsHydrated = true;
 }
 
 /**
@@ -396,36 +395,68 @@ function publishReservationEvent(
   hub.publish(channel, eventType, payload, { workspaceId });
 }
 
-/**
- * Publish a WebSocket event for conflict detection.
- */
-function publishConflictEvent(
-  workspaceId: string,
-  eventType: MessageType,
-  payload: Record<string, unknown>,
-): void {
-  const hub = getHub();
-  const channel: Channel = { type: "workspace:conflicts", workspaceId };
-  hub.publish(channel, eventType, payload, { workspaceId });
-}
-
 function recordConflict(
   conflict: ReservationConflict,
   requesterId: string,
 ): ReservationConflictRecord {
-  const record: ReservationConflictRecord = {
-    conflictId: conflict.conflictId,
+  return toReservationConflictRecord(
+    recordReservationConflict(conflict, requesterId),
+  );
+}
+
+/** Both reservation and conflict APIs read the same durable observation. */
+function toReservationConflictRecord(
+  conflict: Conflict,
+): ReservationConflictRecord {
+  const snapshot = conflict.metadata[
+    "reservationConflict"
+  ] as ReservationConflict;
+  const requesterId = conflict.metadata["requesterId"];
+  if (!snapshot || typeof requesterId !== "string") {
+    throw new Error(
+      "Persisted reservation conflict has no reservation evidence",
+    );
+  }
+  return {
+    conflictId: conflict.id,
     projectId: conflict.projectId,
     type: "reservation_overlap",
-    status: "open",
+    status: conflict.resolvedAt ? "resolved" : "open",
     detectedAt: conflict.detectedAt,
     requesterId,
-    existingReservationId: conflict.existingReservation.id,
-    overlappingPattern: conflict.overlappingPattern,
-    conflict,
+    existingReservationId: snapshot.existingReservation.id,
+    overlappingPattern: snapshot.overlappingPattern,
+    conflict: {
+      ...snapshot,
+      detectedAt: conflict.detectedAt,
+      existingReservation: {
+        ...snapshot.existingReservation,
+        createdAt: new Date(snapshot.existingReservation.createdAt),
+        expiresAt: new Date(snapshot.existingReservation.expiresAt),
+      },
+      resolutions: snapshot.resolutions.map((resolution) => ({
+        ...resolution,
+        ...(resolution.expiresAt && {
+          expiresAt: new Date(resolution.expiresAt),
+        }),
+      })),
+    },
+    ...(conflict.resolvedAt && { resolvedAt: conflict.resolvedAt }),
+    ...(conflict.resolution && {
+      resolutionReason: conflict.resolution.description,
+      ...(conflict.resolution.resolvedBy && {
+        resolvedBy: conflict.resolution.resolvedBy,
+      }),
+    }),
   };
-  conflictStore.set(record.conflictId, record);
-  return record;
+}
+
+function readReservationConflicts(
+  projectId?: string,
+): ReservationConflictRecord[] {
+  return getRecordedReservationConflicts(projectId).map(
+    toReservationConflictRecord,
+  );
 }
 
 function resolveConflictsForReservation(
@@ -433,38 +464,106 @@ function resolveConflictsForReservation(
   reservationId: string,
   reason: string,
   resolvedBy?: string,
+  requestingAgentId?: string,
 ): number {
   let resolvedCount = 0;
-  const now = new Date();
 
-  for (const conflict of conflictStore.values()) {
+  for (const conflict of readReservationConflicts(projectId)) {
     if (
-      conflict.projectId !== projectId ||
       conflict.status !== "open" ||
-      conflict.existingReservationId !== reservationId
+      conflict.existingReservationId !== reservationId ||
+      (requestingAgentId !== undefined &&
+        conflict.requesterId !== requestingAgentId)
     ) {
       continue;
     }
 
-    conflict.status = "resolved";
-    conflict.resolvedAt = now;
-    conflict.resolutionReason = reason;
-    if (resolvedBy !== undefined) {
-      conflict.resolvedBy = resolvedBy;
-    } else {
-      delete conflict.resolvedBy;
-    }
-    resolvedCount++;
-
-    publishConflictEvent(projectId, "conflict.resolved", {
-      conflictId: conflict.conflictId,
-      projectId,
-      resolution: reason,
-      resolvedAt: now.toISOString(),
+    const resolved = resolveRecordedConflict(conflict.conflictId, {
+      type: "auto",
+      description: reason,
+      ...(resolvedBy !== undefined && { resolvedBy }),
     });
+    if (resolved) resolvedCount++;
   }
 
   return resolvedCount;
+}
+
+/** Reconcile leases that expired or changed while this gateway was offline. */
+export function reconcileReservationConflicts(projectId?: string): void {
+  ensureReservationTable();
+  const lookup = sqlite.query(
+    "SELECT agent_id, expires_at FROM file_reservations WHERE id = ? AND project_id = ?",
+  );
+  const now = Date.now();
+  for (const conflict of readReservationConflicts(projectId)) {
+    if (conflict.status !== "open") continue;
+    const lease = lookup.get(
+      conflict.existingReservationId,
+      conflict.projectId,
+    ) as {
+      agent_id: string;
+      expires_at: number;
+    } | null;
+    const reason = !lease
+      ? "reservation_released"
+      : lease.expires_at <= now
+        ? "reservation_expired"
+        : lease.agent_id === conflict.requesterId
+          ? "reservation_transferred"
+          : undefined;
+    if (reason) {
+      resolveRecordedConflict(conflict.conflictId, {
+        type: "auto",
+        description: reason,
+      });
+    }
+  }
+}
+
+/** Check the actual committed leases used by reservation acquisition. */
+export function checkReservationConflictsForProject(
+  projectId: string,
+  requesterId: string,
+  patterns: string[],
+  exclusive: boolean,
+): { hasConflicts: boolean; canProceed: boolean; conflicts: Conflict[] } {
+  const result = checkCommittedReservationPatterns(
+    projectId,
+    requesterId,
+    patterns,
+    exclusive,
+  );
+  return {
+    hasConflicts: result.hasConflicts,
+    canProceed: result.canProceed,
+    conflicts: result.conflicts.map((conflict) =>
+      recordReservationConflict(conflict, requesterId),
+    ),
+  };
+}
+
+function readActiveProjectReservations(projectId: string): FileReservation[] {
+  ensureReservationTable();
+  const rows = sqlite
+    .query(
+      "SELECT * FROM file_reservations WHERE project_id = ? AND expires_at > ?",
+    )
+    .all(projectId, Date.now()) as StoredReservation[];
+  return rows.map(restoreReservation);
+}
+
+function checkCommittedReservationPatterns(
+  projectId: string,
+  requesterId: string,
+  patterns: string[],
+  exclusive: boolean,
+) {
+  const engine = createReservationConflictEngine();
+  for (const reservation of readActiveProjectReservations(projectId)) {
+    engine.registerReservation(toConflictReservation(reservation));
+  }
+  return engine.checkConflicts(projectId, requesterId, patterns, exclusive);
 }
 
 /**
@@ -545,15 +644,43 @@ export async function createReservation(
 
   const exclusive = params.mode === "exclusive";
 
-  // Check for conflicts
-  const conflictResult = conflictEngine.checkConflicts(
-    params.projectId,
-    params.agentId,
-    params.patterns,
-    exclusive,
-  );
+  // Hold SQLite's write lock from the authoritative overlap check through the
+  // insert. Two gateway processes cannot both admit overlapping exclusive work.
+  ensureReservationTable();
+  const admission = sqlite
+    .transaction(() => {
+      const conflictResult = checkCommittedReservationPatterns(
+        params.projectId,
+        params.agentId,
+        params.patterns,
+        exclusive,
+      );
+      if (conflictResult.hasConflicts) {
+        return { conflictResult, reservation: null };
+      }
+      const now = new Date();
+      const reservation: FileReservation = {
+        id: generateReservationId(),
+        projectId: params.projectId,
+        agentId: params.agentId,
+        patterns: params.patterns,
+        mode: params.mode,
+        ttl,
+        createdAt: now,
+        expiresAt: new Date(now.getTime() + ttl * 1000),
+        renewCount: 0,
+        metadata: {
+          ...(params.reason !== undefined && { reason: params.reason }),
+          ...(params.taskId !== undefined && { taskId: params.taskId }),
+        },
+      };
+      persistReservationToDb(reservation);
+      return { conflictResult, reservation };
+    })
+    .immediate();
+  const { conflictResult, reservation } = admission;
 
-  if (conflictResult.hasConflicts) {
+  if (!reservation) {
     log.info(
       {
         conflictCount: conflictResult.conflicts.length,
@@ -563,21 +690,9 @@ export async function createReservation(
       "Reservation request has conflicts",
     );
 
-    // Publish conflict events
+    // Persist and publish through the common conflict service.
     for (const conflict of conflictResult.conflicts) {
       recordConflict(conflict, params.agentId);
-      publishConflictEvent(params.projectId, "conflict.detected", {
-        conflictId: conflict.conflictId,
-        projectId: params.projectId,
-        pattern: conflict.overlappingPattern,
-        existingReservation: {
-          reservationId: conflict.existingReservation.id,
-          requesterId: conflict.existingReservation.requesterId,
-          expiresAt: conflict.existingReservation.expiresAt.toISOString(),
-        },
-        requestingAgent: params.agentId,
-        detectedAt: new Date().toISOString(),
-      });
     }
 
     return {
@@ -587,30 +702,9 @@ export async function createReservation(
     };
   }
 
-  // Create the reservation
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + ttl * 1000);
-
-  const reservation: FileReservation = {
-    id: generateReservationId(),
-    projectId: params.projectId,
-    agentId: params.agentId,
-    patterns: params.patterns,
-    mode: params.mode,
-    ttl,
-    createdAt: now,
-    expiresAt,
-    renewCount: 0,
-    metadata: {
-      ...(params.reason !== undefined && { reason: params.reason }),
-      ...(params.taskId !== undefined && { taskId: params.taskId }),
-    },
-  };
-
-  // Store in memory, conflict engine, and SQLite
+  // Publish/cache only leases that have actually been committed.
   reservationStore.set(reservation.id, reservation);
   conflictEngine.registerReservation(toConflictReservation(reservation));
-  persistReservationToDb(reservation);
 
   log.info(
     {
@@ -618,7 +712,7 @@ export async function createReservation(
       patterns: params.patterns,
       exclusive,
       ttl,
-      expiresAt: expiresAt.toISOString(),
+      expiresAt: reservation.expiresAt.toISOString(),
     },
     "Reservation created",
   );
@@ -630,8 +724,8 @@ export async function createReservation(
     requesterId: params.agentId,
     patterns: params.patterns,
     exclusive,
-    expiresAt: expiresAt.toISOString(),
-    acquiredAt: now.toISOString(),
+    expiresAt: reservation.expiresAt.toISOString(),
+    acquiredAt: reservation.createdAt.toISOString(),
   });
 
   return {
@@ -650,13 +744,7 @@ export async function createReservation(
 export async function checkReservation(
   params: CheckReservationParams,
 ): Promise<CheckReservationResult> {
-  hydrateReservationsFromDb();
-  const now = new Date();
-
-  // Get all active reservations for the project
-  const projectReservations = Array.from(reservationStore.values()).filter(
-    (r) => r.projectId === params.projectId && r.expiresAt > now,
-  );
+  const projectReservations = readActiveProjectReservations(params.projectId);
 
   let allowed = true;
   let blockingReservation: FileReservation | undefined;
@@ -725,7 +813,6 @@ export async function checkReservation(
 export async function releaseReservation(
   params: ReleaseReservationParams,
 ): Promise<ReleaseReservationResult> {
-  hydrateReservationsFromDb();
   const correlationId = getCorrelationId();
   const log = logger.child({
     correlationId,
@@ -733,7 +820,7 @@ export async function releaseReservation(
     agentId: params.agentId,
   });
 
-  const reservation = reservationStore.get(params.reservationId);
+  const reservation = await getReservation(params.reservationId);
 
   if (!reservation) {
     log.warn("Attempt to release non-existent reservation");
@@ -754,9 +841,21 @@ export async function releaseReservation(
     };
   }
 
-  // Remove from stores and SQLite
+  // Recheck the durable owner: a different gateway may have transferred the
+  // lease since it entered this process's cache.
+  ensureReservationTable();
+  const removed = sqlite
+    .query(
+      "DELETE FROM file_reservations WHERE id = ? AND project_id = ? AND agent_id = ?",
+    )
+    .run(params.reservationId, reservation.projectId, params.agentId);
+  if (removed.changes !== 1) {
+    return {
+      released: false,
+      error: "Reservation ownership changed or lease no longer exists",
+    };
+  }
   reservationStore.delete(params.reservationId);
-  deleteReservationFromDb(params.reservationId);
   warnedExpiringReservations.delete(params.reservationId);
   conflictEngine.removeReservation(reservation.projectId, params.reservationId);
   resolveConflictsForReservation(
@@ -808,7 +907,6 @@ export async function transferReservation(
 export async function transferReservations(
   params: TransferReservationsParams,
 ): Promise<TransferReservationsResult> {
-  hydrateReservationsFromDb();
   const ids = new Set(params.reservationIds);
   if (!params.targetAgentId || params.targetAgentId === params.sourceAgentId) {
     return {
@@ -827,7 +925,7 @@ export async function transferReservations(
 
   const reservations: FileReservation[] = [];
   for (const id of ids) {
-    const reservation = reservationStore.get(id);
+    const reservation = await getReservation(id);
     if (!reservation || reservation.expiresAt.getTime() <= Date.now()) {
       return {
         transferred: false,
@@ -926,12 +1024,22 @@ export async function transferReservations(
   // separates the persisted transaction, cache changes, or conflict index changes.
   for (const reservation of reservations) {
     reservation.agentId = params.targetAgentId;
+    reservationStore.set(reservation.id, reservation);
     conflictEngine.removeReservation(reservation.projectId, reservation.id);
     conflictEngine.registerReservation(toConflictReservation(reservation));
   }
 
   for (const reservation of reservations) {
     try {
+      // A transfer only settles conflicts for the receiving requester. Other
+      // waiting agents still cannot access the exclusively held files.
+      resolveConflictsForReservation(
+        reservation.projectId,
+        reservation.id,
+        "reservation_transferred",
+        params.sourceAgentId,
+        params.targetAgentId,
+      );
       publishReservationEvent(reservation.projectId, "reservation.acquired", {
         reservationId: reservation.id,
         projectId: reservation.projectId,
@@ -963,7 +1071,6 @@ export async function transferReservations(
 export async function renewReservation(
   params: RenewReservationParams,
 ): Promise<RenewReservationResult> {
-  hydrateReservationsFromDb();
   const correlationId = getCorrelationId();
   const log = logger.child({
     correlationId,
@@ -971,50 +1078,82 @@ export async function renewReservation(
     agentId: params.agentId,
   });
 
-  const reservation = reservationStore.get(params.reservationId);
+  // Read the durable owner and lease terms under the write lock. A lease that
+  // expires while waiting for another writer must be reacquired, not revived
+  // after another agent has reserved the same files.
+  ensureReservationTable();
+  const renewal = sqlite
+    .transaction(() => {
+      const row = sqlite
+        .query("SELECT * FROM file_reservations WHERE id = ?")
+        .get(params.reservationId) as StoredReservation | null;
+      if (!row) {
+        log.warn("Attempt to renew non-existent reservation");
+        return { renewed: false as const, error: "Reservation not found" };
+      }
+      const reservation = restoreReservation(row);
+      if (reservation.agentId !== params.agentId) {
+        log.warn(
+          { holderId: reservation.agentId },
+          "Attempt to renew reservation by non-holder",
+        );
+        return {
+          renewed: false as const,
+          error: "Agent does not hold this reservation",
+        };
+      }
+      const now = new Date();
+      if (reservation.expiresAt <= now) {
+        return {
+          renewed: false as const,
+          error: "Reservation expired; acquire a new reservation",
+        };
+      }
+      if (reservation.renewCount >= MAX_RENEWALS) {
+        log.warn(
+          { renewCount: reservation.renewCount, maxRenewals: MAX_RENEWALS },
+          "Reservation renewal limit reached",
+        );
+        return {
+          renewed: false as const,
+          error: `Maximum renewals (${MAX_RENEWALS}) reached`,
+        };
+      }
 
-  if (!reservation) {
-    log.warn("Attempt to renew non-existent reservation");
-    return {
-      renewed: false,
-      error: "Reservation not found",
-    };
-  }
+      const additionalTtl = params.additionalTtl ?? reservation.ttl;
+      const cappedTtl = Math.min(additionalTtl, MAX_TTL_SECONDS);
+      const newExpiresAt = new Date(
+        reservation.expiresAt.getTime() + cappedTtl * 1000,
+      );
+      const renewed = sqlite
+        .query(
+          `UPDATE file_reservations SET expires_at = ?, renew_count = renew_count + 1
+         WHERE id = ? AND agent_id = ? AND renew_count = ? AND expires_at = ? AND expires_at > ?`,
+        )
+        .run(
+          newExpiresAt.getTime(),
+          reservation.id,
+          params.agentId,
+          reservation.renewCount,
+          reservation.expiresAt.getTime(),
+          now.getTime(),
+        );
+      if (renewed.changes !== 1) {
+        return {
+          renewed: false as const,
+          error: "Reservation ownership or lease terms changed",
+        };
+      }
+      return { renewed: true as const, reservation, newExpiresAt, now };
+    })
+    .immediate();
+  if (!renewal.renewed) return renewal;
 
-  if (reservation.agentId !== params.agentId) {
-    log.warn(
-      { holderId: reservation.agentId },
-      "Attempt to renew reservation by non-holder",
-    );
-    return {
-      renewed: false,
-      error: "Agent does not hold this reservation",
-    };
-  }
-
-  if (reservation.renewCount >= MAX_RENEWALS) {
-    log.warn(
-      { renewCount: reservation.renewCount, maxRenewals: MAX_RENEWALS },
-      "Reservation renewal limit reached",
-    );
-    return {
-      renewed: false,
-      error: `Maximum renewals (${MAX_RENEWALS}) reached`,
-    };
-  }
-
-  // Calculate new expiration time
-  // Extend from max(now, current expiry) to prevent shortening
-  const now = new Date();
-  const baseTime = reservation.expiresAt > now ? reservation.expiresAt : now;
-  const additionalTtl = params.additionalTtl ?? reservation.ttl;
-  const cappedTtl = Math.min(additionalTtl, MAX_TTL_SECONDS);
-  const newExpiresAt = new Date(baseTime.getTime() + cappedTtl * 1000);
-
-  // Update reservation
+  const { reservation, newExpiresAt, now } = renewal;
+  const baseTime = reservation.expiresAt;
   reservation.expiresAt = newExpiresAt;
   reservation.renewCount++;
-  persistReservationToDb(reservation);
+  reservationStore.set(reservation.id, reservation);
 
   // Reset warning flag so we warn again when next expiration approaches
   warnedExpiringReservations.delete(reservation.id);
@@ -1057,12 +1196,7 @@ export async function renewReservation(
 export async function listReservations(
   params: ListReservationsParams,
 ): Promise<ListReservationsResult> {
-  hydrateReservationsFromDb();
-  const now = new Date();
-
-  let reservations = Array.from(reservationStore.values()).filter(
-    (r) => r.projectId === params.projectId && r.expiresAt > now,
-  );
+  let reservations = readActiveProjectReservations(params.projectId);
 
   // Filter by agent if specified
   if (params.agentId) {
@@ -1187,16 +1321,18 @@ export async function listReservations(
 export async function listConflicts(
   params: ListConflictsParams,
 ): Promise<ListConflictsResult> {
+  reconcileReservationConflicts(params.projectId);
   const limit = Math.min(
     Math.max(1, params.limit ?? DEFAULT_PAGINATION.limit),
     DEFAULT_PAGINATION.maxLimit,
   );
 
-  const conflicts = Array.from(conflictStore.values()).filter((conflict) => {
-    if (conflict.projectId !== params.projectId) return false;
-    if (params.status && conflict.status !== params.status) return false;
-    return true;
-  });
+  const conflicts = readReservationConflicts(params.projectId).filter(
+    (conflict) => {
+      if (params.status && conflict.status !== params.status) return false;
+      return true;
+    },
+  );
 
   // Sort by detection time (newest first)
   conflicts.sort(
@@ -1305,33 +1441,25 @@ export async function listConflicts(
 export async function resolveConflict(
   params: ResolveConflictParams,
 ): Promise<ResolveConflictResult> {
-  const conflict = conflictStore.get(params.conflictId);
-  if (!conflict) {
+  const recorded = getConflict(params.conflictId);
+  if (!recorded?.metadata["reservationConflict"]) {
     return { resolved: false, error: "Conflict not found" };
   }
-
-  if (conflict.status === "resolved") {
-    return { resolved: true, conflict };
+  if (recorded.resolvedAt) {
+    return { resolved: true, conflict: toReservationConflictRecord(recorded) };
   }
-
-  const now = new Date();
-  conflict.status = "resolved";
-  conflict.resolvedAt = now;
-  conflict.resolutionReason = params.reason ?? "manual";
-  if (params.resolvedBy !== undefined) {
-    conflict.resolvedBy = params.resolvedBy;
-  } else {
-    delete conflict.resolvedBy;
-  }
-
-  publishConflictEvent(conflict.projectId, "conflict.resolved", {
-    conflictId: conflict.conflictId,
-    projectId: conflict.projectId,
-    resolution: conflict.resolutionReason,
-    resolvedAt: now.toISOString(),
+  const resolved = resolveRecordedConflict(params.conflictId, {
+    type: "manual",
+    description: params.reason ?? "manual",
+    ...(params.resolvedBy !== undefined && { resolvedBy: params.resolvedBy }),
   });
-
-  return { resolved: true, conflict };
+  // Another gateway may have resolved it after our initial read. Preserve its
+  // recorded attribution rather than replacing it with this request's body.
+  const latest = resolved ?? getConflict(params.conflictId);
+  if (!latest?.resolvedAt) {
+    return { resolved: false, error: "Conflict could not be resolved" };
+  }
+  return { resolved: true, conflict: toReservationConflictRecord(latest) };
 }
 
 /**
@@ -1343,18 +1471,27 @@ export async function resolveConflict(
 export async function getReservation(
   reservationId: string,
 ): Promise<FileReservation | null> {
-  hydrateReservationsFromDb();
-  const reservation = reservationStore.get(reservationId);
-  if (!reservation) {
+  ensureReservationTable();
+  const row = sqlite
+    .query("SELECT * FROM file_reservations WHERE id = ? AND expires_at > ?")
+    .get(reservationId, Date.now()) as StoredReservation | null;
+  const cached = reservationStore.get(reservationId);
+  if (!row) {
+    if (cached) {
+      reservationStore.delete(reservationId);
+      conflictEngine.removeReservation(cached.projectId, reservationId);
+      warnedExpiringReservations.delete(reservationId);
+    }
     return null;
   }
-
-  // Check if expired
-  if (reservation.expiresAt <= new Date()) {
-    return null;
+  const reservation = restoreReservation(row);
+  if (cached && cached.projectId !== reservation.projectId) {
+    conflictEngine.removeReservation(cached.projectId, reservationId);
   }
-
-  return reservation;
+  reservationStore.set(reservationId, reservation);
+  conflictEngine.removeReservation(reservation.projectId, reservationId);
+  conflictEngine.registerReservation(toConflictReservation(reservation));
+  return structuredClone(reservation);
 }
 
 // ============================================================================
@@ -1367,6 +1504,7 @@ export async function getReservation(
  */
 async function cleanupExpiredReservations(): Promise<number> {
   hydrateReservationsFromDb();
+  reconcileReservationConflicts();
   const now = new Date();
   const warningThreshold = new Date(now.getTime() + EXPIRATION_WARNING_MS);
   let cleanedCount = 0;
@@ -1374,8 +1512,16 @@ async function cleanupExpiredReservations(): Promise<number> {
   for (const [id, reservation] of reservationStore) {
     if (reservation.expiresAt <= now) {
       // Expired - remove it
+      if (!deleteExpiredReservationFromDb(id, now.getTime())) {
+        // Another worker renewed or removed it. Discard only our stale cache;
+        // its committed lease and any still-active conflict remain untouched.
+        reservationStore.delete(id);
+        conflictEngine.removeReservation(reservation.projectId, id);
+        warnedExpiringReservations.delete(id);
+        reservationsHydrated = false;
+        continue;
+      }
       reservationStore.delete(id);
-      deleteReservationFromDb(id);
       conflictEngine.removeReservation(reservation.projectId, id);
       cleanedCount++;
 
@@ -1429,30 +1575,6 @@ async function cleanupExpiredReservations(): Promise<number> {
 }
 
 /**
- * Clean up resolved conflicts that are older than the retention period.
- */
-async function cleanupResolvedConflicts(): Promise<number> {
-  const now = new Date();
-  let cleanedCount = 0;
-
-  for (const [id, conflict] of conflictStore) {
-    if (conflict.status === "resolved" && conflict.resolvedAt) {
-      const timeSinceResolved = now.getTime() - conflict.resolvedAt.getTime();
-      if (timeSinceResolved > RESOLVED_CONFLICT_RETENTION_MS) {
-        conflictStore.delete(id);
-        cleanedCount++;
-      }
-    }
-  }
-
-  if (cleanedCount > 0) {
-    logger.debug({ cleanedCount }, "Resolved conflict cleanup completed");
-  }
-
-  return cleanedCount;
-}
-
-/**
  * Start the background cleanup job.
  */
 export function startCleanupJob(): void {
@@ -1463,9 +1585,6 @@ export function startCleanupJob(): void {
   cleanupInterval = setInterval(() => {
     cleanupExpiredReservations().catch((err) => {
       logger.error({ error: err }, "Error in reservation cleanup job");
-    });
-    cleanupResolvedConflicts().catch((err) => {
-      logger.error({ error: err }, "Error in resolved conflict cleanup job");
     });
   }, CLEANUP_INTERVAL_MS);
 
@@ -1503,11 +1622,11 @@ export function getReservationStats(): {
   byMode: Record<ReservationMode, number>;
   averageRenewCount: number;
 } {
-  hydrateReservationsFromDb();
-  const now = new Date();
-  const active = Array.from(reservationStore.values()).filter(
-    (r) => r.expiresAt > now,
-  );
+  ensureReservationTable();
+  const rows = sqlite
+    .query("SELECT * FROM file_reservations WHERE expires_at > ?")
+    .all(Date.now()) as StoredReservation[];
+  const active = rows.map(restoreReservation);
 
   const byProject: Record<string, number> = {};
   const byMode: Record<ReservationMode, number> = { exclusive: 0, shared: 0 };
@@ -1532,8 +1651,11 @@ export function getReservationStats(): {
  * Get conflict statistics for a specific agent.
  * Useful for agent analytics and performance tracking.
  *
- * @returns conflictRate - Percentage of conflicts relative to successful reservations.
- *   A rate > 100% means the agent caused more conflicts than successful reservations.
+ * Counts retained durable leases rather than a lifetime acquisition history.
+ * Expired rows remain in the total until cleanup removes them.
+ *
+ * @returns conflictRate - Conflicts per retained reservation, expressed as a percentage.
+ *   A rate > 100% means there are more observed conflicts than retained leases.
  */
 export function getAgentConflictStats(agentId: string): {
   totalReservations: number;
@@ -1542,40 +1664,43 @@ export function getAgentConflictStats(agentId: string): {
   conflictsResolved: number;
   conflictRate: number;
 } {
-  hydrateReservationsFromDb();
-  const now = new Date();
+  ensureReservationTable();
+  reconcileReservationConflicts();
+  const conflicts = readReservationConflicts();
 
-  // Count reservations for this agent
-  const agentReservations = Array.from(reservationStore.values()).filter(
-    (r) => r.agentId === agentId,
-  );
-  const activeReservations = agentReservations.filter(
-    (r) => r.expiresAt > now,
-  ).length;
+  const { totalReservations, activeReservations } = sqlite
+    .query(`SELECT COUNT(*) AS totalReservations,
+      COALESCE(SUM(CASE WHEN expires_at > ? THEN 1 ELSE 0 END), 0) AS activeReservations
+      FROM file_reservations WHERE agent_id = ?`)
+    .get(Date.now(), agentId) as {
+    totalReservations: number;
+    activeReservations: number;
+  };
 
   // Count conflicts caused by this agent (they requested and conflicted)
-  const conflictsCaused = Array.from(conflictStore.values()).filter(
+  const conflictsCaused = conflicts.filter(
     (c) => c.requesterId === agentId,
   ).length;
 
   // Count conflicts resolved by this agent
-  const conflictsResolved = Array.from(conflictStore.values()).filter(
+  const conflictsResolved = conflicts.filter(
     (c) => c.status === "resolved" && c.resolvedBy === agentId,
   ).length;
 
-  // Calculate conflict rate as a ratio of conflicts to successful reservations.
+  // Calculate conflicts per retained lease, not a failed-attempt or lifetime rate.
   // Note: This is "conflicts per reservation" rather than "failed attempt rate"
   // because one failed attempt can cause multiple conflict records if it
   // overlaps with multiple existing reservations. A rate > 100% is possible
   // if conflicts outnumber successful reservations.
   //
-  // Edge case: If agent has no successful reservations but has conflicts,
-  // we return 100% per conflict to indicate high conflict rate.
+  // Without retained leases there is no denominator. Preserve the existing
+  // pressure indicator of 100 points per observed conflict; it is not evidence
+  // that every historical acquisition attempt failed.
   let conflictRate: number;
-  if (agentReservations.length > 0) {
-    conflictRate = (conflictsCaused / agentReservations.length) * 100;
+  if (totalReservations > 0) {
+    conflictRate = (conflictsCaused / totalReservations) * 100;
   } else if (conflictsCaused > 0) {
-    // All attempts failed - return 100% per conflict as a high-conflict indicator
+    // No retained denominator - use the existing high-conflict indicator.
     conflictRate = conflictsCaused * 100;
   } else {
     // No reservations and no conflicts
@@ -1583,7 +1708,7 @@ export function getAgentConflictStats(agentId: string): {
   }
 
   return {
-    totalReservations: agentReservations.length,
+    totalReservations,
     activeReservations,
     conflictsCaused,
     conflictsResolved,
@@ -1598,8 +1723,9 @@ export function getAgentConflictStats(agentId: string): {
  * simple "how many conflicts are happening right now?" number.
  */
 export function getActiveReservationConflictCount(agentId: string): number {
+  reconcileReservationConflicts();
   let count = 0;
-  for (const conflict of conflictStore.values()) {
+  for (const conflict of readReservationConflicts()) {
     if (conflict.status !== "open") continue;
     if (conflict.requesterId === agentId) {
       count++;
@@ -1626,7 +1752,7 @@ export function _clearAllReservations(): void {
   }
   reservationStore.clear();
   warnedExpiringReservations.clear();
-  conflictStore.clear();
+  _clearRecordedReservationConflictsForTesting();
   reservationsHydrated = true;
   try {
     ensureReservationTable();

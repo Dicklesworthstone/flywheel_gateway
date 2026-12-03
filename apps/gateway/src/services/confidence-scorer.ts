@@ -228,7 +228,7 @@ function calculatePriorityDifferential(
       reason: "no_priority_data",
       delta: -5,
     });
-    return MAX_PRIORITY_POINTS / 2; // Neutral score
+    return 0;
   }
 
   if (!requesting || !holding) {
@@ -236,7 +236,7 @@ function calculatePriorityDifferential(
       reason: "partial_priority_data",
       delta: -3,
     });
-    return MAX_PRIORITY_POINTS * 0.6;
+    return 0;
   }
 
   const requestingValue = PRIORITY_VALUES[requesting.priority] ?? 2;
@@ -253,7 +253,10 @@ function calculatePriorityDifferential(
   }
 
   // Same priority - check urgency scores if available
-  if (requesting.urgency !== undefined && holding.urgency !== undefined) {
+  if (
+    typeof requesting.urgency === "number" &&
+    typeof holding.urgency === "number"
+  ) {
     const urgencyDiff = Math.abs(requesting.urgency - holding.urgency);
     if (urgencyDiff > 0.5) {
       return MAX_PRIORITY_POINTS * 0.65;
@@ -281,7 +284,7 @@ function calculateProgressCertainty(
       reason: "no_progress_data",
       delta: -3,
     });
-    return MAX_PROGRESS_POINTS * 0.5;
+    return 0;
   }
 
   // More complete = more confidence
@@ -341,7 +344,7 @@ function calculateHistoricalMatch(
       reason: "no_historical_data",
       delta: -5,
     });
-    return MAX_HISTORY_POINTS * 0.4;
+    return 0;
   }
 
   // Find success rate for this strategy
@@ -354,13 +357,13 @@ function calculateHistoricalMatch(
       reason: "no_strategy_history",
       delta: -3,
     });
-    return MAX_HISTORY_POINTS * 0.5;
+    return 0;
   }
 
   const totalAttempts =
     strategyOutcome.successCount + strategyOutcome.failureCount;
   if (totalAttempts === 0) {
-    return MAX_HISTORY_POINTS * 0.5;
+    return 0;
   }
 
   const successRate = strategyOutcome.successCount / totalAttempts;

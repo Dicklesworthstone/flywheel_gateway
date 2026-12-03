@@ -89,8 +89,8 @@ export interface ResolutionSuggestion {
   rationale: string;
   /** Whether this conflict qualifies for auto-resolution */
   autoResolutionEligible: boolean;
-  /** Estimated time to resolution in milliseconds */
-  estimatedResolutionTime: number;
+  /** Estimated time in milliseconds, or null when no measured basis exists. */
+  estimatedResolutionTime: number | null;
   /** Potential risks with this resolution approach */
   risks: RiskAssessment[];
   /** When this suggestion was created */
@@ -220,7 +220,7 @@ export interface EscalationContext {
   involvedAgents: Array<{
     agentId: string;
     currentTask: string;
-    progress: number;
+    progress: number | null;
     priority: string;
   }>;
   /** What the system tried before escalating */
@@ -271,10 +271,10 @@ export interface ConfidenceAdjustment {
  * Projected outcome of applying a strategy.
  */
 export interface OutcomeProjection {
-  /** Probability of successful resolution (0-100) */
-  successProbability: number;
-  /** Expected time to resolution in milliseconds */
-  estimatedTimeMs: number;
+  /** Probability of success (0-100), or null without outcome evidence. */
+  successProbability: number | null;
+  /** Expected time in milliseconds, or null without a measured basis. */
+  estimatedTimeMs: number | null;
   /** Expected impact on involved agents */
   agentImpact: Record<string, "none" | "minimal" | "moderate" | "significant">;
   /** Potential side effects */
@@ -303,8 +303,8 @@ export interface RiskAssessment {
   severity: "low" | "medium" | "high" | "critical";
   /** Description of the risk */
   description: string;
-  /** Probability of risk materializing (0-100) */
-  probability: number;
+  /** Probability of risk (0-100), or null when not measured. */
+  probability: number | null;
   /** Possible mitigation */
   mitigation?: string;
 }
@@ -354,7 +354,7 @@ export interface BvPriorityInfo {
   /** Priority level (P0-P4) */
   priority: "P0" | "P1" | "P2" | "P3" | "P4";
   /** Urgency rating */
-  urgency: number;
+  urgency: number | null;
   /** Business value score */
   businessValue?: number;
   /** Deadline if any */
@@ -436,6 +436,8 @@ export interface ResolutionResult {
 export interface ResolutionAuditRecord {
   /** Unique audit record ID */
   id: string;
+  /** Project containing the observed conflict */
+  projectId: string;
   /** Correlation ID for tracing */
   correlationId: string;
   /** The conflict that was resolved */

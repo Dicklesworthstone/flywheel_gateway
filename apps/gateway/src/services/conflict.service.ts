@@ -16,11 +16,20 @@ import {
   DEFAULT_PAGINATION,
   decodeCursor,
 } from "@flywheel/shared/api/pagination";
+import { sqlite } from "../db";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
 import {
+  kvClearNamespace,
+  kvDelete,
+  kvGet,
+  kvGetAll,
+  kvSet,
+} from "./kv-persistence.service";
+import {
   type Reservation,
+  type ReservationConflict,
   ReservationConflictEngine,
 } from "./reservation-conflicts";
 
@@ -132,18 +141,104 @@ const activeConflicts = new Map<string, Conflict>();
 
 /** Conflict history (most recent first) */
 const conflictHistory: Conflict[] = [];
-const MAX_HISTORY_SIZE = 500;
+const CONFLICT_NAMESPACE = "coordination_conflicts";
+const CONFLICT_CONFIG_NAMESPACE = "coordination_conflict_config";
 
 /** Recent resource accesses for contention detection */
 const recentAccesses: ResourceAccess[] = [];
 const MAX_ACCESSES = 1000;
-const contentionByResource = new Map<string, string>();
+const observedResolutions = new Set<string>();
 
 /** Reservation conflict engine instance */
 const reservationEngine = new ReservationConflictEngine();
 
 /** Alert configuration */
 let alertConfig = { ...DEFAULT_ALERT_CONFIG };
+
+type StoredConflict = Omit<
+  Conflict,
+  "detectedAt" | "resolvedAt" | "resolution"
+> & {
+  detectedAt: string;
+  resolvedAt?: string;
+  resolution?: Omit<ConflictResolution, "resolvedAt"> & { resolvedAt: string };
+};
+
+function restoreConflict(stored: StoredConflict): Conflict {
+  const {
+    detectedAt: detected,
+    resolvedAt: resolved,
+    resolution,
+    ...rest
+  } = stored;
+  const detectedAt = new Date(detected);
+  const resolvedAt = resolved ? new Date(resolved) : undefined;
+  const restoredResolution = resolution
+    ? { ...resolution, resolvedAt: new Date(resolution.resolvedAt) }
+    : undefined;
+  if (
+    !Number.isFinite(detectedAt.getTime()) ||
+    (resolvedAt && !Number.isFinite(resolvedAt.getTime())) ||
+    (restoredResolution &&
+      !Number.isFinite(restoredResolution.resolvedAt.getTime()))
+  ) {
+    throw new Error(`Invalid persisted conflict timestamps: ${stored.id}`);
+  }
+  return {
+    ...rest,
+    detectedAt,
+    ...(resolvedAt && { resolvedAt }),
+    ...(restoredResolution && { resolution: restoredResolution }),
+  };
+}
+
+function readStoredConflicts(): Conflict[] {
+  return kvGetAll<StoredConflict>(CONFLICT_NAMESPACE, { required: true }).map(
+    ({ value }) => restoreConflict(value),
+  );
+}
+
+/** Acknowledged observations cannot produce another collision on the next scan. */
+function forgetResolvedObservations(conflict: Conflict): void {
+  if (!conflict.resolvedAt || observedResolutions.has(conflict.id)) return;
+  if (conflict.type === "resource_contention") {
+    for (let index = recentAccesses.length - 1; index >= 0; index--) {
+      const access = recentAccesses[index]!;
+      if (
+        access.projectId === conflict.projectId &&
+        conflict.affectedResources.includes(access.resourceId) &&
+        access.timestamp <= conflict.resolvedAt
+      ) {
+        recentAccesses.splice(index, 1);
+      }
+    }
+  }
+  observedResolutions.add(conflict.id);
+}
+
+/** SQLite is authoritative, including decisions made by another gateway process. */
+function refreshConflictState(): void {
+  const conflicts = readStoredConflicts();
+  conflicts.sort(
+    (a, b) =>
+      b.detectedAt.getTime() - a.detectedAt.getTime() ||
+      b.id.localeCompare(a.id),
+  );
+  activeConflicts.clear();
+  conflictHistory.length = 0;
+  for (const conflict of conflicts) {
+    conflictHistory.push(conflict);
+    if (conflict.resolvedAt) forgetResolvedObservations(conflict);
+    else activeConflicts.set(conflict.id, conflict);
+  }
+}
+
+function readConflict(conflictId: string): Conflict | undefined {
+  const stored = kvGet<StoredConflict>(CONFLICT_NAMESPACE, conflictId, {
+    required: true,
+  });
+  return stored ? restoreConflict(stored) : undefined;
+}
 
 // ============================================================================
 // Core Functions
@@ -172,29 +267,66 @@ function createConflict(
   involvedAgents: string[],
   affectedResources: string[],
   metadata: Record<string, unknown> = {},
+  observation?: { id: string; detectedAt: Date },
 ): Conflict {
   const log = getLogger();
   const correlationId = getCorrelationId();
 
   const conflict: Conflict = {
-    id: generateConflictId(),
+    id: observation?.id ?? generateConflictId(),
     type,
     severity,
     projectId,
     involvedAgents,
     affectedResources,
-    detectedAt: new Date(),
+    detectedAt: observation?.detectedAt ?? new Date(),
     metadata,
   };
 
-  // Store in active conflicts
-  activeConflicts.set(conflict.id, conflict);
+  // Initialize storage before the transaction, then recheck under its write lock.
+  // A replay never overwrites the original observation or its operator decision.
+  const replayed = readConflict(conflict.id);
+  if (replayed) return replayed;
+  const saved = sqlite
+    .transaction(() => {
+      const existing = readConflict(conflict.id);
+      if (existing) return { conflict: existing, event: undefined };
+      if (type === "resource_contention") {
+        const active = readStoredConflicts().find(
+          (candidate) =>
+            !candidate.resolvedAt &&
+            candidate.type === type &&
+            candidate.projectId === projectId &&
+            candidate.affectedResources.length === affectedResources.length &&
+            affectedResources.every((resource) =>
+              candidate.affectedResources.includes(resource),
+            ),
+        );
+        if (active) {
+          const newAgents = involvedAgents.filter(
+            (agentId) => !active.involvedAgents.includes(agentId),
+          );
+          const updated = {
+            ...active,
+            involvedAgents: [...active.involvedAgents, ...newAgents],
+            metadata,
+          };
+          kvSet(CONFLICT_NAMESPACE, active.id, updated, { required: true });
+          return {
+            conflict: updated,
+            event: newAgents.length ? ("conflict.updated" as const) : undefined,
+          };
+        }
+      }
+      kvSet(CONFLICT_NAMESPACE, conflict.id, conflict, { required: true });
+      return { conflict, event: "conflict.detected" as const };
+    })
+    .immediate();
 
-  // Add to history
-  conflictHistory.unshift(conflict);
-  if (conflictHistory.length > MAX_HISTORY_SIZE) {
-    conflictHistory.pop();
-  }
+  // Observers only see committed state. Failure to persist is never reported as success.
+  if (saved.event) publishConflictEvent(saved.event, saved.conflict);
+  if (saved.event !== "conflict.detected")
+    return structuredClone(saved.conflict);
 
   log.info(
     {
@@ -210,10 +342,7 @@ function createConflict(
     `[CONFLICT] Detected ${type} conflict`,
   );
 
-  // Publish WebSocket event
-  publishConflictEvent("conflict.detected", conflict);
-
-  return conflict;
+  return structuredClone(saved.conflict);
 }
 
 /**
@@ -299,19 +428,7 @@ export function checkReservationConflicts(
 
   // Convert reservation conflicts to full conflicts
   const fullConflicts = result.conflicts.map((rc) =>
-    createConflict(
-      "reservation_overlap",
-      "warning",
-      projectId,
-      [requesterId, rc.existingReservation.requesterId],
-      rc.requestedPatterns,
-      {
-        overlappingPattern: rc.overlappingPattern,
-        existingReservationId: rc.existingReservation.id,
-        existingPatterns: rc.existingReservation.patterns,
-        resolutions: rc.resolutions,
-      },
-    ),
+    recordReservationConflict(rc, requesterId),
   );
 
   return {
@@ -319,6 +436,57 @@ export function checkReservationConflicts(
     canProceed: result.canProceed,
     conflicts: fullConflicts,
   };
+}
+
+/** Share a durable identity between a real reservation failure and the dashboard. */
+export function recordReservationConflict(
+  conflict: ReservationConflict,
+  requesterId: string,
+): Conflict {
+  if (
+    conflict.projectId !== conflict.existingReservation.projectId ||
+    !requesterId ||
+    requesterId === conflict.existingReservation.requesterId
+  ) {
+    throw new Error(
+      "Reservation conflict requires distinct participants in one project",
+    );
+  }
+  return createConflict(
+    "reservation_overlap",
+    "warning",
+    conflict.projectId,
+    [requesterId, conflict.existingReservation.requesterId],
+    conflict.requestedPatterns,
+    {
+      reservationConflict: conflict,
+      requesterId,
+      overlappingPattern: conflict.overlappingPattern,
+      existingReservationId: conflict.existingReservation.id,
+      existingPatterns: conflict.existingReservation.patterns,
+      resolutions: conflict.resolutions,
+    },
+    { id: conflict.conflictId, detectedAt: conflict.detectedAt },
+  );
+}
+
+/** All reservation records, including observations beyond the first history page. */
+export function getRecordedReservationConflicts(
+  projectId?: string,
+): Conflict[] {
+  return readStoredConflicts().filter(
+    (conflict) =>
+      conflict.type === "reservation_overlap" &&
+      (!projectId || conflict.projectId === projectId) &&
+      conflict.metadata["reservationConflict"] !== undefined,
+  );
+}
+
+/** Test fixture cleanup must not erase independent driver file-contention records. */
+export function _clearRecordedReservationConflictsForTesting(): void {
+  for (const conflict of getRecordedReservationConflicts()) {
+    kvDelete(CONFLICT_NAMESPACE, conflict.id, { required: true });
+  }
 }
 
 // ============================================================================
@@ -575,6 +743,7 @@ export function detectResourceContention(
   windowMs = 5000,
   resourceId?: string,
 ): Conflict[] {
+  refreshConflictState();
   const conflicts: Conflict[] = [];
   const now = Date.now();
   const cutoff = now - windowMs;
@@ -600,9 +769,6 @@ export function detectResourceContention(
   for (const [resourceId, accesses] of byResource) {
     if (hasContention(accesses)) {
       const uniqueAgents = [...new Set(accesses.map((a) => a.agentId))];
-      const key = JSON.stringify([projectId, resourceId]);
-      const existingId = contentionByResource.get(key);
-      const existing = existingId ? activeConflicts.get(existingId) : undefined;
       const metadata = {
         accessCount: accesses.length,
         windowMs,
@@ -611,28 +777,16 @@ export function detectResourceContention(
           Math.max(...accesses.map((a) => a.timestamp.getTime())),
         ).toISOString(),
       };
-      if (existing) {
-        const newAgents = uniqueAgents.filter(
-          (agentId) => !existing.involvedAgents.includes(agentId),
-        );
-        existing.involvedAgents.push(...newAgents);
-        existing.metadata = metadata;
-        if (newAgents.length > 0) {
-          publishConflictEvent("conflict.updated", existing);
-        }
-        conflicts.push(existing);
-      } else {
-        const conflict = createConflict(
+      conflicts.push(
+        createConflict(
           "resource_contention",
           "warning",
           projectId,
           uniqueAgents,
           [resourceId],
           metadata,
-        );
-        contentionByResource.set(key, conflict.id);
-        conflicts.push(conflict);
-      }
+        ),
+      );
     }
   }
 
@@ -711,6 +865,7 @@ export interface ListActiveConflictsResult {
 export function getActiveConflicts(
   params: ListActiveConflictsParams = {},
 ): ListActiveConflictsResult {
+  refreshConflictState();
   let conflicts = Array.from(activeConflicts.values());
 
   if (params.type?.length) {
@@ -733,7 +888,10 @@ export function getActiveConflicts(
     const severityDiff =
       SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity];
     if (severityDiff !== 0) return severityDiff;
-    return b.detectedAt.getTime() - a.detectedAt.getTime();
+    return (
+      b.detectedAt.getTime() - a.detectedAt.getTime() ||
+      b.id.localeCompare(a.id)
+    );
   });
 
   // Apply cursor-based pagination
@@ -778,7 +936,7 @@ export function getActiveConflicts(
       : pageItems;
 
   const result: ListActiveConflictsResult = {
-    conflicts: resultItems,
+    conflicts: structuredClone(resultItems),
     hasMore,
   };
 
@@ -802,16 +960,15 @@ export function getActiveConflicts(
  * Get a specific conflict by ID.
  */
 export function getConflict(conflictId: string): Conflict | undefined {
-  return (
-    activeConflicts.get(conflictId) ||
-    conflictHistory.find((c) => c.id === conflictId)
-  );
+  return readConflict(conflictId);
 }
 
 /**
  * Parameters for listing conflict history.
  */
 export interface ListConflictHistoryParams {
+  projectId?: string;
+  agentId?: string;
   limit?: number;
   startingAfter?: string;
   endingBefore?: string;
@@ -836,7 +993,13 @@ export interface ListConflictHistoryResult {
 export function getConflictHistory(
   params: ListConflictHistoryParams = {},
 ): ListConflictHistoryResult {
-  const total = conflictHistory.length;
+  refreshConflictState();
+  const history = conflictHistory.filter(
+    (conflict) =>
+      (!params.projectId || conflict.projectId === params.projectId) &&
+      (!params.agentId || conflict.involvedAgents.includes(params.agentId)),
+  );
+  const total = history.length;
   const limit = params.limit ?? DEFAULT_PAGINATION.limit;
   let startIndex = 0;
   let endIndex: number | undefined;
@@ -845,7 +1008,7 @@ export function getConflictHistory(
   if (params.startingAfter) {
     const decoded = decodeCursor(params.startingAfter);
     if (decoded) {
-      const cursorIndex = conflictHistory.findIndex((c) => c.id === decoded.id);
+      const cursorIndex = history.findIndex((c) => c.id === decoded.id);
       if (cursorIndex >= 0) {
         startIndex = cursorIndex + 1;
       }
@@ -854,7 +1017,7 @@ export function getConflictHistory(
     isBackward = true;
     const decoded = decodeCursor(params.endingBefore);
     if (decoded) {
-      const cursorIndex = conflictHistory.findIndex((c) => c.id === decoded.id);
+      const cursorIndex = history.findIndex((c) => c.id === decoded.id);
       if (cursorIndex >= 0) {
         startIndex = Math.max(0, cursorIndex - limit);
         endIndex = cursorIndex; // End before the cursor item
@@ -866,7 +1029,7 @@ export function getConflictHistory(
   // For backward pagination, fetch exactly from startIndex to cursorIndex
   const sliceEnd =
     isBackward && endIndex !== undefined ? endIndex : startIndex + limit + 1;
-  const pageItems = conflictHistory.slice(startIndex, sliceEnd);
+  const pageItems = history.slice(startIndex, sliceEnd);
   // For backward pagination, hasMore indicates items exist at earlier indices
   const hasMore = isBackward ? startIndex > 0 : pageItems.length > limit;
   // For forward pagination, trim to limit if we got limit+1
@@ -878,7 +1041,7 @@ export function getConflictHistory(
       : pageItems;
 
   const result: ListConflictHistoryResult = {
-    conflicts: resultItems,
+    conflicts: structuredClone(resultItems),
     total,
     hasMore,
   };
@@ -909,36 +1072,23 @@ export function resolveConflict(
   conflictId: string,
   resolution: Omit<ConflictResolution, "resolvedAt">,
 ): Conflict | undefined {
-  const conflict = activeConflicts.get(conflictId);
+  if (!readConflict(conflictId)) return undefined;
+  const conflict = sqlite
+    .transaction(() => {
+      const current = readConflict(conflictId);
+      if (!current || current.resolvedAt) return undefined;
+      const resolvedAt = new Date();
+      const resolved: Conflict = {
+        ...current,
+        resolution: { ...resolution, resolvedAt },
+        resolvedAt,
+      };
+      kvSet(CONFLICT_NAMESPACE, conflictId, resolved, { required: true });
+      return resolved;
+    })
+    .immediate();
   if (!conflict) return undefined;
-
-  conflict.resolution = {
-    ...resolution,
-    resolvedAt: new Date(),
-  };
-  conflict.resolvedAt = conflict.resolution.resolvedAt;
-
-  // Remove from active, keep in history
-  activeConflicts.delete(conflictId);
-  if (conflict.type === "resource_contention") {
-    for (const resourceId of conflict.affectedResources) {
-      contentionByResource.delete(
-        JSON.stringify([conflict.projectId, resourceId]),
-      );
-    }
-    // An acknowledged collision must not reappear on the next scan solely
-    // because its old observations are still within the detection window.
-    for (let index = recentAccesses.length - 1; index >= 0; index--) {
-      const access = recentAccesses[index]!;
-      if (
-        access.projectId === conflict.projectId &&
-        conflict.affectedResources.includes(access.resourceId) &&
-        access.timestamp <= conflict.resolvedAt
-      ) {
-        recentAccesses.splice(index, 1);
-      }
-    }
-  }
+  forgetResolvedObservations(conflict);
 
   const log = getLogger();
   log.info(
@@ -1086,13 +1236,14 @@ export function getRecommendedActions(conflict: Conflict): RecommendedAction[] {
 /**
  * Get conflict detection statistics.
  */
-export function getConflictStats(): {
+export function getConflictStats(projectId?: string): {
   activeCount: number;
   byType: Record<ConflictType, number>;
   bySeverity: Record<ConflictSeverity, number>;
   last24h: number;
   resolved24h: number;
 } {
+  refreshConflictState();
   const now = Date.now();
   const dayAgo = now - 24 * 60 * 60 * 1000;
 
@@ -1116,6 +1267,7 @@ export function getConflictStats(): {
 
   // Count active conflicts (for byType, bySeverity, and last24h)
   for (const conflict of activeConflicts.values()) {
+    if (projectId && conflict.projectId !== projectId) continue;
     byType[conflict.type]++;
     bySeverity[conflict.severity]++;
     if (conflict.detectedAt.getTime() >= dayAgo) {
@@ -1125,6 +1277,7 @@ export function getConflictStats(): {
 
   // Count historical conflicts (resolved ones not in active)
   for (const conflict of conflictHistory) {
+    if (projectId && conflict.projectId !== projectId) continue;
     // Count resolved conflicts in last 24h
     if (conflict.resolvedAt && conflict.resolvedAt.getTime() >= dayAgo) {
       resolved24h++;
@@ -1139,7 +1292,10 @@ export function getConflictStats(): {
   }
 
   return {
-    activeCount: activeConflicts.size,
+    activeCount: Object.values(byType).reduce(
+      (total, count) => total + count,
+      0,
+    ),
     byType,
     bySeverity,
     last24h,
@@ -1157,14 +1313,22 @@ export function getConflictStats(): {
 export function updateAlertConfig(
   config: Partial<ConflictAlertConfig>,
 ): ConflictAlertConfig {
-  alertConfig = { ...alertConfig, ...config };
-  return alertConfig;
+  alertConfig = { ...getAlertConfig(), ...config };
+  kvSet(CONFLICT_CONFIG_NAMESPACE, "alerts", alertConfig, { required: true });
+  return { ...alertConfig };
 }
 
 /**
  * Get current alert configuration.
  */
 export function getAlertConfig(): ConflictAlertConfig {
+  alertConfig = kvGet<ConflictAlertConfig>(
+    CONFLICT_CONFIG_NAMESPACE,
+    "alerts",
+    {
+      required: true,
+    },
+  ) ?? { ...DEFAULT_ALERT_CONFIG };
   return { ...alertConfig };
 }
 
@@ -1176,9 +1340,17 @@ export function getAlertConfig(): ConflictAlertConfig {
  * Clear all conflict state (for testing).
  */
 export function clearConflictState(): void {
+  kvClearNamespace(CONFLICT_NAMESPACE);
+  kvClearNamespace(CONFLICT_CONFIG_NAMESPACE);
+  _evictConflictCacheForTesting();
+}
+
+/** Simulate process loss without deleting committed observations or decisions. */
+export function _evictConflictCacheForTesting(): void {
   activeConflicts.clear();
   conflictHistory.length = 0;
   recentAccesses.length = 0;
-  contentionByResource.clear();
+  observedResolutions.clear();
   reservationEngine.clear();
+  alertConfig = { ...DEFAULT_ALERT_CONFIG };
 }
