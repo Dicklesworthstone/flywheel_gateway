@@ -265,6 +265,76 @@ describe("DriverRegistry", () => {
       ).rejects.toThrow("No suitable driver found");
     });
 
+    it("does not initialize or probe fallback backends when the preferred type is pinned", async () => {
+      const initialized: string[] = [];
+      for (const type of ["sdk", "claude_code_ws", "acp", "tmux"] as const) {
+        registry.register({
+          type,
+          factory: async () => {
+            initialized.push(type);
+            return createMockDriver(type, type !== "sdk");
+          },
+          description: type,
+          defaultCapabilities: createMockDriver(type).getCapabilities(),
+        });
+      }
+      await expect(
+        registry.selectDriver({ preferredType: "sdk", allowFallback: false }),
+      ).rejects.toThrow("Driver sdk is unhealthy");
+      expect(initialized).toEqual(["sdk"]);
+    });
+
+    it("rejects an incompatible provider pin before creating any backend", async () => {
+      registry.register({
+        type: "sdk",
+        factory: async () => createMockDriver("sdk"),
+        description: "Claude SDK",
+        supportedProviders: ["claude"],
+        defaultCapabilities: createMockDriver("sdk").getCapabilities(),
+      });
+      await expect(
+        registry.selectDriver({
+          preferredType: "sdk",
+          allowFallback: false,
+          provider: "codex",
+        }),
+      ).rejects.toThrow("Driver sdk does not support provider codex");
+      expect(registry.getInstances()).toEqual([]);
+    });
+
+    it("requires an explicit type when fallback is disabled", async () => {
+      await expect(
+        registry.selectDriver({ allowFallback: false }),
+      ).rejects.toThrow("A preferred driver type is required");
+      expect(registry.getInstances()).toEqual([]);
+    });
+
+    it("checks runtime accounting capability instead of trusting registration metadata", async () => {
+      const unmetered = createMockDriver("sdk");
+      let probes = 0;
+      unmetered.isHealthy = async () => {
+        probes++;
+        return true;
+      };
+      registry.register({
+        type: "sdk",
+        factory: async () => unmetered,
+        description: "SDK configured without accounting",
+        defaultCapabilities: {
+          ...unmetered.getCapabilities(),
+          usageAccounting: true,
+        },
+      });
+      await expect(
+        registry.selectDriver({
+          preferredType: "sdk",
+          allowFallback: false,
+          requiredCapabilities: ["usageAccounting"],
+        }),
+      ).rejects.toThrow("Driver sdk lacks required runtime capabilities");
+      expect(probes).toBe(0);
+    });
+
     it("skips a healthy preferred driver that cannot execute the provider", async () => {
       for (const type of ["sdk", "claude_code_ws", "acp"] as const) {
         registry.register({

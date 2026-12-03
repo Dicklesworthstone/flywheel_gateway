@@ -22,6 +22,8 @@ import type {
 export interface DriverRequirements {
   /** Preferred driver type (if available) */
   preferredType?: AgentDriverType;
+  /** When false, inspect only the preferred type; never probe or select a fallback. */
+  allowFallback?: boolean;
   /** Required capabilities that the driver must support */
   requiredCapabilities?: (keyof DriverCapabilities)[];
   /** Model provider (may influence driver selection) */
@@ -194,8 +196,19 @@ export class DriverRegistry {
     requirements: DriverRequirements = {},
     options?: DriverOptions,
   ): Promise<DriverSelectionResult> {
-    const { preferredType, requiredCapabilities = [], provider } = requirements;
+    const {
+      preferredType,
+      allowFallback = true,
+      requiredCapabilities = [],
+      provider,
+    } = requirements;
     const warnings: string[] = [];
+
+    if (!allowFallback && !preferredType) {
+      throw new Error(
+        "A preferred driver type is required when fallback is disabled",
+      );
+    }
 
     // Helper to check if driver meets capability requirements
     const meetsCapabilities = (caps: DriverCapabilities): boolean => {
@@ -206,11 +219,9 @@ export class DriverRegistry {
     // provider; availability alone cannot make a Claude driver run Codex.
     const selectionOrder = new Set<AgentDriverType>([
       ...(preferredType ? [preferredType] : []),
-      "sdk",
-      "claude_code_ws",
-      "acp",
-      "ntm",
-      "tmux",
+      ...(allowFallback
+        ? (["sdk", "claude_code_ws", "acp", "ntm", "tmux"] as const)
+        : []),
     ]);
 
     for (const type of selectionOrder) {
@@ -232,6 +243,10 @@ export class DriverRegistry {
 
       try {
         const driver = await this.getDriver(type, options);
+        if (!meetsCapabilities(driver.getCapabilities())) {
+          warnings.push(`Driver ${type} lacks required runtime capabilities`);
+          continue;
+        }
         if (await driver.isHealthy()) {
           this.logger.info(`Selected driver: ${type}`, {
             action: "select",
