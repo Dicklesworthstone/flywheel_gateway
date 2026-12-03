@@ -194,6 +194,81 @@ start the gateway without those variables when using outbound webhooks. A
 DNS resolution, and delivery failures remain visible in pipeline results or
 notification/channel delivery status.
 
+## SMTP notification delivery
+
+The gateway can submit notification and digest emails through a standard SMTP
+relay. Configure the gateway process with the relay settings below, then set the
+recipient's email address in notification preferences. SMTP credentials and the
+sender belong to the server configuration; recipients cannot choose a relay or
+override the envelope sender.
+
+Saving recipient channel settings also requires `ALERT_CHANNEL_ENCRYPTION_KEY`
+or `FLYWHEEL_SECRET_KEY`, which encrypts those settings in the gateway database.
+
+```bash
+SMTP_HOST=smtp.example.com
+SMTP_TLS_MODE=starttls
+SMTP_PORT=587
+SMTP_FROM=notifications@example.com
+SMTP_USER=your-smtp-user
+SMTP_PASS=your-smtp-password
+```
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `SMTP_HOST` | Required | Relay hostname or IP address, without a URL scheme or path |
+| `SMTP_FROM` | Required | One sender email address; display name is Flywheel Gateway |
+| `SMTP_TLS_MODE` | `starttls` | `starttls` requires a successful TLS upgrade; `implicit` starts with TLS immediately |
+| `SMTP_PORT` | `587` or `465` | Defaults to 587 for STARTTLS and 465 for implicit TLS |
+| `SMTP_USER`, `SMTP_PASS` | Unset | Configure both for password authentication; omit both for an operator-managed relay that permits unauthenticated submission |
+| `SMTP_TLS_SERVERNAME` | `SMTP_HOST` | Certificate hostname, useful when connecting to a relay by IP address |
+| `SMTP_CA_FILE` | System trust roots | Optional local PEM CA bundle for a private relay; certificate and hostname verification remain enabled |
+| `SMTP_TIMEOUT_MS` | `10000` | Whole-send deadline, from 100 to 30000 milliseconds; connection setup and DNS are bounded to half this interval |
+
+SMTP connections require certificate-verified TLS 1.2 or newer. There is no
+plaintext fallback or option to disable certificate verification. Messages use a
+single validated recipient, a server-owned sender, and plain text; URL, file and
+attachment loading are disabled. Provider responses and credentials are not
+included in persisted delivery errors.
+
+A successful delivery records the relay's SMTP acceptance, which does not prove
+arrival in the recipient's inbox. Explicit temporary SMTP refusals and failures
+known to occur before submission can be retried by the notification worker.
+Permanent rejection, authentication and configuration errors stop automatic
+retries. If a connection closes or a send is cancelled after submission may have
+started, its outcome is recorded as unknown and automatic retry is suppressed:
+the recipient may already have received it. The same rule applies after a worker
+crash when an email attempt has started but no final result was saved. An expired
+email lease with no attempt can be reclaimed safely. Webhook and Slack deliveries
+retain their retry behavior. Messages retain a stable Message-ID across attempts,
+but SMTP does not guarantee deduplication.
+
+### Scheduled digests
+
+Enable a daily or weekly digest through `PUT /notifications/preferences`. For
+example, this schedules a daily summary at 09:00 UTC using the recipient's inbox
+and email delivery channels:
+
+```json
+{
+  "defaultChannels": ["in_app", "email"],
+  "channelConfig": { "email": { "address": "you@example.com" } },
+  "digest": {
+    "enabled": true,
+    "frequency": "daily",
+    "timeOfDay": "09:00",
+    "timezone": "UTC"
+  }
+}
+```
+
+Digests use `defaultChannels` and honor the recipient's notification enablement,
+category and minimum-priority preferences, and quiet hours. The schedule defaults
+to UTC when no IANA timezone is supplied. Weekly schedules accept `dayOfWeek`
+from 0 (Sunday) to 6 (Saturday), defaulting to Monday. Empty periods produce no
+summary. After downtime, one catch-up summary includes the pending updates;
+persisted period receipts prevent the same period from being generated again.
+
 ## Integration Direction (2026)
 
 - **ACFS manifest registry (in progress)** — Setup/detection will read tool metadata from the ACFS manifest to keep UI, readiness, and CLI inventory in sync.

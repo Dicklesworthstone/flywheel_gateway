@@ -51,6 +51,7 @@ import {
   queueNotificationDigestItem,
   removeNotificationDigestInput,
 } from "./notification-digest.service";
+import { deliverNotificationEmail } from "./notification-email.service";
 
 // ============================================================================
 // Durable storage
@@ -105,7 +106,7 @@ interface DeliveryRow {
   updated_at: number;
 }
 
-const DELIVERY_LEASE_MS = 30_000;
+const DELIVERY_LEASE_MS = 60_000;
 const DELIVERY_MAX_ATTEMPTS = 3;
 const DELIVERY_CONCURRENCY = 4;
 const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
@@ -377,7 +378,7 @@ function publishNotificationEvent(notification: Notification): void {
 async function sendEmailNotification(
   notification: Notification,
   prefs: NotificationPreferences,
-  _signal: AbortSignal,
+  signal: AbortSignal,
 ): Promise<NotificationDeliveryResult> {
   const log = getLogger();
   const email = prefs.channelConfig?.email?.address;
@@ -394,15 +395,15 @@ async function sendEmailNotification(
     };
   }
 
-  log.warn(
-    { notificationId: notification.id },
-    "[NOTIFY] Email channel unavailable: provider not configured",
-  );
-  return {
-    ok: false,
-    retryable: false,
-    error: "Email provider not configured",
-  };
+  return deliverNotificationEmail({
+    notificationId: notification.id,
+    to: email,
+    subject: notification.title,
+    text: notification.link
+      ? `${notification.body}\n\n${notification.link}`
+      : notification.body,
+    signal,
+  });
 }
 
 /** Slack header block max text length */
@@ -416,6 +417,7 @@ const SLACK_SECTION_TEXT_MAX_LENGTH = 3000;
 
 /** Default fetch timeout for external webhook calls (10 seconds) */
 const WEBHOOK_TIMEOUT_MS = 10_000;
+const EMAIL_TIMEOUT_MS = 30_000;
 
 /**
  * Escape special characters for Slack mrkdwn format.
@@ -795,17 +797,22 @@ function claimDelivery(now: Date): DeliveryRow | undefined {
         )
         .get(now.getTime(), now.getTime()) as DeliveryRow | null;
       if (!row) return undefined;
-      if (row.attempts >= row.max_attempts) {
+      const uncertainEmail =
+        row.channel === "email" && row.status === "sending" && row.attempts > 0;
+      if (row.attempts >= row.max_attempts || uncertainEmail) {
+        const error = uncertainEmail
+          ? "Email delivery outcome unknown after worker interruption; automatic retry was suppressed"
+          : "Delivery attempts exhausted after worker interruption";
         sqlite
           .query(
             `UPDATE gateway_notification_deliveries
              SET status = 'failed', lease_token = NULL, lease_expires_at = NULL,
-                 last_error = 'Delivery attempts exhausted after worker interruption', updated_at = ?
+                 last_error = ?, updated_at = ?
              WHERE notification_id = ? AND channel = ?`,
           )
-          .run(now.getTime(), row.notification_id, row.channel);
+          .run(error, now.getTime(), row.notification_id, row.channel);
         refreshDeliveryReceipt(row.notification_id, now);
-        return row;
+        return { ...row, status: "failed" as const };
       }
       const token = crypto.randomUUID();
       sqlite
@@ -909,7 +916,8 @@ async function deliverClaim(
   clock: () => Date,
   signal?: AbortSignal,
 ): Promise<DeliveryOutcome> {
-  if (row.attempts >= row.max_attempts) return "failed";
+  if (row.status === "failed" || row.attempts >= row.max_attempts)
+    return "failed";
   if (signal?.aborted) return releaseDelivery(row, "pending", clock(), null);
   const stored = sqlite
     .query("SELECT payload FROM gateway_notifications WHERE id = ?")
@@ -975,7 +983,10 @@ async function deliverClaim(
   const abort = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
-  const timeout = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
+  const timeout = setTimeout(
+    () => controller.abort(),
+    row.channel === "email" ? EMAIL_TIMEOUT_MS : WEBHOOK_TIMEOUT_MS,
+  );
   const token = row.lease_token!;
   activeDeliveries.set(token, { notificationId: notification.id, controller });
   try {
@@ -989,7 +1000,14 @@ async function deliverClaim(
   } catch {
     return settleDelivery(
       row,
-      { ok: false, retryable: true, error: "Notification transport failed" },
+      {
+        ok: false,
+        retryable: row.channel !== "email",
+        error:
+          row.channel === "email"
+            ? "Email delivery outcome unknown; automatic retry was suppressed"
+            : "Notification transport failed",
+      },
       clock(),
     );
   } finally {

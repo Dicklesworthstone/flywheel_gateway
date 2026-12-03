@@ -1490,7 +1490,7 @@ describe("Durable external notification delivery", () => {
       expect(
         (
           await processNotificationWork({
-            now: new Date(now.getTime() + 31000),
+            now: new Date(now.getTime() + 61000),
             limit: 1,
           })
         ).sent,
@@ -1542,6 +1542,50 @@ describe("Durable external notification delivery", () => {
     expect(getPreferences("operator").quietHours?.timezone).toBe(
       "America/New_York",
     );
+  });
+
+  test("an interrupted SMTP attempt is recorded as uncertain without submitting it again", async () => {
+    updatePreferences("operator", {
+      channelConfig: { email: { address: "operator@example.com" } },
+    });
+    const started = await createNotification({
+      ...request,
+      forceChannels: ["email"],
+    });
+    const unstarted = await createNotification({
+      ...request,
+      forceChannels: ["email"],
+    });
+    const expired = Date.now() - 1000;
+    sqlite
+      .query(`UPDATE gateway_notification_deliveries
+      SET status = 'sending', attempts = 1, lease_token = 'old-worker-started', lease_expires_at = ?
+      WHERE notification_id = ?`)
+      .run(expired, started.id);
+    sqlite
+      .query(`UPDATE gateway_notification_deliveries
+      SET status = 'sending', attempts = 0, lease_token = 'old-worker-unstarted', lease_expires_at = ?
+      WHERE notification_id = ?`)
+      .run(expired, unstarted.id);
+    await processNotificationWork();
+    const uncertain = getNotification("operator", started.id)!.deliveries!
+      .email!;
+    expect(uncertain.status).toBe("failed");
+    expect(uncertain.attempts).toBe(1);
+    expect(uncertain.lastError).toContain(
+      "outcome unknown after worker interruption",
+    );
+    expect(uncertain.lastError).toContain("automatic retry was suppressed");
+    expect(
+      getNotification("operator", unstarted.id)?.deliveries?.email?.attempts,
+    ).toBe(1);
+    expect(
+      getNotification("operator", unstarted.id)?.deliveries?.email?.lastError,
+    ).not.toContain("worker interruption");
+    expect(
+      (await processNotificationWork({ now: new Date(Date.now() + 120000) }))
+        .claimed,
+    ).toBe(0);
   });
 
   test("current preferences cancel queued work while explicit test channels still work", async () => {
