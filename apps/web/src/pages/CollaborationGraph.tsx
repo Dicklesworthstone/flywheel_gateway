@@ -29,6 +29,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { AgentMailPanel } from "../components/AgentMailPanel";
 import { Skeleton } from "../components/ui/Skeleton";
 import { StatusPill } from "../components/ui/StatusPill";
 import { Tooltip } from "../components/ui/Tooltip";
@@ -1139,6 +1140,8 @@ export function CollaborationGraphPage() {
           )}
         </div>
       </div>
+
+      <AgentMailPanel key={projectId} />
 
       {/* Styles */}
       <style>{`

@@ -733,9 +733,7 @@ async function getRoutingDriver(
   // requested provider/model in its new-pane receipt, and tmux passes --model
   // to that provider's CLI. Neither terminal backend reports billable usage.
   const supported = new Set<AgentDriverType>(
-    provider === "claude"
-      ? ["sdk", "acp", "ntm", "tmux"]
-      : ["ntm", "tmux"],
+    provider === "claude" ? ["sdk", "acp", "ntm", "tmux"] : ["ntm", "tmux"],
   );
   if (pinnedDriver && !supported.has(pinnedDriver)) {
     throw new AgentError(
