@@ -158,6 +158,8 @@ export interface DigestConfig {
   frequency: "daily" | "weekly";
   /** Time of day to send digest in HH:MM format (24-hour) */
   timeOfDay: string;
+  /** Weekly delivery day: Sunday = 0 through Saturday = 6; defaults to Monday. */
+  dayOfWeek?: number;
   /** Timezone for the time (e.g., "America/New_York") */
   timezone?: string;
 }

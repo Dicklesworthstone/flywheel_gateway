@@ -44,6 +44,13 @@ import {
 } from "./alert-channel.service";
 import { kvClearNamespace, kvGet, kvSet } from "./kv-persistence.service";
 import { logger } from "./logger";
+import {
+  digestMatchesPreferences,
+  discardDisabledDigestItems,
+  generateScheduledNotificationDigests,
+  queueNotificationDigestItem,
+  removeNotificationDigestInput,
+} from "./notification-digest.service";
 
 // ============================================================================
 // Durable storage
@@ -93,6 +100,7 @@ interface DeliveryRow {
   last_error: string | null;
   provider_message_id: string | null;
   forced: number;
+  digest_frequency: "daily" | "weekly" | null;
   created_at: number;
   updated_at: number;
 }
@@ -723,6 +731,9 @@ function pruneNotifications(recipientId: string): void {
          SELECT 1 FROM gateway_notification_deliveries d
          WHERE d.notification_id = gateway_notifications.id
            AND d.status IN ('pending', 'sending')
+       ) AND NOT EXISTS (
+         SELECT 1 FROM gateway_notification_digest_items i
+         WHERE i.notification_id = gateway_notifications.id AND i.digest_notification_id IS NULL
        )`,
     )
     .run(recipientId, recipientId, MAX_NOTIFICATIONS_PER_USER);
@@ -922,7 +933,14 @@ async function deliverClaim(
     );
   }
   if (!row.forced) {
-    if (!resolveChannels(notification, prefs).includes(row.channel)) {
+    const permitted = row.digest_frequency
+      ? prefs.enabled &&
+        prefs.digest?.enabled &&
+        prefs.digest.frequency === row.digest_frequency &&
+        prefs.defaultChannels.includes(row.channel) &&
+        digestMatchesPreferences(notification, prefs)
+      : resolveChannels(notification, prefs).includes(row.channel);
+    if (!permitted) {
       return releaseDelivery(
         row,
         "cancelled",
@@ -988,6 +1006,7 @@ export interface NotificationWorkResult {
   failed: number;
   cancelled: number;
   deferred: number;
+  digestsGenerated: number;
 }
 
 /** A bounded pass is also useful for deterministic recovery and operational tests. */
@@ -1003,6 +1022,9 @@ export async function processNotificationWork(
     failed: 0,
     cancelled: 0,
     deferred: 0,
+    digestsGenerated: options.signal?.aborted
+      ? 0
+      : processNotificationDigests(clock()).length,
   };
   while (result.claimed < limit && !options.signal?.aborted) {
     const batch: DeliveryRow[] = [];
@@ -1067,17 +1089,13 @@ export async function stopNotificationWorker(): Promise<void> {
 /**
  * Create and send a notification.
  */
-export async function createNotification(
+function persistNotification(
   request: CreateNotificationRequest,
-): Promise<Notification> {
-  const log = getLogger();
+  channels: NotificationChannel[],
+  now: Date,
+  digestFrequency?: "daily" | "weekly",
+): Notification {
   const correlationId = getCorrelationId();
-
-  // Get or create user preferences
-  const prefs = getPreferences(request.recipientId);
-
-  // Resolve which channels to use
-  const channels = [...new Set(resolveChannels(request, prefs))];
 
   // Create notification object
   const notification: Notification = {
@@ -1099,7 +1117,7 @@ export async function createNotification(
         channel === "in_app" ? "sent" : "pending",
       ]),
     ) as NonNullable<Notification["channelStatus"]>,
-    createdAt: new Date(),
+    createdAt: now,
     correlationId,
   };
 
@@ -1126,8 +1144,8 @@ export async function createNotification(
         );
       const enqueue = sqlite.query(
         `INSERT INTO gateway_notification_deliveries
-         (notification_id, channel, max_attempts, available_at, forced, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (notification_id, channel, max_attempts, available_at, forced, created_at, updated_at, digest_frequency)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const channel of channels) {
         if (channel === "in_app") continue;
@@ -1139,6 +1157,13 @@ export async function createNotification(
           request.forceChannels?.length ? 1 : 0,
           notification.createdAt.getTime(),
           notification.createdAt.getTime(),
+          digestFrequency ?? null,
+        );
+      }
+      if (!digestFrequency) {
+        queueNotificationDigestItem(
+          notification,
+          getPreferences(request.recipientId),
         );
       }
       pruneNotifications(request.recipientId);
@@ -1146,23 +1171,28 @@ export async function createNotification(
     .immediate();
 
   attachDeliveries(notification);
-  if (channels.includes("in_app")) publishNotificationEvent(notification);
+  return notification;
+}
 
-  log.info(
+function emitCreatedNotification(
+  notification: Notification,
+  routeExternal: boolean,
+): void {
+  if (notification.channels.includes("in_app"))
+    publishNotificationEvent(notification);
+
+  getLogger().info(
     {
       type: "notification:created",
       notificationId: notification.id,
-      recipientId: request.recipientId,
-      category: request.category,
-      priority: request.priority,
-      channels,
-      correlationId,
+      recipientId: notification.recipientId,
+      category: notification.category,
+      priority: notification.priority,
+      channels: notification.channels,
+      correlationId: notification.correlationId,
     },
-    `[NOTIFY] Created notification: ${request.title}`,
+    `[NOTIFY] Created notification: ${notification.title}`,
   );
-
-  // Sending starts only after the inbox and outbox transaction commits.
-  wakeNotificationWorker();
 
   // Notify listeners
   for (const listener of listeners) {
@@ -1177,7 +1207,7 @@ export async function createNotification(
   }
 
   // Trigger external alert channels if routing rules are configured
-  if (listRules({ enabled: true }).length > 0) {
+  if (routeExternal && listRules({ enabled: true }).length > 0) {
     const priorityToSeverity: Record<
       NotificationPriority,
       "critical" | "error" | "warning" | "info" | "low"
@@ -1219,8 +1249,35 @@ export async function createNotification(
       );
     });
   }
+}
 
+/** Create the inbox entry and all delivery work before publishing it. */
+export async function createNotification(
+  request: CreateNotificationRequest,
+): Promise<Notification> {
+  const prefs = getPreferences(request.recipientId);
+  const notification = persistNotification(
+    request,
+    [...new Set(resolveChannels(request, prefs))],
+    new Date(),
+  );
+  emitCreatedNotification(notification, true);
+  wakeNotificationWorker();
   return notification;
+}
+
+/** Scheduled summaries are private to their recipient's chosen channels; they
+ * are not forwarded through global alert-routing rules. */
+export function processNotificationDigests(now = new Date()): Notification[] {
+  const generated = generateScheduledNotificationDigests({
+    now,
+    getPreferences,
+    persist: persistNotification,
+    prune: pruneNotifications,
+  });
+  for (const notification of generated)
+    emitCreatedNotification(notification, false);
+  return generated;
 }
 
 /**
@@ -1366,6 +1423,9 @@ export function cancelNotificationDelivery(
            WHERE notification_id = ? AND status IN ('pending', 'sending')`,
         )
         .run(Date.now(), notificationId);
+      for (const digestId of removeNotificationDigestInput(notificationId)) {
+        cancelNotificationDelivery(recipientId, digestId);
+      }
       return refreshDeliveryReceipt(notificationId, new Date());
     })
     .immediate();
@@ -1378,12 +1438,21 @@ export function deleteNotification(
   recipientId: string,
   notificationId: string,
 ): boolean {
-  const deleted =
-    sqlite
-      .query(
-        "DELETE FROM gateway_notifications WHERE id = ? AND recipient_id = ?",
-      )
-      .run(notificationId, recipientId).changes > 0;
+  const deleted = sqlite
+    .transaction(() => {
+      if (!getNotification(recipientId, notificationId)) return false;
+      for (const digestId of removeNotificationDigestInput(notificationId)) {
+        cancelNotificationDelivery(recipientId, digestId);
+      }
+      return (
+        sqlite
+          .query(
+            "DELETE FROM gateway_notifications WHERE id = ? AND recipient_id = ?",
+          )
+          .run(notificationId, recipientId).changes > 0
+      );
+    })
+    .immediate();
   if (deleted) abortNotificationDelivery(notificationId);
   return deleted;
 }
@@ -1579,6 +1648,14 @@ export function updatePreferences(
           ...update.digest,
         };
       }
+      if (
+        prefs.digest?.dayOfWeek !== undefined &&
+        (!Number.isInteger(prefs.digest.dayOfWeek) ||
+          prefs.digest.dayOfWeek < 0 ||
+          prefs.digest.dayOfWeek > 6)
+      ) {
+        throw new Error("Digest dayOfWeek must be an integer from 0 to 6");
+      }
       for (const schedule of [prefs.quietHours, prefs.digest]) {
         if (schedule?.timezone !== undefined) {
           // Invalid zones must be rejected before saving; otherwise one bad
@@ -1623,6 +1700,8 @@ export function updatePreferences(
 
       prefs.updatedAt = new Date();
       persistPreferences(prefs);
+      discardDisabledDigestItems(prefs);
+      pruneNotifications(userId);
 
       const log = getLogger();
       log.info(
@@ -1662,6 +1741,7 @@ export function onNotification(listener: NotificationListener): () => void {
 export function clearNotifications(): void {
   for (const active of activeDeliveries.values()) active.controller.abort();
   sqlite.query("DELETE FROM gateway_notifications").run();
+  sqlite.query("DELETE FROM gateway_notification_digest_receipts").run();
 }
 
 /**

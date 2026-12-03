@@ -384,6 +384,35 @@ describe("Notification Routes", () => {
   });
 
   describe("PUT /notifications/preferences", () => {
+    test("saves the weekly digest day and rejects days outside the calendar", async () => {
+      const put = (dayOfWeek: number) =>
+        app.request("/notifications/preferences?user_id=user_123", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            digest: {
+              enabled: true,
+              frequency: "weekly",
+              dayOfWeek,
+              timeOfDay: "09:30",
+              timezone: "America/New_York",
+            },
+          }),
+        });
+      const response = await put(0);
+      expect(response.status).toBe(200);
+      expect((await response.json()).data.digest).toMatchObject({
+        frequency: "weekly",
+        dayOfWeek: 0,
+        timeOfDay: "09:30",
+        timezone: "America/New_York",
+      });
+      for (const invalidDay of [-1, 7, 1.5]) {
+        expect((await put(invalidDay)).status).toBe(400);
+      }
+      expect(getPreferences("user_123").digest?.dayOfWeek).toBe(0);
+    });
+
     test("updates one category without requiring or resetting the other categories", async () => {
       const original = getPreferences("user_123");
       const response = await app.request(

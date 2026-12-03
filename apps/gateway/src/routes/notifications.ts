@@ -108,6 +108,7 @@ const PreferencesUpdateSchema = z.object({
     .object({
       enabled: z.boolean().optional(),
       frequency: z.enum(["daily", "weekly"]).optional(),
+      dayOfWeek: z.number().int().min(0).max(6).optional(),
       timeOfDay: z
         .string()
         .regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Must be HH:MM format")

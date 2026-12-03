@@ -2157,6 +2157,7 @@ export const gatewayNotificationDeliveries = sqliteTable(
     lastError: text("last_error"),
     providerMessageId: text("provider_message_id"),
     forced: integer("forced", { mode: "boolean" }).notNull().default(false),
+    digestFrequency: text("digest_frequency"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -2170,6 +2171,50 @@ export const gatewayNotificationDeliveries = sqliteTable(
       table.status,
       table.leaseExpiresAt,
     ),
+  ],
+);
+
+/** Durable digest membership; pending input survives the normal inbox cap. */
+export const gatewayNotificationDigestItems = sqliteTable(
+  "gateway_notification_digest_items",
+  {
+    notificationId: text("notification_id")
+      .primaryKey()
+      .references(() => gatewayNotifications.id, { onDelete: "cascade" }),
+    recipientId: text("recipient_id").notNull(),
+    category: text("category").notNull(),
+    priority: integer("priority").notNull(),
+    createdAt: integer("created_at").notNull(),
+    digestNotificationId: text("digest_notification_id").references(
+      () => gatewayNotifications.id,
+      { onDelete: "cascade" },
+    ),
+  },
+  (table) => [
+    index("gateway_notification_digest_items_due_idx").on(
+      table.recipientId,
+      table.digestNotificationId,
+      table.createdAt,
+    ),
+  ],
+);
+
+/** Period receipts outlive deleted inbox rows and prevent duplicate summaries. */
+export const gatewayNotificationDigestReceipts = sqliteTable(
+  "gateway_notification_digest_receipts",
+  {
+    recipientId: text("recipient_id").notNull(),
+    frequency: text("frequency").notNull(),
+    periodKey: text("period_key").notNull(),
+    scheduledAt: integer("scheduled_at").notNull(),
+    notificationId: text("notification_id"),
+    itemCount: integer("item_count").notNull().default(0),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.recipientId, table.frequency, table.periodKey],
+    }),
   ],
 );
 
