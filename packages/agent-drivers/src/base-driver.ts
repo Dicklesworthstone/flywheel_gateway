@@ -337,6 +337,16 @@ export abstract class BaseDriver implements AgentDriver {
     return output.slice(-limit);
   }
 
+  onEvent(agentId: string, listener: (event: AgentEvent) => void): () => void {
+    const state = this.agents.get(agentId);
+    if (!state) throw new Error(`Agent not found: ${agentId}`);
+    state.eventSubscribers.add(listener);
+    // Bind to this exact session, including when a later spawn reuses its ID.
+    return () => {
+      state.eventSubscribers.delete(listener);
+    };
+  }
+
   onUsage(
     agentId: string,
     listener: (event: Extract<AgentEvent, { type: "usage" }>) => void,
@@ -682,7 +692,12 @@ export abstract class BaseDriver implements AgentDriver {
       try {
         subscriber(event);
       } catch (err) {
-        this.config.onEventError?.(err, event);
+        try {
+          this.config.onEventError?.(err, event);
+        } catch {
+          // An observer or its error reporter must not fail a provider action
+          // or prevent the remaining subscribers from receiving the event.
+        }
       }
     }
   }

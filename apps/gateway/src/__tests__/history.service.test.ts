@@ -3,13 +3,19 @@
  */
 
 import { beforeAll, describe, expect, test } from "bun:test";
+import type { AgentEvent } from "@flywheel/agent-drivers";
 import { agents, db, history } from "../db";
 import {
+  AgentHistoryRecorder,
+  detachManagedHistoryObservations,
   exportHistory,
   extractFromOutput,
   getHistoryEntry,
   getHistoryStats,
   incrementReplayCount,
+  queryHistory,
+  searchHistory,
+  toggleStar,
 } from "../services/history.service";
 
 describe("History Service", () => {
@@ -501,5 +507,443 @@ Line 4`;
       expect(lines[0]).toContain("agentId");
       expect(lines[0]).toContain("timestamp");
     });
+  });
+});
+
+async function recorderFixture() {
+  const agentId = `history-live-${crypto.randomUUID()}`;
+  await db.insert(agents).values({
+    id: agentId,
+    repoUrl: "/history-tests",
+    task: "History lifecycle",
+    status: "ready",
+    model: "test-model",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  const recorder = new AgentHistoryRecorder(
+    agentId,
+    { provider: "claude", model: "test-model" },
+    "emission_order",
+  );
+  return { agentId, recorder, base: { agentId, timestamp: new Date() } };
+}
+
+describe("Managed interaction history", () => {
+  test("recovers only this agent's unfinished managed observations without inventing completion", async () => {
+    const { agentId, recorder } = await recorderFixture();
+    const other = await recorderFixture();
+    const rows = [
+      {
+        id: `${agentId}-accepted`,
+        agentId,
+        dispatch: "accepted",
+        source: "managed_agent",
+        outcome: "pending",
+      },
+      {
+        id: `${agentId}-requested`,
+        agentId,
+        dispatch: "requested",
+        source: "managed_agent",
+        outcome: "pending",
+      },
+      {
+        id: `${agentId}-completed`,
+        agentId,
+        dispatch: "accepted",
+        source: "managed_agent",
+        outcome: "success",
+      },
+      {
+        id: `${agentId}-manual`,
+        agentId,
+        dispatch: "accepted",
+        source: "imported",
+        outcome: "pending",
+      },
+      {
+        id: `${agentId}-other-agent`,
+        agentId: other.agentId,
+        dispatch: "accepted",
+        source: "managed_agent",
+        outcome: "pending",
+      },
+    ];
+    await db.insert(history).values(
+      rows.map((row) => ({
+        id: row.id,
+        agentId: row.agentId,
+        command: "send",
+        createdAt: new Date(),
+        durationMs: 0,
+        input: {
+          prompt: row.id,
+          starred: true,
+          metadata: {
+            source: row.source,
+            execution: { dispatch: row.dispatch, observation: "active" },
+          },
+        },
+        output: {
+          outcome: row.outcome,
+          responseSummary: "Partial response",
+          responseTokens: 4,
+        },
+      })),
+    );
+    detachManagedHistoryObservations(agentId, "gateway_recovery");
+    const accepted = (await getHistoryEntry(rows[0]!.id))!;
+    expect(accepted.outcome).toBe("pending");
+    expect(accepted.starred).toBe(true);
+    expect(accepted.responseSummary).toBe("Partial response");
+    expect(accepted.metadata?.["execution"]).toMatchObject({
+      observation: "detached",
+      dispatch: "accepted",
+      stopReason: "gateway_recovery",
+    });
+    expect(
+      (await getHistoryEntry(rows[1]!.id))?.metadata?.["execution"],
+    ).toMatchObject({ observation: "detached", dispatch: "uncertain" });
+    for (const row of rows.slice(2)) {
+      expect(
+        (await getHistoryEntry(row.id))?.metadata?.["execution"],
+      ).toMatchObject({ observation: "active", dispatch: "accepted" });
+    }
+    recorder.close("test_complete");
+    other.recorder.close("test_complete");
+  });
+
+  test("continues execution when history serialization cannot be persisted", async () => {
+    const { agentId, recorder, base } = await recorderFixture();
+    let executed = false;
+    const result = await recorder.dispatch(
+      { prompt: "Keep working", metadata: { unsupported: 1n } },
+      async () => {
+        executed = true;
+        recorder.observe({
+          ...base,
+          type: "output",
+          output: { type: "text", timestamp: new Date(), content: "Done" },
+        });
+        recorder.observe({
+          ...base,
+          type: "state_change",
+          previousState: "working",
+          newState: "idle",
+        });
+        return { messageId: "accepted-without-history", queued: false };
+      },
+    );
+    expect(executed).toBe(true);
+    expect(result.messageId).toBe("accepted-without-history");
+    expect((await queryHistory({ agentId })).entries).toHaveLength(0);
+    recorder.close("test_complete");
+  });
+
+  test("persists admission separately from completion, real usage, redaction and concurrent metadata", async () => {
+    const { agentId, recorder, base } = await recorderFixture();
+    const secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+    await recorder.dispatch(
+      { prompt: `Inspect ${secret}`, metadata: { password: "hidden" } },
+      async () => ({ messageId: "accepted", queued: false }),
+    );
+    const pending = (await queryHistory({ agentId })).entries[0]!;
+    expect(pending.outcome).toBe("pending");
+    expect(pending.promptTokens).toBe(0);
+    expect(pending.prompt).not.toContain(secret);
+    expect(pending.metadata?.["password"]).toBe("[REMOVED]");
+    expect(pending.metadata?.["execution"]).toMatchObject({
+      dispatch: "accepted",
+      usageSource: "unavailable",
+    });
+    recorder.observe({
+      ...base,
+      type: "state_change",
+      previousState: "thinking",
+      newState: "waiting_input",
+    });
+    expect((await getHistoryEntry(pending.id))?.outcome).toBe("pending");
+    await toggleStar(pending.id);
+    await incrementReplayCount(pending.id);
+    recorder.observe({
+      ...base,
+      type: "output",
+      output: {
+        type: "text",
+        timestamp: new Date(),
+        content: `Completed ${secret}`,
+      },
+    });
+    const usage: AgentEvent = {
+      ...base,
+      type: "usage",
+      eventId: "usage-once",
+      provider: "claude",
+      model: "test-model",
+      success: true,
+      usage: { promptTokens: 12, completionTokens: 7, totalTokens: 19 },
+    };
+    recorder.observe(usage);
+    recorder.observe(usage);
+    recorder.observe({
+      ...base,
+      type: "state_change",
+      previousState: "thinking",
+      newState: "idle",
+    });
+    const completed = (await getHistoryEntry(pending.id))!;
+    expect(completed.outcome).toBe("success");
+    expect(completed.promptTokens).toBe(12);
+    expect(completed.responseTokens).toBe(7);
+    expect(completed.responseSummary).toContain("Completed");
+    expect(completed.responseSummary).not.toContain(secret);
+    expect(completed.starred).toBe(true);
+    expect(completed.replayCount).toBe(1);
+    expect(completed.metadata?.["execution"]).toMatchObject({
+      usageSource: "provider",
+      observation: "completed",
+    });
+    recorder.close("test_complete");
+  });
+
+  test("does not invent rejection or lose observed completion when send acknowledgement fails", async () => {
+    const { agentId, recorder, base } = await recorderFixture();
+    await expect(
+      recorder.dispatch({ prompt: "Acknowledgement lost" }, async () => {
+        throw new Error("Transport disconnected");
+      }),
+    ).rejects.toThrow("Transport disconnected");
+    const uncertain = (await queryHistory({ agentId })).entries[0]!;
+    expect(uncertain.outcome).toBe("pending");
+    expect(uncertain.metadata?.["execution"]).toMatchObject({
+      dispatch: "uncertain",
+    });
+    // A later real terminal event resolves the uncertain operation.
+    recorder.observe({
+      ...base,
+      type: "output",
+      output: {
+        type: "text",
+        timestamp: new Date(),
+        content: "The provider did finish",
+      },
+    });
+    recorder.observe({
+      ...base,
+      type: "state_change",
+      previousState: "working",
+      newState: "idle",
+    });
+    expect((await getHistoryEntry(uncertain.id))?.outcome).toBe("success");
+
+    await expect(
+      recorder.dispatch({ prompt: "Already completed" }, async () => {
+        recorder.observe({
+          ...base,
+          type: "output",
+          output: {
+            type: "text",
+            timestamp: new Date(),
+            content: "Done before acknowledgement",
+          },
+        });
+        recorder.observe({
+          ...base,
+          type: "state_change",
+          previousState: "working",
+          newState: "idle",
+        });
+        throw new Error("Lost the final acknowledgement");
+      }),
+    ).rejects.toThrow("Lost the final acknowledgement");
+    const completed = (
+      await queryHistory({ agentId, search: "Already completed" })
+    ).entries[0]!;
+    expect(completed.outcome).toBe("success");
+    expect(completed.responseSummary).toBe("Done before acknowledgement");
+    expect(completed.metadata?.["execution"]).toMatchObject({
+      dispatch: "uncertain",
+      observation: "completed",
+    });
+    recorder.close("test_complete");
+  });
+
+  test("records failure, cancellation and timeout without treating following idle as success", async () => {
+    const { agentId, recorder, base } = await recorderFixture();
+    for (const reason of ["user", "timeout"] as const) {
+      await recorder.dispatch(
+        { prompt: `Interrupted by ${reason}` },
+        async () => ({ messageId: reason, queued: false }),
+      );
+      recorder.observe({ ...base, type: "interrupt", reason });
+      recorder.observe({
+        ...base,
+        type: "state_change",
+        previousState: "thinking",
+        newState: "idle",
+      });
+    }
+    await recorder.dispatch({ prompt: "Runtime error" }, async () => ({
+      messageId: "error",
+      queued: false,
+    }));
+    recorder.observe({
+      ...base,
+      type: "error",
+      error: new Error("Provider failed"),
+      recoverable: true,
+    });
+    recorder.observe({
+      ...base,
+      type: "state_change",
+      previousState: "working",
+      newState: "error",
+    });
+    await recorder.dispatch({ prompt: "Terminated during work" }, async () => ({
+      messageId: "terminated",
+      queued: false,
+    }));
+    recorder.observe({
+      ...base,
+      type: "terminated",
+      reason: "user_requested",
+      exitCode: undefined,
+    });
+    const rows = (await queryHistory({ agentId })).entries;
+    expect(
+      rows.find((row) => row.prompt === "Interrupted by user")?.outcome,
+    ).toBe("interrupted");
+    expect(
+      rows.find((row) => row.prompt === "Interrupted by timeout")?.outcome,
+    ).toBe("timeout");
+    expect(rows.find((row) => row.prompt === "Runtime error")).toMatchObject({
+      outcome: "failure",
+      error: "Provider failed",
+    });
+    expect(
+      rows.find((row) => row.prompt === "Terminated during work")?.outcome,
+    ).toBe("interrupted");
+    recorder.close("test_complete");
+  });
+
+  test("bounds stored/live text and prevents a late evicted callback from polluting another prompt", async () => {
+    const { agentId, recorder, base } = await recorderFixture();
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let late!: Promise<void>;
+    await recorder.dispatch({ prompt: "p".repeat(70_000) }, async () => {
+      recorder.observe({
+        ...base,
+        type: "output",
+        output: {
+          type: "text",
+          timestamp: new Date(),
+          content: "r".repeat(40_000),
+        },
+      });
+      late = delayed.then(() => {
+        recorder.observe({
+          ...base,
+          type: "output",
+          output: {
+            type: "text",
+            timestamp: new Date(),
+            content: "MUST_NOT_ATTACH_TO_NEW_TURN",
+          },
+        });
+      });
+      return { messageId: "large", queued: false };
+    });
+    const large = (await queryHistory({ agentId })).entries[0]!;
+    expect(large.prompt.length).toBe(65_536);
+    expect(large.responseSummary.length).toBe(32_768);
+    expect(large.metadata?.["execution"]).toMatchObject({
+      promptTruncated: true,
+      responseTruncated: true,
+    });
+    for (let i = 0; i < 17; i++) {
+      await recorder.dispatch({ prompt: `Later prompt ${i}` }, async () => ({
+        messageId: `later-${i}`,
+        queued: true,
+      }));
+    }
+    release();
+    await late;
+    expect(
+      (await queryHistory({ agentId, search: "MUST_NOT_ATTACH" })).entries,
+    ).toHaveLength(0);
+    expect(
+      (await getHistoryEntry(large.id))?.metadata?.["execution"],
+    ).toMatchObject({
+      observation: "detached",
+      stopReason: "history_observation_limit",
+    });
+    recorder.close("monitor_detached");
+    recorder.observe({
+      ...base,
+      type: "state_change",
+      previousState: "working",
+      newState: "idle",
+    });
+    expect(
+      (await queryHistory({ agentId, outcome: ["success"] })).entries,
+    ).toHaveLength(0);
+  });
+
+  test("filters before pagination and searches older matches beyond the newest rows", async () => {
+    const { agentId, recorder } = await recorderFixture();
+    const sameSecond = new Date("2026-01-01T12:00:00.000Z");
+    const entries = Array.from({ length: 80 }, (_, i) => ({
+      id: `${agentId}-${String(i).padStart(3, "0")}`,
+      agentId,
+      command: "send",
+      input: {
+        prompt: i === 0 ? "Old literal %_needle" : `Other ${i}`,
+        tags: i === 0 ? ["rare-tag"] : [],
+        starred: i === 0,
+      },
+      output: {
+        responseSummary: `Result ${i}`,
+        outcome: i === 0 ? "failure" : "success",
+      },
+      durationMs: 1,
+      createdAt: sameSecond,
+    }));
+    await db.insert(history).values(entries);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await queryHistory({
+        agentId,
+        limit: 7,
+        ...(cursor && { cursor }),
+      });
+      seen.push(...page.entries.map((entry) => entry.id));
+      if (!page.pagination.hasMore) break;
+      expect(page.pagination.cursor).not.toBe(cursor);
+      cursor = page.pagination.cursor;
+    }
+    expect(seen).toHaveLength(80);
+    expect(new Set(seen).size).toBe(80);
+    expect(seen.at(-1)).toBe(entries[0]!.id);
+    const filtered = await queryHistory({
+      agentId,
+      limit: 1,
+      starred: true,
+      outcome: ["failure"],
+      search: "%_",
+      tags: ["rare-tag"],
+    });
+    expect(filtered.entries.map((entry) => entry.id)).toEqual([entries[0]!.id]);
+    expect((await searchHistory("needle", { agentId, limit: 1 }))[0]?.id).toBe(
+      entries[0]!.id,
+    );
+    expect(
+      (await searchHistory("rare-tag", { agentId, limit: 1 }))[0]?.id,
+    ).toBe(entries[0]!.id);
+    recorder.close("test_complete");
   });
 });

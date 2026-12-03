@@ -96,6 +96,10 @@ import {
 } from "./context-health.service";
 import { renderHandoffContext } from "./handoff-context.service";
 import {
+  AgentHistoryRecorder,
+  detachManagedHistoryObservations,
+} from "./history.service";
+import {
   type ModelProvider as RoutingModelProvider,
   RoutingSelectionError,
   recordRoutingOutcome,
@@ -207,6 +211,92 @@ interface AgentRecord {
 
 // A newly recovered owner must review old packs even when it reuses an agent ID.
 const contextPackGenerations = new WeakMap<AgentRecord, string>();
+const historyRecorders = new WeakMap<AgentRecord, AgentHistoryRecorder>();
+const historyObservers = new Map<
+  string,
+  { owner: AgentRecord; stop: () => void }
+>();
+
+function getAgentHistoryRecorder(record: AgentRecord): AgentHistoryRecorder {
+  let recorder = historyRecorders.get(record);
+  if (!recorder) {
+    recorder = new AgentHistoryRecorder(
+      record.agent.id,
+      {
+        provider: record.agent.config.provider,
+        model: record.agent.config.model,
+        driver: record.agent.driverType,
+        workspaceId:
+          record.agent.config.workspaceId ??
+          record.agent.config.workingDirectory,
+      },
+      historyObservers.get(record.agent.id)?.owner === record
+        ? "emission_order"
+        : "stream_order",
+    );
+    historyRecorders.set(record, recorder);
+  }
+  return recorder;
+}
+
+function stopAgentHistory(
+  agentId: string,
+  record: AgentRecord | undefined,
+  reason: string,
+  terminated = false,
+): void {
+  if (!record) return;
+  const observer = historyObservers.get(agentId);
+  if (observer?.owner === record) {
+    try {
+      observer.stop();
+    } catch (error) {
+      getLogger().warn(
+        { error, agentId },
+        "History observer could not be detached",
+      );
+    }
+    historyObservers.delete(agentId);
+  }
+  historyRecorders.get(record)?.close(reason, terminated);
+}
+
+function startHistoryObserver(agentId: string, driver: AgentDriver): void {
+  const record = agents.get(agentId);
+  const previous = historyObservers.get(agentId);
+  if (previous) {
+    try {
+      previous.stop();
+    } catch (error) {
+      getLogger().warn(
+        { error, agentId },
+        "Previous history observer could not be detached",
+      );
+    }
+    historyObservers.delete(agentId);
+    if (previous.owner !== record) {
+      historyRecorders.get(previous.owner)?.close("runtime_replaced");
+    }
+  }
+  if (!record || !driver.onEvent) return;
+  try {
+    const observer = { owner: record, stop: () => {} };
+    observer.stop = driver.onEvent(agentId, (event) => {
+      if (
+        agents.get(agentId) !== record ||
+        historyObservers.get(agentId) !== observer
+      )
+        return;
+      getAgentHistoryRecorder(record).observe(event);
+    });
+    historyObservers.set(agentId, observer);
+  } catch (error) {
+    getLogger().warn(
+      { error, agentId },
+      "History will use the driver event stream",
+    );
+  }
+}
 
 function stopUsageObserver(agentId: string): void {
   usageObservers.get(agentId)?.();
@@ -297,6 +387,7 @@ export function configureAgentAutoCheckpoints(
 }
 
 function startAgentMonitor(agentId: string, driver: AgentDriver): void {
+  startHistoryObserver(agentId, driver);
   stopUsageObserver(agentId);
   const config = agents.get(agentId)?.agent.config;
   if (config && driver.onUsage) {
@@ -366,6 +457,7 @@ async function handleAgentEvents(
 ): Promise<void> {
   const log = getLogger();
   const abortController = new AbortController();
+  const owner = agents.get(agentId);
 
   // Clean up any existing monitor for this agent
   if (activeMonitors.has(agentId)) {
@@ -381,6 +473,13 @@ async function handleAgentEvents(
 
       // Persist before lifecycle handling can release the live owner/buffers.
       recordDriverTimelineEvent(event);
+      if (
+        owner &&
+        agents.get(agentId) === owner &&
+        historyObservers.get(agentId)?.owner !== owner
+      ) {
+        getAgentHistoryRecorder(owner).observe(event);
+      }
 
       if (
         event.type === "file_read" ||
@@ -505,6 +604,7 @@ async function handleAgentEvents(
         clearAgentHealth(agentId);
         clearAgentErrorEvents(agentId);
         stopUsageObserver(agentId);
+        stopAgentHistory(agentId, owner, "agent_terminated", true);
         agents.delete(agentId);
         agentDrivers.delete(agentId);
         pausedAgents.delete(agentId);
@@ -2754,6 +2854,7 @@ export async function spawnAgent(config: {
         }
       }
       if (!retainedSession) {
+        stopAgentHistory(agentId, agents.get(agentId), "spawn_failed", true);
         agents.delete(agentId);
         pausedAgents.delete(agentId);
       }
@@ -3103,6 +3204,7 @@ export async function terminateAgent(
     // Preserve ownership when termination fails so the process remains visible
     // and an operator can retry. Forgetting it would orphan a still-live agent.
     if (terminated) {
+      stopAgentHistory(agentId, record, "agent_terminated", true);
       agents.delete(agentId);
       agentDrivers.delete(agentId);
       pausedAgents.delete(agentId);
@@ -3308,7 +3410,19 @@ async function sendAgentMessage(
         }),
       },
     });
-    const result = await drv.send(agentId, messageContent);
+    const result = await getAgentHistoryRecorder(record).dispatch(
+      {
+        // Keep the user's prompt reusable without recursively embedding a
+        // context pack's own history. The attached artifact remains identified.
+        prompt: content,
+        ...(attachment && { contextPackId: attachment.contextPackId }),
+        metadata: {
+          messageType: type,
+          ...(contextPackDigest && { contextPackDigest }),
+        },
+      },
+      () => drv.send(agentId, messageContent),
+    );
     record.messagesReceived++;
 
     // Notify auto-checkpoint system of new message
@@ -3904,6 +4018,10 @@ export async function initializeAgentService(): Promise<void> {
   for (const row of activeAgents) {
     // A service reload must not replace a live monitor or reset its counters.
     if (agents.has(row.id)) continue;
+    // No await may separate this ownership check and the scoped repair: an
+    // existing live turn must never be detached by another initialization.
+    detachManagedHistoryObservations(row.id, "gateway_recovery");
+    let recoveryOwner: AgentRecord | undefined;
 
     try {
       const candidates = await Promise.allSettled(
@@ -3915,6 +4033,8 @@ export async function initializeAgentService(): Promise<void> {
       const owners = candidates.flatMap((candidate) =>
         candidate.status === "fulfilled" ? [candidate.value] : [],
       );
+      // Driver probes yield; a concurrent initializer may have claimed it.
+      if (agents.has(row.id)) continue;
       if (owners.length !== 1) {
         throw new Error(
           owners.length === 0
@@ -3950,6 +4070,7 @@ export async function initializeAgentService(): Promise<void> {
         toolCalls: 0,
       };
 
+      recoveryOwner = record;
       agents.set(row.id, record);
       agentDrivers.set(row.id, drv);
       if (row.status === "paused") pausedAgents.add(row.id);
@@ -3981,6 +4102,8 @@ export async function initializeAgentService(): Promise<void> {
 
       restored++;
     } catch (err) {
+      const currentOwner = agents.get(row.id);
+      if (currentOwner && currentOwner !== recoveryOwner) continue;
       log.warn(
         { agentId: row.id, error: String(err) },
         "Saved agent could not be recovered; recording recovery failure",
@@ -3992,6 +4115,7 @@ export async function initializeAgentService(): Promise<void> {
       stopUsageObserver(row.id);
       activeMonitors.delete(row.id);
       removeAutoCheckpointService(row.id);
+      stopAgentHistory(row.id, agents.get(row.id), "recovery_failed");
       agents.delete(row.id);
       agentDrivers.delete(row.id);
       pausedAgents.delete(row.id);
@@ -4014,6 +4138,12 @@ export async function initializeAgentService(): Promise<void> {
 // ============================================================================
 
 export function _clearAgentsForTest(): void {
+  for (const record of agents.values()) {
+    stopAgentHistory(record.agent.id, record, "agent_service_cleared");
+  }
+  for (const [agentId, { owner }] of historyObservers) {
+    stopAgentHistory(agentId, owner, "agent_service_cleared");
+  }
   for (const agentId of usageObservers.keys()) stopUsageObserver(agentId);
   for (const controller of activeMonitors.values()) {
     controller.abort();

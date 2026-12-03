@@ -9,11 +9,14 @@
  * - Export capabilities
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { AgentEvent, SendResult } from "@flywheel/agent-drivers";
 import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
-import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lt, lte, or, sql } from "drizzle-orm";
 import { db } from "../db";
 import { history as historyTable } from "../db/schema";
 import { getCorrelationId } from "../middleware/correlation";
+import { redactSensitiveData } from "./audit-redaction.service";
 import { logger } from "./logger";
 import { invalidateAgentAnalytics } from "./query-cache";
 import { isReDoSPattern } from "./safety-rules.engine";
@@ -88,7 +91,7 @@ export interface HistoryQueryOptions {
 
 function generateHistoryId(): string {
   const timestamp = Date.now().toString(36);
-  const random = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+  const random = crypto.randomUUID().replace(/-/g, "");
   return `hist_${timestamp}_${random}`;
 }
 
@@ -106,8 +109,24 @@ export async function createHistoryEntry(
   const correlationId = getCorrelationId();
   const log = logger.child({ correlationId, agentId });
 
-  const id = generateHistoryId();
-  const now = new Date();
+  const entry = insertHistoryEntry(agentId, input);
+
+  log.info(
+    { entryId: entry.id, promptTokens: entry.promptTokens },
+    "History entry created",
+  );
+
+  return entry;
+}
+
+/** Write before dispatch without introducing an asynchronous admission gap. */
+function insertHistoryEntry(
+  agentId: string,
+  input: HistoryInput,
+  id = generateHistoryId(),
+  now = new Date(),
+): HistoryEntry {
+  input = redactSensitiveData(input);
 
   // Build entry conditionally (for exactOptionalPropertyTypes)
   const entry: HistoryEntry = {
@@ -127,29 +146,26 @@ export async function createHistoryEntry(
   if (input.metadata) entry.metadata = input.metadata;
 
   // Store in database
-  await db.insert(historyTable).values({
-    id,
-    agentId,
-    command: "send", // Type of operation
-    input: {
-      prompt: input.prompt,
-      promptTokens: entry.promptTokens,
-      contextPackId: input.contextPackId,
-      tags: input.tags,
-      metadata: input.metadata,
-    },
-    output: null,
-    durationMs: 0,
-    createdAt: now,
-  });
+  db.insert(historyTable)
+    .values({
+      id,
+      agentId,
+      command: "send",
+      input: {
+        prompt: input.prompt,
+        promptTokens: entry.promptTokens,
+        contextPackId: input.contextPackId,
+        tags: input.tags,
+        metadata: input.metadata,
+      },
+      output: null,
+      durationMs: 0,
+      createdAt: now,
+    })
+    .run();
 
   // Invalidate analytics cache for this agent
   invalidateAgentAnalytics(agentId);
-
-  log.info(
-    { entryId: id, promptTokens: entry.promptTokens },
-    "History entry created",
-  );
 
   return entry;
 }
@@ -162,6 +178,7 @@ export async function completeHistoryEntry(
   output: HistoryOutput,
   durationMs: number,
 ): Promise<HistoryEntry | null> {
+  output = redactSensitiveData(output);
   const correlationId = getCorrelationId();
   const log = logger.child({ correlationId, entryId });
 
@@ -232,6 +249,374 @@ export async function completeHistoryEntry(
   return entry;
 }
 
+interface ManagedHistoryTurn {
+  id: string;
+  input: HistoryInput;
+  startedAt: number;
+  completedAt: number | undefined;
+  persisted: boolean;
+  observed: boolean;
+  response: string;
+  promptTokens: number;
+  responseTokens: number;
+  usageIds: Set<string>;
+  outcome: HistoryOutcome;
+  error: string | undefined;
+  execution: {
+    dispatch: "requested" | "accepted" | "uncertain";
+    observation: "active" | "completed" | "detached";
+    eventMode: "emission_order" | "stream_order";
+    startedAt: string;
+    completedAt?: string;
+    messageId?: string;
+    queued?: boolean;
+    dispatchError?: string;
+    stopReason?: string;
+    promptTruncated: boolean;
+    responseTruncated: boolean;
+    usageSource: "unavailable" | "provider";
+    usageIncomplete: boolean;
+  };
+}
+
+/**
+ * A new gateway owner cannot infer what happened after the previous observer
+ * disappeared. Call synchronously while this agent has no local live owner.
+ * Preserve a confirmed admission and its pending outcome for operator recovery.
+ */
+export function detachManagedHistoryObservations(
+  agentId: string,
+  reason: string,
+): void {
+  try {
+    db.update(historyTable)
+      .set({
+        input: sql`CAST(json_set(${historyTable.input},
+          '$.metadata.execution.observation', 'detached',
+          '$.metadata.execution.stopReason', ${reason},
+          '$.metadata.execution.detachedAt', ${new Date().toISOString()},
+          '$.metadata.execution.dispatch', CASE
+            WHEN json_extract(${historyTable.input}, '$.metadata.execution.dispatch') = 'accepted'
+            THEN 'accepted' ELSE 'uncertain' END) AS BLOB)`,
+      })
+      .where(
+        and(
+          eq(historyTable.agentId, agentId),
+          sql`json_extract(${historyTable.input}, '$.metadata.source') = 'managed_agent'`,
+          sql`json_extract(${historyTable.input}, '$.metadata.execution.observation') = 'active'`,
+          sql`COALESCE(json_extract(${historyTable.output}, '$.outcome'), 'pending') = 'pending'`,
+        ),
+      )
+      .run();
+    invalidateAgentAnalytics(agentId);
+  } catch (error) {
+    try {
+      logger.error({ error, agentId }, "History recovery recording failed");
+    } catch {
+      // History bookkeeping cannot prevent recovery of the underlying runtime.
+    }
+  }
+}
+
+/**
+ * One recorder belongs to one exact managed runtime, never merely its agent ID.
+ * Source observers preserve turn boundaries even when the output iterator is
+ * backlogged. Async context also keeps late SDK callbacks with their own send.
+ * Custom drivers without observers fall back to their stream's FIFO boundaries.
+ */
+export class AgentHistoryRecorder {
+  private readonly dispatchContext =
+    new AsyncLocalStorage<ManagedHistoryTurn>();
+  private readonly turns = new Map<string, ManagedHistoryTurn>();
+  private activeIds: string[] = [];
+  private closed = false;
+  private readonly maxTurns = 16;
+  private readonly maxResponseChars = 32_768;
+  private readonly maxPromptChars = 65_536;
+  private readonly maxUsageIds = 2048;
+
+  constructor(
+    private readonly agentId: string,
+    private readonly metadata: Record<string, unknown>,
+    private readonly eventMode: "emission_order" | "stream_order",
+  ) {}
+
+  /** Persist intent first; a resolved send is admission, not task completion. */
+  async dispatch(
+    input: HistoryInput,
+    send: () => Promise<SendResult>,
+  ): Promise<SendResult> {
+    if (this.closed) return send();
+    const turn = this.begin(input);
+    if (!turn) return send();
+    try {
+      const result = await this.dispatchContext.run(turn, send);
+      turn.execution.dispatch = "accepted";
+      turn.execution.messageId = result.messageId;
+      turn.execution.queued = result.queued;
+      this.persist(turn);
+      return result;
+    } catch (error) {
+      // A transport error may follow provider acceptance. Keep an unobserved
+      // attempt pending, and preserve an already observed terminal outcome.
+      turn.execution.dispatch = "uncertain";
+      turn.execution.dispatchError = this.redactError(error);
+      if (turn.outcome === "pending") turn.error = turn.execution.dispatchError;
+      if (!turn.observed && this.activeIds[0] !== turn.id) {
+        // A rejected concurrent send must not steal the live turn's events.
+        this.activeIds = this.activeIds.filter((id) => id !== turn.id);
+        turn.execution.observation = "detached";
+      }
+      this.persist(turn);
+      throw error;
+    }
+  }
+
+  observe(event: AgentEvent): void {
+    if (this.closed) return;
+    try {
+      if (event.agentId !== this.agentId) return;
+      if (event.type === "terminated") {
+        for (const id of [...this.activeIds]) {
+          const turn = this.turns.get(id);
+          if (turn) {
+            this.finish(
+              turn,
+              event.reason === "error" ? "failure" : "interrupted",
+              `agent_terminated:${event.reason}`,
+            );
+          }
+        }
+        return;
+      }
+
+      const scoped = this.dispatchContext.getStore();
+      // Never attribute a callback from an evicted/retired send to a newer one.
+      if (scoped && this.turns.get(scoped.id) !== scoped) return;
+      const turn = scoped ?? this.turns.get(this.activeIds[0] ?? "");
+      if (!turn) return;
+      turn.observed = true;
+
+      if (event.type === "output") {
+        if (event.output.type === "text" && !turn.execution.responseTruncated) {
+          const combined = String(
+            redactSensitiveData(turn.response + event.output.content),
+          );
+          turn.response = combined.slice(0, this.maxResponseChars);
+          turn.execution.responseTruncated =
+            combined.length > this.maxResponseChars;
+          this.persist(turn);
+        }
+      } else if (event.type === "usage") {
+        if (turn.usageIds.has(event.eventId)) return;
+        const prompt = event.usage.promptTokens;
+        const response = event.usage.completionTokens;
+        if (
+          turn.usageIds.size >= this.maxUsageIds ||
+          !Number.isSafeInteger(prompt) ||
+          prompt < 0 ||
+          !Number.isSafeInteger(response) ||
+          response < 0 ||
+          !Number.isSafeInteger(turn.promptTokens + prompt) ||
+          !Number.isSafeInteger(turn.responseTokens + response)
+        ) {
+          turn.execution.usageIncomplete = true;
+        } else {
+          turn.usageIds.add(event.eventId);
+          turn.promptTokens += prompt;
+          turn.responseTokens += response;
+          turn.execution.usageSource = "provider";
+        }
+        this.persist(turn);
+      } else if (event.type === "error") {
+        turn.error = this.redactError(event.error);
+        this.persist(turn);
+      } else if (event.type === "interrupt") {
+        this.finish(
+          turn,
+          event.reason === "timeout" ? "timeout" : "interrupted",
+          `interrupt:${event.reason}`,
+        );
+      } else if (event.type === "state_change") {
+        if (event.newState === "idle") {
+          // waiting_input can be a permission prompt in a still-running turn.
+          // Only the driver's actual idle boundary establishes completion.
+          if (
+            turn.outcome === "pending" ||
+            (turn.outcome === "failure" &&
+              turn.execution.dispatch === "uncertain")
+          )
+            this.finish(turn, "success", "driver_idle");
+        } else if (event.newState === "error") {
+          this.finish(turn, "failure", "driver_error");
+        }
+      }
+    } catch (error) {
+      this.reportFailure(error, "History event recording failed");
+    }
+  }
+
+  /** Flush and release bounded buffers without inventing an execution result. */
+  close(reason: string, terminated = false): void {
+    if (this.closed) return;
+    for (const id of [...this.activeIds]) {
+      const turn = this.turns.get(id);
+      if (!turn) continue;
+      if (terminated) {
+        this.finish(turn, "interrupted", reason);
+      } else {
+        turn.execution.observation = "detached";
+        turn.execution.stopReason = reason;
+        this.persist(turn);
+      }
+    }
+    this.closed = true;
+    this.activeIds = [];
+    this.turns.clear();
+    this.dispatchContext.disable();
+  }
+
+  private begin(input: HistoryInput): ManagedHistoryTurn | undefined {
+    try {
+      while (this.turns.size >= this.maxTurns) {
+        const oldest = this.turns.values().next().value!;
+        if (oldest.outcome === "pending") {
+          oldest.execution.observation = "detached";
+          oldest.execution.stopReason = "history_observation_limit";
+          this.persist(oldest);
+        }
+        this.turns.delete(oldest.id);
+        this.activeIds = this.activeIds.filter((id) => id !== oldest.id);
+      }
+      const prompt = String(redactSensitiveData(input.prompt));
+      const startedAt = Date.now();
+      const execution: ManagedHistoryTurn["execution"] = {
+        dispatch: "requested",
+        observation: "active",
+        eventMode: this.eventMode,
+        startedAt: new Date(startedAt).toISOString(),
+        promptTruncated: prompt.length > this.maxPromptChars,
+        responseTruncated: false,
+        usageSource: "unavailable",
+        usageIncomplete: false,
+      };
+      const turn: ManagedHistoryTurn = {
+        id: generateHistoryId(),
+        input: {
+          ...input,
+          prompt: prompt.slice(0, this.maxPromptChars),
+          promptTokens: 0,
+          metadata: {
+            ...input.metadata,
+            ...this.metadata,
+            source: "managed_agent",
+            correlationId: getCorrelationId(),
+            execution,
+          },
+        },
+        startedAt,
+        completedAt: undefined,
+        persisted: false,
+        observed: false,
+        response: "",
+        promptTokens: 0,
+        responseTokens: 0,
+        usageIds: new Set(),
+        outcome: "pending",
+        error: undefined,
+        execution,
+      };
+      this.turns.set(turn.id, turn);
+      this.activeIds.push(turn.id);
+      this.persist(turn);
+      return turn;
+    } catch (error) {
+      this.reportFailure(error, "History dispatch recording failed");
+      return undefined;
+    }
+  }
+
+  private finish(
+    turn: ManagedHistoryTurn,
+    outcome: Exclude<HistoryOutcome, "pending">,
+    reason: string,
+  ): void {
+    if (
+      turn.outcome !== "pending" &&
+      !(outcome === "success" && turn.execution.dispatch === "uncertain")
+    )
+      return;
+    turn.outcome = outcome;
+    turn.completedAt = Date.now();
+    turn.execution.completedAt = new Date(turn.completedAt).toISOString();
+    turn.execution.observation = "completed";
+    turn.execution.stopReason = reason;
+    if (outcome === "success") turn.error = undefined;
+    this.activeIds = this.activeIds.filter((id) => id !== turn.id);
+    this.persist(turn);
+  }
+
+  private persist(turn: ManagedHistoryTurn): void {
+    try {
+      if (!turn.persisted) {
+        insertHistoryEntry(
+          this.agentId,
+          turn.input,
+          turn.id,
+          new Date(turn.startedAt),
+        );
+        turn.persisted = true;
+      }
+      db.update(historyTable)
+        .set({
+          // Preserve concurrently changed tags, stars, replay counts and other metadata.
+          input: sql`CAST(json_set(COALESCE(${historyTable.input}, '{}'),
+            '$.promptTokens', ${turn.promptTokens},
+            '$.metadata.execution', json(${JSON.stringify(turn.execution)})) AS BLOB)`,
+          output: {
+            responseSummary: turn.response,
+            responseTokens: turn.responseTokens,
+            outcome: turn.outcome,
+            ...(turn.error && { error: turn.error }),
+          },
+          durationMs: Math.max(
+            0,
+            (turn.completedAt ?? Date.now()) - turn.startedAt,
+          ),
+        })
+        .where(eq(historyTable.id, turn.id))
+        .run();
+      invalidateAgentAnalytics(this.agentId);
+    } catch (error) {
+      this.reportFailure(error, "History persistence failed", turn.id);
+    }
+  }
+
+  private redactError(error: unknown): string {
+    try {
+      return String(
+        redactSensitiveData(
+          error instanceof Error ? error.message : String(error),
+        ),
+      ).slice(0, 2048);
+    } catch {
+      return "Unknown driver error";
+    }
+  }
+
+  private reportFailure(
+    error: unknown,
+    message: string,
+    historyId?: string,
+  ): void {
+    try {
+      logger.error({ error, agentId: this.agentId, historyId }, message);
+    } catch {
+      // Logging and persistence are observers; neither can change execution.
+    }
+  }
+}
+
 /**
  * Get a history entry by ID.
  */
@@ -259,7 +644,9 @@ export async function queryHistory(options: HistoryQueryOptions = {}): Promise<{
   entries: HistoryEntry[];
   pagination: { cursor?: string; hasMore: boolean };
 }> {
-  const limit = options.limit ?? 50;
+  const limit = Number.isFinite(options.limit)
+    ? Math.min(10_000, Math.max(1, Math.trunc(options.limit!)))
+    : 50;
   const conditions = [];
 
   // Build conditions
@@ -275,6 +662,53 @@ export async function queryHistory(options: HistoryQueryOptions = {}): Promise<{
     conditions.push(lte(historyTable.createdAt, options.endDate));
   }
 
+  if (options.outcome?.length) {
+    conditions.push(
+      inArray(
+        sql<string>`COALESCE(json_extract(${historyTable.output}, '$.outcome'), 'pending')`,
+        options.outcome,
+      ),
+    );
+  }
+  if (options.starred !== undefined) {
+    conditions.push(
+      sql`COALESCE(json_extract(${historyTable.input}, '$.starred'), 0) = ${options.starred ? 1 : 0}`,
+    );
+  }
+  if (options.search) {
+    conditions.push(sql`(
+      instr(lower(COALESCE(json_extract(${historyTable.input}, '$.prompt'), '')), lower(${options.search})) > 0
+      OR instr(lower(COALESCE(json_extract(${historyTable.output}, '$.responseSummary'), '')), lower(${options.search})) > 0
+      OR EXISTS (SELECT 1 FROM json_each(${historyTable.input}, '$.tags')
+        WHERE instr(lower(CAST(value AS TEXT)), lower(${options.search})) > 0)
+    )`);
+  }
+  if (options.tags?.length) {
+    conditions.push(sql`EXISTS (
+      SELECT 1 FROM json_each(${historyTable.input}, '$.tags')
+      WHERE ${inArray(sql<string>`value`, options.tags)}
+    )`);
+  }
+  if (options.cursor) {
+    const cursor = decodeCursor(options.cursor);
+    if (
+      cursor?.id &&
+      typeof cursor.sortValue === "number" &&
+      Number.isFinite(cursor.sortValue)
+    ) {
+      const timestamp = new Date(cursor.sortValue);
+      conditions.push(
+        or(
+          lt(historyTable.createdAt, timestamp),
+          and(
+            eq(historyTable.createdAt, timestamp),
+            lt(historyTable.id, cursor.id),
+          ),
+        )!,
+      );
+    }
+  }
+
   // Execute query
   let query = db
     .select()
@@ -288,46 +722,9 @@ export async function queryHistory(options: HistoryQueryOptions = {}): Promise<{
 
   const rows = await query;
 
-  // Apply post-query filters (for JSON fields)
-  let filtered = rows.map(rowToEntry);
-
-  if (options.outcome?.length) {
-    filtered = filtered.filter((e) => options.outcome?.includes(e.outcome));
-  }
-
-  if (options.starred !== undefined) {
-    filtered = filtered.filter((e) => e.starred === options.starred);
-  }
-
-  if (options.search) {
-    const searchLower = options.search.toLowerCase();
-    filtered = filtered.filter(
-      (e) =>
-        e.prompt.toLowerCase().includes(searchLower) ||
-        e.responseSummary.toLowerCase().includes(searchLower),
-    );
-  }
-
-  if (options.tags?.length) {
-    filtered = filtered.filter((e) =>
-      options.tags?.some((tag) => e.tags.includes(tag)),
-    );
-  }
-
-  // Apply cursor
-  if (options.cursor) {
-    const decoded = decodeCursor(options.cursor);
-    const cursorId = decoded?.id;
-    if (cursorId) {
-      const cursorIndex = filtered.findIndex((e) => e.id === cursorId);
-      if (cursorIndex >= 0) {
-        filtered = filtered.slice(cursorIndex + 1);
-      }
-    }
-  }
-
-  const hasMore = filtered.length > limit;
-  const result = filtered.slice(0, limit);
+  // Filtering and cursor bounds must precede LIMIT, including for older matches.
+  const hasMore = rows.length > limit;
+  const result = rows.slice(0, limit).map(rowToEntry);
   const lastEntry = result[result.length - 1];
 
   // Build pagination conditionally (for exactOptionalPropertyTypes)
@@ -349,37 +746,12 @@ export async function searchHistory(
   query: string,
   options: { limit?: number; agentId?: string } = {},
 ): Promise<HistoryEntry[]> {
-  const limit = options.limit ?? 20;
-  const searchLower = query.toLowerCase();
-
-  // Get all entries (in production, use FTS)
-  const conditions = [];
-  if (options.agentId) {
-    conditions.push(eq(historyTable.agentId, options.agentId));
-  }
-
-  let dbQuery = db
-    .select()
-    .from(historyTable)
-    .orderBy(desc(historyTable.createdAt))
-    .limit(limit * 5); // Fetch more for filtering
-
-  if (conditions.length > 0) {
-    dbQuery = dbQuery.where(and(...conditions)) as typeof dbQuery;
-  }
-
-  const rows = await dbQuery;
-  const entries = rows.map(rowToEntry);
-
-  // Filter by search term
-  const matched = entries.filter(
-    (e) =>
-      e.prompt.toLowerCase().includes(searchLower) ||
-      e.responseSummary.toLowerCase().includes(searchLower) ||
-      e.tags.some((t) => t.toLowerCase().includes(searchLower)),
-  );
-
-  return matched.slice(0, limit);
+  const result = await queryHistory({
+    ...options,
+    limit: options.limit ?? 20,
+    search: query,
+  });
+  return result.entries;
 }
 
 /**
@@ -388,38 +760,23 @@ export async function searchHistory(
 export async function toggleStar(
   entryId: string,
 ): Promise<HistoryEntry | null> {
-  // Single read to reduce race window between read and update
+  // Preserve concurrent recorder progress and other input fields atomically.
   const rows = await db
-    .select()
-    .from(historyTable)
-    .where(eq(historyTable.id, entryId))
-    .limit(1);
-
-  const row = rows[0];
-  if (!row) {
-    return null;
-  }
-  const inputData = (row.input as Record<string, unknown>) ?? {};
-  const currentStarred = (inputData["starred"] as boolean) ?? false;
-
-  // Toggle starred in input JSON
-  await db
     .update(historyTable)
     .set({
-      input: {
-        ...inputData,
-        starred: !currentStarred,
-      },
+      input: sql`CAST(json_set(COALESCE(${historyTable.input}, '{}'), '$.starred',
+        json(CASE WHEN json_extract(${historyTable.input}, '$.starred') = 1 THEN 'false' ELSE 'true' END)) AS BLOB)`,
     })
-    .where(eq(historyTable.id, entryId));
+    .where(eq(historyTable.id, entryId))
+    .returning();
+  const entry = rows[0] ? rowToEntry(rows[0]) : null;
 
   logger.info(
-    { entryId, starred: !currentStarred },
+    { entryId, starred: entry?.starred },
     "History entry star toggled",
   );
 
-  // Re-read to return consistent state
-  return getHistoryEntry(entryId);
+  return entry;
 }
 
 /**

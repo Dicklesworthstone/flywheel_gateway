@@ -407,15 +407,29 @@ test("managed driver events are recorded automatically and survive termination",
       `
       import assert from "node:assert/strict";
       import { BaseDriver, createDriverOptions, DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
-      const { db, agents } = await import(${JSON.stringify(moduleUrl("../db/index.ts"))});
+      const { db, agents, history } = await import(${JSON.stringify(moduleUrl("../db/index.ts"))});
       const { initializeAgentService, sendMessage, terminateAgent, _clearAgentsForTest } =
         await import(${JSON.stringify(moduleUrl("../services/agent.ts"))});
       const { queryAgentTimeline, getAgentTimelineEvent } =
         await import(${JSON.stringify(moduleUrl("../services/agent-timeline.service.ts"))});
       const { getActiveConflicts } =
         await import(${JSON.stringify(moduleUrl("../services/conflict.service.ts"))});
+      const { queryHistory, getHistoryEntry, getHistoryStats } =
+        await import(${JSON.stringify(moduleUrl("../services/history.service.ts"))});
+      const { buildContextPack } =
+        await import(${JSON.stringify(moduleUrl("../services/context.service.ts"))});
       class TimelineDriver extends BaseDriver {
-        constructor() { super({ ...createDriverOptions("mock", { driverId: "timeline-driver" }), stallThresholdMs: 0 }); }
+        constructor() {
+          super({ ...createDriverOptions("mock", { driverId: "timeline-driver" }), stallThresholdMs: 0 });
+          this.messageCount = 0;
+          this.streamGate = new Promise(resolve => { this.releaseStream = resolve; });
+        }
+        async *subscribe(id) {
+          for await (const event of super.subscribe(id)) {
+            await this.streamGate;
+            yield event;
+          }
+        }
         async doHealthCheck() { return true; }
         async doSpawn(config) {
           return { id: config.id, config, driverId: this.driverId, driverType: this.driverType,
@@ -423,6 +437,12 @@ test("managed driver events are recorded automatically and survive termination",
             contextHealth: "healthy", startedAt: new Date(), lastActivityAt: new Date() };
         }
         async doSend(id, content) {
+          if (this.messageCount === 0) {
+            await initializeAgentService();
+            const liveHistory = (await queryHistory({ agentId: id, outcome: ["pending"] })).entries;
+            assert.equal(liveHistory.filter(entry => entry.metadata?.execution?.observation === "active").length, 1,
+              "A service reload must preserve the existing owner's live prompt");
+          }
           this.emitEvent(id, { type: "checkpoint_created", agentId: id,
             timestamp: new Date(Number.NaN), checkpointId: "malformed-driver-timestamp" });
           this.emitEvent(id, { type: "context_warning", agentId: id, timestamp: new Date(),
@@ -431,7 +451,10 @@ test("managed driver events are recorded automatically and survive termination",
             toolName: "Edit", toolId: "tool-" + id, input: { file_path: "src/shared.ts", password: "never-show-this" } });
           this.emitEvent(id, { type: "file_edit", agentId: id, timestamp: new Date(),
             path: "src/./shared.ts", operation: "edit", success: true });
-          this.addOutput(id, { type: "text", timestamp: new Date(), content: "Updated the shared module" });
+          this.addOutput(id, { type: "text", timestamp: new Date(), content: "Updated the shared module: " + content });
+          this.emitEvent(id, { type: "usage", agentId: id, timestamp: new Date(),
+            eventId: "usage-" + ++this.messageCount, provider: "claude", model: "claude-sonnet-4", success: true,
+            usage: { promptTokens: 13, completionTokens: 7, totalTokens: 20 } });
           this.emitEvent(id, { type: "tool_call_end", agentId: id, timestamp: new Date(),
             toolName: "Edit", toolId: "tool-" + id, output: { updated: true }, success: true, durationMs: 25 });
           this.updateState(id, { activityState: "idle" });
@@ -447,16 +470,57 @@ test("managed driver events are recorded automatically and survive termination",
       await registry.getDriver("mock", { driverId: driver.driverId });
       setDriverRegistry(registry);
       for (const id of ["timeline-a", "timeline-b"]) {
-        await driver.spawn({ id, provider: "claude", model: "test-model", workingDirectory: "/tmp/timeline-project" });
+        await driver.spawn({ id, provider: "claude", model: "claude-sonnet-4", workingDirectory: "/tmp/timeline-project" });
         await db.insert(agents).values({ id, status: "ready", repoUrl: "/tmp/timeline-project", task: "timeline task",
-          model: "test-model", createdAt: new Date(), updatedAt: new Date() });
+          model: "claude-sonnet-4", createdAt: new Date(), updatedAt: new Date() });
       }
+      await db.insert(history).values({ id: "previous-gateway-turn", agentId: "timeline-a", command: "send",
+        input: { prompt: "Unfinished before gateway restart", promptTokens: 0,
+          metadata: { source: "managed_agent", execution: { dispatch: "accepted", observation: "active" } } },
+        output: { responseSummary: "", responseTokens: 0, outcome: "pending" },
+        durationMs: 0, createdAt: new Date(Date.now() - 60000) });
       try {
         await initializeAgentService();
+        const recovered = await getHistoryEntry("previous-gateway-turn");
+        assert.equal(recovered.outcome, "pending", "Recovery is not proof of completion or termination");
+        assert.equal(recovered.metadata.execution.observation, "detached");
+        assert.equal(recovered.metadata.execution.dispatch, "accepted");
+        assert.equal(recovered.metadata.execution.stopReason, "gateway_recovery");
         await sendMessage("timeline-a", "user", "Inspect token ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD");
+        // The first response remains in the async monitor's queue while a new
+        // send begins. Emission observers must retain each actual turn boundary.
+        await sendMessage("timeline-a", "user", "Second turn before stream drain");
+        const recorded = (await queryHistory({ agentId: "timeline-a", outcome: ["success"] })).entries;
+        assert.equal(recorded.length, 2);
+        const firstTurn = recorded.find(entry => entry.prompt.startsWith("Inspect token"));
+        const secondTurn = recorded.find(entry => entry.prompt === "Second turn before stream drain");
+        assert.equal(firstTurn.outcome, "success");
+        assert.equal(secondTurn.outcome, "success");
+        assert.ok(firstTurn.responseSummary.startsWith("Updated the shared module: Inspect token"));
+        assert.equal(secondTurn.responseSummary, "Updated the shared module: Second turn before stream drain");
+        assert.ok(!firstTurn.responseSummary.includes("Second turn"));
+        assert.ok(!JSON.stringify(recorded).includes("ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD"));
+        assert.equal(firstTurn.promptTokens, 13);
+        assert.equal(secondTurn.responseTokens, 7);
+        assert.equal(secondTurn.metadata.execution.eventMode, "emission_order");
+        const stats = await getHistoryStats({ agentId: "timeline-a" });
+        assert.equal(stats.outcomeDistribution.success, 2);
+        assert.equal(stats.outcomeDistribution.pending, 1);
+        assert.equal(stats.totalPromptTokens, 26);
+        const pack = await buildContextPack({ sessionId: "timeline-a", maxTokens: 5000,
+          strategy: { fixed: { system: 500, reserved: 500 },
+            proportional: { triage: 0, memory: 0, search: 0, history: 1 },
+            minimums: { triage: 0, memory: 0, search: 0, history: 0 } } });
+        assert.equal(pack.sections.history.entries.length, 5);
+        assert.ok(pack.sections.history.entries.some(entry => entry.content === secondTurn.responseSummary));
         await sendMessage("timeline-b", "user", "Continue the same task");
+        driver.releaseStream();
         await terminateAgent("timeline-a");
         await terminateAgent("timeline-b");
+        const afterDrain = (await queryHistory({ agentId: "timeline-a" })).entries;
+        assert.equal(afterDrain.length, 3, "Draining the monitor must not duplicate history");
+        assert.ok(afterDrain.filter(entry => entry.id !== "previous-gateway-turn")
+          .every(entry => entry.outcome === "success" && entry.responseTokens === 7));
         const conflicts = getActiveConflicts({ projectId: "/tmp/timeline-project" }).conflicts;
         assert.ok(conflicts.some(conflict =>
           conflict.affectedResources.includes("/tmp/timeline-project/src/shared.ts") &&
@@ -477,7 +541,7 @@ test("managed driver events are recorded automatically and survive termination",
         assert.ok(!encoded.includes("ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD"));
         assert.equal(events.at(-1).type, "agent.terminated");
         console.log("timeline-ok");
-      } finally { _clearAgentsForTest(); }
+      } finally { driver.releaseStream(); _clearAgentsForTest(); }
     `,
     ],
     {

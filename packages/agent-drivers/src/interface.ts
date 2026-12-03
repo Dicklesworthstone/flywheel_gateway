@@ -29,6 +29,12 @@ import type {
  * The core interface that all agent drivers must implement.
  */
 export interface AgentDriver {
+  /**
+   * Observe events at emission time, before an async subscriber can backlog.
+   * Observers must not affect execution; the returned function detaches one.
+   */
+  onEvent?(agentId: string, listener: (event: AgentEvent) => void): () => void;
+
   /** Observe newly billed usage synchronously, before subsequent state events. */
   onUsage?(
     agentId: string,

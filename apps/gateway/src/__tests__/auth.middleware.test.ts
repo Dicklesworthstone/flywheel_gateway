@@ -110,4 +110,126 @@ describe("authMiddleware", () => {
     });
     expect(res.status).toBe(200);
   });
+
+  it("protects recorded prompts, exports and mutations with the agent operator boundary", async () => {
+    const { history } = await import("../routes/history");
+    const { agents, db, history: historyTable } = await import("../db");
+    const { eq } = await import("drizzle-orm");
+    const { createHistoryEntry, completeHistoryEntry, getHistoryEntry } =
+      await import("../services/history.service");
+    const agentId = `history-auth-${crypto.randomUUID()}`;
+    await db.insert(agents).values({
+      id: agentId,
+      repoUrl: "/test/history-auth",
+      task: "Verify prompt access",
+      status: "idle",
+      model: "test-model",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const entry = await createHistoryEntry(agentId, {
+      prompt: "Operator-only execution prompt",
+      promptTokens: 9,
+    });
+    await completeHistoryEntry(
+      entry.id,
+      {
+        responseSummary: "Operator-only response",
+        responseTokens: 4,
+        outcome: "success",
+      },
+      25,
+    );
+    const historyApp = new Hono()
+      .use("*", authMiddleware())
+      .route("/history", history);
+    const userToken = createJwt(
+      {
+        sub: "scoped-reader",
+        workspaceIds: ["another-workspace"],
+        exp: Math.floor(Date.now() / 1000) + 60,
+      },
+      TEST_JWT_SECRET,
+    );
+
+    try {
+      const requests = [
+        { method: "GET", path: `/history?agentId=${agentId}` },
+        { method: "GET", path: `/history/${entry.id}` },
+        { method: "GET", path: "/history/search?q=Operator-only" },
+        { method: "GET", path: `/history/stats?agentId=${agentId}` },
+        { method: "POST", path: `/history/${entry.id}/star` },
+        { method: "POST", path: `/history/${entry.id}/replay` },
+        {
+          method: "POST",
+          path: "/history/export",
+          body: { format: "json", agentId },
+        },
+        {
+          method: "DELETE",
+          path: "/history/prune",
+          body: { olderThanDays: 1 },
+        },
+      ];
+      for (const request of requests) {
+        const response = await historyApp.request(request.path, {
+          method: request.method,
+          headers: {
+            Authorization: `Bearer ${userToken}`,
+            "Content-Type": "application/json",
+          },
+          ...(request.body && { body: JSON.stringify(request.body) }),
+        });
+        expect(response.status).toBe(403);
+        expect(await response.text()).not.toContain(entry.prompt);
+      }
+      const untouched = await getHistoryEntry(entry.id);
+      expect(untouched?.starred).toBe(false);
+      expect(untouched?.replayCount).toBe(0);
+      expect((await historyApp.request(`/history/${entry.id}`)).status).toBe(
+        401,
+      );
+      const bareRouter = new Hono().route("/history", history);
+      expect(
+        (
+          await bareRouter.request(`/history/${entry.id}`, {
+            headers: { Authorization: `Bearer ${TEST_ADMIN_KEY}` },
+          })
+        ).status,
+      ).toBe(401);
+
+      const headers = {
+        Authorization: `Bearer ${TEST_ADMIN_KEY}`,
+        "Content-Type": "application/json",
+      };
+      const visible = await historyApp.request(`/history/${entry.id}`, {
+        headers,
+      });
+      expect(visible.status).toBe(200);
+      expect((await visible.json()).data.prompt).toBe(entry.prompt);
+      const exported = await historyApp.request("/history/export", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ agentId, format: "json" }),
+      });
+      expect(exported.status).toBe(200);
+      expect(await exported.text()).toContain(entry.prompt);
+      const replay = await historyApp.request(`/history/${entry.id}/replay`, {
+        method: "POST",
+        headers,
+      });
+      expect(replay.status).toBe(200);
+      expect((await replay.json()).data.prompt).toBe(entry.prompt);
+      expect((await getHistoryEntry(entry.id))?.replayCount).toBe(1);
+
+      delete process.env["JWT_SECRET"];
+      delete process.env["GATEWAY_ADMIN_KEY"];
+      expect((await bareRouter.request(`/history/${entry.id}`)).status).toBe(
+        200,
+      );
+    } finally {
+      await db.delete(historyTable).where(eq(historyTable.agentId, agentId));
+      await db.delete(agents).where(eq(agents.id, agentId));
+    }
+  });
 });

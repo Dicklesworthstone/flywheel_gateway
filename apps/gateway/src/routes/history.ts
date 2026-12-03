@@ -7,6 +7,7 @@
 import { parseListQuery } from "@flywheel/shared/api/pagination";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
   type ExportOptions,
@@ -33,6 +34,10 @@ import {
 import { transformZodError } from "../utils/validation";
 
 const history = new Hono();
+
+// Recorded prompts and responses carry the same operator-only access boundary
+// as the agents that produced them, including export, replay and retention.
+history.use("*", requireAdminMiddleware());
 
 // ============================================================================
 // Constants

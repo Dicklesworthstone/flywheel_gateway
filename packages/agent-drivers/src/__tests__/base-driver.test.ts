@@ -352,6 +352,69 @@ describe("BaseDriver", () => {
     });
   });
 
+  describe("onEvent", () => {
+    it("observes emission before an async iterator drains its queued events", async () => {
+      await driver.spawn(createTestConfig());
+      const observed: AgentEvent[] = [];
+      const stop = driver.onEvent("test-agent", (event) =>
+        observed.push(event),
+      );
+      const stream = driver.subscribe("test-agent")[Symbol.asyncIterator]();
+      const waiting = stream.next();
+      driver.testUpdateState("test-agent", { activityState: "thinking" });
+      expect(observed.map((event) => event.type)).toEqual(["state_change"]);
+      expect((await waiting).value).toEqual(observed[0]);
+      driver.testAddOutput("test-agent", {
+        timestamp: new Date(),
+        type: "text",
+        content: "Queued output",
+      });
+      expect(observed.some((event) => event.type === "output")).toBe(true);
+      const beforeStop = observed.length;
+      stop();
+      driver.testUpdateState("test-agent", { activityState: "idle" });
+      expect(observed).toHaveLength(beforeStop);
+      await stream.return?.();
+      await driver.terminate("test-agent");
+    });
+
+    it("isolates failing observers and error reporters from execution and other listeners", async () => {
+      driver = new TestDriver({
+        ...config,
+        onEventError: () => {
+          throw new Error("reporter failed");
+        },
+      });
+      await driver.spawn(createTestConfig());
+      const observed: AgentEvent[] = [];
+      driver.onEvent("test-agent", () => {
+        throw new Error("observer failed");
+      });
+      driver.onEvent("test-agent", (event) => observed.push(event));
+      await expect(
+        driver.send("test-agent", "Continue"),
+      ).resolves.toMatchObject({ queued: false });
+      expect(observed[0]?.type).toBe("state_change");
+      await driver.terminate("test-agent");
+      expect(observed.at(-1)?.type).toBe("terminated");
+    });
+
+    it("binds detachment to the original session when an agent ID is reused", async () => {
+      await driver.spawn(createTestConfig());
+      const observed: AgentEvent[] = [];
+      const listener = (event: AgentEvent) => observed.push(event);
+      const stopOld = driver.onEvent("test-agent", listener);
+      await driver.terminate("test-agent");
+      observed.length = 0;
+      await driver.spawn(createTestConfig());
+      driver.onEvent("test-agent", listener);
+      stopOld();
+      driver.testUpdateState("test-agent", { activityState: "thinking" });
+      expect(observed).toHaveLength(1);
+      await driver.terminate("test-agent");
+    });
+  });
+
   describe("subscribe", () => {
     it("should yield events", async () => {
       const agentConfig = createTestConfig();
