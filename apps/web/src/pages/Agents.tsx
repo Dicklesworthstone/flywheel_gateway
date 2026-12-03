@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { AgentOutputSearch } from "../components/AgentOutputSearch";
 import { AgentContextPanel } from "../components/agents/AgentContextPanel";
+import { ApprovalQueue } from "../components/agents/ApprovalQueue";
 import { ContextPackPanel } from "../components/agents/ContextPackPanel";
 import { HandoffPanel } from "../components/agents/HandoffPanel";
 import {
@@ -35,15 +36,6 @@ interface LiveAgentItem {
   lastActivityAt: string;
   model?: string;
   name?: string;
-}
-
-interface ApprovalItem {
-  id: string;
-  agentId: string;
-  operation: string;
-  description: string;
-  status: string;
-  priority?: string;
 }
 
 interface AgentHealthScoreItem {
@@ -249,20 +241,6 @@ export function AgentsPage() {
     refetchInterval: mockMode ? false : 15_000,
   });
 
-  const { data: pendingApprovals } = useQuery({
-    queryKey: ["agents", "pending-approvals", mockMode],
-    queryFn: async (): Promise<ApprovalItem[]> => {
-      if (mockMode) return [];
-      const res = await fetch("/api/safety/approvals?status=pending");
-      if (!res.ok) return [];
-      const json = await res.json();
-      const list = json.data ?? json.approvals ?? [];
-      return Array.isArray(list) ? list : [];
-    },
-    staleTime: 10_000,
-    refetchInterval: mockMode ? false : 10_000,
-  });
-
   const { data: agentTemplates } = useQuery({
     queryKey: ["agents", "templates", mockMode],
     queryFn: async (): Promise<
@@ -447,7 +425,6 @@ export function AgentsPage() {
       void refetchAutoCheckpoint();
     },
   });
-  const approvalsList = pendingApprovals ?? [];
   const healthScoreMap = new Map(
     (healthScores ?? []).map((s) => [
       s.agentId,
@@ -709,33 +686,6 @@ export function AgentsPage() {
         type: "success",
         title: "Checkpoints Compacted",
         message: `Agent ${agentId} checkpoints compacted`,
-      });
-    },
-  });
-
-  const decideApprovalMutation = useMutation({
-    mutationFn: async (params: {
-      id: string;
-      decision: "approved" | "denied";
-    }) => {
-      const res = await fetch(
-        `/api/safety/approvals/${encodeURIComponent(params.id)}/decide`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            decision: params.decision,
-            decidedBy: "operator-ui",
-            reason: `Decided via Agents UI (${params.decision})`,
-          }),
-        },
-      );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["agents", "pending-approvals"],
       });
     },
   });
@@ -1116,60 +1066,7 @@ export function AgentsPage() {
           )}
         </div>
 
-        <div className="card">
-          <div className="card__header">
-            <h3>Pending Safety Approvals</h3>
-            <StatusPill
-              tone={approvalsList.length > 0 ? "warning" : "positive"}
-            >
-              {approvalsList.length} pending
-            </StatusPill>
-          </div>
-          <p className="muted">
-            Approve or deny sensitive agent operations gated by safety rules.
-          </p>
-          {approvalsList.length === 0 ? (
-            <p className="muted">No pending approval requests in queue.</p>
-          ) : (
-            <div className="table">
-              <div className="table__row table__row--header">
-                <span>Agent</span>
-                <span>Operation</span>
-                <span>Decision</span>
-              </div>
-              {approvalsList.map((req) => (
-                <div key={req.id} className="table__row">
-                  <span className="mono">{req.agentId}</span>
-                  <span>{req.operation}</span>
-                  <span style={{ display: "flex", gap: 6 }}>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        decideApprovalMutation.mutate({
-                          id: req.id,
-                          decision: "approved",
-                        })
-                      }
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        decideApprovalMutation.mutate({
-                          id: req.id,
-                          decision: "denied",
-                        })
-                      }
-                    >
-                      Deny
-                    </button>
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <ApprovalQueue />
       </div>
     </div>
   );
