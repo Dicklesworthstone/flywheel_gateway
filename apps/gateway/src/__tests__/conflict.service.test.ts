@@ -5,6 +5,7 @@
  */
 
 import { beforeEach, describe, expect, test } from "bun:test";
+import type { FileOperationEvent } from "@flywheel/agent-drivers";
 import {
   type ConflictSeverity,
   type ConflictType,
@@ -17,6 +18,7 @@ import {
   getConflictHistory,
   getConflictStats,
   getRecommendedActions,
+  recordAgentFileOperation,
   recordResourceAccess,
   registerReservation,
   removeReservation,
@@ -149,6 +151,7 @@ describe("Conflict Service", () => {
   describe("Resource Contention Detection", () => {
     test("detects no contention with single access", () => {
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api/users",
         agentId: "agent-1",
         accessType: "read",
@@ -163,6 +166,7 @@ describe("Conflict Service", () => {
       const now = new Date();
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api/users",
         agentId: "agent-1",
         accessType: "exclusive",
@@ -170,6 +174,7 @@ describe("Conflict Service", () => {
       });
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api/users",
         agentId: "agent-2",
         accessType: "exclusive",
@@ -187,6 +192,7 @@ describe("Conflict Service", () => {
       const now = new Date();
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:database/table",
         agentId: "agent-1",
         accessType: "write",
@@ -194,6 +200,7 @@ describe("Conflict Service", () => {
       });
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:database/table",
         agentId: "agent-2",
         accessType: "read",
@@ -208,6 +215,7 @@ describe("Conflict Service", () => {
       const now = new Date();
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:database/table",
         agentId: "agent-1",
         accessType: "write",
@@ -215,6 +223,7 @@ describe("Conflict Service", () => {
       });
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:database/table",
         agentId: "agent-2",
         accessType: "write",
@@ -230,6 +239,7 @@ describe("Conflict Service", () => {
       const now = new Date();
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api/endpoint",
         agentId: "agent-1",
         accessType: "write",
@@ -237,6 +247,7 @@ describe("Conflict Service", () => {
       });
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api/endpoint",
         agentId: "agent-1",
         accessType: "write",
@@ -252,6 +263,7 @@ describe("Conflict Service", () => {
       const now = new Date();
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api/users",
         agentId: "agent-1",
         accessType: "exclusive",
@@ -259,6 +271,7 @@ describe("Conflict Service", () => {
       });
 
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api/users",
         agentId: "agent-2",
         accessType: "exclusive",
@@ -268,6 +281,138 @@ describe("Conflict Service", () => {
       // Using a 5 second window
       const conflicts = detectResourceContention("project-1", 5000);
       expect(conflicts).toHaveLength(0);
+    });
+  });
+
+  describe("Live agent file operations", () => {
+    const config = {
+      workingDirectory: "/workspace/project",
+      workspaceId: "project",
+    };
+    const operation = (
+      agentId: string,
+      path = "src/index.ts",
+      type: FileOperationEvent["type"] = "file_write",
+    ): FileOperationEvent => ({
+      type,
+      agentId,
+      path,
+      operation:
+        type === "file_read" ? "read" : type === "file_edit" ? "edit" : "write",
+      success: true,
+      timestamp: new Date(),
+    });
+
+    test("normalizes driver paths and detects concurrent writes without a manual scan", () => {
+      expect(
+        recordAgentFileOperation(config, operation("a", "src/../src/index.ts")),
+      ).toHaveLength(0);
+      const conflicts = recordAgentFileOperation(
+        config,
+        operation("b", "/workspace/project/src/index.ts", "file_edit"),
+      );
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]!.involvedAgents).toEqual(["a", "b"]);
+      expect(conflicts[0]!.affectedResources).toEqual([
+        "/workspace/project/src/index.ts",
+      ]);
+      expect(
+        getActiveConflicts({ projectId: "project" }).conflicts,
+      ).toHaveLength(1);
+    });
+
+    test("isolates explicit workspaces, prefix-like IDs, and distinct working directories", () => {
+      recordAgentFileOperation(config, operation("a"));
+      recordAgentFileOperation(
+        { ...config, workspaceId: "project:child" },
+        operation("b"),
+      );
+      expect(detectResourceContention("project")).toHaveLength(0);
+      expect(detectResourceContention("project:child")).toHaveLength(0);
+
+      recordAgentFileOperation(
+        { workingDirectory: "/workspace/first" },
+        operation("c"),
+      );
+      recordAgentFileOperation(
+        { workingDirectory: "/workspace/second" },
+        operation("d"),
+      );
+      expect(getActiveConflicts().conflicts).toHaveLength(0);
+      const conflicts = recordAgentFileOperation(
+        { workingDirectory: "/workspace/first/." },
+        operation("e"),
+      );
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]!.projectId).toBe("/workspace/first");
+    });
+
+    test("ignores failed, malformed, old, read-only, and same-agent activity", () => {
+      recordAgentFileOperation(config, {
+        ...operation("failed"),
+        success: false,
+      });
+      recordAgentFileOperation(config, {
+        ...operation("old"),
+        timestamp: new Date(Date.now() - 60_000),
+      });
+      recordAgentFileOperation(config, {
+        ...operation("invalid"),
+        timestamp: new Date(Number.NaN),
+      });
+      recordAgentFileOperation(config, operation("blank", ""));
+      recordAgentFileOperation(
+        config,
+        operation("reader-a", "src/index.ts", "file_read"),
+      );
+      recordAgentFileOperation(
+        config,
+        operation("reader-b", "src/index.ts", "file_read"),
+      );
+      recordAgentFileOperation(config, operation("writer", "other.ts"));
+      recordAgentFileOperation(
+        config,
+        operation("writer", "./other.ts", "file_edit"),
+      );
+      expect(getActiveConflicts().conflicts).toHaveLength(0);
+
+      const conflicts = recordAgentFileOperation(config, operation("writer"));
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]!.involvedAgents).toEqual([
+        "reader-a",
+        "reader-b",
+        "writer",
+      ]);
+    });
+
+    test("coalesces observations and adds new participants without duplicating conflicts", () => {
+      recordAgentFileOperation(config, operation("a"));
+      const first = recordAgentFileOperation(config, operation("b"))[0]!;
+      for (let i = 0; i < 10; i++) {
+        expect(recordAgentFileOperation(config, operation("b"))[0]!.id).toBe(
+          first.id,
+        );
+      }
+      const updated = recordAgentFileOperation(config, operation("c"))[0]!;
+      expect(updated.id).toBe(first.id);
+      expect(updated.involvedAgents).toEqual(["a", "b", "c"]);
+      expect(getActiveConflicts().conflicts).toHaveLength(1);
+      expect(getConflictHistory().total).toBe(1);
+    });
+
+    test("resolved observations stay resolved and a new collision gets a new identity", () => {
+      recordAgentFileOperation(config, operation("a"));
+      const first = recordAgentFileOperation(config, operation("b"))[0]!;
+      resolveConflict(first.id, {
+        type: "manual",
+        description: "Agents coordinated their edits",
+      });
+      expect(detectResourceContention("project")).toHaveLength(0);
+      expect(recordAgentFileOperation(config, operation("a"))).toHaveLength(0);
+      const next = recordAgentFileOperation(config, operation("b"))[0]!;
+      expect(next.id).not.toBe(first.id);
+      expect(getConflict(first.id)!.resolvedAt).toBeDefined();
+      expect(getConflictHistory().total).toBe(2);
     });
   });
 
@@ -306,12 +451,14 @@ describe("Conflict Service", () => {
       // Create resource contention
       const now = new Date();
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api",
         agentId: "agent-1",
         accessType: "exclusive",
         timestamp: now,
       });
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api",
         agentId: "agent-2",
         accessType: "exclusive",
@@ -553,12 +700,14 @@ describe("Conflict Service", () => {
     test("returns actions for resource contention", () => {
       const now = new Date();
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api",
         agentId: "agent-1",
         accessType: "exclusive",
         timestamp: now,
       });
       recordResourceAccess({
+        projectId: "project-1",
         resourceId: "project-1:api",
         agentId: "agent-2",
         accessType: "exclusive",

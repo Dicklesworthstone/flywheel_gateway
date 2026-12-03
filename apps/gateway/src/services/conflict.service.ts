@@ -9,6 +9,8 @@
  * Implements PLAN.md §12 Conflict Management requirements.
  */
 
+import { resolve } from "node:path";
+import type { AgentConfig, FileOperationEvent } from "@flywheel/agent-drivers";
 import {
   createCursor,
   DEFAULT_PAGINATION,
@@ -85,6 +87,7 @@ export interface RecommendedAction {
  * Resource access record for contention detection.
  */
 export interface ResourceAccess {
+  projectId: string;
   resourceId: string;
   agentId: string;
   accessType: "read" | "write" | "exclusive";
@@ -134,6 +137,7 @@ const MAX_HISTORY_SIZE = 500;
 /** Recent resource accesses for contention detection */
 const recentAccesses: ResourceAccess[] = [];
 const MAX_ACCESSES = 1000;
+const contentionByResource = new Map<string, string>();
 
 /** Reservation conflict engine instance */
 const reservationEngine = new ReservationConflictEngine();
@@ -519,12 +523,44 @@ export async function detectPotentialGitConflicts(
  * @param access - Resource access to record
  */
 export function recordResourceAccess(access: ResourceAccess): void {
-  recentAccesses.push(access);
+  if (!Number.isFinite(access.timestamp.getTime())) return;
+  recentAccesses.push({
+    ...access,
+    timestamp: new Date(access.timestamp),
+  });
 
   // Trim old accesses
   while (recentAccesses.length > MAX_ACCESSES) {
     recentAccesses.shift();
   }
+}
+
+/** Feed successful driver file operations into the same detector used by REST. */
+export function recordAgentFileOperation(
+  config: Pick<AgentConfig, "workingDirectory" | "workspaceId">,
+  event: FileOperationEvent,
+): Conflict[] {
+  if (
+    !event.success ||
+    !event.path.trim() ||
+    event.path.includes("\0") ||
+    !Number.isFinite(event.timestamp.getTime())
+  ) {
+    return [];
+  }
+
+  const projectId = config.workspaceId ?? resolve(config.workingDirectory);
+  const resourceId = resolve(config.workingDirectory, event.path);
+  recordResourceAccess({
+    projectId,
+    resourceId,
+    agentId: event.agentId,
+    accessType: event.type === "file_read" ? "read" : "write",
+    timestamp: event.timestamp,
+  });
+  // Inspect only this resource on the hot event path. The REST scan can still
+  // inspect every resource in a project using the same detection semantics.
+  return detectResourceContention(projectId, 5000, resourceId);
 }
 
 /**
@@ -537,6 +573,7 @@ export function recordResourceAccess(access: ResourceAccess): void {
 export function detectResourceContention(
   projectId: string,
   windowMs = 5000,
+  resourceId?: string,
 ): Conflict[] {
   const conflicts: Conflict[] = [];
   const now = Date.now();
@@ -546,7 +583,9 @@ export function detectResourceContention(
   const recent = recentAccesses.filter(
     (a) =>
       a.timestamp.getTime() >= cutoff &&
-      a.resourceId.startsWith(`${projectId}:`),
+      a.timestamp.getTime() <= now &&
+      a.projectId === projectId &&
+      (resourceId === undefined || a.resourceId === resourceId),
   );
 
   // Group by resource
@@ -561,20 +600,39 @@ export function detectResourceContention(
   for (const [resourceId, accesses] of byResource) {
     if (hasContention(accesses)) {
       const uniqueAgents = [...new Set(accesses.map((a) => a.agentId))];
-      conflicts.push(
-        createConflict(
+      const key = JSON.stringify([projectId, resourceId]);
+      const existingId = contentionByResource.get(key);
+      const existing = existingId ? activeConflicts.get(existingId) : undefined;
+      const metadata = {
+        accessCount: accesses.length,
+        windowMs,
+        accessTypes: [...new Set(accesses.map((a) => a.accessType))],
+        lastObservedAt: new Date(
+          Math.max(...accesses.map((a) => a.timestamp.getTime())),
+        ).toISOString(),
+      };
+      if (existing) {
+        const newAgents = uniqueAgents.filter(
+          (agentId) => !existing.involvedAgents.includes(agentId),
+        );
+        existing.involvedAgents.push(...newAgents);
+        existing.metadata = metadata;
+        if (newAgents.length > 0) {
+          publishConflictEvent("conflict.updated", existing);
+        }
+        conflicts.push(existing);
+      } else {
+        const conflict = createConflict(
           "resource_contention",
           "warning",
           projectId,
           uniqueAgents,
           [resourceId],
-          {
-            accessCount: accesses.length,
-            windowMs,
-            accessTypes: [...new Set(accesses.map((a) => a.accessType))],
-          },
-        ),
-      );
+          metadata,
+        );
+        contentionByResource.set(key, conflict.id);
+        conflicts.push(conflict);
+      }
     }
   }
 
@@ -862,6 +920,25 @@ export function resolveConflict(
 
   // Remove from active, keep in history
   activeConflicts.delete(conflictId);
+  if (conflict.type === "resource_contention") {
+    for (const resourceId of conflict.affectedResources) {
+      contentionByResource.delete(
+        JSON.stringify([conflict.projectId, resourceId]),
+      );
+    }
+    // An acknowledged collision must not reappear on the next scan solely
+    // because its old observations are still within the detection window.
+    for (let index = recentAccesses.length - 1; index >= 0; index--) {
+      const access = recentAccesses[index]!;
+      if (
+        access.projectId === conflict.projectId &&
+        conflict.affectedResources.includes(access.resourceId) &&
+        access.timestamp <= conflict.resolvedAt
+      ) {
+        recentAccesses.splice(index, 1);
+      }
+    }
+  }
 
   const log = getLogger();
   log.info(
@@ -1102,5 +1179,6 @@ export function clearConflictState(): void {
   activeConflicts.clear();
   conflictHistory.length = 0;
   recentAccesses.length = 0;
+  contentionByResource.clear();
   reservationEngine.clear();
 }

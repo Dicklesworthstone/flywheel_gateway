@@ -33,7 +33,7 @@ import type {
 import { eq, notInArray } from "drizzle-orm";
 import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db, sqlite } from "../db";
-import { getLogger } from "../middleware/correlation";
+import { getCorrelationId, getLogger } from "../middleware/correlation";
 import { isTerminalState, LifecycleState } from "../models/agent-state";
 import {
   type ContextPackBinding,
@@ -71,6 +71,10 @@ import {
   markAgentTerminating,
   removeAgentState,
 } from "./agent-state-machine";
+import {
+  recordDriverTimelineEvent,
+  recordManagedAgentTimeline,
+} from "./agent-timeline.service";
 import { audit } from "./audit";
 import {
   type AutoCheckpointConfig,
@@ -84,6 +88,7 @@ import {
   restoreCheckpoint,
 } from "./checkpoint";
 import { getConfig } from "./config.service";
+import { recordAgentFileOperation } from "./conflict.service";
 import { ContextPackError, composeContextPackPrompt } from "./context.service";
 import {
   type ManagedContextCompactionOptions,
@@ -373,6 +378,27 @@ async function handleAgentEvents(
   try {
     for await (const event of eventStream) {
       if (abortController.signal.aborted) break;
+
+      // Persist before lifecycle handling can release the live owner/buffers.
+      recordDriverTimelineEvent(event);
+
+      if (
+        event.type === "file_read" ||
+        event.type === "file_write" ||
+        event.type === "file_edit"
+      ) {
+        const record = agents.get(agentId);
+        if (record) {
+          try {
+            recordAgentFileOperation(record.agent.config, event);
+          } catch (error) {
+            log.error(
+              { error, agentId },
+              "Agent file conflict detection failed",
+            );
+          }
+        }
+      }
 
       // 1. Handle Output
       if (event.type === "output") {
@@ -2587,6 +2613,18 @@ export async function spawnAgent(config: {
 
     agents.set(agentId, record);
 
+    recordManagedAgentTimeline(agentId, {
+      type: "agent.state",
+      summary: "Agent spawned",
+      timestamp: agent.startedAt.toJSON() ?? undefined,
+      payload: {
+        state: agent.activityState,
+        provider: agent.config.provider,
+        model: agent.config.model,
+        driver: agent.driverType,
+      },
+    });
+
     // Start event monitoring BEFORE marking ready to prevent TOCTOU race.
     // If subscribe comes after markReady + the awaited DB update, a concurrent
     // terminateAgent call during the await could remove the agent from the
@@ -3254,6 +3292,22 @@ async function sendAgentMessage(
     // A send may fail after the provider accepted it. Invalidate prior packs
     // before crossing that boundary, so their attachment is never replayed.
     contextPackGenerations.set(record, crypto.randomUUID());
+    // Record dispatch intent first: a provider can emit output before send()
+    // resolves, and a failed send is not proof that it rejected the prompt.
+    recordManagedAgentTimeline(agentId, {
+      type: "agent.input",
+      summary: `${type === "user" ? "User" : "System"} prompt dispatch requested`,
+      correlationId: getCorrelationId(),
+      payload: {
+        type,
+        content: messageContent,
+        delivery: "requested",
+        ...(attachment && {
+          contextPackId: attachment.contextPackId,
+          contextPackDigest,
+        }),
+      },
+    });
     const result = await drv.send(agentId, messageContent);
     record.messagesReceived++;
 
