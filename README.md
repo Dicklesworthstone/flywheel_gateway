@@ -293,6 +293,46 @@ from 0 (Sunday) to 6 (Saturday), defaulting to Monday. Empty periods produce no
 summary. After downtime, one catch-up summary includes the pending updates;
 persisted period receipts prevent the same period from being generated again.
 
+## Agent preset templates
+
+Agent presets create managed sessions through the same driver selection, cost
+admission, lifecycle tracking, and persistence as `POST /agents`. For example,
+send this JSON to `POST /templates/agents/agt_tpl_refactor/instantiate` using the
+normal administrator authorization:
+
+```json
+{
+  "workingDirectory": "/absolute/path/on/the/gateway/host",
+  "workspaceId": "my-project",
+  "agentName": "Refactoring helper",
+  "driver": "sdk"
+}
+```
+
+`workingDirectory` must be an existing absolute directory on the gateway host.
+The other fields are optional: the workspace defaults to that directory, the
+name to the preset name, and the driver to normal gateway selection. A successful
+response contains the real `agentId`, effective provider/model, and state, with a
+`Location` header pointing to `/agents/<agentId>`. The agent is available through
+the normal agent APIs; instantiation prepares the session and its instructions,
+and does not send a task prompt.
+
+Custom definitions created at `POST /templates/agents`, and successful usage
+counts, survive gateway restarts. Read a definition at
+`GET /templates/agents/<templateId>`. IDs must be unique; custom definitions cannot
+overwrite another definition or a built-in preset. Supported execution settings
+are `agentType`, `modelConfig.model`, `systemPrompt`, and
+`contextConfig.maxContextTokens`. Environment hints are descriptive metadata.
+
+Requested template controls that the runtime cannot enforce return HTTP 422
+`TEMPLATE_UNSUPPORTED`: temperature, output-token limits, rotation strategies,
+custom safety rule sets, tool permission lists, and per-session budget limits.
+Configure cost controls, safety, and context automation through their existing
+gateway settings. Normal driver capability errors and workspace budget denials
+also propagate to the caller. Failed spawns do not increment usage. If a session
+was created but its auxiliary usage counter could not be saved, the response
+still returns that real session with `templateUsageRecorded: false`.
+
 ## Integration Direction (2026)
 
 - **ACFS manifest registry (in progress)** — Setup/detection will read tool metadata from the ACFS manifest to keep UI, readiness, and CLI inventory in sync.

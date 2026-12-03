@@ -83,7 +83,7 @@ describe("P2 Platform Capabilities (bd-1hnyy, bd-2hv7t, bd-fpdig, bd-2befy)", ()
     ]);
   });
 
-  test("Pipeline Templates Library & Agent Preset Templates instantiate with variables and track usage (bd-2hv7t, bd-fpdig)", () => {
+  test("Pipeline templates resolve variables and agent presets reject unsupported overrides (bd-2hv7t, bd-fpdig)", async () => {
     const pipes = listPipelineTemplates();
     expect(pipes.length).toBeGreaterThanOrEqual(3);
 
@@ -98,13 +98,14 @@ describe("P2 Platform Capabilities (bd-1hnyy, bd-2hv7t, bd-fpdig, bd-2befy)", ()
     const agentPresets = listAgentTemplates("refactoring");
     expect(agentPresets.length).toBe(1);
 
-    const agInstance = instantiateAgentFromTemplate("agt_tpl_refactor", {
-      agentName: "WS Refactor Bot",
-      maxCostPerSession: 25,
-    });
-    expect(agInstance.agentName).toBe("WS Refactor Bot");
-    expect(agInstance.safetyConfig.maxCostPerSession).toBe(25);
-    expect(listAgentTemplates("refactoring")[0]?.usageCount).toBe(1);
+    await expect(
+      instantiateAgentFromTemplate("agt_tpl_refactor", {
+        workingDirectory: process.cwd(),
+        agentName: "WS Refactor Bot",
+        maxCostPerSession: 25,
+      }),
+    ).rejects.toMatchObject({ code: "TEMPLATE_UNSUPPORTED" });
+    expect(listAgentTemplates("refactoring")[0]?.usageCount).toBe(0);
   });
 
   test("Reservation Negotiation Protocol assesses conflicts, proposes SPLIT_SCOPE / AUTO_RELEASE / HANDOFF, and transitions state (bd-2befy)", () => {

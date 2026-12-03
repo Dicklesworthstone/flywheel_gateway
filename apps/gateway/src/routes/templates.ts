@@ -3,9 +3,12 @@
  * Negotiation Routes (bd-2hv7t, bd-fpdig, bd-1hnyy, bd-2befy)
  */
 
-import { Hono } from "hono";
+import { type ErrorCode, getHttpStatus } from "@flywheel/shared";
+import { type Context, Hono } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import { requireAdminMiddleware } from "../middleware/auth";
+import { AgentError } from "../services/agent";
 import {
   aggregateCostsByTagKey,
   applyRetroactiveCostTags,
@@ -28,11 +31,14 @@ import {
   respondToReservationNegotiation,
 } from "../services/reservation-negotiation.service";
 import {
+  AgentTemplateError,
   CreateAgentTemplateSchema,
   CreatePipelineTemplateSchema,
   createAgentTemplate,
   createPipelineTemplate,
   exportPipelineTemplate,
+  getAgentTemplate,
+  InstantiateAgentTemplateSchema,
   importPipelineTemplate,
   instantiateAgentFromTemplate,
   instantiatePipelineTemplate,
@@ -51,6 +57,23 @@ import { transformZodError } from "../utils/validation";
 
 const templates = new Hono();
 templates.use("*", requireAdminMiddleware());
+
+function handleAgentTemplateError(c: Context, error: unknown) {
+  if (error instanceof z.ZodError)
+    return sendValidationError(c, transformZodError(error));
+  if (error instanceof AgentTemplateError)
+    return sendError(c, error.code, error.message, error.status);
+  if (error instanceof AgentError) {
+    let status: ContentfulStatusCode = 500;
+    try {
+      status = getHttpStatus(error.code as ErrorCode) as ContentfulStatusCode;
+    } catch {
+      /* Keep unknown driver failures as server errors. */
+    }
+    return sendError(c, error.code, error.message, status);
+  }
+  return sendError(c, "INTERNAL_ERROR", "Agent template operation failed", 500);
+}
 
 // ============================================================================
 // Pipeline Templates Library (bd-2hv7t)
@@ -122,9 +145,25 @@ templates.post("/pipelines/import", async (c) => {
 // ============================================================================
 
 templates.get("/agents", (c) => {
-  const category = c.req.query("category");
-  const items = listAgentTemplates(category);
-  return sendList(c, items, { total: items.length });
+  try {
+    const category = c.req.query("category");
+    const items = listAgentTemplates(category);
+    return sendList(c, items, { total: items.length });
+  } catch (error) {
+    return handleAgentTemplateError(c, error);
+  }
+});
+
+templates.get("/agents/:id", (c) => {
+  try {
+    const id = c.req.param("id");
+    const template = getAgentTemplate(id);
+    return template
+      ? sendResource(c, "agent_template", template)
+      : sendNotFound(c, "agent_template", id);
+  } catch (error) {
+    return handleAgentTemplateError(c, error);
+  }
 });
 
 templates.post("/agents", async (c) => {
@@ -133,37 +172,28 @@ templates.post("/agents", async (c) => {
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-  const created = createAgentTemplate(parsed.data);
-  return sendCreated(
-    c,
-    "agent_template",
-    created,
-    `/templates/agents/${created.id}`,
-  );
+  try {
+    const created = createAgentTemplate(parsed.data);
+    const location = `/templates/agents/${encodeURIComponent(created.id)}`;
+    c.header("Location", location);
+    return sendCreated(c, "agent_template", created, location);
+  } catch (error) {
+    return handleAgentTemplateError(c, error);
+  }
 });
 
 templates.post("/agents/:id/instantiate", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json().catch(() => ({}))) as {
-    agentName?: string;
-    workspaceId?: string;
-    maxCostPerSession?: number;
-  };
   try {
-    const instance = instantiateAgentFromTemplate(id, body);
-    return sendCreated(
-      c,
-      "agent_template_instance",
-      instance,
-      `/agents/${instance.instanceId}`,
+    const body = InstantiateAgentTemplateSchema.parse(
+      await c.req.json().catch(() => null),
     );
+    const instance = await instantiateAgentFromTemplate(id, body);
+    const location = `/agents/${instance.agentId}`;
+    c.header("Location", location);
+    return sendCreated(c, "agent", instance, location);
   } catch (err) {
-    return sendError(
-      c,
-      "INVALID_REQUEST",
-      err instanceof Error ? err.message : "Failed to instantiate agent preset",
-      400,
-    );
+    return handleAgentTemplateError(c, err);
   }
 });
 

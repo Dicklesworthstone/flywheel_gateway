@@ -2395,6 +2395,7 @@ export async function spawnAgent(config: {
   workingDirectory: string;
   workspaceId?: string;
   agentId?: string;
+  name?: string;
   provider?: ModelProvider;
   model?: string;
   driver?: AgentDriverType;
@@ -2615,7 +2616,7 @@ export async function spawnAgent(config: {
   const agentConfig: AgentConfig = {
     ...config.recoverySource,
     id: agentId,
-    name: `Agent ${agentId}`,
+    name: config.name ?? config.recoverySource?.name ?? `Agent ${agentId}`,
     provider,
     model,
     workingDirectory: config.workingDirectory,

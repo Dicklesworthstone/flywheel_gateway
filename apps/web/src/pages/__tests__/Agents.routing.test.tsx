@@ -15,11 +15,56 @@ const { cleanup, fireEvent, render, waitFor } = await import(
 const originalFetch = globalThis.fetch;
 const clients = new Set<QueryClient>();
 
-function connect(options: { reject?: boolean } = {}) {
+function connect(
+  options: {
+    reject?: boolean;
+    preset?: "success" | "rejected" | "unconfirmed";
+  } = {},
+) {
   const creations: Record<string, unknown>[] = [];
   globalThis.fetch = mock(
     async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/api/templates/agents" && options.preset) {
+        return Response.json({
+          data: [{ id: "coding-preset", name: "Coding preset" }],
+        });
+      }
+      if (
+        url === "/api/templates/agents/coding-preset/instantiate" &&
+        init?.method === "POST"
+      ) {
+        creations.push(
+          JSON.parse(String(init.body)) as Record<string, unknown>,
+        );
+        expect(
+          new Headers(init.headers).get("Idempotency-Key")?.length,
+        ).toBeGreaterThanOrEqual(8);
+        if (options.preset === "rejected")
+          return Response.json(
+            {
+              error: {
+                message:
+                  "Template protections cannot be applied by this driver",
+              },
+            },
+            { status: 422 },
+          );
+        return Response.json(
+          {
+            data:
+              options.preset === "unconfirmed"
+                ? { instanceId: "fake-instance" }
+                : {
+                    agentId: "managed-preset-agent",
+                    state: "idle",
+                    provider: "claude",
+                    model: "sonnet-4",
+                  },
+          },
+          { status: 201 },
+        );
+      }
       if (url === "/api/agents" && init?.method === "POST") {
         creations.push(
           JSON.parse(String(init.body)) as Record<string, unknown>,
@@ -237,5 +282,65 @@ describe("Agent creation routing opt-in", () => {
     fireEvent.click(view.getByRole("button", { name: "Spawn Agent" }));
     await view.findByText("Enter a model name or turn off the model pin.");
     expect(creations.length).toBe(0);
+  });
+
+  test("creates a real preset agent in the chosen directory and workspace", async () => {
+    const creations = connect({ preset: "success" });
+    const view = renderAgents();
+    fireEvent.change(view.getByLabelText("Working directory"), {
+      target: { value: " /work/project " },
+    });
+    fireEvent.change(view.getByLabelText("New session workspace ID"), {
+      target: { value: " workspace-project " },
+    });
+    fireEvent.change(view.getByLabelText("Agent driver"), {
+      target: { value: "acp" },
+    });
+    fireEvent.click(await view.findByRole("button", { name: "Coding preset" }));
+    await view.findByText(
+      "Created agent managed-preset-agent (idle) from the preset.",
+    );
+    expect(creations).toEqual([
+      {
+        workingDirectory: "/work/project",
+        workspaceId: "workspace-project",
+        driver: "acp",
+      },
+    ]);
+  });
+
+  test("shows rejected template settings without claiming a successful spawn", async () => {
+    const creations = connect({ preset: "rejected" });
+    const view = renderAgents();
+    fireEvent.click(await view.findByRole("button", { name: "Coding preset" }));
+    expect((await view.findByRole("alert")).textContent).toBe(
+      "Template protections cannot be applied by this driver",
+    );
+    expect(creations).toHaveLength(1);
+    expect(view.queryByText(/Created agent/)).toBeNull();
+  });
+
+  test("does not report a fabricated preset instance as a managed agent", async () => {
+    const creations = connect({ preset: "unconfirmed" });
+    const view = renderAgents();
+    fireEvent.click(await view.findByRole("button", { name: "Coding preset" }));
+    expect((await view.findByRole("alert")).textContent).toContain(
+      "did not confirm a managed agent",
+    );
+    expect(creations).toHaveLength(1);
+    expect(view.queryByText(/Created agent/)).toBeNull();
+  });
+
+  test("rejects a blank preset working directory before making a spawn request", async () => {
+    const creations = connect({ preset: "success" });
+    const view = renderAgents();
+    fireEvent.change(view.getByLabelText("Working directory"), {
+      target: { value: " " },
+    });
+    fireEvent.click(await view.findByRole("button", { name: "Coding preset" }));
+    expect((await view.findByRole("alert")).textContent).toContain(
+      "A working directory is required",
+    );
+    expect(creations).toHaveLength(0);
   });
 });

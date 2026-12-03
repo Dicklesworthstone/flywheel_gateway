@@ -11,8 +11,19 @@
  *    - One-click preset instantiation with overrides + usage count tracking
  */
 
+import { stat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { ulid } from "ulid";
 import { z } from "zod";
+import { sqlite } from "../db";
+import { spawnAgent } from "./agent";
+import {
+  kvClearNamespace,
+  kvGet,
+  kvGetAll,
+  kvSet,
+} from "./kv-persistence.service";
+import { logger } from "./logger";
 
 // ============================================================================
 // Pipeline Templates Library (bd-2hv7t)
@@ -168,42 +179,82 @@ export const AgentTemplateCategorySchema = z.enum([
   "custom",
 ]);
 
-export const CreateAgentTemplateSchema = z.object({
-  id: z.string().optional(),
-  name: z.string().min(1).max(120),
-  description: z.string().max(500).default(""),
-  category: AgentTemplateCategorySchema.default("custom"),
-  agentType: z.enum(["claude", "codex", "gemini"]).default("claude"),
-  modelConfig: z.object({
-    model: z.string().min(1),
-    temperature: z.number().min(0).max(2).default(0.2),
-    maxTokens: z.number().int().positive().default(8192),
-  }),
-  contextConfig: z
-    .object({
-      maxContextTokens: z.number().int().positive().default(200_000),
-      rotationStrategy: z
-        .enum(["sliding", "checkpoint", "summarize"])
-        .default("checkpoint"),
-    })
-    .default({ maxContextTokens: 200_000, rotationStrategy: "checkpoint" }),
-  safetyConfig: z
-    .object({
-      ruleSet: z.string().default("standard-dcg"),
-      budgetLimit: z.number().positive().optional(),
-      maxCostPerSession: z.number().positive().optional(),
-    })
-    .default({ ruleSet: "standard-dcg" }),
-  toolPermissions: z
-    .array(z.string())
-    .default(["view_file", "replace_file_content", "run_command"]),
-  environmentHints: z
-    .object({
-      recommendedFor: z.array(z.string()).optional(),
-      notRecommendedFor: z.array(z.string()).optional(),
-    })
-    .optional(),
-});
+export const CreateAgentTemplateSchema = z
+  .object({
+    id: z.string().min(1).max(200).optional(),
+    name: z.string().min(1).max(120),
+    description: z.string().max(500).default(""),
+    category: AgentTemplateCategorySchema.default("custom"),
+    agentType: z.enum(["claude", "codex", "gemini"]).default("claude"),
+    modelConfig: z
+      .object({
+        model: z.string().min(1).max(200),
+        // Retained for explicit capability errors when reading legacy profiles.
+        temperature: z.number().min(0).max(2).optional(),
+        maxTokens: z.number().int().positive().optional(),
+      })
+      .strict(),
+    systemPrompt: z.string().min(1).max(50_000).optional(),
+    contextConfig: z
+      .object({
+        maxContextTokens: z.number().int().min(1000).max(1_000_000).optional(),
+        rotationStrategy: z
+          .enum(["sliding", "checkpoint", "summarize"])
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    safetyConfig: z
+      .object({
+        ruleSet: z.string().min(1).optional(),
+        budgetLimit: z.number().positive().optional(),
+        maxCostPerSession: z.number().positive().optional(),
+      })
+      .strict()
+      .optional(),
+    toolPermissions: z.array(z.string()).optional(),
+    environmentHints: z
+      .object({
+        recommendedFor: z.array(z.string()).optional(),
+        notRecommendedFor: z.array(z.string()).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+export const InstantiateAgentTemplateSchema = z
+  .object({
+    workingDirectory: z
+      .string()
+      .trim()
+      .min(1)
+      .refine(
+        (value) => isAbsolute(value) && !value.includes("\0"),
+        "workingDirectory must be an absolute directory path",
+      ),
+    workspaceId: z.string().trim().min(1).max(500).optional(),
+    agentName: z.string().trim().min(1).max(120).optional(),
+    driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),
+    // Recognize the old override, but never silently discard a requested limit.
+    maxCostPerSession: z.number().positive().optional(),
+  })
+  .strict();
+
+export class AgentTemplateError extends Error {
+  constructor(
+    public readonly code:
+      | "TEMPLATE_NOT_FOUND"
+      | "TEMPLATE_ALREADY_EXISTS"
+      | "TEMPLATE_UNSUPPORTED"
+      | "INVALID_REQUEST",
+    message: string,
+    public readonly status: 400 | 404 | 409 | 422,
+  ) {
+    super(message);
+    this.name = "AgentTemplateError";
+  }
+}
 
 export type AgentTemplate = z.infer<typeof CreateAgentTemplateSchema> & {
   id: string;
@@ -221,24 +272,13 @@ const BUILT_IN_AGENT_TEMPLATES: AgentTemplate[] = [
     category: "refactoring",
     agentType: "claude",
     modelConfig: {
-      model: "claude-3-7-sonnet",
-      temperature: 0.1,
-      maxTokens: 16_384,
+      model: "sonnet-4",
     },
+    systemPrompt:
+      "Refactor the requested code while preserving public behavior and existing instructions. Inspect the affected callers and verify the change with focused tests.",
     contextConfig: {
       maxContextTokens: 200_000,
-      rotationStrategy: "checkpoint",
     },
-    safetyConfig: {
-      ruleSet: "strict-dcg",
-      maxCostPerSession: 15,
-    },
-    toolPermissions: [
-      "view_file",
-      "replace_file_content",
-      "write_to_file",
-      "run_command",
-    ],
     environmentHints: {
       recommendedFor: ["typescript", "bun", "monorepo"],
     },
@@ -254,19 +294,13 @@ const BUILT_IN_AGENT_TEMPLATES: AgentTemplate[] = [
     category: "testing",
     agentType: "claude",
     modelConfig: {
-      model: "claude-3-7-sonnet",
-      temperature: 0.2,
-      maxTokens: 8192,
+      model: "sonnet-4",
     },
+    systemPrompt:
+      "Write focused tests for the requested behavior. Exercise meaningful failure cases and verify the real implementation without weakening assertions or changing unrelated behavior.",
     contextConfig: {
       maxContextTokens: 150_000,
-      rotationStrategy: "sliding",
     },
-    safetyConfig: {
-      ruleSet: "standard-dcg",
-      maxCostPerSession: 10,
-    },
-    toolPermissions: ["view_file", "write_to_file", "run_command"],
     isBuiltIn: true,
     usageCount: 0,
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -279,19 +313,13 @@ const BUILT_IN_AGENT_TEMPLATES: AgentTemplate[] = [
     category: "debugging",
     agentType: "claude",
     modelConfig: {
-      model: "claude-3-7-sonnet",
-      temperature: 0,
-      maxTokens: 12_000,
+      model: "sonnet-4",
     },
+    systemPrompt:
+      "Investigate the reported problem, reproduce it when possible, and identify the root cause before changing code. Preserve existing instructions and verify the smallest complete fix.",
     contextConfig: {
       maxContextTokens: 200_000,
-      rotationStrategy: "summarize",
     },
-    safetyConfig: {
-      ruleSet: "standard-dcg",
-      maxCostPerSession: 12,
-    },
-    toolPermissions: ["view_file", "replace_file_content", "run_command"],
     isBuiltIn: true,
     usageCount: 0,
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -303,17 +331,14 @@ const BUILT_IN_AGENT_TEMPLATES: AgentTemplate[] = [
 // ============================================================================
 
 const pipelineTemplatesStore = new Map<string, PipelineTemplate>();
-const agentTemplatesStore = new Map<string, AgentTemplate>();
+const AGENT_TEMPLATES_NAMESPACE = "agent_templates";
+const AGENT_TEMPLATE_USAGE_NAMESPACE = "agent_template_usage";
+const REQUIRED = { required: true } as const;
 
 function ensureBuiltIns(): void {
   if (pipelineTemplatesStore.size === 0) {
     for (const t of BUILT_IN_PIPELINE_TEMPLATES) {
       pipelineTemplatesStore.set(t.id, structuredClone(t));
-    }
-  }
-  if (agentTemplatesStore.size === 0) {
-    for (const a of BUILT_IN_AGENT_TEMPLATES) {
-      agentTemplatesStore.set(a.id, structuredClone(a));
     }
   }
 }
@@ -397,17 +422,66 @@ export function importPipelineTemplate(
 }
 
 export function listAgentTemplates(category?: string): AgentTemplate[] {
-  ensureBuiltIns();
-  const all = Array.from(agentTemplatesStore.values());
-  if (!category) return all;
-  return all.filter((t) => t.category === category);
+  const ids = new Set(BUILT_IN_AGENT_TEMPLATES.map((template) => template.id));
+  for (const row of kvGetAll<AgentTemplate>(
+    AGENT_TEMPLATES_NAMESPACE,
+    REQUIRED,
+  ))
+    ids.add(row.key);
+  const templates: AgentTemplate[] = [];
+  for (const id of ids) {
+    const template = getAgentTemplate(id);
+    if (template && (!category || template.category === category))
+      templates.push(template);
+  }
+  return templates;
+}
+
+export function getAgentTemplate(
+  templateId: string,
+): AgentTemplate | undefined {
+  const template =
+    BUILT_IN_AGENT_TEMPLATES.find((entry) => entry.id === templateId) ??
+    kvGet<AgentTemplate>(AGENT_TEMPLATES_NAMESPACE, templateId, REQUIRED);
+  if (!template) return undefined;
+  const usageCount =
+    kvGet<number>(AGENT_TEMPLATE_USAGE_NAMESPACE, templateId, REQUIRED) ?? 0;
+  if (!Number.isSafeInteger(usageCount) || usageCount < 0)
+    throw new Error("Invalid persisted agent template usage");
+  return structuredClone({ ...template, usageCount });
+}
+
+/** Profiles cannot claim controls that the managed-agent path cannot apply. */
+function assertSupportedAgentTemplate(
+  template: z.infer<typeof CreateAgentTemplateSchema>,
+): void {
+  const unsupported = [
+    template.modelConfig.temperature !== undefined && "modelConfig.temperature",
+    template.modelConfig.maxTokens !== undefined &&
+      "modelConfig.maxTokens (output limit)",
+    template.contextConfig?.rotationStrategy !== undefined &&
+      "contextConfig.rotationStrategy",
+    template.safetyConfig?.ruleSet !== undefined && "safetyConfig.ruleSet",
+    template.safetyConfig?.budgetLimit !== undefined &&
+      "safetyConfig.budgetLimit",
+    template.safetyConfig?.maxCostPerSession !== undefined &&
+      "safetyConfig.maxCostPerSession",
+    template.toolPermissions !== undefined && "toolPermissions",
+  ].filter(Boolean);
+  if (unsupported.length > 0) {
+    throw new AgentTemplateError(
+      "TEMPLATE_UNSUPPORTED",
+      `The managed-agent runtime cannot apply these template settings: ${unsupported.join(", ")}. Configure cost controls, safety and context automation through their existing settings; unsupported template protections are never silently ignored.`,
+      422,
+    );
+  }
 }
 
 export function createAgentTemplate(
   input: z.input<typeof CreateAgentTemplateSchema>,
 ): AgentTemplate {
-  ensureBuiltIns();
   const parsed = CreateAgentTemplateSchema.parse(input);
+  assertSupportedAgentTemplate(parsed);
   const tpl: AgentTemplate = {
     ...parsed,
     id: parsed.id ?? `agt_tpl_${ulid()}`,
@@ -415,44 +489,106 @@ export function createAgentTemplate(
     usageCount: 0,
     createdAt: new Date().toISOString(),
   };
-  agentTemplatesStore.set(tpl.id, tpl);
-  return tpl;
+  sqlite
+    .transaction(() => {
+      if (getAgentTemplate(tpl.id)) {
+        throw new AgentTemplateError(
+          "TEMPLATE_ALREADY_EXISTS",
+          `Agent template ${tpl.id} already exists`,
+          409,
+        );
+      }
+      kvSet(AGENT_TEMPLATES_NAMESPACE, tpl.id, tpl, REQUIRED);
+    })
+    .immediate();
+  return structuredClone(tpl);
 }
 
-export function instantiateAgentFromTemplate(
+export async function instantiateAgentFromTemplate(
   templateId: string,
-  overrides?: {
-    agentName?: string;
-    workspaceId?: string;
-    maxCostPerSession?: number;
-  },
+  input: z.input<typeof InstantiateAgentTemplateSchema>,
 ) {
-  ensureBuiltIns();
-  const tpl = agentTemplatesStore.get(templateId);
+  const request = InstantiateAgentTemplateSchema.parse(input);
+  const tpl = getAgentTemplate(templateId);
   if (!tpl) {
-    throw new Error(`Agent template not found: ${templateId}`);
+    throw new AgentTemplateError(
+      "TEMPLATE_NOT_FOUND",
+      `Agent template not found: ${templateId}`,
+      404,
+    );
   }
-  tpl.usageCount++;
+  assertSupportedAgentTemplate(tpl);
+  if (request.maxCostPerSession !== undefined) {
+    throw new AgentTemplateError(
+      "TEMPLATE_UNSUPPORTED",
+      "Per-session template cost limits are not supported. Configure the workspace cost controls before spawning.",
+      422,
+    );
+  }
+  let directoryExists = false;
+  try {
+    directoryExists = (await stat(request.workingDirectory)).isDirectory();
+  } catch {
+    // Report a validation error before invoking a driver or publishing a session.
+  }
+  if (!directoryExists)
+    throw new AgentTemplateError(
+      "INVALID_REQUEST",
+      "workingDirectory must name an existing directory",
+      400,
+    );
+  const name = request.agentName ?? tpl.name;
+  const workspaceId = request.workspaceId ?? request.workingDirectory;
+  const result = await spawnAgent({
+    name,
+    workingDirectory: request.workingDirectory,
+    workspaceId,
+    provider: tpl.agentType,
+    model: tpl.modelConfig.model,
+    ...(request.driver !== undefined && { driver: request.driver }),
+    ...(tpl.systemPrompt !== undefined && { systemPrompt: tpl.systemPrompt }),
+    ...(tpl.contextConfig?.maxContextTokens !== undefined && {
+      maxTokens: tpl.contextConfig.maxContextTokens,
+    }),
+  });
+  let templateUsageRecorded = true;
+  try {
+    sqlite
+      .transaction(() => {
+        const usage =
+          kvGet<number>(AGENT_TEMPLATE_USAGE_NAMESPACE, tpl.id, REQUIRED) ?? 0;
+        if (!Number.isSafeInteger(usage) || usage < 0)
+          throw new Error("Invalid persisted agent template usage");
+        kvSet(AGENT_TEMPLATE_USAGE_NAMESPACE, tpl.id, usage + 1, REQUIRED);
+      })
+      .immediate();
+  } catch (error) {
+    // The agent exists. Return its real identity even if this auxiliary counter
+    // could not be saved, so retrying a statistics write cannot spawn a duplicate.
+    templateUsageRecorded = false;
+    logger.warn(
+      { error, templateId, agentId: result.agentId },
+      "Agent spawned but template usage could not be recorded",
+    );
+  }
 
   return {
-    instanceId: `ag_inst_${ulid()}`,
+    ...result,
+    instanceId: result.agentId,
     templateId: tpl.id,
-    agentName: overrides?.agentName ?? `${tpl.name} Instance`,
-    workspaceId: overrides?.workspaceId ?? "default",
-    agentType: tpl.agentType,
-    modelConfig: structuredClone(tpl.modelConfig),
-    contextConfig: structuredClone(tpl.contextConfig),
-    safetyConfig: {
-      ...tpl.safetyConfig,
-      ...(overrides?.maxCostPerSession !== undefined && {
-        maxCostPerSession: overrides.maxCostPerSession,
-      }),
-    },
-    toolPermissions: [...tpl.toolPermissions],
+    agentName: name,
+    workspaceId,
+    agentType: result.provider,
+    modelConfig: { model: result.model },
+    ...(tpl.contextConfig !== undefined && {
+      contextConfig: structuredClone(tpl.contextConfig),
+    }),
+    templateUsageRecorded,
   };
 }
 
 export function clearTemplatesForTesting(): void {
   pipelineTemplatesStore.clear();
-  agentTemplatesStore.clear();
+  kvClearNamespace(AGENT_TEMPLATES_NAMESPACE);
+  kvClearNamespace(AGENT_TEMPLATE_USAGE_NAMESPACE);
 }

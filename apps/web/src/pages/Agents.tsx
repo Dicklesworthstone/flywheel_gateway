@@ -16,6 +16,7 @@ import {
 } from "../components/mobile/MobileAgentCard";
 import { SessionCheckpointExport } from "../components/SessionCheckpointExport";
 import { StatusPill } from "../components/ui/StatusPill";
+import { toast } from "../components/ui/Toaster";
 import {
   type OutputLine,
   VirtualizedOutput,
@@ -262,26 +263,51 @@ export function AgentsPage() {
   });
 
   const instantiateTemplateMutation = useMutation({
+    retry: false,
+    networkMode: "always",
     mutationFn: async (templateId: string) => {
+      const directory = workingDirectory.trim();
+      if (mockMode) throw new Error("Turn off demo mode to create an agent.");
+      if (!directory)
+        throw new Error("A working directory is required to create an agent.");
+      const workspaceId = newSessionOptions.workspaceId.trim();
       const res = await fetch(
         `/api/templates/agents/${encodeURIComponent(templateId)}/instantiate`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ workspaceId: workingDirectory }),
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": crypto.randomUUID(),
+          },
+          body: JSON.stringify({
+            workingDirectory: directory,
+            ...(workspaceId && { workspaceId }),
+            ...(driver && { driver }),
+          }),
         },
       );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+      if (
+        typeof body.data?.agentId !== "string" ||
+        !body.data.agentId ||
+        typeof body.data.state !== "string"
+      ) {
+        throw new Error(
+          "The gateway did not confirm a managed agent. Refresh the agent list before trying again.",
+        );
+      }
+      return {
+        agentId: body.data.agentId as string,
+        state: body.data.state as string,
+      };
     },
-    onSuccess: (body) => {
-      const data = body?.data ?? body;
-      addToast({
-        type: "success",
-        title: "Preset Instantiated",
-        message: `Spawned preset instance ${data?.instanceId ?? "ready"}`,
-      });
-      queryClient.invalidateQueries({ queryKey: ["agents", "list"] });
+    onSuccess: (data) => {
+      setSelectedAgentId(data.agentId);
+      toast.success(`Created agent ${data.agentId} from the preset.`);
+    },
+    onSettled: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["agents", "list"] });
     },
   });
 
@@ -749,13 +775,24 @@ export function AgentsPage() {
                 key={tpl.id}
                 type="button"
                 className="btn btn--sm btn--secondary"
-                disabled={instantiateTemplateMutation.isPending}
+                disabled={instantiateTemplateMutation.isPending || mockMode}
                 onClick={() => instantiateTemplateMutation.mutate(tpl.id)}
               >
                 {tpl.name}
               </button>
             ))}
           </div>
+        )}
+        {instantiateTemplateMutation.error && (
+          <p className="error-text" role="alert">
+            {instantiateTemplateMutation.error.message}
+          </p>
+        )}
+        {instantiateTemplateMutation.data && (
+          <output style={{ display: "block", marginTop: 10 }}>
+            Created agent {instantiateTemplateMutation.data.agentId} (
+            {instantiateTemplateMutation.data.state}) from the preset.
+          </output>
         )}
         {spawnMutation.error && (
           <p className="error-text" role="alert">
