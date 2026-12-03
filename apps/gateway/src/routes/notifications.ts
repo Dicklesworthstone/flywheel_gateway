@@ -11,6 +11,7 @@
 
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import { isAuthEnabled, requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import type {
   CreateNotificationRequest,
@@ -22,7 +23,9 @@ import type {
   PreferencesUpdateRequest,
 } from "../models/notification";
 import {
+  cancelNotificationDelivery,
   createNotification,
+  deleteNotification,
   executeAction,
   getNotification,
   getNotifications,
@@ -53,6 +56,15 @@ const ActionSchema = z.object({
   actionId: z.string().min(1, "Action ID is required"),
 });
 
+const TimeZoneSchema = z.string().refine((timeZone) => {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone }).format();
+    return true;
+  } catch {
+    return false;
+  }
+}, "Must be a valid IANA timezone");
+
 const PreferencesUpdateSchema = z.object({
   enabled: z.boolean().optional(),
   defaultChannels: z
@@ -69,12 +81,12 @@ const PreferencesUpdateSchema = z.object({
         .string()
         .regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Must be HH:MM format")
         .optional(),
-      timezone: z.string().optional(),
+      timezone: TimeZoneSchema.optional(),
       allowUrgent: z.boolean().optional(),
     })
     .optional(),
   categories: z
-    .record(
+    .partialRecord(
       z.enum([
         "agents",
         "coordination",
@@ -100,7 +112,7 @@ const PreferencesUpdateSchema = z.object({
         .string()
         .regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Must be HH:MM format")
         .optional(),
-      timezone: z.string().optional(),
+      timezone: TimeZoneSchema.optional(),
     })
     .optional(),
   channelConfig: z
@@ -224,6 +236,9 @@ function resolveUserId(
   const requested = c.req.query(paramName);
 
   if (!auth) {
+    if (isAuthEnabled()) {
+      return sendError(c, "AUTH_TOKEN_INVALID", "Authentication required", 401);
+    }
     if (!requested) {
       return sendError(c, "INVALID_REQUEST", `${paramName} is required`, 400);
     }
@@ -404,6 +419,34 @@ notifications.get("/:id", (c) => {
   }
 });
 
+/** Stop this recipient's remaining external delivery attempts. */
+notifications.post("/:id/cancel", (c) => {
+  try {
+    const id = c.req.param("id");
+    const recipientId = resolveUserId(c, "recipient_id");
+    if (recipientId instanceof Response) return recipientId;
+    const notification = cancelNotificationDelivery(recipientId, id);
+    if (!notification) return sendNotFound(c, "notification", id);
+    return sendResource(c, "notification", serializeNotification(notification));
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+/** Removing an inbox item also cancels its queued external deliveries. */
+notifications.delete("/:id", (c) => {
+  try {
+    const id = c.req.param("id");
+    const recipientId = resolveUserId(c, "recipient_id");
+    if (recipientId instanceof Response) return recipientId;
+    if (!deleteNotification(recipientId, id))
+      return sendNotFound(c, "notification", id);
+    return c.body(null, 204);
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
 /**
  * POST /notifications/:id/read - Mark a notification as read
  */
@@ -507,7 +550,7 @@ notifications.post("/test", async (c) => {
 /**
  * POST /notifications - Create a notification (internal/admin use)
  */
-notifications.post("/", async (c) => {
+notifications.post("/", requireAdminMiddleware(), async (c) => {
   try {
     const body = await c.req.json();
     const parsed = CreateNotificationSchema.safeParse(body);

@@ -26,6 +26,34 @@ export type NotificationCategory =
  */
 export type NotificationChannel = "in_app" | "email" | "slack" | "webhook";
 
+export type NotificationDeliveryResult =
+  | { ok: true; providerMessageId?: string }
+  | {
+      ok: false;
+      retryable: boolean;
+      error: string;
+      retryAfterMs?: number;
+    };
+
+export type NotificationDeliveryStatus =
+  | "pending"
+  | "sending"
+  | "sent"
+  | "failed"
+  | "cancelled";
+
+/** Durable delivery evidence for one external channel. */
+export interface NotificationDelivery {
+  channel: NotificationChannel;
+  status: NotificationDeliveryStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextAttemptAt?: Date;
+  lastAttemptAt?: Date;
+  lastError?: string;
+  providerMessageId?: string;
+}
+
 /**
  * Notification status for tracking delivery.
  */
@@ -80,6 +108,8 @@ export interface Notification {
   channels: NotificationChannel[];
   /** Channel-specific delivery status */
   channelStatus?: Record<NotificationChannel, NotificationStatus>;
+  /** External delivery attempts, including retries and cancellations. */
+  deliveries?: Partial<Record<NotificationChannel, NotificationDelivery>>;
   createdAt: Date;
   sentAt?: Date;
   deliveredAt?: Date;

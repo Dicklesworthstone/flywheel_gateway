@@ -5,13 +5,18 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { Hono } from "hono";
+import { authMiddleware } from "../middleware/auth";
 import { notifications } from "../routes/notifications";
 import {
   clearNotifications,
   clearPreferences,
   createNotification,
+  getNotification,
   getPreferences,
+  markAsRead,
+  processNotificationWork,
   updatePreferences,
 } from "../services/notification.service";
 
@@ -379,6 +384,46 @@ describe("Notification Routes", () => {
   });
 
   describe("PUT /notifications/preferences", () => {
+    test("updates one category without requiring or resetting the other categories", async () => {
+      const original = getPreferences("user_123");
+      const response = await app.request(
+        "/notifications/preferences?user_id=user_123",
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            categories: { system: { channels: ["webhook"] } },
+          }),
+        },
+      );
+      expect(response.status).toBe(200);
+      const updated = (await response.json()).data;
+      expect(updated.categories.system.channels).toEqual(["webhook"]);
+      expect(updated.categories.agents).toEqual(original.categories.agents);
+      expect(updated.categories.system.minPriority).toBe(
+        original.categories.system.minPriority,
+      );
+    });
+
+    for (const setting of ["quietHours", "digest"] as const) {
+      test(`rejects invalid ${setting} timezone before persisting preferences`, async () => {
+        const response = await app.request(
+          "/notifications/preferences?user_id=user_123",
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              [setting]: { timezone: "Mars/Olympus_Mons" },
+            }),
+          },
+        );
+        expect(response.status).toBe(400);
+        expect(getPreferences("user_123")[setting]?.timezone).not.toBe(
+          "Mars/Olympus_Mons",
+        );
+      });
+    }
+
     test("updates user preferences", async () => {
       const res = await app.request(
         "/notifications/preferences?user_id=user_123",
@@ -477,5 +522,162 @@ describe("Notification Routes", () => {
       const body = await res.json();
       expect(body.error.code).toBe("VALIDATION_FAILED");
     });
+  });
+});
+
+describe("Notification delivery HTTP ownership", () => {
+  const secret = "notification-route-scope-secret";
+  const authenticatedApp = new Hono()
+    .use("*", authMiddleware())
+    .route("/notifications", notifications);
+  let previousJwt: string | undefined;
+  let previousAdminKey: string | undefined;
+  let previousEncryptionKey: string | undefined;
+
+  beforeEach(() => {
+    previousJwt = process.env["JWT_SECRET"];
+    previousAdminKey = process.env["GATEWAY_ADMIN_KEY"];
+    previousEncryptionKey = process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
+    process.env["JWT_SECRET"] = secret;
+    delete process.env["GATEWAY_ADMIN_KEY"];
+    process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] =
+      "notification-route-test-encryption-key";
+  });
+
+  afterEach(() => {
+    if (previousJwt === undefined) delete process.env["JWT_SECRET"];
+    else process.env["JWT_SECRET"] = previousJwt;
+    if (previousAdminKey === undefined) delete process.env["GATEWAY_ADMIN_KEY"];
+    else process.env["GATEWAY_ADMIN_KEY"] = previousAdminKey;
+    if (previousEncryptionKey === undefined)
+      delete process.env["ALERT_CHANNEL_ENCRYPTION_KEY"];
+    else process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = previousEncryptionKey;
+  });
+
+  function headers(userId: string, isAdmin = false) {
+    const header = Buffer.from(
+      JSON.stringify({ alg: "HS256", typ: "JWT" }),
+    ).toString("base64url");
+    const payload = Buffer.from(
+      JSON.stringify({
+        sub: userId,
+        isAdmin,
+        exp: Math.floor(Date.now() / 1000) + 60,
+      }),
+    ).toString("base64url");
+    const signature = createHmac("sha256", secret)
+      .update(`${header}.${payload}`)
+      .digest("base64url");
+    return {
+      Authorization: `Bearer ${header}.${payload}.${signature}`,
+      "Content-Type": "application/json",
+    };
+  }
+
+  const request = {
+    type: "delivery.scope-test",
+    category: "system" as const,
+    priority: "normal" as const,
+    title: "Scoped notification",
+    body: "This queued delivery belongs to its recipient.",
+    recipientId: "recipient-owner",
+    source: { type: "system" as const },
+    forceChannels: ["webhook" as const],
+  };
+
+  for (const action of ["cancel", "delete"] as const) {
+    test(`only the recipient or an operator can ${action} queued delivery`, async () => {
+      updatePreferences(request.recipientId, {
+        categories: { system: { channels: ["webhook"] } },
+        channelConfig: {
+          webhook: { url: "https://example.com/notifications" },
+        },
+      });
+      const notification = await createNotification(request);
+      markAsRead(request.recipientId, notification.id);
+      const path = `/notifications/${notification.id}${action === "cancel" ? "/cancel" : ""}`;
+      const method = action === "cancel" ? "POST" : "DELETE";
+
+      expect(
+        (
+          await authenticatedApp.request(
+            `${path}?recipient_id=${request.recipientId}`,
+            { method, headers: headers("someone-else") },
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await authenticatedApp.request(path, {
+            method,
+            headers: headers("someone-else"),
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        getNotification(request.recipientId, notification.id)?.deliveries
+          ?.webhook?.status,
+      ).toBe("pending");
+
+      const response = await authenticatedApp.request(path, {
+        method,
+        headers: headers(request.recipientId),
+      });
+      expect(response.status).toBe(action === "cancel" ? 200 : 204);
+      if (action === "cancel") {
+        const receipt = (await response.json()).data;
+        expect(receipt.status).toBe("read");
+        expect(receipt.deliveries.webhook.status).toBe("cancelled");
+        expect(receipt.deliveries.webhook.attempts).toBe(0);
+      } else {
+        expect(
+          getNotification(request.recipientId, notification.id),
+        ).toBeUndefined();
+      }
+      expect((await processNotificationWork()).claimed).toBe(0);
+
+      const operatorTarget = await createNotification(request);
+      const operatorPath = `/notifications/${operatorTarget.id}${action === "cancel" ? "/cancel" : ""}?recipient_id=${request.recipientId}`;
+      expect(
+        (
+          await authenticatedApp.request(operatorPath, {
+            method,
+            headers: headers("operator", true),
+          })
+        ).status,
+      ).toBe(action === "cancel" ? 200 : 204);
+    });
+  }
+
+  test("requires an operator to create arbitrary recipient notifications", async () => {
+    const forged = await authenticatedApp.request("/notifications", {
+      method: "POST",
+      headers: headers("someone-else"),
+      body: JSON.stringify(request),
+    });
+    expect(forged.status).toBe(403);
+    const operator = await authenticatedApp.request("/notifications", {
+      method: "POST",
+      headers: headers("operator", true),
+      body: JSON.stringify(request),
+    });
+    expect(operator.status).toBe(201);
+  });
+
+  test("fails closed when a configured router lacks verified authentication context", async () => {
+    expect(
+      (
+        await app.request("/notifications?recipient_id=recipient-owner", {
+          headers: headers("recipient-owner"),
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await authenticatedApp.request(
+          "/notifications?recipient_id=recipient-owner",
+        )
+      ).status,
+    ).toBe(401);
   });
 });

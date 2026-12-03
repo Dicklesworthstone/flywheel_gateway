@@ -19,6 +19,9 @@ import {
   type NotificationAction,
   type NotificationCategory,
   type NotificationChannel,
+  type NotificationDelivery,
+  type NotificationDeliveryResult,
+  type NotificationDeliveryStatus,
   type NotificationFilter,
   type NotificationListResponse,
   type NotificationPreferences,
@@ -50,7 +53,12 @@ const PREFERENCES_NAMESPACE = "notification_preferences";
 
 type StoredNotification = Omit<
   Notification,
-  "createdAt" | "sentAt" | "deliveredAt" | "readAt" | "actionedAt"
+  | "createdAt"
+  | "sentAt"
+  | "deliveredAt"
+  | "readAt"
+  | "actionedAt"
+  | "deliveries"
 > & {
   createdAt: string;
   sentAt?: string;
@@ -69,6 +77,34 @@ type StoredPreferences = Omit<
 
 /** Maximum notifications per user */
 const MAX_NOTIFICATIONS_PER_USER = 500;
+
+type ExternalChannel = Exclude<NotificationChannel, "in_app">;
+
+interface DeliveryRow {
+  notification_id: string;
+  channel: ExternalChannel;
+  status: NotificationDeliveryStatus;
+  attempts: number;
+  max_attempts: number;
+  available_at: number;
+  lease_token: string | null;
+  lease_expires_at: number | null;
+  last_attempt_at: number | null;
+  last_error: string | null;
+  provider_message_id: string | null;
+  forced: number;
+  created_at: number;
+  updated_at: number;
+}
+
+const DELIVERY_LEASE_MS = 30_000;
+const DELIVERY_MAX_ATTEMPTS = 3;
+const DELIVERY_CONCURRENCY = 4;
+const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
+const activeDeliveries = new Map<
+  string,
+  { notificationId: string; controller: AbortController }
+>();
 
 /** Notification event listeners */
 type NotificationListener = (notification: Notification) => void;
@@ -95,14 +131,51 @@ function restoreNotification(payload: string): Notification {
   };
 }
 
+function notificationPayload(notification: Notification): string {
+  const { deliveries: _deliveries, ...receipt } = notification;
+  return JSON.stringify(receipt);
+}
+
+function attachDeliveries(notification: Notification): Notification {
+  const rows = sqlite
+    .query(
+      "SELECT * FROM gateway_notification_deliveries WHERE notification_id = ?",
+    )
+    .all(notification.id) as DeliveryRow[];
+  if (rows.length === 0) return notification;
+  notification.deliveries = {};
+  for (const row of rows) {
+    const delivery: NotificationDelivery = {
+      channel: row.channel,
+      status: row.status,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      ...(row.status === "pending" && {
+        nextAttemptAt: new Date(row.available_at),
+      }),
+      ...(row.last_attempt_at !== null && {
+        lastAttemptAt: new Date(row.last_attempt_at),
+      }),
+      ...(row.last_error !== null && { lastError: row.last_error }),
+      ...(row.provider_message_id !== null && {
+        providerMessageId: row.provider_message_id,
+      }),
+    };
+    notification.deliveries[row.channel] = delivery;
+  }
+  return notification;
+}
+
 function readUserNotifications(recipientId: string): Notification[] {
   const rows = sqlite
     .query(
       `SELECT payload FROM gateway_notifications WHERE recipient_id = ?
-       ORDER BY created_at DESC, rowid DESC`,
+       ORDER BY created_at DESC, rowid DESC LIMIT ?`,
     )
-    .all(recipientId) as Array<{ payload: string }>;
-  return rows.map((row) => restoreNotification(row.payload));
+    .all(recipientId, MAX_NOTIFICATIONS_PER_USER) as Array<{
+    payload: string;
+  }>;
+  return rows.map((row) => attachDeliveries(restoreNotification(row.payload)));
 }
 
 /** Read and update the latest receipt under the same cross-process write lock. */
@@ -121,7 +194,7 @@ function updateNotification(
           `UPDATE gateway_notifications SET payload = ?
          WHERE id = ? AND recipient_id = ?`,
         )
-        .run(JSON.stringify(notification), notificationId, recipientId);
+        .run(notificationPayload(notification), notificationId, recipientId);
       return notification;
     })
     .immediate();
@@ -186,20 +259,27 @@ function parseTimeToMinutes(time: string): number {
 /**
  * Get current time as minutes since midnight.
  */
-function getCurrentMinutes(): number {
-  const now = new Date();
-  return now.getHours() * 60 + now.getMinutes();
+function getCurrentMinutes(now: Date, timezone = "UTC"): number {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: timezone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const hour = Number(parts.find((part) => part.type === "hour")?.value);
+  const minute = Number(parts.find((part) => part.type === "minute")?.value);
+  return hour * 60 + minute;
 }
 
 /**
  * Check if current time is within quiet hours.
  */
-function isInQuietHours(prefs: NotificationPreferences): boolean {
+function isInQuietHours(prefs: NotificationPreferences, now: Date): boolean {
   if (!prefs.quietHours?.enabled) return false;
 
   const start = parseTimeToMinutes(prefs.quietHours.start);
   const end = parseTimeToMinutes(prefs.quietHours.end);
-  const current = getCurrentMinutes();
+  const current = getCurrentMinutes(now, prefs.quietHours.timezone);
 
   // Handle overnight quiet hours (e.g., 22:00 - 08:00)
   if (start > end) {
@@ -238,14 +318,8 @@ function resolveChannels(
     return [];
   }
 
-  // Check quiet hours (allow urgent to bypass if configured)
-  if (isInQuietHours(prefs)) {
-    if (request.priority !== "urgent" || !prefs.quietHours?.allowUrgent) {
-      // During quiet hours, only allow in_app (silent)
-      return categoryPref.channels.filter((c) => c === "in_app");
-    }
-  }
-
+  // External channels are queued during quiet hours and deferred by the worker.
+  // Dropping them here would permanently lose alerts created overnight.
   // Use category-specific channels, or fall back to defaults
   return categoryPref.channels.length > 0
     ? categoryPref.channels
@@ -286,7 +360,7 @@ function publishNotificationEvent(notification: Notification): void {
 }
 
 // ============================================================================
-// Channel Delivery (stubs for external channels)
+// Channel Delivery
 // ============================================================================
 
 /**
@@ -295,7 +369,8 @@ function publishNotificationEvent(notification: Notification): void {
 async function sendEmailNotification(
   notification: Notification,
   prefs: NotificationPreferences,
-): Promise<boolean> {
+  _signal: AbortSignal,
+): Promise<NotificationDeliveryResult> {
   const log = getLogger();
   const email = prefs.channelConfig?.email?.address;
 
@@ -304,14 +379,22 @@ async function sendEmailNotification(
       { notificationId: notification.id },
       "[NOTIFY] Email channel: no email configured",
     );
-    return false;
+    return {
+      ok: false,
+      retryable: false,
+      error: "No email address configured",
+    };
   }
 
   log.warn(
     { notificationId: notification.id },
     "[NOTIFY] Email channel unavailable: provider not configured",
   );
-  return false;
+  return {
+    ok: false,
+    retryable: false,
+    error: "Email provider not configured",
+  };
 }
 
 /** Slack header block max text length */
@@ -363,12 +446,60 @@ function truncateText(text: string, maxLength: number): string {
 /**
  * Mask a URL for safe logging (show only host, hide path/query).
  */
-function maskUrlForLogging(url: string): string {
+async function postNotification(
+  url: string,
+  body: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<NotificationDeliveryResult> {
+  if (isPrivateNetworkUrl(url)) {
+    return {
+      ok: false,
+      retryable: false,
+      error: "External URL is not allowed",
+    };
+  }
   try {
-    const parsed = new URL(url);
-    return `${parsed.protocol}//${parsed.host}/***`;
-  } catch {
-    return "***invalid-url***";
+    const response = await fetchSafeExternalUrl(url, {
+      method: "POST",
+      headers,
+      body,
+      signal,
+    });
+    await response.body?.cancel().catch(() => {});
+    if (response.ok) return { ok: true };
+    const retryable =
+      response.status === 408 ||
+      response.status === 429 ||
+      response.status >= 500;
+    const retryAfter = response.headers.get("Retry-After");
+    const delay = retryAfter
+      ? /^\d+$/.test(retryAfter.trim())
+        ? Number(retryAfter) * 1000
+        : Date.parse(retryAfter) - Date.now()
+      : Number.NaN;
+    return {
+      ok: false,
+      retryable,
+      error: `Receiver returned HTTP ${response.status}`,
+      ...(Number.isFinite(delay) && {
+        retryAfterMs: Math.min(MAX_RETRY_DELAY_MS, Math.max(0, delay)),
+      }),
+    };
+  } catch (error) {
+    // Do not persist response bodies or raw errors: they can include tokens,
+    // receiver URLs or notification content. URL-policy failures are permanent.
+    const blocked =
+      error instanceof Error && error.message.startsWith("External request");
+    return {
+      ok: false,
+      retryable: !blocked,
+      error: blocked
+        ? "External request blocked by network safety policy"
+        : signal.aborted
+          ? "External request interrupted or timed out"
+          : "External receiver could not be reached",
+    };
   }
 }
 
@@ -472,78 +603,22 @@ function buildSlackPayload(notification: Notification): {
 async function sendSlackNotification(
   notification: Notification,
   prefs: NotificationPreferences,
-): Promise<boolean> {
-  const log = getLogger();
+  signal: AbortSignal,
+): Promise<NotificationDeliveryResult> {
   const webhookUrl = prefs.channelConfig?.slack?.webhookUrl;
-
   if (!webhookUrl) {
-    log.debug(
-      { notificationId: notification.id },
-      "[NOTIFY] Slack channel: no webhook configured",
-    );
-    return false;
+    return {
+      ok: false,
+      retryable: false,
+      error: "No Slack webhook configured",
+    };
   }
-
-  // SECURITY: Prevent SSRF by blocking requests to internal network addresses
-  if (isPrivateNetworkUrl(webhookUrl)) {
-    log.warn(
-      { notificationId: notification.id },
-      "[NOTIFY] Slack webhook blocked: URL points to private/internal network",
-    );
-    return false;
-  }
-
-  const maskedUrl = maskUrlForLogging(webhookUrl);
-
-  try {
-    const payload = buildSlackPayload(notification);
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
-
-    try {
-      const response = await fetchSafeExternalUrl(webhookUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        log.error(
-          {
-            notificationId: notification.id,
-            url: maskedUrl,
-            status: response.status,
-            error: errorText,
-          },
-          "[NOTIFY] Slack webhook request failed",
-        );
-        return false;
-      }
-
-      log.info(
-        { notificationId: notification.id, title: notification.title },
-        "[NOTIFY] Slack notification sent successfully",
-      );
-      return true;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  } catch (error) {
-    const isTimeout = error instanceof Error && error.name === "AbortError";
-    log.error(
-      {
-        notificationId: notification.id,
-        url: maskedUrl,
-        error: isTimeout ? "Request timed out" : String(error),
-      },
-      "[NOTIFY] Slack webhook request error",
-    );
-    return false;
-  }
+  return postNotification(
+    webhookUrl,
+    JSON.stringify(buildSlackPayload(notification)),
+    { "Content-Type": "application/json" },
+    signal,
+  );
 }
 
 /**
@@ -577,172 +652,412 @@ async function computeHmacSignature(
 async function sendWebhookNotification(
   notification: Notification,
   prefs: NotificationPreferences,
-): Promise<boolean> {
-  const log = getLogger();
+  signal: AbortSignal,
+): Promise<NotificationDeliveryResult> {
   const webhookConfig = prefs.channelConfig?.webhook;
   const webhookUrl = webhookConfig?.url;
 
   if (!webhookUrl || !webhookConfig) {
-    log.debug(
-      { notificationId: notification.id },
-      "[NOTIFY] Webhook channel: no URL configured",
-    );
-    return false;
+    return { ok: false, retryable: false, error: "No webhook URL configured" };
   }
 
   // SECURITY: Prevent SSRF by blocking requests to internal network addresses
   if (isPrivateNetworkUrl(webhookUrl)) {
-    log.warn(
-      { notificationId: notification.id },
-      "[NOTIFY] Webhook blocked: URL points to private/internal network",
+    return {
+      ok: false,
+      retryable: false,
+      error: "External URL is not allowed",
+    };
+  }
+  const payload = {
+    id: notification.id,
+    type: notification.type,
+    category: notification.category,
+    priority: notification.priority,
+    title: notification.title,
+    body: notification.body,
+    recipientId: notification.recipientId,
+    source: notification.source,
+    link: notification.link,
+    actions: notification.actions,
+    metadata: notification.metadata,
+    createdAt: notification.createdAt.toISOString(),
+    correlationId: notification.correlationId,
+  };
+
+  const payloadJson = JSON.stringify(payload);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Flywheel-Notification-Id": notification.id,
+    "X-Flywheel-Event": "notification.created",
+  };
+
+  // Add HMAC signature if secret is configured
+  if (webhookConfig.secret) {
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const signaturePayload = `${timestamp}.${payloadJson}`;
+    const signature = await computeHmacSignature(
+      signaturePayload,
+      webhookConfig.secret,
     );
-    return false;
+    headers["X-Flywheel-Timestamp"] = timestamp;
+    headers["X-Flywheel-Signature"] = `sha256=${signature}`;
   }
 
-  const maskedUrl = maskUrlForLogging(webhookUrl);
+  return postNotification(webhookUrl, payloadJson, headers, signal);
+}
 
-  try {
-    const payload = {
-      id: notification.id,
-      type: notification.type,
-      category: notification.category,
-      priority: notification.priority,
-      title: notification.title,
-      body: notification.body,
-      recipientId: notification.recipientId,
-      source: notification.source,
-      link: notification.link,
-      actions: notification.actions,
-      metadata: notification.metadata,
-      createdAt: notification.createdAt.toISOString(),
-      correlationId: notification.correlationId,
-    };
+// ============================================================================
+// Durable delivery worker
+// ============================================================================
 
-    const payloadJson = JSON.stringify(payload);
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "X-Flywheel-Notification-Id": notification.id,
-      "X-Flywheel-Event": "notification.created",
-    };
+function pruneNotifications(recipientId: string): void {
+  // Keep pending work even when it falls outside the visible inbox. Its payload
+  // is required after a restart; terminal old receipts can be safely pruned.
+  sqlite
+    .query(
+      `DELETE FROM gateway_notifications WHERE recipient_id = ? AND id IN (
+         SELECT id FROM gateway_notifications WHERE recipient_id = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+       ) AND NOT EXISTS (
+         SELECT 1 FROM gateway_notification_deliveries d
+         WHERE d.notification_id = gateway_notifications.id
+           AND d.status IN ('pending', 'sending')
+       )`,
+    )
+    .run(recipientId, recipientId, MAX_NOTIFICATIONS_PER_USER);
+}
 
-    // Add HMAC signature if secret is configured
-    if (webhookConfig.secret) {
-      const timestamp = Math.floor(Date.now() / 1000).toString();
-      const signaturePayload = `${timestamp}.${payloadJson}`;
-      const signature = await computeHmacSignature(
-        signaturePayload,
-        webhookConfig.secret,
-      );
-      headers["X-Flywheel-Timestamp"] = timestamp;
-      headers["X-Flywheel-Signature"] = `sha256=${signature}`;
-    }
+function refreshDeliveryReceipt(
+  notificationId: string,
+  now: Date,
+): Notification | undefined {
+  const stored = sqlite
+    .query("SELECT payload FROM gateway_notifications WHERE id = ?")
+    .get(notificationId) as { payload: string } | null;
+  if (!stored) return;
+  const notification = attachDeliveries(restoreNotification(stored.payload));
+  const channelStatus =
+    notification.channelStatus ??
+    ({} as NonNullable<Notification["channelStatus"]>);
+  for (const delivery of Object.values(notification.deliveries ?? {})) {
+    channelStatus[delivery.channel] =
+      delivery.status === "sent"
+        ? "sent"
+        : delivery.status === "failed" || delivery.status === "cancelled"
+          ? "failed"
+          : "pending";
+  }
+  notification.channelStatus = channelStatus;
+  const statuses = Object.values(channelStatus);
+  if (statuses.includes("sent")) notification.sentAt ??= now;
+  if (notification.status !== "read" && notification.status !== "actioned") {
+    notification.status = statuses.includes("pending")
+      ? "pending"
+      : statuses.includes("sent") || statuses.length === 0
+        ? "sent"
+        : "failed";
+  }
+  const failed = Object.values(notification.deliveries ?? {}).find(
+    (delivery) =>
+      delivery.status === "failed" || delivery.status === "cancelled",
+  );
+  if (failed?.lastError) notification.error = failed.lastError;
+  else delete notification.error;
+  sqlite
+    .query("UPDATE gateway_notifications SET payload = ? WHERE id = ?")
+    .run(notificationPayload(notification), notificationId);
+  pruneNotifications(notification.recipientId);
+  return notification;
+}
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
-
-    try {
-      const response = await fetchSafeExternalUrl(webhookUrl, {
-        method: "POST",
-        headers,
-        body: payloadJson,
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        log.error(
-          {
-            notificationId: notification.id,
-            url: maskedUrl,
-            status: response.status,
-            error: errorText,
-          },
-          "[NOTIFY] Webhook request failed",
-        );
-        return false;
+/** Claims are serialized across gateway processes; the token fences late writes. */
+function claimDelivery(now: Date): DeliveryRow | undefined {
+  return sqlite
+    .transaction(() => {
+      const row = sqlite
+        .query(
+          `SELECT * FROM gateway_notification_deliveries
+           WHERE (status = 'pending' AND available_at <= ?)
+              OR (status = 'sending' AND lease_expires_at <= ?)
+           ORDER BY available_at, created_at LIMIT 1`,
+        )
+        .get(now.getTime(), now.getTime()) as DeliveryRow | null;
+      if (!row) return undefined;
+      if (row.attempts >= row.max_attempts) {
+        sqlite
+          .query(
+            `UPDATE gateway_notification_deliveries
+             SET status = 'failed', lease_token = NULL, lease_expires_at = NULL,
+                 last_error = 'Delivery attempts exhausted after worker interruption', updated_at = ?
+             WHERE notification_id = ? AND channel = ?`,
+          )
+          .run(now.getTime(), row.notification_id, row.channel);
+        refreshDeliveryReceipt(row.notification_id, now);
+        return row;
       }
+      const token = crypto.randomUUID();
+      sqlite
+        .query(
+          `UPDATE gateway_notification_deliveries
+           SET status = 'sending', lease_token = ?, lease_expires_at = ?, updated_at = ?
+           WHERE notification_id = ? AND channel = ?`,
+        )
+        .run(
+          token,
+          now.getTime() + DELIVERY_LEASE_MS,
+          now.getTime(),
+          row.notification_id,
+          row.channel,
+        );
+      return {
+        ...row,
+        status: "sending" as const,
+        lease_token: token,
+        lease_expires_at: now.getTime() + DELIVERY_LEASE_MS,
+      };
+    })
+    .immediate();
+}
 
-      log.info(
-        { notificationId: notification.id, url: maskedUrl },
-        "[NOTIFY] Webhook notification sent successfully",
-      );
-      return true;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  } catch (error) {
-    const isTimeout = error instanceof Error && error.name === "AbortError";
-    log.error(
+type DeliveryOutcome = "sent" | "retried" | "failed" | "cancelled" | "deferred";
+
+function settleDelivery(
+  row: DeliveryRow,
+  result: NotificationDeliveryResult,
+  now: Date,
+): DeliveryOutcome {
+  const retry =
+    !result.ok && result.retryable && row.attempts < row.max_attempts;
+  const status = result.ok ? "sent" : retry ? "pending" : "failed";
+  const backoff = 1000 * 2 ** Math.max(0, row.attempts - 1);
+  const retryDelay =
+    !result.ok &&
+    result.retryAfterMs !== undefined &&
+    Number.isFinite(result.retryAfterMs)
+      ? Math.max(backoff, result.retryAfterMs)
+      : backoff;
+  return sqlite
+    .transaction(() => {
+      const updated = sqlite
+        .query(
+          `UPDATE gateway_notification_deliveries
+           SET status = ?, available_at = ?, lease_token = NULL, lease_expires_at = NULL,
+               last_error = ?, provider_message_id = ?, updated_at = ?
+           WHERE notification_id = ? AND channel = ? AND status = 'sending' AND lease_token = ?`,
+        )
+        .run(
+          status,
+          now.getTime() + Math.min(MAX_RETRY_DELAY_MS, retryDelay),
+          result.ok ? null : result.error.slice(0, 500),
+          result.ok ? (result.providerMessageId ?? null) : null,
+          now.getTime(),
+          row.notification_id,
+          row.channel,
+          row.lease_token,
+        ).changes;
+      if (!updated) return "cancelled";
+      refreshDeliveryReceipt(row.notification_id, now);
+      return result.ok ? "sent" : retry ? "retried" : "failed";
+    })
+    .immediate();
+}
+
+function releaseDelivery(
+  row: DeliveryRow,
+  status: "pending" | "cancelled",
+  now: Date,
+  error: string | null,
+): DeliveryOutcome {
+  return sqlite
+    .transaction(() => {
+      sqlite
+        .query(
+          `UPDATE gateway_notification_deliveries
+           SET status = ?, available_at = ?, lease_token = NULL, lease_expires_at = NULL,
+               last_error = ?, updated_at = ?
+           WHERE notification_id = ? AND channel = ? AND lease_token = ?`,
+        )
+        .run(
+          status,
+          now.getTime() + 60_000,
+          error,
+          now.getTime(),
+          row.notification_id,
+          row.channel,
+          row.lease_token,
+        );
+      refreshDeliveryReceipt(row.notification_id, now);
+      return status === "pending" ? "deferred" : "cancelled";
+    })
+    .immediate();
+}
+
+async function deliverClaim(
+  row: DeliveryRow,
+  clock: () => Date,
+  signal?: AbortSignal,
+): Promise<DeliveryOutcome> {
+  if (row.attempts >= row.max_attempts) return "failed";
+  if (signal?.aborted) return releaseDelivery(row, "pending", clock(), null);
+  const stored = sqlite
+    .query("SELECT payload FROM gateway_notifications WHERE id = ?")
+    .get(row.notification_id) as { payload: string } | null;
+  if (!stored) return "cancelled";
+  const notification = restoreNotification(stored.payload);
+  let prefs: NotificationPreferences;
+  let quiet = false;
+  try {
+    prefs = getPreferences(notification.recipientId);
+    quiet = !row.forced && isInQuietHours(prefs, clock());
+  } catch {
+    return settleDelivery(
+      row,
       {
-        notificationId: notification.id,
-        url: maskedUrl,
-        error: isTimeout ? "Request timed out" : String(error),
+        ok: false,
+        retryable: false,
+        error: "Notification channel configuration could not be loaded",
       },
-      "[NOTIFY] Webhook request error",
+      clock(),
     );
-    return false;
+  }
+  if (!row.forced) {
+    if (!resolveChannels(notification, prefs).includes(row.channel)) {
+      return releaseDelivery(
+        row,
+        "cancelled",
+        clock(),
+        "Disabled by current notification preferences",
+      );
+    }
+    if (
+      quiet &&
+      (notification.priority !== "urgent" || !prefs.quietHours?.allowUrgent)
+    ) {
+      return releaseDelivery(row, "pending", clock(), null);
+    }
+  }
+  const now = clock();
+  const started = sqlite
+    .query(
+      `UPDATE gateway_notification_deliveries
+       SET attempts = attempts + 1, last_attempt_at = ?, updated_at = ?
+       WHERE notification_id = ? AND channel = ? AND status = 'sending' AND lease_token = ?`,
+    )
+    .run(
+      now.getTime(),
+      now.getTime(),
+      row.notification_id,
+      row.channel,
+      row.lease_token,
+    ).changes;
+  if (!started) return "cancelled";
+  row.attempts += 1;
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
+  const timeout = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
+  const token = row.lease_token!;
+  activeDeliveries.set(token, { notificationId: notification.id, controller });
+  try {
+    const send = {
+      email: sendEmailNotification,
+      slack: sendSlackNotification,
+      webhook: sendWebhookNotification,
+    }[row.channel];
+    const result = await send(notification, prefs, controller.signal);
+    return settleDelivery(row, result, clock());
+  } catch {
+    return settleDelivery(
+      row,
+      { ok: false, retryable: true, error: "Notification transport failed" },
+      clock(),
+    );
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", abort);
+    activeDeliveries.delete(token);
   }
 }
 
-/**
- * Deliver notification to specified channels.
- */
-async function deliverToChannels(
-  notification: Notification,
-  channels: NotificationChannel[],
-  prefs: NotificationPreferences,
-): Promise<void> {
-  const log = getLogger();
-  const channelStatus: Record<NotificationChannel, "sent" | "failed"> =
-    {} as Record<NotificationChannel, "sent" | "failed">;
+export interface NotificationWorkResult {
+  claimed: number;
+  sent: number;
+  retried: number;
+  failed: number;
+  cancelled: number;
+  deferred: number;
+}
 
-  for (const channel of channels) {
-    try {
-      let success = false;
-
-      switch (channel) {
-        case "in_app":
-          // In-app is already stored, mark as sent
-          success = true;
-          break;
-        case "email":
-          success = await sendEmailNotification(notification, prefs);
-          break;
-        case "slack":
-          success = await sendSlackNotification(notification, prefs);
-          break;
-        case "webhook":
-          success = await sendWebhookNotification(notification, prefs);
-          break;
-      }
-
-      channelStatus[channel] = success ? "sent" : "failed";
-    } catch (error) {
-      log.error(
-        { error, channel, notificationId: notification.id },
-        "[NOTIFY] Channel delivery failed",
-      );
-      channelStatus[channel] = "failed";
+/** A bounded pass is also useful for deterministic recovery and operational tests. */
+export async function processNotificationWork(
+  options: { now?: Date; limit?: number; signal?: AbortSignal } = {},
+): Promise<NotificationWorkResult> {
+  const limit = Math.min(100, Math.max(1, options.limit ?? 20));
+  const clock = options.now ? () => options.now! : () => new Date();
+  const result: NotificationWorkResult = {
+    claimed: 0,
+    sent: 0,
+    retried: 0,
+    failed: 0,
+    cancelled: 0,
+    deferred: 0,
+  };
+  while (result.claimed < limit && !options.signal?.aborted) {
+    const batch: DeliveryRow[] = [];
+    for (
+      let i = 0;
+      i < Math.min(DELIVERY_CONCURRENCY, limit - result.claimed);
+      i++
+    ) {
+      const row = claimDelivery(clock());
+      if (!row) break;
+      batch.push(row);
     }
+    if (batch.length === 0) break;
+    result.claimed += batch.length;
+    const outcomes = await Promise.all(
+      batch.map((row) => deliverClaim(row, clock, options.signal)),
+    );
+    for (const outcome of outcomes) result[outcome] += 1;
   }
+  return result;
+}
 
-  const allFailed = Object.values(channelStatus).every((s) => s === "failed");
-  const updated = updateNotification(
-    notification.recipientId,
-    notification.id,
-    (current) => {
-      current.channelStatus = channelStatus;
-      current.sentAt = new Date();
-      // A reader may acknowledge the alert while an external channel is slow.
-      // Delivery completion must not turn that acknowledgement back into unread.
-      if (current.status !== "read" && current.status !== "actioned") {
-        current.status = allFailed ? "failed" : "sent";
-      }
-    },
-  );
-  // A retained alert may have expired while delivery was in flight. Never
-  // recreate it (or overwrite another worker's newer read/action receipt).
-  if (updated) Object.assign(notification, updated);
+let workerTimer: ReturnType<typeof setInterval> | undefined;
+let workerController: AbortController | undefined;
+let workerPass: Promise<NotificationWorkResult | undefined> | undefined;
+
+function wakeNotificationWorker(): void {
+  if (!workerController || workerController.signal.aborted || workerPass)
+    return;
+  workerPass = processNotificationWork({ signal: workerController.signal })
+    .catch(() => {
+      logger.error(
+        "[NOTIFY] Durable notification worker pass failed; pending jobs will retry",
+      );
+      return undefined;
+    })
+    .finally(() => {
+      workerPass = undefined;
+    });
+}
+
+export function startNotificationWorker(): void {
+  if (workerTimer || workerPass) return;
+  workerController = new AbortController();
+  workerTimer = setInterval(wakeNotificationWorker, 1000);
+  workerTimer.unref();
+  wakeNotificationWorker();
+}
+
+export async function stopNotificationWorker(): Promise<void> {
+  if (workerTimer) clearInterval(workerTimer);
+  workerTimer = undefined;
+  workerController?.abort();
+  await workerPass;
+  workerController = undefined;
 }
 
 // ============================================================================
@@ -762,7 +1077,7 @@ export async function createNotification(
   const prefs = getPreferences(request.recipientId);
 
   // Resolve which channels to use
-  const channels = resolveChannels(request, prefs);
+  const channels = [...new Set(resolveChannels(request, prefs))];
 
   // Create notification object
   const notification: Notification = {
@@ -774,8 +1089,16 @@ export async function createNotification(
     body: request.body,
     recipientId: request.recipientId,
     source: request.source,
-    status: channels.length > 0 ? "pending" : "sent",
+    status: channels.some((channel) => channel !== "in_app")
+      ? "pending"
+      : "sent",
     channels,
+    channelStatus: Object.fromEntries(
+      channels.map((channel) => [
+        channel,
+        channel === "in_app" ? "sent" : "pending",
+      ]),
+    ) as NonNullable<Notification["channelStatus"]>,
     createdAt: new Date(),
     correlationId,
   };
@@ -784,6 +1107,7 @@ export async function createNotification(
   if (request.actions) notification.actions = request.actions;
   if (request.link) notification.link = request.link;
   if (request.metadata) notification.metadata = request.metadata;
+  if (channels.includes("in_app")) notification.sentAt = notification.createdAt;
 
   // Persist before publishing or sending externally. Readers in every worker
   // see the same bounded inbox, including alerts created just before a restart.
@@ -798,24 +1122,31 @@ export async function createNotification(
           notification.id,
           notification.recipientId,
           notification.createdAt.getTime(),
-          JSON.stringify(notification),
+          notificationPayload(notification),
         );
-      sqlite
-        .query(
-          `DELETE FROM gateway_notifications WHERE recipient_id = ? AND id IN (
-         SELECT id FROM gateway_notifications WHERE recipient_id = ?
-         ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
-       )`,
-        )
-        .run(
-          request.recipientId,
-          request.recipientId,
-          MAX_NOTIFICATIONS_PER_USER,
+      const enqueue = sqlite.query(
+        `INSERT INTO gateway_notification_deliveries
+         (notification_id, channel, max_attempts, available_at, forced, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const channel of channels) {
+        if (channel === "in_app") continue;
+        enqueue.run(
+          notification.id,
+          channel,
+          DELIVERY_MAX_ATTEMPTS,
+          notification.createdAt.getTime(),
+          request.forceChannels?.length ? 1 : 0,
+          notification.createdAt.getTime(),
+          notification.createdAt.getTime(),
         );
+      }
+      pruneNotifications(request.recipientId);
     })
     .immediate();
 
-  publishNotificationEvent(notification);
+  attachDeliveries(notification);
+  if (channels.includes("in_app")) publishNotificationEvent(notification);
 
   log.info(
     {
@@ -830,15 +1161,8 @@ export async function createNotification(
     `[NOTIFY] Created notification: ${request.title}`,
   );
 
-  // Deliver to channels (async, don't block)
-  if (channels.length > 0) {
-    deliverToChannels(notification, channels, prefs).catch((error) => {
-      log.error(
-        { error, notificationId: notification.id },
-        "[NOTIFY] Delivery failed",
-      );
-    });
-  }
+  // Sending starts only after the inbox and outbox transaction commits.
+  wakeNotificationWorker();
 
   // Notify listeners
   for (const listener of listeners) {
@@ -1017,7 +1341,51 @@ export function getNotification(
       "SELECT payload FROM gateway_notifications WHERE id = ? AND recipient_id = ?",
     )
     .get(notificationId, recipientId) as { payload: string } | null;
-  return row ? restoreNotification(row.payload) : undefined;
+  return row ? attachDeliveries(restoreNotification(row.payload)) : undefined;
+}
+
+function abortNotificationDelivery(notificationId: string): void {
+  for (const active of activeDeliveries.values()) {
+    if (active.notificationId === notificationId) active.controller.abort();
+  }
+}
+
+/** Cancel only this recipient's unsent jobs; a completed delivery is immutable. */
+export function cancelNotificationDelivery(
+  recipientId: string,
+  notificationId: string,
+): Notification | undefined {
+  const notification = sqlite
+    .transaction(() => {
+      if (!getNotification(recipientId, notificationId)) return undefined;
+      sqlite
+        .query(
+          `UPDATE gateway_notification_deliveries
+           SET status = 'cancelled', lease_token = NULL, lease_expires_at = NULL,
+               last_error = 'Delivery cancelled by recipient', updated_at = ?
+           WHERE notification_id = ? AND status IN ('pending', 'sending')`,
+        )
+        .run(Date.now(), notificationId);
+      return refreshDeliveryReceipt(notificationId, new Date());
+    })
+    .immediate();
+  if (notification) abortNotificationDelivery(notificationId);
+  return notification;
+}
+
+/** Foreign-key cascading removes jobs in the same transaction as the inbox row. */
+export function deleteNotification(
+  recipientId: string,
+  notificationId: string,
+): boolean {
+  const deleted =
+    sqlite
+      .query(
+        "DELETE FROM gateway_notifications WHERE id = ? AND recipient_id = ?",
+      )
+      .run(notificationId, recipientId).changes > 0;
+  if (deleted) abortNotificationDelivery(notificationId);
+  return deleted;
 }
 
 /**
@@ -1211,6 +1579,24 @@ export function updatePreferences(
           ...update.digest,
         };
       }
+      for (const schedule of [prefs.quietHours, prefs.digest]) {
+        if (schedule?.timezone !== undefined) {
+          // Invalid zones must be rejected before saving; otherwise one bad
+          // preference could repeatedly prevent a worker pass from completing.
+          new Intl.DateTimeFormat("en-GB", { timeZone: schedule.timezone });
+        }
+      }
+      for (const time of [
+        prefs.quietHours?.start,
+        prefs.quietHours?.end,
+        prefs.digest?.timeOfDay,
+      ]) {
+        if (time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+          throw new Error(
+            "Notification schedule times must use HH:MM in 24-hour format",
+          );
+        }
+      }
       if (update.channelConfig) {
         prefs.channelConfig = {
           ...prefs.channelConfig,
@@ -1274,6 +1660,7 @@ export function onNotification(listener: NotificationListener): () => void {
  * Clear all notifications (for testing).
  */
 export function clearNotifications(): void {
+  for (const active of activeDeliveries.values()) active.controller.abort();
   sqlite.query("DELETE FROM gateway_notifications").run();
 }
 

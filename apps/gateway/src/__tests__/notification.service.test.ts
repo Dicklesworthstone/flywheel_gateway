@@ -28,9 +28,11 @@ import type {
   NotificationPriority,
 } from "../models/notification";
 import {
+  cancelNotificationDelivery,
   clearNotifications,
   clearPreferences,
   createNotification,
+  deleteNotification,
   executeAction,
   getNotification,
   getNotifications,
@@ -38,7 +40,10 @@ import {
   markAllAsRead,
   markAsRead,
   onNotification,
+  processNotificationWork,
   sendTestNotification,
+  startNotificationWorker,
+  stopNotificationWorker,
   updatePreferences,
 } from "../services/notification.service";
 
@@ -65,7 +70,8 @@ beforeEach(() => {
   clearPreferences();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await stopNotificationWorker();
   lookupSpy.mockRestore();
   clearNotifications();
   clearPreferences();
@@ -632,8 +638,7 @@ describe("Slack Payload", () => {
       forceChannels: ["slack"],
     });
 
-    // allow fire-and-forget delivery to execute
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await processNotificationWork();
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(capturedBody).toBeDefined();
@@ -698,15 +703,7 @@ describe("Outbound notification request safety", () => {
         source: { type: "system" },
         forceChannels: [channel],
       });
-      const deadline = Date.now() + 1000;
-      while (
-        getNotification("user_001", notification.id)?.channelStatus?.[
-          channel
-        ] === undefined
-      ) {
-        if (Date.now() >= deadline) throw new Error("Delivery did not settle");
-        await Bun.sleep(5);
-      }
+      await processNotificationWork();
       expect(
         getNotification("user_001", notification.id)?.channelStatus?.[channel],
       ).toBe("failed");
@@ -1050,18 +1047,12 @@ describe("Durable notification receipts", () => {
         ...request,
         forceChannels: ["webhook"],
       });
+      const delivery = processNotificationWork();
       await started.promise;
       markAsRead("operator", read.id);
       executeAction("operator", actioned.id, "review");
       response.resolve(new Response("ok"));
-      const deadline = Date.now() + 1000;
-      while (
-        getNotification("operator", actioned.id)?.channelStatus?.webhook !==
-        "sent"
-      ) {
-        if (Date.now() >= deadline) throw new Error("Delivery did not settle");
-        await Bun.sleep(5);
-      }
+      await delivery;
       expect(getNotification("operator", read.id)?.status).toBe("read");
       expect(getNotification("operator", read.id)?.readAt).toBeInstanceOf(Date);
       expect(getNotification("operator", actioned.id)?.status).toBe("actioned");
@@ -1124,7 +1115,7 @@ describe("Durable notification receipts", () => {
       ...request,
       forceChannels: ["email"],
     });
-    await Bun.sleep(0);
+    await processNotificationWork();
     expect(
       getNotification("operator", notification.id)?.channelStatus?.email,
     ).toBe("failed");
@@ -1328,4 +1319,381 @@ describe("Durable notification receipts", () => {
       ).actionId,
     ).toBe("review");
   }, 15000);
+});
+
+describe("Durable external notification delivery", () => {
+  const request: CreateNotificationRequest = {
+    type: "agent.error",
+    category: "agents",
+    priority: "high",
+    title: "Agent needs attention",
+    body: "Inspect the failed task",
+    recipientId: "operator",
+    source: { type: "agent", id: "agent-1" },
+  };
+  let originalFetch: typeof fetch;
+  let fetchMock: ReturnType<typeof mock>;
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    fetchMock = mock(async () => new Response("ok"));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    updatePreferences("operator", {
+      categories: { agents: { channels: ["webhook"] } },
+      channelConfig: {
+        webhook: { url: "https://receiver.example.com/alerts" },
+      },
+    });
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("atomically enqueues channels with the inbox and rolls back a failed enqueue", async () => {
+    const first = await createNotification({
+      ...request,
+      forceChannels: ["webhook", "webhook", "in_app"],
+    });
+    expect(first.channels).toEqual(["webhook", "in_app"]);
+    expect(first.deliveries?.webhook?.status).toBe("pending");
+    expect(first.deliveries?.webhook?.attempts).toBe(0);
+    expect(first.channelStatus?.in_app).toBe("sent");
+    expect(fetchMock).not.toHaveBeenCalled();
+    sqlite.exec(`CREATE TEMP TRIGGER reject_delivery_insert
+      BEFORE INSERT ON gateway_notification_deliveries BEGIN
+        SELECT RAISE(ABORT, 'outbox unavailable');
+      END;`);
+    let published = 0;
+    const unsubscribe = onNotification(() => published++);
+    try {
+      await expect(createNotification(request)).rejects.toThrow(
+        "outbox unavailable",
+      );
+      expect(getNotifications({ recipientId: "operator" }).total).toBe(1);
+      expect(published).toBe(0);
+    } finally {
+      sqlite.exec("DROP TRIGGER reject_delivery_insert");
+      unsubscribe();
+    }
+  });
+
+  test("persists retry timing and retries only the failed channel", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("temporary", { status: 503 }));
+    const notification = await createNotification({
+      ...request,
+      forceChannels: ["in_app", "webhook"],
+    });
+    const now = new Date(notification.createdAt.getTime() + 1);
+    expect((await processNotificationWork({ now })).retried).toBe(1);
+    const pending = getNotification("operator", notification.id)!;
+    expect(pending.deliveries?.webhook?.attempts).toBe(1);
+    expect(pending.deliveries?.webhook?.nextAttemptAt?.getTime()).toBe(
+      now.getTime() + 1000,
+    );
+    expect(pending.channelStatus?.in_app).toBe("sent");
+    expect((await processNotificationWork({ now })).claimed).toBe(0);
+    const recovered = await processNotificationWork({
+      now: new Date(now.getTime() + 1000),
+    });
+    expect(recovered.sent).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const sent = getNotification("operator", notification.id)!;
+    expect(sent.status).toBe("sent");
+    expect(sent.deliveries?.webhook?.attempts).toBe(2);
+    expect(sent.deliveries?.webhook?.lastError).toBeUndefined();
+    expect(sent.deliveries?.webhook?.nextAttemptAt).toBeUndefined();
+  });
+
+  test("honors Retry-After and stops after three transient failures", async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response("sensitive receiver details", {
+          status: 429,
+          headers: { "Retry-After": "5" },
+        }),
+    );
+    const notification = await createNotification(request);
+    const now = notification.createdAt.getTime() + 1;
+    await processNotificationWork({ now: new Date(now) });
+    expect(
+      getNotification(
+        "operator",
+        notification.id,
+      )?.deliveries?.webhook?.nextAttemptAt?.getTime(),
+    ).toBe(now + 5000);
+    expect(
+      (await processNotificationWork({ now: new Date(now + 4999) })).claimed,
+    ).toBe(0);
+    await processNotificationWork({ now: new Date(now + 5000) });
+    expect(
+      (await processNotificationWork({ now: new Date(now + 10000) })).failed,
+    ).toBe(1);
+    expect(
+      (await processNotificationWork({ now: new Date(now + 100000) })).claimed,
+    ).toBe(0);
+    const failed = getNotification("operator", notification.id)!;
+    expect(failed.status).toBe("failed");
+    expect(failed.deliveries?.webhook?.attempts).toBe(3);
+    expect(failed.error).toBe("Receiver returned HTTP 429");
+    expect(JSON.stringify(failed)).not.toContain("sensitive receiver details");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test("permanent receiver rejection is visible and is never retried", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response("secret-token", { status: 401 }),
+    );
+    const notification = await createNotification(request);
+    expect((await processNotificationWork()).failed).toBe(1);
+    expect(
+      (await processNotificationWork({ now: new Date(Date.now() + 60000) }))
+        .claimed,
+    ).toBe(0);
+    expect(
+      getNotification("operator", notification.id)?.deliveries?.webhook,
+    ).toMatchObject({
+      status: "failed",
+      attempts: 1,
+      lastError: "Receiver returned HTTP 401",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("competing worker passes claim a delivery only once", async () => {
+    const notification = await createNotification(request);
+    const passes = await Promise.all([
+      processNotificationWork(),
+      processNotificationWork(),
+      processNotificationWork(),
+    ]);
+    expect(passes.reduce((total, pass) => total + pass.sent, 0)).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(
+      getNotification("operator", notification.id)?.deliveries?.webhook
+        ?.attempts,
+    ).toBe(1);
+  });
+
+  test("an expired owner's late failure cannot overwrite a newer successful claim", async () => {
+    const response = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    fetchMock.mockImplementationOnce(async () => {
+      started.resolve();
+      return response.promise;
+    });
+    const notification = await createNotification(request);
+    const now = new Date(notification.createdAt.getTime() + 1);
+    const oldPass = processNotificationWork({ now, limit: 1 });
+    try {
+      await started.promise;
+      expect(
+        (
+          await processNotificationWork({
+            now: new Date(now.getTime() + 31000),
+            limit: 1,
+          })
+        ).sent,
+      ).toBe(1);
+      response.resolve(new Response("late failure", { status: 500 }));
+      expect((await oldPass).cancelled).toBe(1);
+      const receipt = getNotification("operator", notification.id)!;
+      expect(receipt.deliveries?.webhook?.status).toBe("sent");
+      expect(receipt.deliveries?.webhook?.attempts).toBe(2);
+      expect(receipt.error).toBeUndefined();
+    } finally {
+      response.resolve(new Response("ok"));
+      await oldPass;
+    }
+  });
+
+  test("quiet hours defer without consuming attempts and honor the user's timezone", async () => {
+    updatePreferences("operator", {
+      quietHours: {
+        enabled: true,
+        start: "22:00",
+        end: "08:00",
+        timezone: "America/New_York",
+        allowUrgent: true,
+      },
+    });
+    const notification = await createNotification(request);
+    const night = new Date("2030-01-02T04:30:00Z");
+    expect((await processNotificationWork({ now: night })).deferred).toBe(1);
+    expect(
+      getNotification("operator", notification.id)?.deliveries?.webhook
+        ?.attempts,
+    ).toBe(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await createNotification({ ...request, priority: "urgent" });
+    expect((await processNotificationWork({ now: night })).sent).toBe(1);
+    expect(
+      (await processNotificationWork({ now: new Date("2030-01-02T13:00:00Z") }))
+        .sent,
+    ).toBe(1);
+    expect(
+      getNotification("operator", notification.id)?.deliveries?.webhook?.status,
+    ).toBe("sent");
+    expect(() =>
+      updatePreferences("operator", {
+        quietHours: { timezone: "Invalid/Zone" },
+      }),
+    ).toThrow();
+    expect(getPreferences("operator").quietHours?.timezone).toBe(
+      "America/New_York",
+    );
+  });
+
+  test("current preferences cancel queued work while explicit test channels still work", async () => {
+    const notification = await createNotification(request);
+    updatePreferences("operator", { enabled: false });
+    expect((await processNotificationWork()).cancelled).toBe(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(
+      getNotification("operator", notification.id)?.deliveries?.webhook,
+    ).toMatchObject({ status: "cancelled", attempts: 0 });
+    await createNotification({ ...request, forceChannels: ["webhook"] });
+    expect((await processNotificationWork()).sent).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("recipient cancellation and deletion fence in-flight completion and reject another user", async () => {
+    const response = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    fetchMock.mockImplementation(async () => {
+      started.resolve();
+      return response.promise;
+    });
+    const cancelled = await createNotification(request);
+    const deleted = await createNotification(request);
+    const pass = processNotificationWork();
+    try {
+      await started.promise;
+      expect(
+        cancelNotificationDelivery("other-user", cancelled.id),
+      ).toBeUndefined();
+      expect(deleteNotification("other-user", deleted.id)).toBe(false);
+      expect(
+        cancelNotificationDelivery("operator", cancelled.id)?.deliveries
+          ?.webhook?.status,
+      ).toBe("cancelled");
+      expect(deleteNotification("operator", deleted.id)).toBe(true);
+      response.resolve(new Response("ok"));
+      await pass;
+      expect(
+        getNotification("operator", cancelled.id)?.deliveries?.webhook?.status,
+      ).toBe("cancelled");
+      expect(getNotification("operator", deleted.id)).toBeUndefined();
+      expect(
+        sqlite
+          .query(
+            "SELECT COUNT(*) AS count FROM gateway_notification_deliveries WHERE notification_id = ?",
+          )
+          .get(deleted.id),
+      ).toEqual({ count: 0 });
+    } finally {
+      response.resolve(new Response("ok"));
+      await pass;
+    }
+  });
+
+  test("inbox retention does not discard pending deliveries", async () => {
+    const oldest = await createNotification(request);
+    for (let index = 0; index < 500; index++) {
+      await createNotification({ ...request, forceChannels: ["in_app"] });
+    }
+    expect(
+      getNotifications({ recipientId: "operator", limit: 500 }).total,
+    ).toBe(500);
+    expect(
+      getNotification("operator", oldest.id)?.deliveries?.webhook?.status,
+    ).toBe("pending");
+    expect((await processNotificationWork()).sent).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getNotification("operator", oldest.id)).toBeUndefined();
+  });
+
+  test("worker shutdown aborts active transport and preserves retryable work", async () => {
+    const started = Promise.withResolvers<void>();
+    fetchMock.mockImplementation(
+      async (_input: unknown, init?: RequestInit) => {
+        started.resolve();
+        return new Promise<Response>((_resolve, reject) => {
+          const abort = () => reject(new DOMException("aborted", "AbortError"));
+          init?.signal?.addEventListener("abort", abort, { once: true });
+          if (init?.signal?.aborted) abort();
+        });
+      },
+    );
+    const notification = await createNotification(request);
+    startNotificationWorker();
+    await started.promise;
+    await stopNotificationWorker();
+    expect(
+      getNotification("operator", notification.id)?.deliveries?.webhook,
+    ).toMatchObject({ status: "pending", attempts: 1 });
+    fetchMock.mockImplementation(async () => new Response("ok"));
+    expect(
+      (await processNotificationWork({ now: new Date(Date.now() + 10000) }))
+        .sent,
+    ).toBe(1);
+  });
+
+  test("independent processes recover queued work and serialize concurrent claims", async () => {
+    const directory = await mkdtemp(
+      join(tmpdir(), "flywheel-notification-outbox-"),
+    );
+    const file = join(directory, "gateway.sqlite");
+    const serviceUrl = new URL(
+      "../services/notification.service.ts",
+      import.meta.url,
+    ).href;
+    const run = async (source: string) => {
+      const child = Bun.spawn([process.execPath, "--eval", source], {
+        env: {
+          ...process.env,
+          NODE_ENV: "test",
+          LOG_LEVEL: "silent",
+          DB_FILE_NAME: file,
+          DB_AUTO_MIGRATE: "1",
+          ALERT_CHANNEL_ENCRYPTION_KEY: "outbox-restart-key",
+          NOTIFICATION_SERVICE_URL: serviceUrl,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exit, output, errors] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      if (exit !== 0) throw new Error(`Outbox process failed: ${errors}`);
+      return JSON.parse(output);
+    };
+    const created = await run(`
+      const service = await import(process.env.NOTIFICATION_SERVICE_URL);
+      service.updatePreferences("operator", {
+        categories: { agents: { channels: ["webhook"] } },
+        channelConfig: { webhook: { url: "https://93.184.216.34/alerts" } }
+      });
+      const notification = await service.createNotification(${JSON.stringify(request)});
+      console.log(JSON.stringify({ id: notification.id, pending: notification.deliveries.webhook.status }));
+    `);
+    expect(created.pending).toBe("pending");
+    const source = `
+      const service = await import(process.env.NOTIFICATION_SERVICE_URL);
+      let sent = 0;
+      globalThis.fetch = async () => { sent++; await Bun.sleep(50); return new Response("ok"); };
+      const result = await service.processNotificationWork();
+      console.log(JSON.stringify({ result, sent, receipt: service.getNotification("operator", ${JSON.stringify(created.id)}) }));
+    `;
+    const workers = await Promise.all([run(source), run(source)]);
+    expect(workers.reduce((sum, worker) => sum + worker.sent, 0)).toBe(1);
+    const restored = await run(`
+      const service = await import(process.env.NOTIFICATION_SERVICE_URL);
+      console.log(JSON.stringify(service.getNotification("operator", ${JSON.stringify(created.id)})));
+    `);
+    expect(restored.deliveries.webhook.status).toBe("sent");
+    expect(restored.deliveries.webhook.attempts).toBe(1);
+  }, 30000);
 });

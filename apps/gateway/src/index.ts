@@ -64,6 +64,10 @@ import {
 } from "./services/maintenance.service";
 import { registerAgentMailToolCallerFromEnv } from "./services/mcp-agentmail";
 import {
+  startNotificationWorker,
+  stopNotificationWorker,
+} from "./services/notification.service";
+import {
   getNtmIngestService,
   startNtmIngest,
   stopNtmIngest,
@@ -177,6 +181,7 @@ export async function startGateway() {
   startHandoffCleanupJob();
   startWsEventLogCleanupJob();
   startEventDeliveryWorker();
+  startNotificationWorker();
   startHeartbeat();
   const agentEvents = startAgentEvents(getHub());
   await initializeAgentService();
@@ -409,6 +414,7 @@ export async function startGateway() {
     const eventDeliveryStopped = stopEventDeliveryWorker({
       preserveGatewayCapture: true,
     });
+    const notificationsStopped = stopNotificationWorker();
     // Attach settlement handlers immediately, and keep waiting for every owner
     // if one cleanup fails while another still owns a subprocess.
     const backgroundStopped = Promise.allSettled([
@@ -418,6 +424,7 @@ export async function startGateway() {
       pipelineSchedulerStopped,
       pipelineTriggersStopped,
       eventDeliveryStopped,
+      notificationsStopped,
       fleetSyncsStopped,
     ]);
 

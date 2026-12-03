@@ -2139,6 +2139,40 @@ export const gatewayNotifications = sqliteTable(
   ],
 );
 
+/** Transactional outbox: claims and retries survive worker restarts. */
+export const gatewayNotificationDeliveries = sqliteTable(
+  "gateway_notification_deliveries",
+  {
+    notificationId: text("notification_id")
+      .notNull()
+      .references(() => gatewayNotifications.id, { onDelete: "cascade" }),
+    channel: text("channel").notNull(),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(3),
+    availableAt: integer("available_at").notNull(),
+    leaseToken: text("lease_token"),
+    leaseExpiresAt: integer("lease_expires_at"),
+    lastAttemptAt: integer("last_attempt_at"),
+    lastError: text("last_error"),
+    providerMessageId: text("provider_message_id"),
+    forced: integer("forced", { mode: "boolean" }).notNull().default(false),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.notificationId, table.channel] }),
+    index("gateway_notification_deliveries_due_idx").on(
+      table.status,
+      table.availableAt,
+    ),
+    index("gateway_notification_deliveries_lease_idx").on(
+      table.status,
+      table.leaseExpiresAt,
+    ),
+  ],
+);
+
 /** Written before invoking the external CLI; unresolved commands are never replayed automatically. */
 export const brMutationIntents = sqliteTable(
   "br_mutation_intents",
