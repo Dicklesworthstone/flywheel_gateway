@@ -43,13 +43,12 @@ import {
   getConflictSeverityColor,
   type ReservationNode,
   useCollabGraphData,
-  useCollabGraphStats,
-  useCollabMessages,
   useFilteredGraph,
   useGraphSelection,
   useGraphSubscription,
   type ViewMode,
 } from "../hooks/useCollabGraph";
+import { useUiStore } from "../stores/ui";
 
 // ============================================================================
 // View Mode Types
@@ -209,73 +208,26 @@ function GraphVisualization({
       animated: boolean;
     }> = [];
 
-    // Reservation ownership edges
-    if (viewMode === "files" || viewMode === "full") {
-      for (const res of data.reservations) {
-        const holder = nodes.find(
-          (n) =>
-            n.type === "agent" &&
-            (n.data as AgentNode).agentId === res.holderId,
-        );
-        const resNode = nodeMap.get(res.id);
-        if (holder && resNode) {
-          result.push({
-            id: `edge-res-${res.id}`,
-            source: holder.position,
-            target: resNode.position,
-            type: "reservation",
-            animated: false,
-          });
-        }
-
-        // Waiting edges
-        for (const waiter of res.waiters) {
-          const waiterNode = nodes.find(
-            (n) =>
-              n.type === "agent" && (n.data as AgentNode).agentId === waiter,
-          );
-          if (waiterNode && resNode) {
-            result.push({
-              id: `edge-wait-${res.id}-${waiter}`,
-              source: waiterNode.position,
-              target: resNode.position,
-              type: "waiting",
-              animated: true,
-            });
-          }
-        }
-      }
-    }
-
-    // Message edges (agent-to-agent)
-    if (viewMode === "agents" || viewMode === "full") {
-      for (const msg of data.recentMessages.slice(0, 5)) {
-        if (msg.toAgentId === "all") continue;
-
-        const fromNode = nodes.find(
-          (n) =>
-            n.type === "agent" &&
-            (n.data as AgentNode).agentId === msg.fromAgentId,
-        );
-        const toNode = nodes.find(
-          (n) =>
-            n.type === "agent" &&
-            (n.data as AgentNode).agentId === msg.toAgentId,
-        );
-        if (fromNode && toNode) {
-          result.push({
-            id: `edge-msg-${msg.id}`,
-            source: fromNode.position,
-            target: toNode.position,
-            type: "message",
-            animated: true,
-          });
-        }
-      }
+    // Preserve project-qualified node identities and dependency edges from the
+    // server. Agent names can be reused independently in different projects.
+    for (const edge of data.edges) {
+      const isFileEdge = edge.type === "reservation" || edge.type === "waiting";
+      if (viewMode === "agents" && isFileEdge) continue;
+      if (viewMode === "files" && !isFileEdge) continue;
+      const source = nodeMap.get(edge.source);
+      const target = nodeMap.get(edge.target);
+      if (!source || !target) continue;
+      result.push({
+        id: edge.id,
+        source: source.position,
+        target: target.position,
+        type: edge.type,
+        animated: edge.animated ?? false,
+      });
     }
 
     return result;
-  }, [data, nodes, nodeMap, viewMode]);
+  }, [data, nodeMap, viewMode]);
 
   const getEdgeColor = (type: string) => {
     switch (type) {
@@ -283,10 +235,10 @@ function GraphVisualization({
         return "var(--positive)";
       case "waiting":
         return "var(--warning)";
-      case "message":
-        return "var(--primary)";
       case "dependency":
         return "var(--danger)";
+      case "message":
+        return "var(--primary)";
       default:
         return "var(--border)";
     }
@@ -648,6 +600,12 @@ function AgentDetailContent({
         <div className="eyebrow">Name</div>
         <div>{agent.name}</div>
       </div>
+      {agent.projectId && (
+        <div className="collab-detail__field">
+          <div className="eyebrow">Project</div>
+          <div>{agent.projectId}</div>
+        </div>
+      )}
       <div className="collab-detail__field">
         <div className="eyebrow">Status</div>
         <StatusPill tone={statusTone}>{agent.status}</StatusPill>
@@ -671,6 +629,7 @@ function AgentDetailContent({
           <MessageSquare size={14} />
           <span>
             {agent.messagesSent} sent / {agent.messagesReceived} received
+            (retained deliveries)
           </span>
         </div>
       </div>
@@ -685,13 +644,21 @@ function ReservationDetailContent({
   reservation: ReservationNode;
   data: CollabGraphData | null;
 }) {
-  const holder = data?.agents.find((a) => a.agentId === reservation.holderId);
+  const holder = data?.agents.find(
+    (a) =>
+      a.agentId === reservation.holderId &&
+      a.projectId === reservation.projectId,
+  );
 
   return (
     <>
       <div className="collab-detail__field">
         <div className="eyebrow">Resource Path</div>
-        <code className="collab-detail__code">{reservation.resourcePath}</code>
+        {(reservation.patterns ?? [reservation.resourcePath]).map((pattern) => (
+          <code key={pattern} className="collab-detail__code">
+            {pattern}
+          </code>
+        ))}
       </div>
       <div className="collab-detail__field">
         <div className="eyebrow">Type</div>
@@ -729,7 +696,9 @@ function ReservationDetailContent({
           <div className="eyebrow">Waiters ({reservation.waiters.length})</div>
           <div className="collab-detail__list">
             {reservation.waiters.map((w) => {
-              const waiter = data?.agents.find((a) => a.agentId === w);
+              const waiter = data?.agents.find(
+                (a) => a.agentId === w && a.projectId === reservation.projectId,
+              );
               return (
                 <div key={w} className="collab-detail__list-item">
                   <Bot size={12} />
@@ -773,7 +742,10 @@ function ConflictDetailContent({
         <div className="eyebrow">Involved Agents</div>
         <div className="collab-detail__list">
           {conflict.involvedAgents.map((agentId) => {
-            const agent = data?.agents.find((a) => a.agentId === agentId);
+            const agent = data?.agents.find(
+              (a) =>
+                a.agentId === agentId && a.projectId === conflict.projectId,
+            );
             return (
               <div key={agentId} className="collab-detail__list-item">
                 <Bot size={12} />
@@ -810,6 +782,8 @@ function ConflictDetailContent({
 
 export function CollaborationGraphPage() {
   const [viewMode, setViewMode] = useState<ViewMode>("full");
+  const [projectId, setProjectId] = useState("");
+  const mockMode = useUiStore((state) => state.mockMode);
   const containerRef = useRef<HTMLDivElement>(null);
   const [dimensions, setDimensions] = useState({ width: 800, height: 600 });
   const [gitSyncStats, setGitSyncStats] = useState<{
@@ -825,21 +799,32 @@ export function CollaborationGraphPage() {
     totalHandoffs: number;
     completedHandoffs: number;
     averageTransferTimeMs: number;
-    broadcastCount: number;
+    broadcastCount: number | null;
   } | null>(null);
 
   // Fetch graph data and lightweight stats
-  const { data, isLoading, error, refetch } = useCollabGraphData();
-  const { data: graphStats } = useCollabGraphStats();
-  const { data: recentCollabMessages } = useCollabMessages(10);
+  const { data, isLoading, error, refetch } = useCollabGraphData(
+    projectId || undefined,
+  );
+  const recentCollabMessages = data?.recentMessages;
   const filteredGraph = useFilteredGraph(data, viewMode);
 
   useEffect(() => {
-    fetch("/api/conflicts/git/sync-stats")
+    setGitSyncStats(null);
+    setMailHealth(null);
+    setHandoffStats(null);
+    if (mockMode) return;
+    const controller = new AbortController();
+    const token = import.meta.env["VITE_GATEWAY_TOKEN"]?.trim();
+    const request: RequestInit = {
+      signal: controller.signal,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    };
+    fetch("/api/conflicts/git/sync-stats", request)
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
         const d = json?.data;
-        if (d) {
+        if (d && !controller.signal.aborted) {
           setGitSyncStats({
             queued: d.syncStats?.queued ?? 0,
             activeBranches: d.gitStats?.activeBranches ?? 0,
@@ -851,11 +836,11 @@ export function CollaborationGraphPage() {
         // Ignore if offline or mock mode
       });
 
-    fetch("/api/mail/health")
+    fetch("/api/mail/health", request)
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
         const d = json?.data;
-        if (d) {
+        if (d && !controller.signal.aborted) {
           setMailHealth({
             healthy: Boolean(
               d.healthy ?? (d.status ? d.status === "healthy" : true),
@@ -869,17 +854,22 @@ export function CollaborationGraphPage() {
       });
 
     Promise.all([
-      fetch("/api/handoffs/stats").then((r) => (r.ok ? r.json() : null)),
-      fetch("/api/handoffs/broadcast/default").then((r) =>
+      fetch("/api/handoffs/stats", request).then((r) =>
         r.ok ? r.json() : null,
       ),
+      projectId
+        ? fetch(
+            `/api/handoffs/broadcast/${encodeURIComponent(projectId)}`,
+            request,
+          ).then((r) => (r.ok ? r.json() : null))
+        : Promise.resolve(null),
     ])
       .then(([statsJson, broadcastJson]) => {
         const s = statsJson?.data;
         const b = Array.isArray(broadcastJson?.data)
           ? broadcastJson.data.length
-          : 0;
-        if (s) {
+          : null;
+        if (s && !controller.signal.aborted) {
           setHandoffStats({
             totalHandoffs: s.totalHandoffs ?? 0,
             completedHandoffs: s.completedHandoffs ?? 0,
@@ -891,18 +881,17 @@ export function CollaborationGraphPage() {
       .catch(() => {
         // Ignore if offline or mock mode
       });
-  }, []);
+    return () => controller.abort();
+  }, [mockMode, projectId]);
 
   // Selection state
   const { selectedNodeId, selectNode, clearSelection } = useGraphSelection();
 
   // WebSocket subscription for real-time updates
   const subscription = useGraphSubscription({
-    onAgentStatus: () => refetch(),
-    onReservationAcquired: () => refetch(),
-    onReservationReleased: () => refetch(),
-    onConflictDetected: () => refetch(),
-    onConflictResolved: () => refetch(),
+    workspaceIds: projectId ? [projectId] : (data?.projectIds ?? []),
+    agentIds: data?.agents.map((agent) => agent.agentId) ?? [],
+    onRefresh: refetch,
   });
 
   // Handle resize
@@ -983,8 +972,10 @@ export function CollaborationGraphPage() {
           )}
           {handoffStats && (
             <StatusPill tone="info">
-              Handoffs: {handoffStats.completedHandoffs}/
-              {handoffStats.totalHandoffs} ({handoffStats.broadcastCount} open)
+              Handoffs (all projects): {handoffStats.completedHandoffs}/
+              {handoffStats.totalHandoffs}
+              {handoffStats.broadcastCount !== null &&
+                ` (${handoffStats.broadcastCount} open in project)`}
             </StatusPill>
           )}
           {gitSyncStats && (
@@ -1036,12 +1027,36 @@ export function CollaborationGraphPage() {
       {/* Stats Panel */}
       <StatsPanel
         data={data}
-        fallbackStats={graphStats}
-        isLoading={isLoading}
+        fallbackStats={data?.stats ?? null}
+        isLoading={isLoading && !data}
       />
 
       {/* View Mode Selector */}
       <div className="collab-toolbar">
+        <label>
+          Project{" "}
+          <select
+            aria-label="Collaboration project"
+            value={projectId}
+            disabled={mockMode}
+            onChange={(event) => {
+              setProjectId(event.target.value);
+              clearSelection();
+            }}
+          >
+            <option value="">All projects</option>
+            {[
+              ...new Set([
+                ...(data?.projectIds ?? []),
+                ...(projectId ? [projectId] : []),
+              ]),
+            ].map((id) => (
+              <option key={id} value={id}>
+                {id}
+              </option>
+            ))}
+          </select>
+        </label>
         <div className="collab-toolbar__view-modes">
           {viewModeOptions.map((option) => (
             <Tooltip key={option.id} content={option.description}>
@@ -1084,14 +1099,14 @@ export function CollaborationGraphPage() {
       {/* Graph Container */}
       <div className="collab-container">
         <div className="collab-graph" ref={containerRef}>
-          {isLoading ? (
+          {isLoading && !data ? (
             <div className="collab-graph__loading">
               <Skeleton height={dimensions.height} />
             </div>
           ) : error && !data ? (
             <div className="collab-graph__error">
               <AlertTriangle size={48} />
-              <p>Failed to load graph data</p>
+              <p>Failed to load graph data: {error.message}</p>
               <button
                 type="button"
                 className="btn btn--secondary"

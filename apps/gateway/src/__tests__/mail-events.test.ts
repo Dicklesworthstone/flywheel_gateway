@@ -66,13 +66,19 @@ describe("Mail Events Service", () => {
 
       service.publishMailReceived("user-789", payload);
 
-      expect(publishCalls).toHaveLength(1);
+      expect(publishCalls).toHaveLength(2);
       expect(publishCalls[0]?.channel).toEqual({
         type: "user:mail",
         userId: "user-789",
       });
       expect(publishCalls[0]?.type).toBe("mail.received");
       expect(publishCalls[0]?.payload).toEqual(payload);
+      expect(publishCalls[1]).toEqual({
+        channel: { type: "workspace:graph", workspaceId: "proj-456" },
+        type: "graph.full_refresh",
+        payload: { updateType: "full_refresh", timestamp: payload.receivedAt },
+        metadata: { workspaceId: "proj-456" },
+      });
     });
 
     test("includes userId in metadata", () => {
@@ -140,7 +146,7 @@ describe("Mail Events Service", () => {
         service.publishMailReceived("user-789", payload);
       }
 
-      expect(publishCalls).toHaveLength(4);
+      expect(publishCalls).toHaveLength(8);
     });
   });
 

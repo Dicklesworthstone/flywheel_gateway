@@ -5,18 +5,27 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHmac } from "node:crypto";
 import { Hono } from "hono";
+import { sqlite } from "../db";
 import { authMiddleware } from "../middleware/auth";
 import { collaboration as collaborationRoutes } from "../routes/collaboration";
 import { dashboards as dashboardsRoutes } from "../routes/dashboards";
 import { velocity as velocityRoutes } from "../routes/velocity";
+import { _clearAgentsForTest, _registerAgentForTest } from "../services/agent";
+import {
+  clearConflictState,
+  detectResourceContention,
+  recordResourceAccess,
+} from "../services/conflict.service";
 import {
   clearDashboardStore,
   createDashboard,
 } from "../services/dashboard.service";
 import {
   _clearAllReservations,
+  _getReservationStore,
   createReservation,
 } from "../services/reservation.service";
+import { getHub } from "../ws/hub";
 
 const TEST_JWT_SECRET = "test-secret-please-change";
 
@@ -168,11 +177,18 @@ describe("Velocity Dashboard Routes (/velocity)", () => {
 describe("Collaboration Graph Routes (/collaboration)", () => {
   beforeEach(() => {
     _clearAllReservations();
+    _clearAgentsForTest();
+    clearConflictState();
     delete process.env["JWT_SECRET"];
+    delete process.env["GATEWAY_ADMIN_KEY"];
   });
 
   afterEach(() => {
     _clearAllReservations();
+    _clearAgentsForTest();
+    clearConflictState();
+    delete process.env["JWT_SECRET"];
+    delete process.env["GATEWAY_ADMIN_KEY"];
   });
 
   it("reflects live reservations, conflicts, agents, and edges in /collaboration/graph", async () => {
@@ -264,5 +280,290 @@ describe("Collaboration Graph Routes (/collaboration)", () => {
     expect(messagesRes.status).toBe(200);
     const messagesBody = await messagesRes.json();
     expect(Array.isArray(messagesBody.data)).toBe(true);
+  });
+
+  it("discovers real projects, scopes all nodes, and preserves millisecond reservation dates", async () => {
+    const projectA = "/work/graph-alpha";
+    const projectB = "/work/graph-beta";
+    const first = await createReservation({
+      projectId: projectA,
+      agentId: "SharedName",
+      patterns: ["src/a.ts", "tests/a.ts"],
+      mode: "exclusive",
+      ttl: 300,
+    });
+    await createReservation({
+      projectId: projectB,
+      agentId: "SharedName",
+      patterns: ["src/b.ts"],
+      mode: "exclusive",
+      ttl: 300,
+    });
+    await createReservation({
+      projectId: projectA,
+      agentId: "Waiter",
+      patterns: ["src/a.ts"],
+      mode: "exclusive",
+      ttl: 300,
+    });
+    _registerAgentForTest({
+      id: "live-alpha",
+      createdAt: new Date(),
+      workingDirectory: projectA,
+      activityState: "thinking",
+    });
+    _registerAgentForTest({
+      id: "live-beta",
+      createdAt: new Date(),
+      workingDirectory: projectB,
+    });
+
+    const app = createApp();
+    const scoped = await app.request(
+      `/collaboration/graph?projectId=${encodeURIComponent(projectA)}`,
+    );
+    expect(scoped.status).toBe(200);
+    const { data } = await scoped.json();
+    expect(data.projectIds).toContain(projectA);
+    expect(data.projectIds).toContain(projectB);
+    expect(data.reservations).toHaveLength(1);
+    expect(data.reservations[0]).toMatchObject({
+      projectId: projectA,
+      patterns: ["src/a.ts", "tests/a.ts"],
+      acquiredAt: first.reservation!.createdAt.toISOString(),
+      expiresAt: first.reservation!.expiresAt.toISOString(),
+    });
+    expect(data.conflicts).toHaveLength(1);
+    expect(data.conflicts[0].projectId).toBe(projectA);
+    expect(
+      data.agents.every(
+        (agent: { projectId: string }) => agent.projectId === projectA,
+      ),
+    ).toBe(true);
+    expect(
+      data.agents.find(
+        (agent: { agentId: string }) => agent.agentId === "live-alpha",
+      ).status,
+    ).toBe("active");
+    expect(
+      data.agents.some(
+        (agent: { agentId: string }) => agent.agentId === "live-beta",
+      ),
+    ).toBe(false);
+
+    const { data: all } = await (
+      await app.request("/collaboration/graph")
+    ).json();
+    const sameNames = all.agents.filter(
+      (agent: { agentId: string }) => agent.agentId === "SharedName",
+    );
+    expect(sameNames).toHaveLength(2);
+    expect(
+      new Set(sameNames.map((agent: { id: string }) => agent.id)).size,
+    ).toBe(2);
+    for (const edge of all.edges.filter(
+      (edge: { type: string }) => edge.type === "reservation",
+    )) {
+      const owner = all.agents.find(
+        (agent: { id: string }) => agent.id === edge.source,
+      );
+      const reservation = all.reservations.find(
+        (item: { id: string }) => item.id === edge.target,
+      );
+      expect(owner.projectId).toBe(reservation.projectId);
+    }
+  });
+
+  it("does not resurrect expired reservations from persisted rows or show their waiting edges", async () => {
+    const projectId = "/work/graph-expired";
+    const created = await createReservation({
+      projectId,
+      agentId: "holder",
+      patterns: ["stale.ts"],
+      mode: "exclusive",
+      ttl: 300,
+    });
+    await createReservation({
+      projectId,
+      agentId: "waiter",
+      patterns: ["stale.ts"],
+      mode: "exclusive",
+      ttl: 300,
+    });
+    const expiredAt = Date.now() - 1000;
+    _getReservationStore().get(created.reservation!.id)!.expiresAt = new Date(
+      expiredAt,
+    );
+    sqlite
+      .query("UPDATE file_reservations SET expires_at = ? WHERE id = ?")
+      .run(expiredAt, created.reservation!.id);
+    const response = await createApp().request(
+      `/collaboration/graph?projectId=${encodeURIComponent(projectId)}`,
+    );
+    expect(response.status).toBe(200);
+    const { data } = await response.json();
+    expect(data.reservations).toHaveLength(0);
+    expect(data.conflicts).toHaveLength(0);
+    expect(data.edges).toHaveLength(0);
+  });
+
+  it("includes reservation pages beyond the first hundred", async () => {
+    const projectId = "/work/graph-pagination";
+    for (let index = 0; index < 101; index++) {
+      await createReservation({
+        projectId,
+        agentId: "holder",
+        patterns: [`src/${index}.ts`],
+        mode: "shared",
+        ttl: 300,
+      });
+    }
+    const response = await createApp().request(
+      `/collaboration/graph?projectId=${encodeURIComponent(projectId)}`,
+    );
+    expect(response.status).toBe(200);
+    const { data } = await response.json();
+    expect(data.reservations).toHaveLength(101);
+    expect(data.stats.totalReservations).toBe(101);
+    expect(
+      new Set(
+        data.reservations.map((reservation: { id: string }) => reservation.id),
+      ).size,
+    ).toBe(101);
+    expect(data.agents[0].reservationCount).toBe(101);
+  });
+
+  it("projects actual file contention with project-scoped dependency edges", async () => {
+    const projectId = "/work/graph-contention";
+    for (const agentId of ["writer-a", "writer-b"]) {
+      recordResourceAccess({
+        projectId,
+        resourceId: "/work/graph-contention/src/shared.ts",
+        agentId,
+        accessType: "write",
+        timestamp: new Date(),
+      });
+    }
+    const conflicts = detectResourceContention(projectId);
+    expect(conflicts).toHaveLength(1);
+    const app = createApp();
+    const { data } = await (
+      await app.request(
+        `/collaboration/graph?projectId=${encodeURIComponent(projectId)}`,
+      )
+    ).json();
+    expect(data.conflicts).toHaveLength(1);
+    expect(data.conflicts[0]).toMatchObject({
+      id: conflicts[0]!.id,
+      projectId,
+      involvedResources: ["/work/graph-contention/src/shared.ts"],
+      conflictType: "contention",
+    });
+    expect(
+      data.edges.filter((edge: { type: string }) => edge.type === "dependency"),
+    ).toHaveLength(1);
+    const { data: other } = await (
+      await app.request("/collaboration/graph?projectId=other-project")
+    ).json();
+    expect(other.conflicts).toHaveLength(0);
+  });
+
+  it("uses retained mail receipts, deduplicates deliveries, and never manufactures reservation messages", async () => {
+    const projectId = "/work/graph-mail";
+    const app = createApp();
+    await createReservation({
+      projectId,
+      agentId: "sender",
+      patterns: ["messages.ts"],
+      mode: "shared",
+      ttl: 300,
+    });
+    const empty = await (
+      await app.request(
+        `/collaboration/messages?projectId=${encodeURIComponent(projectId)}`,
+      )
+    ).json();
+    expect(empty.data).toHaveLength(0);
+
+    const payload = {
+      messageId: "graph-message-1",
+      projectId,
+      from: { agentId: "sender" },
+      to: { agentId: "receiver" },
+      subject: "Ready for review",
+      priority: "normal",
+      receivedAt: new Date().toISOString(),
+    };
+    const channel = { type: "user:mail" as const, userId: "receiver" };
+    getHub().publish(channel, "mail.received", payload);
+    getHub().publish(channel, "mail.received", payload);
+    getHub().publish(channel, "mail.received", {
+      ...payload,
+      projectId: "other-project",
+      subject: "Private elsewhere",
+    });
+    const expired = getHub().publish(channel, "mail.received", {
+      ...payload,
+      messageId: "expired",
+      subject: "Expired message",
+    });
+    sqlite
+      .query("UPDATE ws_event_log SET expires_at = ? WHERE id = ?")
+      .run(Math.floor(Date.now() / 1000) - 1, expired.id);
+    getHub().publish(channel, "mail.received", {
+      ...payload,
+      messageId: "malformed",
+      receivedAt: "invalid",
+    });
+
+    const response = await app.request(
+      `/collaboration/graph?projectId=${encodeURIComponent(projectId)}`,
+    );
+    expect(response.status).toBe(200);
+    const { data } = await response.json();
+    expect(data.recentMessages).toHaveLength(1);
+    expect(data.recentMessages[0].subject).toBe("Ready for review");
+    expect(data.stats.messagesLast5m).toBe(1);
+    expect(
+      data.edges.filter((edge: { type: string }) => edge.type === "message"),
+    ).toHaveLength(1);
+    expect(
+      data.agents.find(
+        (agent: { agentId: string }) => agent.agentId === "sender",
+      ).messagesSent,
+    ).toBe(1);
+    expect(
+      data.agents.find(
+        (agent: { agentId: string }) => agent.agentId === "receiver",
+      ).messagesReceived,
+    ).toBe(1);
+  });
+
+  it("keeps actual mail metadata behind the same admin boundary as Agent Mail", async () => {
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    const scopedToken = createJwt(
+      { sub: "reader", workspaceIds: ["project-a"] },
+      TEST_JWT_SECRET,
+    );
+    const adminToken = createJwt(
+      { sub: "operator", isAdmin: true },
+      TEST_JWT_SECRET,
+    );
+    const app = createApp();
+    for (const path of [
+      "/graph?projectId=project-a",
+      "/messages?projectId=project-a",
+      "/graph",
+    ]) {
+      const denied = await app.request(`/collaboration${path}`, {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      });
+      expect(denied.status).toBe(403);
+      expect((await denied.json()).error.code).toBe("AUTH_INSUFFICIENT_SCOPE");
+      const allowed = await app.request(`/collaboration${path}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      expect(allowed.status).toBe(200);
+    }
   });
 });

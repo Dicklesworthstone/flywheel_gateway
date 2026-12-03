@@ -8,11 +8,18 @@
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { sqlite } from "../db";
+import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
-import { listAgents } from "../services/agent";
+import { getAgent, listAgents } from "../services/agent";
+import {
+  type Conflict,
+  getActiveConflicts,
+} from "../services/conflict.service";
+import { getBranchAssignments } from "../services/git.service";
 import { getGraphBridgeService } from "../services/graph-bridge";
 import { getGraphEventsService } from "../services/graph-events";
 import {
+  getReservationStats,
   listConflicts,
   listReservations,
 } from "../services/reservation.service";
@@ -26,7 +33,11 @@ import { getHub } from "../ws/hub";
 
 const collaboration = new Hono();
 
-export type AgentStatus = "active" | "idle" | "waiting" | "blocked";
+// Graphs include actual Agent Mail sender/recipient metadata. Preserve the
+// same authorization boundary as /mail instead of exposing a second inbox.
+collaboration.use("*", requireAdminMiddleware());
+
+export type AgentStatus = "active" | "idle" | "waiting" | "blocked" | "unknown";
 export type ConflictType = "deadlock" | "contention" | "timeout";
 export type ConflictSeverity = "warning" | "critical";
 export type ResourceType = "file" | "directory" | "lock";
@@ -40,6 +51,7 @@ export type EdgeType =
 export interface AgentNode {
   id: string;
   agentId: string;
+  projectId: string;
   name: string;
   status: AgentStatus;
   currentTask?: string;
@@ -51,7 +63,9 @@ export interface AgentNode {
 
 export interface ReservationNode {
   id: string;
+  projectId: string;
   resourcePath: string;
+  patterns: string[];
   resourceType: ResourceType;
   holderId: string;
   waiters: string[];
@@ -62,6 +76,7 @@ export interface ReservationNode {
 
 export interface ConflictNode {
   id: string;
+  projectId: string;
   conflictType: ConflictType;
   involvedAgents: string[];
   involvedResources: string[];
@@ -72,6 +87,7 @@ export interface ConflictNode {
 
 export interface MessageEvent {
   id: string;
+  projectId: string;
   fromAgentId: string;
   toAgentId: string;
   subject: string;
@@ -99,6 +115,7 @@ export interface GraphStats {
 }
 
 export interface CollabGraphData {
+  projectIds: string[];
   agents: AgentNode[];
   reservations: ReservationNode[];
   conflicts: ConflictNode[];
@@ -112,22 +129,53 @@ const MessagesQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
+const ProjectQuerySchema = z.object({
+  projectId: z.string().min(1).max(4096).optional(),
+});
+
+const MailEventSchema = z.object({
+  messageId: z.string().min(1),
+  projectId: z.string().min(1),
+  from: z.object({ agentId: z.string().min(1) }),
+  to: z.object({ agentId: z.string().min(1) }),
+  subject: z.string(),
+  receivedAt: z.string(),
+  threadId: z.string().optional(),
+});
+
+type LiveAgent = Awaited<ReturnType<typeof getAgent>>;
+
+function agentKey(projectId: string, agentId: string): string {
+  return JSON.stringify([projectId, agentId]);
+}
+
+function agentNodeId(projectId: string, agentId: string): string {
+  return `agent-node-${encodeURIComponent(projectId)}:${encodeURIComponent(agentId)}`;
+}
+
 function mapLifecycleStatus(state: string): AgentStatus {
   const normalized = state.toLowerCase();
   if (
     normalized === "working" ||
+    normalized === "thinking" ||
+    normalized === "tool_calling" ||
     normalized === "running" ||
     normalized === "executing" ||
     normalized === "active"
   ) {
     return "active";
   }
-  if (normalized === "paused" || normalized === "waiting") {
+  if (
+    normalized === "paused" ||
+    normalized === "waiting" ||
+    normalized === "waiting_input"
+  ) {
     return "waiting";
   }
   if (
     normalized === "error" ||
     normalized === "failed" ||
+    normalized === "stalled" ||
     normalized === "blocked"
   ) {
     return "blocked";
@@ -136,100 +184,70 @@ function mapLifecycleStatus(state: string): AgentStatus {
 }
 
 async function gatherReservations(
-  projectId?: string,
+  projectIds: string[],
 ): Promise<ReservationNode[]> {
   const nodes: ReservationNode[] = [];
-  const seenIds = new Set<string>();
-
-  try {
-    const projectIds = projectId ? [projectId] : ["default", "project-1"];
-    for (const pid of projectIds) {
-      const resList = await listReservations({ projectId: pid, limit: 100 });
-      for (const r of resList.reservations) {
-        if (seenIds.has(r.id)) continue;
-        seenIds.add(r.id);
-        const primaryPattern = r.patterns[0] ?? "*";
-        const resourceType: ResourceType =
-          primaryPattern.includes("*") || primaryPattern.endsWith("/")
-            ? "directory"
-            : "file";
+  for (const projectId of projectIds) {
+    let cursor: string | undefined;
+    do {
+      const page = await listReservations({
+        projectId,
+        limit: 100,
+        ...(cursor && { startingAfter: cursor }),
+      });
+      for (const reservation of page.reservations) {
+        const primaryPattern = reservation.patterns[0] ?? "*";
         nodes.push({
-          id: r.id,
+          id: reservation.id,
+          projectId,
           resourcePath: primaryPattern,
-          resourceType,
-          holderId: r.agentId,
+          patterns: reservation.patterns,
+          resourceType:
+            primaryPattern.includes("*") || primaryPattern.endsWith("/")
+              ? "directory"
+              : "file",
+          holderId: reservation.agentId,
           waiters: [],
-          acquiredAt: r.createdAt.toISOString(),
-          expiresAt: r.expiresAt.toISOString(),
-          mode: r.mode,
+          acquiredAt: reservation.createdAt.toISOString(),
+          expiresAt: reservation.expiresAt.toISOString(),
+          mode: reservation.mode,
         });
       }
-    }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const rows = sqlite
-      .query(`SELECT * FROM file_reservations WHERE expires_at > ? LIMIT 100`)
-      .all(nowSec) as Array<Record<string, unknown>>;
-
-    for (const row of rows) {
-      const id = String(row["id"]);
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
-      let patterns: string[] = [];
-      try {
-        patterns = JSON.parse(String(row["patterns"] ?? "[]"));
-      } catch {}
-      const primaryPattern = patterns[0] ?? "*";
-      const resourceType: ResourceType =
-        primaryPattern.includes("*") || primaryPattern.endsWith("/")
-          ? "directory"
-          : "file";
-      nodes.push({
-        id,
-        resourcePath: primaryPattern,
-        resourceType,
-        holderId: String(row["agent_id"]),
-        waiters: [],
-        acquiredAt: new Date(Number(row["created_at"]) * 1000).toISOString(),
-        expiresAt: new Date(Number(row["expires_at"]) * 1000).toISOString(),
-        mode: row["mode"] === "shared" ? "shared" : "exclusive",
-      });
-    }
-  } catch {
-    // Ignore if sqlite table is unavailable
+      cursor = page.hasMore ? page.nextCursor : undefined;
+    } while (cursor);
   }
-
   return nodes;
 }
 
 async function gatherConflicts(
   reservations: ReservationNode[],
-  projectId?: string,
+  projectIds: string[],
 ): Promise<ConflictNode[]> {
   const conflicts: ConflictNode[] = [];
-  const seenIds = new Set<string>();
-  const projectIds = projectId ? [projectId] : ["default", "project-1"];
+  const reservationById = new Map(reservations.map((r) => [r.id, r]));
 
-  for (const pid of projectIds) {
-    try {
-      const openList = await listConflicts({
-        projectId: pid,
+  for (const projectId of projectIds) {
+    let cursor: string | undefined;
+    do {
+      const page = await listConflicts({
+        projectId,
         status: "open",
         limit: 100,
+        ...(cursor && { startingAfter: cursor }),
       });
-      for (const c of openList.conflicts) {
-        if (seenIds.has(c.conflictId)) continue;
-        seenIds.add(c.conflictId);
+      for (const c of page.conflicts) {
         const holderId = c.conflict.existingReservation.requesterId;
         const waiterId = c.requesterId;
-        const resNode = reservations.find(
-          (r) => r.id === c.existingReservationId,
-        );
-        if (resNode && !resNode.waiters.includes(waiterId)) {
+        const resNode = reservationById.get(c.existingReservationId);
+        // Expired/released reservations stop blocking immediately, including
+        // between cleanup ticks. Historical conflict records are not live edges.
+        if (!resNode) continue;
+        if (!resNode.waiters.includes(waiterId)) {
           resNode.waiters.push(waiterId);
         }
         conflicts.push({
           id: c.conflictId,
+          projectId,
           conflictType: "contention",
           involvedAgents: [holderId, waiterId],
           involvedResources: [c.overlappingPattern],
@@ -237,29 +255,37 @@ async function gatherConflicts(
           detectedAt: c.detectedAt.toISOString(),
         });
       }
-    } catch {
-      // Ignore error
-    }
-  }
+      cursor = page.hasMore ? page.nextCursor : undefined;
+    } while (cursor);
 
-  try {
+    const assignments = await getBranchAssignments(projectId);
+    const owners = new Map(assignments.map((a) => [a.branchName, a.agentId]));
     const predRows = sqlite
       .query(
-        `SELECT * FROM conflict_predictions WHERE has_conflicts = 1 ORDER BY predicted_at DESC LIMIT 25`,
+        `SELECT * FROM conflict_predictions
+         WHERE repository_id = ? AND has_conflicts = 1 AND expires_at > ?
+         ORDER BY predicted_at DESC`,
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(projectId, Date.now()) as Array<Record<string, unknown>>;
     for (const row of predRows) {
       const id = String(row["id"]);
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
+      const involvedAgents = [row["branch_a"], row["branch_b"]].flatMap(
+        (branch) => {
+          const owner = owners.get(String(branch));
+          return owner ? [owner] : [];
+        },
+      );
       let files: string[] = [];
       try {
-        files = JSON.parse(String(row["conflicting_files"] ?? "[]"));
+        files = z
+          .array(z.string())
+          .parse(JSON.parse(String(row["conflicting_files"] ?? "[]")));
       } catch {}
       conflicts.push({
         id,
+        projectId,
         conflictType: "contention",
-        involvedAgents: [String(row["branch_a"]), String(row["branch_b"])],
+        involvedAgents,
         involvedResources: files,
         severity: row["severity"] === "high" ? "critical" : "warning",
         detectedAt: new Date(Number(row["predicted_at"])).toISOString(),
@@ -268,166 +294,131 @@ async function gatherConflicts(
         }),
       });
     }
-  } catch {
-    // Ignore if table not created yet
   }
 
   return conflicts;
 }
 
 async function gatherAgents(
+  liveAgents: LiveAgent[],
   reservations: ReservationNode[],
   conflicts: ConflictNode[],
+  messages: MessageEvent[],
 ): Promise<AgentNode[]> {
-  const nodesByAgentId = new Map<string, AgentNode>();
-
-  const countReservations = (agentId: string) =>
-    reservations.filter((r) => r.holderId === agentId).length;
-
-  const isAgentBlocked = (agentId: string) =>
-    conflicts.some(
-      (c) => c.severity === "critical" && c.involvedAgents.includes(agentId),
-    );
-  const isAgentWaiting = (agentId: string) =>
-    reservations.some((r) => r.waiters.includes(agentId));
-
-  try {
-    const liveResult = await listAgents({ limit: 100 });
-    for (const a of liveResult.agents) {
-      let status = mapLifecycleStatus(a.state);
-      if (isAgentBlocked(a.agentId)) status = "blocked";
-      else if (isAgentWaiting(a.agentId)) status = "waiting";
-
-      nodesByAgentId.set(a.agentId, {
-        id: `agent-node-${a.agentId}`,
-        agentId: a.agentId,
-        name: `${a.driver}:${a.agentId}`,
-        status,
-        reservationCount: countReservations(a.agentId),
-        messagesSent: 0,
-        messagesReceived: 0,
-        lastActiveAt: a.lastActivityAt,
-      });
-    }
-  } catch {
-    // Ignore
-  }
-
-  try {
-    const dbAgents = sqlite
-      .query(`SELECT * FROM agents ORDER BY updated_at DESC LIMIT 100`)
-      .all() as Array<Record<string, unknown>>;
-    for (const row of dbAgents) {
-      const agentId = String(row["id"]);
-      if (nodesByAgentId.has(agentId)) continue;
-      let status = mapLifecycleStatus(String(row["status"] ?? "idle"));
-      if (isAgentBlocked(agentId)) status = "blocked";
-      else if (isAgentWaiting(agentId)) status = "waiting";
-
-      const updatedAtVal = row["updated_at"] ?? row["created_at"];
-      const lastActiveAt =
-        typeof updatedAtVal === "number"
-          ? new Date(
-              updatedAtVal > 1e11 ? updatedAtVal : updatedAtVal * 1000,
-            ).toISOString()
-          : new Date().toISOString();
-
-      nodesByAgentId.set(agentId, {
-        id: `agent-node-${agentId}`,
+  const nodes = new Map<string, AgentNode>();
+  const ensureAgent = (
+    projectId: string,
+    agentId: string,
+    timestamp: string,
+  ) => {
+    const key = agentKey(projectId, agentId);
+    let node = nodes.get(key);
+    if (!node) {
+      node = {
+        id: agentNodeId(projectId, agentId),
+        projectId,
         agentId,
-        name: String(row["name"] ?? row["type"] ?? agentId),
-        status,
-        reservationCount: countReservations(agentId),
+        name: agentId,
+        status: "unknown",
+        reservationCount: 0,
         messagesSent: 0,
         messagesReceived: 0,
-        lastActiveAt,
-      });
+        lastActiveAt: timestamp,
+      };
+      nodes.set(key, node);
     }
-  } catch {
-    // Ignore
-  }
+    if (timestamp > node.lastActiveAt) node.lastActiveAt = timestamp;
+    return node;
+  };
 
-  // Ensure any agent holding or waiting on a reservation is represented as a node
-  for (const res of reservations) {
-    if (!nodesByAgentId.has(res.holderId)) {
-      nodesByAgentId.set(res.holderId, {
-        id: `agent-node-${res.holderId}`,
-        agentId: res.holderId,
-        name: res.holderId,
-        status: isAgentBlocked(res.holderId) ? "blocked" : "active",
-        reservationCount: countReservations(res.holderId),
-        messagesSent: 0,
-        messagesReceived: 0,
-        lastActiveAt: res.acquiredAt,
-      });
-    }
-    for (const waiterId of res.waiters) {
-      if (!nodesByAgentId.has(waiterId)) {
-        nodesByAgentId.set(waiterId, {
-          id: `agent-node-${waiterId}`,
-          agentId: waiterId,
-          name: waiterId,
-          status: "waiting",
-          currentTask: `Waiting for ${res.resourcePath}`,
-          reservationCount: countReservations(waiterId),
-          messagesSent: 0,
-          messagesReceived: 0,
-          lastActiveAt: new Date().toISOString(),
-        });
-      }
+  for (const agent of liveAgents) {
+    const node = ensureAgent(
+      agent.config.workspaceId,
+      agent.agentId,
+      agent.lastActivityAt,
+    );
+    node.name = `${agent.driver}:${agent.agentId}`;
+    node.status = mapLifecycleStatus(agent.state);
+  }
+  for (const reservation of reservations) {
+    ensureAgent(
+      reservation.projectId,
+      reservation.holderId,
+      reservation.acquiredAt,
+    ).reservationCount++;
+    for (const waiter of reservation.waiters) {
+      const node = ensureAgent(
+        reservation.projectId,
+        waiter,
+        reservation.acquiredAt,
+      );
+      node.status = "waiting";
+      node.currentTask = `Waiting for ${reservation.resourcePath}`;
     }
   }
-
-  return Array.from(nodesByAgentId.values());
+  for (const conflict of conflicts) {
+    for (const agentId of conflict.involvedAgents) {
+      const node = ensureAgent(
+        conflict.projectId,
+        agentId,
+        conflict.detectedAt,
+      );
+      if (conflict.severity === "critical") node.status = "blocked";
+    }
+  }
+  for (const message of messages) {
+    ensureAgent(message.projectId, message.fromAgentId, message.timestamp)
+      .messagesSent++;
+    ensureAgent(message.projectId, message.toAgentId, message.timestamp)
+      .messagesReceived++;
+  }
+  return [...nodes.values()];
 }
 
-function gatherMessages(
-  agents: AgentNode[],
-  reservations: ReservationNode[],
-  limit = 20,
-): MessageEvent[] {
+function gatherMessages(projectId?: string): MessageEvent[] {
   const messages: MessageEvent[] = [];
-
-  try {
-    const auditRows = sqlite
-      .query(
-        `SELECT id, user_id, action, resource, created_at FROM audit_logs ORDER BY created_at DESC LIMIT ?`,
-      )
-      .all(limit) as Array<Record<string, unknown>>;
-
-    for (const row of auditRows) {
-      const fromId = String(row["user_id"] ?? agents[0]?.agentId ?? "system");
-      const toId = String(row["resource"] ?? "all");
-      const tsVal = Number(row["created_at"] ?? Date.now());
-      const timestamp = new Date(
-        tsVal > 1e11 ? tsVal : tsVal * 1000,
-      ).toISOString();
-      messages.push({
-        id: String(row["id"]),
-        fromAgentId: fromId,
-        toAgentId: toId,
-        subject: String(row["action"] ?? "coordination.event"),
-        timestamp,
-      });
-    }
-  } catch {
-    // Ignore if audit_logs table is empty or unavailable
+  const seen = new Set<string>();
+  // The durable log is already retention-bounded. Read actual delivery receipts,
+  // never reinterpret audit actions or reservation changes as conversations.
+  const rows = sqlite
+    .query(
+      `SELECT id, payload FROM ws_event_log
+     WHERE message_type = 'mail.received'
+       AND (expires_at IS NULL OR expires_at > ?)
+       AND json_valid(payload)
+       AND (? IS NULL OR json_extract(payload, '$.projectId') = ?)
+     ORDER BY created_at DESC, rowid DESC`,
+    )
+    .all(
+      Math.floor(Date.now() / 1000),
+      projectId ?? null,
+      projectId ?? null,
+    ) as Array<{ id: string; payload: string }>;
+  for (const row of rows) {
+    const parsed = MailEventSchema.safeParse(JSON.parse(row.payload));
+    if (!parsed.success) continue;
+    const delivery = parsed.data;
+    const timestamp = new Date(delivery.receivedAt);
+    if (!Number.isFinite(timestamp.getTime())) continue;
+    const key = JSON.stringify([
+      delivery.projectId,
+      delivery.messageId,
+      delivery.from.agentId,
+      delivery.to.agentId,
+    ]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    messages.push({
+      id: row.id,
+      projectId: delivery.projectId,
+      fromAgentId: delivery.from.agentId,
+      toAgentId: delivery.to.agentId,
+      subject: delivery.subject,
+      timestamp: timestamp.toISOString(),
+      ...(delivery.threadId && { threadId: delivery.threadId }),
+    });
   }
-
-  if (messages.length === 0 && reservations.length > 0) {
-    for (const res of reservations.slice(0, limit)) {
-      messages.push({
-        id: `msg-res-${res.id}`,
-        fromAgentId: res.holderId,
-        toAgentId: res.waiters[0] ?? "all",
-        subject: `Reserved ${res.resourcePath} (${res.mode})`,
-        timestamp: res.acquiredAt,
-        threadId: res.id,
-      });
-    }
-  }
-
-  return messages.slice(0, limit);
+  return messages.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 }
 
 function buildEdges(
@@ -437,12 +428,16 @@ function buildEdges(
   messages: MessageEvent[],
 ): GraphEdge[] {
   const edges: GraphEdge[] = [];
-  const nodeByAgentId = new Map(agents.map((a) => [a.agentId, a.id]));
+  const nodeByAgentId = new Map(
+    agents.map((a) => [agentKey(a.projectId, a.agentId), a.id]),
+  );
 
   for (const msg of messages) {
     if (msg.toAgentId !== "all") {
-      const source = nodeByAgentId.get(msg.fromAgentId);
-      const target = nodeByAgentId.get(msg.toAgentId);
+      const source = nodeByAgentId.get(
+        agentKey(msg.projectId, msg.fromAgentId),
+      );
+      const target = nodeByAgentId.get(agentKey(msg.projectId, msg.toAgentId));
       if (source && target) {
         edges.push({
           id: `edge-msg-${msg.id}`,
@@ -457,7 +452,9 @@ function buildEdges(
   }
 
   for (const res of reservations) {
-    const holderNodeId = nodeByAgentId.get(res.holderId);
+    const holderNodeId = nodeByAgentId.get(
+      agentKey(res.projectId, res.holderId),
+    );
     if (holderNodeId) {
       edges.push({
         id: `edge-res-${res.id}`,
@@ -468,7 +465,7 @@ function buildEdges(
       });
     }
     for (const waiter of res.waiters) {
-      const waiterNodeId = nodeByAgentId.get(waiter);
+      const waiterNodeId = nodeByAgentId.get(agentKey(res.projectId, waiter));
       if (waiterNodeId) {
         edges.push({
           id: `edge-wait-${res.id}-${waiter}`,
@@ -484,13 +481,17 @@ function buildEdges(
   for (const conflict of conflicts) {
     const firstAgent = conflict.involvedAgents[0];
     if (!firstAgent) continue;
-    const srcNodeId = nodeByAgentId.get(firstAgent);
+    const srcNodeId = nodeByAgentId.get(
+      agentKey(conflict.projectId, firstAgent),
+    );
     if (!srcNodeId) continue;
 
     for (let i = 1; i < conflict.involvedAgents.length; i++) {
       const otherAgent = conflict.involvedAgents[i];
       if (!otherAgent) continue;
-      const tgtNodeId = nodeByAgentId.get(otherAgent);
+      const tgtNodeId = nodeByAgentId.get(
+        agentKey(conflict.projectId, otherAgent),
+      );
       if (tgtNodeId) {
         edges.push({
           id: `edge-dep-${conflict.id}-${i}`,
@@ -510,14 +511,93 @@ function buildEdges(
 async function buildCollabGraphData(
   projectId?: string,
 ): Promise<CollabGraphData> {
-  const reservations = await gatherReservations(projectId);
-  const conflicts = await gatherConflicts(reservations, projectId);
-  const agents = await gatherAgents(reservations, conflicts);
-  const recentMessages = gatherMessages(agents, reservations, 20);
+  const liveAgents: LiveAgent[] = [];
+  let agentCursor: string | undefined;
+  do {
+    const page = await listAgents({
+      limit: 1000,
+      ...(agentCursor && { cursor: agentCursor }),
+    });
+    const details = await Promise.allSettled(
+      page.agents.map((agent) => getAgent(agent.agentId)),
+    );
+    for (const detail of details) {
+      // Agents can terminate between discovery and detail reads.
+      if (detail.status === "fulfilled") liveAgents.push(detail.value);
+    }
+    agentCursor = page.pagination.hasMore
+      ? page.pagination.nextCursor
+      : undefined;
+  } while (agentCursor);
+
+  const activeConflicts: Conflict[] = [];
+  let conflictCursor: string | undefined;
+  do {
+    const page = getActiveConflicts({
+      limit: 100,
+      ...(conflictCursor && { startingAfter: conflictCursor }),
+    });
+    activeConflicts.push(...page.conflicts);
+    conflictCursor = page.hasMore ? page.nextCursor : undefined;
+  } while (conflictCursor);
+
+  const allMessages = gatherMessages();
+  const predictionProjects = sqlite
+    .query(
+      "SELECT DISTINCT repository_id FROM conflict_predictions WHERE has_conflicts = 1 AND expires_at > ?",
+    )
+    .all(Date.now()) as Array<{ repository_id: string }>;
+  const projectIds = [
+    ...new Set([
+      ...Object.keys(getReservationStats().byProject),
+      ...liveAgents.map((agent) => agent.config.workspaceId),
+      ...allMessages.map((message) => message.projectId),
+      ...activeConflicts.map((conflict) => conflict.projectId),
+      ...predictionProjects.map((prediction) => prediction.repository_id),
+      ...(projectId ? [projectId] : []),
+    ]),
+  ].sort();
+  const selectedProjects = projectId ? [projectId] : projectIds;
+  const reservations = await gatherReservations(selectedProjects);
+  const conflicts = await gatherConflicts(reservations, selectedProjects);
+  const conflictIds = new Set(conflicts.map((conflict) => conflict.id));
+  for (const conflict of activeConflicts) {
+    if (
+      (projectId && conflict.projectId !== projectId) ||
+      conflictIds.has(conflict.id)
+    )
+      continue;
+    conflictIds.add(conflict.id);
+    conflicts.push({
+      id: conflict.id,
+      projectId: conflict.projectId,
+      conflictType:
+        conflict.type === "deadlock_detected" ? "deadlock" : "contention",
+      involvedAgents: conflict.involvedAgents,
+      involvedResources: conflict.affectedResources,
+      severity:
+        conflict.severity === "critical" || conflict.severity === "error"
+          ? "critical"
+          : "warning",
+      detectedAt: conflict.detectedAt.toISOString(),
+    });
+  }
+  const messages = allMessages.filter(
+    (message) => !projectId || message.projectId === projectId,
+  );
+  const agents = await gatherAgents(
+    liveAgents.filter(
+      (agent) => !projectId || agent.config.workspaceId === projectId,
+    ),
+    reservations,
+    conflicts,
+    messages,
+  );
+  const recentMessages = messages.slice(0, 20);
   const edges = buildEdges(agents, reservations, conflicts, recentMessages);
 
   const fiveMinAgo = Date.now() - 5 * 60 * 1000;
-  const messagesLast5m = recentMessages.filter(
+  const messagesLast5m = messages.filter(
     (m) => new Date(m.timestamp).getTime() >= fiveMinAgo,
   ).length;
 
@@ -531,6 +611,7 @@ async function buildCollabGraphData(
   };
 
   return {
+    projectIds,
     agents,
     reservations,
     conflicts,
@@ -555,7 +636,7 @@ function handleError(error: unknown, c: Context) {
  */
 collaboration.get("/graph", async (c) => {
   try {
-    const projectId = c.req.query("projectId");
+    const { projectId } = ProjectQuerySchema.parse(c.req.query());
     const graphData = await buildCollabGraphData(projectId);
     return sendResource(c, "collaboration_graph", graphData);
   } catch (error) {
@@ -568,7 +649,7 @@ collaboration.get("/graph", async (c) => {
  */
 collaboration.get("/graph/stats", async (c) => {
   try {
-    const projectId = c.req.query("projectId");
+    const { projectId } = ProjectQuerySchema.parse(c.req.query());
     const graphData = await buildCollabGraphData(projectId);
     return sendResource(c, "collaboration_graph_stats", graphData.stats);
   } catch (error) {
@@ -581,7 +662,7 @@ collaboration.get("/graph/stats", async (c) => {
  */
 collaboration.get("/agents", async (c) => {
   try {
-    const projectId = c.req.query("projectId");
+    const { projectId } = ProjectQuerySchema.parse(c.req.query());
     const graphData = await buildCollabGraphData(projectId);
     return sendResource(c, "collaboration_agents", graphData.agents);
   } catch (error) {
@@ -594,9 +675,9 @@ collaboration.get("/agents", async (c) => {
  */
 collaboration.get("/reservations", async (c) => {
   try {
-    const projectId = c.req.query("projectId");
-    const reservations = await gatherReservations(projectId);
-    return sendResource(c, "collaboration_reservations", reservations);
+    const { projectId } = ProjectQuerySchema.parse(c.req.query());
+    const graph = await buildCollabGraphData(projectId);
+    return sendResource(c, "collaboration_reservations", graph.reservations);
   } catch (error) {
     return handleError(error, c);
   }
@@ -607,10 +688,9 @@ collaboration.get("/reservations", async (c) => {
  */
 collaboration.get("/conflicts", async (c) => {
   try {
-    const projectId = c.req.query("projectId");
-    const reservations = await gatherReservations(projectId);
-    const conflicts = await gatherConflicts(reservations, projectId);
-    return sendResource(c, "collaboration_conflicts", conflicts);
+    const { projectId } = ProjectQuerySchema.parse(c.req.query());
+    const graph = await buildCollabGraphData(projectId);
+    return sendResource(c, "collaboration_conflicts", graph.conflicts);
   } catch (error) {
     return handleError(error, c);
   }
@@ -627,11 +707,8 @@ collaboration.get("/messages", async (c) => {
     if (!parsed.success) {
       return sendValidationError(c, transformZodError(parsed.error));
     }
-    const projectId = c.req.query("projectId");
-    const reservations = await gatherReservations(projectId);
-    const conflicts = await gatherConflicts(reservations, projectId);
-    const agents = await gatherAgents(reservations, conflicts);
-    const messages = gatherMessages(agents, reservations, parsed.data.limit);
+    const { projectId } = ProjectQuerySchema.parse(c.req.query());
+    const messages = gatherMessages(projectId).slice(0, parsed.data.limit);
     return sendResource(c, "collaboration_messages", messages);
   } catch (error) {
     return handleError(error, c);

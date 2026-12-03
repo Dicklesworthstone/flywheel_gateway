@@ -94,6 +94,14 @@ export class MailEventsService {
       ...metadata,
       userId,
     });
+    // Workspace subscribers only need an invalidation signal. Message content
+    // and recipient identities remain on the recipient channel and admin API.
+    this.hub.publish(
+      { type: "workspace:graph", workspaceId: payload.projectId },
+      "graph.full_refresh",
+      { updateType: "full_refresh", timestamp: payload.receivedAt },
+      { workspaceId: payload.projectId },
+    );
   }
 
   /**

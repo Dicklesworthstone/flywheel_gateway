@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useWebSocket } from "../lib/websocket-context";
 import { useUiStore } from "../stores/ui";
 import { useAllowMockFallback } from "./useMockFallback";
 
@@ -14,7 +15,7 @@ import { useAllowMockFallback } from "./useMockFallback";
 // Types
 // ============================================================================
 
-export type AgentStatus = "active" | "idle" | "waiting" | "blocked";
+export type AgentStatus = "active" | "idle" | "waiting" | "blocked" | "unknown";
 export type ConflictType = "deadlock" | "contention" | "timeout";
 export type ConflictSeverity = "warning" | "critical";
 export type ResourceType = "file" | "directory" | "lock";
@@ -29,6 +30,7 @@ export type ViewMode = "agents" | "files" | "full";
 export interface AgentNode {
   id: string;
   agentId: string;
+  projectId?: string;
   name: string;
   status: AgentStatus;
   currentTask?: string;
@@ -40,7 +42,9 @@ export interface AgentNode {
 
 export interface ReservationNode {
   id: string;
+  projectId?: string;
   resourcePath: string;
+  patterns?: string[];
   resourceType: ResourceType;
   holderId: string;
   waiters: string[];
@@ -51,6 +55,7 @@ export interface ReservationNode {
 
 export interface ConflictNode {
   id: string;
+  projectId?: string;
   conflictType: ConflictType;
   involvedAgents: string[];
   involvedResources: string[];
@@ -61,6 +66,7 @@ export interface ConflictNode {
 
 export interface MessageEvent {
   id: string;
+  projectId?: string;
   fromAgentId: string;
   toAgentId: string;
   subject: string;
@@ -88,6 +94,7 @@ export interface GraphStats {
 }
 
 export interface CollabGraphData {
+  projectIds?: string[];
   agents: AgentNode[];
   reservations: ReservationNode[];
   conflicts: ConflictNode[];
@@ -372,19 +379,23 @@ async function fetchAPI<T>(
   endpoint: string,
   options?: RequestInit,
 ): Promise<T> {
+  const token = import.meta.env["VITE_GATEWAY_TOKEN"]?.trim();
   const response = await fetch(`${API_BASE}${endpoint}`, {
+    ...options,
     headers: {
       "Content-Type": "application/json",
+      ...(token && { Authorization: `Bearer ${token}` }),
       ...options?.headers,
     },
-    ...options,
   });
 
   if (!response.ok) {
     const error = await response
       .json()
       .catch(() => ({ message: "Request failed" }));
-    throw new Error(error.message || `HTTP ${response.status}`);
+    throw new Error(
+      error.error?.message || error.message || `HTTP ${response.status}`,
+    );
   }
 
   const json = await response.json();
@@ -402,51 +413,80 @@ interface UseQueryResult<T> {
   refetch: () => void;
 }
 
-function useQuery<T>(
-  endpoint: string,
-  mockData: T,
-  deps: unknown[] = [],
-): UseQueryResult<T> {
+function useQuery<T>(endpoint: string, mockData: T): UseQueryResult<T> {
   const mockMode = useUiStore((state) => state.mockMode);
   const allowMockFallback = useAllowMockFallback();
   const [data, setData] = useState<T | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const pendingRefreshRef = useRef(false);
 
   const mockDataRef = useRef(mockData);
   useEffect(() => {
     mockDataRef.current = mockData;
   }, [mockData]);
 
-  const fetch = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
-
-    if (mockMode) {
-      // Simulate network delay
-      await new Promise((r) => setTimeout(r, 300));
-      setData(mockDataRef.current);
-      setIsLoading(false);
-      return;
-    }
-
-    try {
-      const result = await fetchAPI<T>(endpoint);
-      setData(result);
-    } catch (e) {
-      setError(e instanceof Error ? e : new Error("Unknown error"));
-      if (allowMockFallback) {
-        setData(mockDataRef.current);
-      } else {
-        setData(null);
+  const fetch = useCallback(
+    async function fetchData(): Promise<void> {
+      // Event bursts must not continually cancel a slower graph snapshot. Finish
+      // the current read and coalesce all intervening changes into one follow-up.
+      if (requestRef.current && !requestRef.current.signal.aborted) {
+        pendingRefreshRef.current = true;
+        return;
       }
-    }
-    setIsLoading(false);
-  }, [endpoint, mockMode, allowMockFallback]);
+      const request = new AbortController();
+      requestRef.current = request;
+      setIsLoading(true);
+      setError(null);
+
+      try {
+        const result = mockMode
+          ? await new Promise<T>((resolve) =>
+              setTimeout(() => resolve(mockDataRef.current), 300),
+            )
+          : await fetchAPI<T>(endpoint, { signal: request.signal });
+        if (request.signal.aborted) return;
+        setData(result);
+      } catch (e) {
+        if (request.signal.aborted) return;
+        setError(e instanceof Error ? e : new Error("Unknown error"));
+        if (allowMockFallback) {
+          setData(mockDataRef.current);
+        } else {
+          setData(null);
+        }
+      } finally {
+        if (requestRef.current === request) {
+          requestRef.current = null;
+          if (!request.signal.aborted) {
+            setIsLoading(false);
+            if (pendingRefreshRef.current) {
+              pendingRefreshRef.current = false;
+              void fetchData();
+            }
+          }
+        }
+      }
+    },
+    [endpoint, mockMode, allowMockFallback],
+  );
 
   useEffect(() => {
-    fetch();
-  }, [fetch, ...deps]);
+    setData(null);
+    void fetch();
+    // Discover new agents/projects and reconcile expiry even if no event is
+    // emitted, or the connection is temporarily unavailable.
+    const timer = mockMode
+      ? undefined
+      : setInterval(() => void fetch(), 30_000);
+    return () => {
+      if (timer !== undefined) clearInterval(timer);
+      requestRef.current?.abort();
+      requestRef.current = null;
+      pendingRefreshRef.current = false;
+    };
+  }, [fetch, mockMode]);
 
   return { data, isLoading, error, refetch: fetch };
 }
@@ -454,8 +494,13 @@ function useQuery<T>(
 /**
  * Hook to fetch full collaboration graph data.
  */
-export function useCollabGraphData(): UseQueryResult<CollabGraphData> {
-  return useQuery("/graph", mockGraphData);
+export function useCollabGraphData(
+  projectId?: string,
+): UseQueryResult<CollabGraphData> {
+  return useQuery(
+    projectId ? `/graph?projectId=${encodeURIComponent(projectId)}` : "/graph",
+    mockGraphData,
+  );
 }
 
 /**
@@ -495,7 +540,6 @@ export function useCollabMessages(
   return useQuery(
     `/messages?limit=${limit}`,
     mockRecentMessages.slice(0, limit),
-    [limit],
   );
 }
 
@@ -504,38 +548,15 @@ export function useCollabMessages(
 // ============================================================================
 
 interface GraphEvent {
-  type:
-    | "agent.status"
-    | "reservation.acquired"
-    | "reservation.released"
-    | "message.sent"
-    | "conflict.detected"
-    | "conflict.resolved";
+  channel: string;
   payload: unknown;
   timestamp: string;
 }
 
 interface UseGraphSubscriptionOptions {
-  /**
-   * Workspace ID to subscribe to for collaboration events.
-   * Defaults to "default".
-   */
-  workspaceId?: string;
-  /**
-   * WebSocket URL override. Defaults to `/ws` on the current host.
-   */
-  wsUrl?: string;
-  /**
-   * Test-only override for WebSocket creation.
-   * Avoids mutating `globalThis.WebSocket` across concurrently running test files.
-   */
-  __testCreateWebSocket?: (url: string) => WebSocket;
-  onAgentStatus?: (agent: AgentNode) => void;
-  onReservationAcquired?: (reservation: ReservationNode) => void;
-  onReservationReleased?: (reservationId: string) => void;
-  onMessageSent?: (message: MessageEvent) => void;
-  onConflictDetected?: (conflict: ConflictNode) => void;
-  onConflictResolved?: (conflictId: string) => void;
+  workspaceIds: string[];
+  agentIds: string[];
+  onRefresh: () => void;
 }
 
 interface UseGraphSubscriptionResult {
@@ -550,367 +571,79 @@ interface UseGraphSubscriptionResult {
  * Updates are batched at 100ms intervals to prevent UI thrashing.
  */
 export function useGraphSubscription(
-  options: UseGraphSubscriptionOptions = {},
+  options: UseGraphSubscriptionOptions,
 ): UseGraphSubscriptionResult {
   const mockMode = useUiStore((state) => state.mockMode);
-  const [connected, setConnected] = useState(false);
+  const { status, subscribe, reconnect } = useWebSocket();
   const [lastEvent, setLastEvent] = useState<GraphEvent | null>(null);
   const [eventCount, setEventCount] = useState(0);
-  const wsRef = useRef<WebSocket | null>(null);
-  const batchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
-  );
-  const shouldReconnectRef = useRef(true);
-  const eventQueueRef = useRef<GraphEvent[]>([]);
-  const connectRef = useRef<() => void>(() => {});
-
-  const clearReconnectTimeout = useCallback(() => {
-    if (!reconnectTimeoutRef.current) return;
-    clearTimeout(reconnectTimeoutRef.current);
-    reconnectTimeoutRef.current = null;
-  }, []);
-
-  // Store options in a ref to avoid recreating callbacks on every render.
-  // This prevents cascading recreation of queueEvent → connect → reconnect
-  // which could cause unnecessary WebSocket reconnections.
-  const optionsRef = useRef(options);
+  const refreshRef = useRef(options.onRefresh);
   useEffect(() => {
-    optionsRef.current = options;
-  }, [options]);
+    refreshRef.current = options.onRefresh;
+  }, [options.onRefresh]);
 
-  const processEvents = useCallback(() => {
-    const events = eventQueueRef.current;
-    eventQueueRef.current = [];
-
-    for (const event of events) {
-      switch (event.type) {
-        case "agent.status":
-          optionsRef.current.onAgentStatus?.(event.payload as AgentNode);
-          break;
-        case "reservation.acquired":
-          optionsRef.current.onReservationAcquired?.(
-            event.payload as ReservationNode,
-          );
-          break;
-        case "reservation.released":
-          optionsRef.current.onReservationReleased?.(event.payload as string);
-          break;
-        case "message.sent":
-          optionsRef.current.onMessageSent?.(event.payload as MessageEvent);
-          break;
-        case "conflict.detected":
-          optionsRef.current.onConflictDetected?.(
-            event.payload as ConflictNode,
-          );
-          break;
-        case "conflict.resolved":
-          optionsRef.current.onConflictResolved?.(event.payload as string);
-          break;
-      }
-      setLastEvent(event);
-      setEventCount((c) => c + 1);
-    }
-  }, []);
-
-  const queueEvent = useCallback(
-    (event: GraphEvent) => {
-      eventQueueRef.current.push(event);
-
-      // Batch processing at 100ms intervals
-      if (!batchTimeoutRef.current) {
-        batchTimeoutRef.current = setTimeout(() => {
-          batchTimeoutRef.current = null;
-          processEvents();
-        }, 100);
-      }
-    },
-    [processEvents],
+  const channelKey = JSON.stringify(
+    [
+      ...new Set([
+        ...options.workspaceIds.flatMap((workspaceId) => [
+          `workspace:reservations:${workspaceId}`,
+          `workspace:conflicts:${workspaceId}`,
+          `workspace:graph:${workspaceId}`,
+          `workspace:handoffs:${workspaceId}`,
+        ]),
+        ...options.agentIds.map((agentId) => `agent:state:${agentId}`),
+      ]),
+    ].sort(),
   );
 
-  const connect = useCallback(() => {
-    clearReconnectTimeout();
-
-    if (mockMode) {
-      // In mock mode, simulate connection and periodic events
-      setConnected(true);
-      return;
-    }
-
-    shouldReconnectRef.current = true;
-
-    const wsUrlValue =
-      options.wsUrl ??
-      (() => {
-        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-        return `${protocol}//${window.location.host}/ws`;
-      })();
-    let wsUrl: URL;
-    try {
-      wsUrl = new URL(wsUrlValue);
-    } catch {
-      setConnected(false);
-      return;
-    }
-    const gatewayToken = import.meta.env["VITE_GATEWAY_TOKEN"]?.trim();
-    if (gatewayToken) wsUrl.searchParams.set("token", gatewayToken);
-    const ws = options.__testCreateWebSocket
-      ? options.__testCreateWebSocket(wsUrl.toString())
-      : new WebSocket(wsUrl.toString());
-
-    ws.onopen = () => {
-      if (wsRef.current !== ws) return;
-
-      const workspaceId = options.workspaceId ?? "default";
-
-      // Consider "connected" only once we have at least one successful subscription.
-      setConnected(false);
-
-      // Subscribe to workspace channels that affect collaboration graph state.
-      ws.send(
-        JSON.stringify({
-          type: "subscribe",
-          channel: `workspace:reservations:${workspaceId}`,
-        }),
-      );
-      ws.send(
-        JSON.stringify({
-          type: "subscribe",
-          channel: `workspace:conflicts:${workspaceId}`,
-        }),
-      );
-    };
-
-    ws.onmessage = (event) => {
-      if (wsRef.current !== ws) return;
-
-      try {
-        const message = JSON.parse(event.data) as {
-          type?: unknown;
-          channel?: unknown;
-          message?: { id?: unknown; type?: unknown; payload?: unknown };
-          ackRequired?: unknown;
-          code?: unknown;
-        };
-
-        if (message.type === "subscribed") {
-          setConnected(true);
-          return;
-        }
-
-        if (message.type === "error") {
-          // Subscription errors (e.g. auth) mean real-time updates are not active.
-          if (
-            message.code === "WS_SUBSCRIPTION_DENIED" ||
-            message.code === "INVALID_CHANNEL"
-          ) {
-            setConnected(false);
-          }
-          return;
-        }
-
-        if (message.type !== "message" || !message.message) return;
-
-        const hubType = message.message.type;
-        const hubPayload = message.message.payload;
-
-        if (hubType === "reservation.acquired") {
-          const p = hubPayload as {
-            reservationId?: string;
-            requesterId?: string;
-            patterns?: string[];
-            exclusive?: boolean;
-            acquiredAt?: string;
-            expiresAt?: string;
-          };
-          queueEvent({
-            type: "reservation.acquired",
-            payload: {
-              id: p.reservationId ?? "unknown",
-              resourcePath: p.patterns?.[0] ?? "unknown",
-              resourceType: "file",
-              holderId: p.requesterId ?? "unknown",
-              waiters: [],
-              acquiredAt: p.acquiredAt ?? new Date().toISOString(),
-              expiresAt: p.expiresAt ?? new Date().toISOString(),
-              mode: p.exclusive ? "exclusive" : "shared",
-            } satisfies ReservationNode,
-            timestamp: new Date().toISOString(),
-          });
-        } else if (hubType === "reservation.released") {
-          const p = hubPayload as { reservationId?: string };
-          queueEvent({
-            type: "reservation.released",
-            payload: p.reservationId ?? "unknown",
-            timestamp: new Date().toISOString(),
-          });
-        } else if (hubType === "conflict.detected") {
-          const p = hubPayload as {
-            conflictId?: string;
-            pattern?: string;
-            existingReservation?: { requesterId?: string };
-            requestingAgent?: string;
-            detectedAt?: string;
-          };
-          queueEvent({
-            type: "conflict.detected",
-            payload: {
-              id: p.conflictId ?? "unknown",
-              conflictType: "contention",
-              involvedAgents: [
-                p.existingReservation?.requesterId ?? "unknown",
-                p.requestingAgent ?? "unknown",
-              ],
-              involvedResources: p.pattern ? [p.pattern] : [],
-              severity: "warning",
-              detectedAt: p.detectedAt ?? new Date().toISOString(),
-            } satisfies ConflictNode,
-            timestamp: new Date().toISOString(),
-          });
-        } else if (hubType === "conflict.resolved") {
-          const p = hubPayload as { conflictId?: string };
-          queueEvent({
-            type: "conflict.resolved",
-            payload: p.conflictId ?? "unknown",
-            timestamp: new Date().toISOString(),
-          });
-        }
-
-        if (
-          message.ackRequired === true &&
-          typeof message.message.id === "string"
-        ) {
-          ws.send(
-            JSON.stringify({
-              type: "ack",
-              messageIds: [message.message.id],
-            }),
-          );
-        }
-      } catch {
-        // Ignore invalid messages
-      }
-    };
-
-    ws.onclose = () => {
-      if (wsRef.current !== ws) return;
-      wsRef.current = null;
-
-      setConnected(false);
-
-      if (!shouldReconnectRef.current) return;
-
-      // Attempt reconnection after 3 seconds (but only if this wasn't a manual close)
-      clearReconnectTimeout();
-      reconnectTimeoutRef.current = setTimeout(
-        () => connectRef.current(),
-        3000,
-      );
-    };
-
-    ws.onerror = () => {
-      if (wsRef.current !== ws) return;
-      setConnected(false);
-    };
-
-    wsRef.current = ws;
-  }, [
-    clearReconnectTimeout,
-    mockMode,
-    options.workspaceId,
-    options.wsUrl,
-    options.__testCreateWebSocket,
-    queueEvent,
-  ]);
-
-  // Keep connectRef in sync with connect for self-referencing
   useEffect(() => {
-    connectRef.current = connect;
-  }, [connect]);
-
-  const reconnect = useCallback(() => {
-    shouldReconnectRef.current = false;
-    clearReconnectTimeout();
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-    connect();
-  }, [clearReconnectTimeout, connect]);
-
-  useEffect(() => {
-    connect();
-
+    if (mockMode) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pendingCount = 0;
+    let latest: GraphEvent | null = null;
+    const refreshAfterGap = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      pendingCount = 0;
+      refreshRef.current();
+    };
+    const unsubscribers = (JSON.parse(channelKey) as string[]).map((channel) =>
+      subscribe(
+        channel,
+        (payload) => {
+          pendingCount++;
+          latest = { channel, payload, timestamp: new Date().toISOString() };
+          if (timer !== undefined) return;
+          timer = setTimeout(() => {
+            timer = undefined;
+            setEventCount((count) => count + pendingCount);
+            setLastEvent(latest);
+            pendingCount = 0;
+            refreshRef.current();
+          }, 100);
+        },
+        refreshAfterGap,
+      ),
+    );
     return () => {
-      shouldReconnectRef.current = false;
-      clearReconnectTimeout();
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
-      if (batchTimeoutRef.current) {
-        clearTimeout(batchTimeoutRef.current);
-      }
+      for (const unsubscribe of unsubscribers) unsubscribe();
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [clearReconnectTimeout, connect]);
+  }, [mockMode, channelKey, subscribe]);
 
-  // Mock mode: simulate periodic events
   useEffect(() => {
-    if (!mockMode) return;
+    // The shared provider owns cursors, acknowledgments, replay and backoff.
+    // Reconcile the snapshot as well: new projects/agents may have appeared
+    // while no subscription existed for them.
+    if (!mockMode && status.lastConnectedAt !== null) refreshRef.current();
+  }, [mockMode, status.lastConnectedAt]);
 
-    const interval = setInterval(() => {
-      // Randomly generate mock events
-      const eventTypes: GraphEvent["type"][] = [
-        "agent.status",
-        "message.sent",
-        "reservation.acquired",
-      ];
-      const type = eventTypes[Math.floor(Math.random() * eventTypes.length)]!;
-
-      let payload: unknown;
-      switch (type) {
-        case "agent.status":
-          payload = {
-            ...mockAgentNodes[
-              Math.floor(Math.random() * mockAgentNodes.length)
-            ]!,
-            lastActiveAt: new Date().toISOString(),
-          };
-          break;
-        case "message.sent":
-          payload = {
-            id: `mock-msg-${Date.now()}`,
-            fromAgentId:
-              mockAgentNodes[Math.floor(Math.random() * mockAgentNodes.length)]
-                ?.agentId,
-            toAgentId:
-              mockAgentNodes[Math.floor(Math.random() * mockAgentNodes.length)]
-                ?.agentId,
-            subject: "Mock message",
-            timestamp: new Date().toISOString(),
-          };
-          break;
-        case "reservation.acquired":
-          payload = {
-            ...mockReservationNodes[
-              Math.floor(Math.random() * mockReservationNodes.length)
-            ]!,
-            acquiredAt: new Date().toISOString(),
-          };
-          break;
-      }
-
-      queueEvent({
-        type,
-        payload,
-        timestamp: new Date().toISOString(),
-      });
-    }, 5000);
-
-    return () => clearInterval(interval);
-  }, [mockMode, queueEvent]);
-
-  return { connected, lastEvent, eventCount, reconnect };
+  return {
+    connected: !mockMode && status.state === "connected",
+    lastEvent,
+    eventCount,
+    reconnect,
+  };
 }
 
 // ============================================================================
