@@ -9,6 +9,7 @@ import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
+import { AgentError, sendMessage } from "../services/agent";
 import {
   type ExportOptions,
   type ExtractionType,
@@ -25,6 +26,7 @@ import {
   toggleStar,
 } from "../services/history.service";
 import {
+  sendError,
   sendInternalError,
   sendList,
   sendNotFound,
@@ -76,6 +78,24 @@ const ExportSchema = z.object({
 const PruneSchema = z.object({
   olderThanDays: z.number().min(1).max(365),
 });
+
+const ReplaySchema = z.object({
+  targetAgentId: z.string().trim().min(1),
+  // The saved text may have been redacted. Only dispatch what was reviewed.
+  expectedPrompt: z.string().min(1),
+});
+
+const replayAdmissionStatuses: Record<string, 400 | 404 | 409 | 429 | 503> = {
+  AGENT_NOT_FOUND: 404,
+  AGENT_ERROR_STATE: 409,
+  AGENT_PAUSED: 409,
+  AGENT_RECOVERY_BUSY: 409,
+  CONTEXT_COMPACTION_BUSY: 409,
+  QUOTA_EXCEEDED: 429,
+  RATE_LIMITED: 429,
+  COST_ACCOUNTING_UNAVAILABLE: 503,
+  COST_RATE_CARD_MISSING: 409,
+};
 
 const ExtractSchema = z.object({
   type: z.enum([
@@ -272,23 +292,112 @@ history.post("/:id/star", async (c) => {
 history.post("/:id/replay", async (c) => {
   try {
     const id = c.req.param("id");
+    const input = ReplaySchema.parse(await c.req.json().catch(() => null));
+    const key = c.req.header("Idempotency-Key");
+    if (!key || key.length < 8 || key.length > 256) {
+      return sendValidationError(c, [
+        {
+          path: "Idempotency-Key",
+          message:
+            "A stable Idempotency-Key between 8 and 256 characters is required for replay",
+        },
+      ]);
+    }
     const entry = await getHistoryEntry(id);
 
     if (!entry) {
       return sendNotFound(c, "history_entry", id);
     }
 
-    // Increment replay count
-    await incrementReplayCount(id);
+    if (entry.outcome === "pending") {
+      return sendError(
+        c,
+        "HISTORY_ENTRY_PENDING",
+        "This recorded turn is still pending. Wait for its completion or interrupt the original operation before replaying it.",
+        409,
+        {
+          details: { delivery: "not_sent" },
+        },
+      );
+    }
+    if (entry.prompt !== input.expectedPrompt) {
+      return sendError(
+        c,
+        "HISTORY_PROMPT_CHANGED",
+        "The recorded prompt changed. Refresh and review the saved text before replaying it.",
+        409,
+        {
+          details: { delivery: "not_sent" },
+        },
+      );
+    }
 
-    // Return the prompt for replay
-    // The actual replay (sending to agent) would be done by the client
-    return sendResource(c, "history_replay", {
-      prompt: entry.prompt,
-      originalAgentId: entry.agentId,
-      originalTimestamp: entry.timestamp.toISOString(),
-      replayCount: entry.replayCount + 1,
-    });
+    let receipt: Awaited<ReturnType<typeof sendMessage>>;
+    try {
+      // Ordinary agent admission applies: pause/recovery, cost controls and
+      // history recording. Old system privileges/context packs are not replayed.
+      receipt = await sendMessage(input.targetAgentId, "user", entry.prompt);
+    } catch (error) {
+      const status =
+        error instanceof AgentError
+          ? replayAdmissionStatuses[error.code]
+          : undefined;
+      if (status && error instanceof AgentError) {
+        return sendError(c, error.code, error.message, status, {
+          details: {
+            delivery: "not_sent",
+            historyEntryId: id,
+            targetAgentId: input.targetAgentId,
+          },
+        });
+      }
+      getLogger().warn(
+        { error, historyEntryId: id, targetAgentId: input.targetAgentId },
+        "History replay dispatch could not be confirmed",
+      );
+      // 409 is retained by the durable idempotency middleware. A provider may
+      // have accepted a send whose response was lost; do not invite re-dispatch.
+      return sendError(
+        c,
+        "HISTORY_REPLAY_UNCERTAIN",
+        "The gateway could not confirm whether the target agent accepted this prompt. Inspect that agent's history and output before starting another replay.",
+        409,
+        {
+          severity: "terminal",
+          recoverable: false,
+          details: {
+            delivery: "uncertain",
+            historyEntryId: id,
+            targetAgentId: input.targetAgentId,
+          },
+        },
+      );
+    }
+
+    let replayCount: number | null = null;
+    try {
+      replayCount = await incrementReplayCount(id);
+    } catch (error) {
+      getLogger().warn(
+        { error, historyEntryId: id, messageId: receipt.messageId },
+        "Replay accepted but its history counter could not be saved",
+      );
+    }
+    // Once admitted, a pruned source or a statistics write failure cannot turn
+    // the accepted send into a failed response and cause duplicate work.
+    return sendResource(
+      c,
+      "history_replay",
+      {
+        historyEntryId: id,
+        originalAgentId: entry.agentId,
+        targetAgentId: input.targetAgentId,
+        ...receipt,
+        replayCount,
+        replayCountRecorded: replayCount !== null,
+      },
+      202,
+    );
   } catch (error) {
     return handleError(error, c);
   }

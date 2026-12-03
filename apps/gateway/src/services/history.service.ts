@@ -782,8 +782,10 @@ export async function toggleStar(
 /**
  * Increment replay count for an entry.
  */
-export async function incrementReplayCount(entryId: string): Promise<void> {
-  await db
+export async function incrementReplayCount(
+  entryId: string,
+): Promise<number | null> {
+  const rows = await db
     .update(historyTable)
     .set({
       // Atomic, single-statement increment to avoid read-modify-write races.
@@ -796,9 +798,11 @@ export async function incrementReplayCount(entryId: string): Promise<void> {
         CAST(COALESCE(json_extract(${historyTable.input}, '$.replayCount'), 0) AS INTEGER) + 1
       ) AS BLOB)`,
     })
-    .where(eq(historyTable.id, entryId));
+    .where(eq(historyTable.id, entryId))
+    .returning();
 
   logger.debug({ entryId }, "Replay count incremented");
+  return rows[0] ? rowToEntry(rows[0]).replayCount : null;
 }
 
 /**
