@@ -14,7 +14,7 @@ import {
   type AgentInfo,
   MobileAgentCard,
 } from "../components/mobile/MobileAgentCard";
-import { SessionCheckpointExport } from "../components/SessionCheckpointExport";
+import { SessionCheckpointPanel } from "../components/SessionCheckpointExport";
 import { StatusPill } from "../components/ui/StatusPill";
 import { toast } from "../components/ui/Toaster";
 import {
@@ -1052,8 +1052,8 @@ export function AgentsPage() {
             <StatusPill tone="positive">{activeAgentId}</StatusPill>
           </div>
           <p className="muted">
-            Manage checkpoint retention compaction, periodic checkpoints, and
-            full-text output search for the selected agent.
+            Save and recover agent conversations, manage periodic checkpoints,
+            and search retained output.
           </p>
           <div
             style={{
@@ -1094,9 +1094,15 @@ export function AgentsPage() {
             </button>
           </div>
           {inspectorStatus && <p className="mono">{inspectorStatus}</p>}
-          <SessionCheckpointExport
+          <SessionCheckpointPanel
             agentId={activeAgentId}
             disabled={mockMode}
+            onInspectAgent={(agentId) => {
+              setSelectedAgentId(agentId);
+              void queryClient.invalidateQueries({
+                queryKey: ["agents", "list"],
+              });
+            }}
           />
           {!mockMode && (
             <AgentOutputSearch key={activeAgentId} agentId={activeAgentId} />
