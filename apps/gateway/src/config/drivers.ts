@@ -233,6 +233,36 @@ async function authorizeGatewayTool(
         const allowed =
           current?.status === "approved" &&
           current.expiresAt.getTime() > Date.now();
+        if (allowed) {
+          // Policy may change while a human is reviewing a request. A prior
+          // approval must never override a newly activated emergency stop or
+          // another hard denial at the point where execution is released.
+          for (const operation of uniqueOperations.values()) {
+            const check = await preFlightCheck(
+              {
+                agentId: agent.id,
+                sessionId: agent.id,
+                workspaceId,
+                operation,
+              },
+              { consumeRateLimit: false },
+            );
+            signal.throwIfAborted();
+            if (!check.allowed && !check.requiresApproval) {
+              return {
+                allowed: false,
+                reason:
+                  check.reason ?? "Gateway safety policy denied this operation",
+              };
+            }
+          }
+          if (current.expiresAt.getTime() <= Date.now()) {
+            return {
+              allowed: false,
+              reason: "Tool permission expired during policy recheck",
+            };
+          }
+        }
         return {
           allowed,
           reason:

@@ -715,9 +715,16 @@ export async function toggleRule(
  */
 export async function preFlightCheck(
   request: PreFlightCheckRequest,
+  options: { consumeRateLimit?: boolean } = {},
 ): Promise<PreFlightCheckResult> {
   const startTime = Date.now();
   const config = await getConfig(request.workspaceId);
+  // Emergency-stop records are a workspace-wide latch. Ordinary category
+  // toggles, missing fields, or later policy edits must not bypass the stop.
+  // The records remain active until clearEmergencyStop removes them.
+  const stopRule = Object.values(config.categories)
+    .flatMap((category) => category.rules)
+    .find((rule) => rule.name === "Emergency Stop" && rule.action === "deny");
 
   const result: PreFlightCheckResult = {
     allowed: true,
@@ -730,14 +737,18 @@ export async function preFlightCheck(
     evaluationTimeMs: 0,
   };
 
-  // Skip if safety is disabled
-  if (!config.enabled) {
+  // Disabling routine policy checks does not clear an emergency stop.
+  if (!config.enabled && !stopRule) {
     result.evaluationTimeMs = Date.now() - startTime;
     return result;
   }
 
   // Check rate limits
-  const rateLimitResult = checkRateLimits(request, config);
+  const rateLimitResult = checkRateLimits(
+    request,
+    config,
+    options.consumeRateLimit ?? true,
+  );
   if (rateLimitResult.limited) {
     result.allowed = false;
     result.action = "deny";
@@ -798,9 +809,19 @@ export async function preFlightCheck(
 
   // Collect all enabled rules
   const enabledRules: SafetyRule[] = [];
-  for (const [category, catConfig] of Object.entries(config.categories)) {
-    if (catConfig.enabled && category === request.operation.type) {
-      enabledRules.push(...catConfig.rules.filter((r) => r.enabled));
+  if (stopRule) {
+    enabledRules.push({
+      ...stopRule,
+      category: request.operation.type,
+      enabled: true,
+      conditions: [],
+      conditionLogic: "and",
+    });
+  } else {
+    for (const [category, catConfig] of Object.entries(config.categories)) {
+      if (catConfig.enabled && category === request.operation.type) {
+        enabledRules.push(...catConfig.rules.filter((r) => r.enabled));
+      }
     }
   }
 
@@ -935,6 +956,7 @@ function getRateLimitKey(
 function checkRateLimits(
   request: PreFlightCheckRequest,
   config: SafetyConfig,
+  consume: boolean,
 ): {
   limited: boolean;
   info?: { limitType: string; remaining: number; resetAt: Date };
@@ -972,7 +994,7 @@ function checkRateLimits(
     };
   }
 
-  entry.count++;
+  if (consume) entry.count++;
   rateLimitCounters.set(key, entry);
 
   if (entry.count > effectiveLimit) {
@@ -1357,12 +1379,8 @@ export async function emergencyStop(
   reason: string,
   initiatedBy: string,
 ): Promise<void> {
-  const config = await getConfig(workspaceId);
-
-  // Disable all safety (which blocks everything by default)
-  config.enabled = true;
-
-  // Add deny-all rule
+  // These durable records latch the whole workspace in preFlightCheck. Keep
+  // the ordinary safety configuration intact so clearing the stop restores it.
   const denyAllRule: Omit<SafetyRule, "id"> = {
     name: "Emergency Stop",
     description: `Emergency stop initiated by ${initiatedBy}: ${reason}`,
@@ -1380,8 +1398,6 @@ export async function emergencyStop(
   await addRule(workspaceId, { ...denyAllRule, category: "filesystem" });
   await addRule(workspaceId, { ...denyAllRule, category: "git" });
   await addRule(workspaceId, { ...denyAllRule, category: "network" });
-
-  await updateConfig(workspaceId, { enabled: true });
 
   logger.warn(
     {

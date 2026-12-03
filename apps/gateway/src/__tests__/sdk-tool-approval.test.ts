@@ -29,6 +29,7 @@ import {
 import {
   _clearAllSafetyData,
   addRule,
+  emergencyStop,
   getConfig,
   getViolations,
   recordUsage,
@@ -157,6 +158,53 @@ describe("Native agent gateway tool authorization", () => {
     const authorization = startAuthorization();
     expect(await authorization.promise).toEqual({ allowed: true });
     expect(await listApprovals({ workspaceId })).toEqual([]);
+  });
+
+  for (const source of ["sdk", "acp"] as const) {
+    test(`an emergency stop prevents an already-pending ${source} permission from releasing execution`, async () => {
+      const authorization =
+        source === "sdk"
+          ? startAuthorization({ permissionPrompt: true })
+          : startAcpAuthorization();
+      const approval = await waitForPendingApproval();
+      await emergencyStop(
+        workspaceId,
+        "Incident after permission prompt",
+        "incident-operator",
+      );
+      expect(
+        (
+          await decideApproval({
+            requestId: approval.id,
+            decision: "approved",
+            decidedBy: "reviewing-operator",
+          })
+        ).success,
+      ).toBe(true);
+      const result = await authorization.promise;
+      expect(result.allowed).toBe(false);
+      expect(result.reason).toContain("Incident after permission prompt");
+    });
+  }
+
+  test("rechecks approved permission without consuming a second rate-limit allowance", async () => {
+    const config = await getConfig(workspaceId);
+    await updateConfig(workspaceId, {
+      rateLimits: {
+        ...config.rateLimits,
+        burstAllowance: 0,
+        limits: { ...config.rateLimits.limits, fileWritesPerMinute: 1 },
+      },
+    });
+    const authorization = startAuthorization({ permissionPrompt: true });
+    const approval = await waitForPendingApproval();
+    await decideApproval({
+      requestId: approval.id,
+      decision: "approved",
+      decidedBy: "operator",
+    });
+    expect((await authorization.promise).allowed).toBe(true);
+    expect((await startAuthorization().promise).allowed).toBe(false);
   });
 
   describe("HTTP safety operator authorization", () => {

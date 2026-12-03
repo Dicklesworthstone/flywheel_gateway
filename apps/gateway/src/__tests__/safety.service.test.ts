@@ -15,6 +15,7 @@ import {
   toggleRule,
   updateConfig,
 } from "../services/safety.service";
+import type { SafetyOperation } from "../services/safety-rules.engine";
 
 async function ensureAgent(agentId: string) {
   try {
@@ -413,21 +414,69 @@ describe("Safety Service", () => {
   });
 
   describe("Emergency Controls", () => {
-    test("emergency stop blocks all operations", async () => {
-      await emergencyStop("workspace-1", "Security incident", "admin");
+    for (const operation of [
+      { type: "execution", fields: { command: "/usr/bin/echo hello" } },
+      { type: "filesystem", fields: { path: "/app/src/index.ts" } },
+      { type: "git", fields: { command: "git status" } },
+      { type: "network", fields: { url: "https://example.com" } },
+      { type: "resources", fields: { operation: "allocate" } },
+      { type: "content", fields: {} },
+    ] satisfies SafetyOperation[]) {
+      test(`emergency stop blocks ${operation.type} operations independently of their fields`, async () => {
+        await emergencyStop("workspace-1", "Security incident", "admin");
 
-      const result = await preFlightCheck({
+        const result = await preFlightCheck({
+          agentId: "agent-1",
+          sessionId: "session-1",
+          workspaceId: "workspace-1",
+          operation,
+        });
+
+        expect(result.allowed).toBe(false);
+        expect(result.action).toBe("deny");
+        expect(result.reason).toContain("Security incident");
+        expect(result.violations[0]?.rule.name).toBe("Emergency Stop");
+      });
+    }
+
+    test("keeps a stop active across disabled policy and category edits, scoped to one workspace", async () => {
+      const original = await getConfig("workspace-1");
+      await updateConfig("workspace-1", {
+        enabled: false,
+        categories: {
+          ...original.categories,
+          filesystem: { ...original.categories.filesystem, enabled: false },
+        },
+      });
+      await emergencyStop("workspace-1", "Incident response", "admin");
+      await updateConfig("workspace-1", { enabled: false });
+      const stoppedConfig = await getConfig("workspace-1");
+      for (const category of Object.values(stoppedConfig.categories)) {
+        for (const rule of category.rules.filter(
+          (rule) => rule.name === "Emergency Stop",
+        )) {
+          await toggleRule("workspace-1", rule.id, false);
+        }
+      }
+      const request = {
         agentId: "agent-1",
         sessionId: "session-1",
         workspaceId: "workspace-1",
         operation: {
-          type: "execution",
-          fields: { command: "echo hello" },
+          type: "filesystem",
+          fields: { path: "/app/src/index.ts" },
         },
-      });
-
-      expect(result.allowed).toBe(false);
-      expect(result.action).toBe("deny");
+      } satisfies Parameters<typeof preFlightCheck>[0];
+      expect((await preFlightCheck(request)).allowed).toBe(false);
+      expect(
+        (await preFlightCheck({ ...request, workspaceId: "workspace-2" }))
+          .allowed,
+      ).toBe(true);
+      await clearEmergencyStop("workspace-1", "admin");
+      expect((await preFlightCheck(request)).allowed).toBe(true);
+      const restored = await getConfig("workspace-1");
+      expect(restored.enabled).toBe(false);
+      expect(restored.categories.filesystem.enabled).toBe(false);
     });
 
     test("clear emergency stop restores normal operation", async () => {
