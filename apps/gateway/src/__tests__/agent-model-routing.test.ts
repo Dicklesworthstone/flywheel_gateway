@@ -35,6 +35,7 @@ async function runRoutingScenario(scenario: string): Promise<void> {
         history = new Map();
         metered = true;
         healthy = true;
+        healthCalls = 0;
         failSpawn = false;
         wrongModel = false;
         failStop = false;
@@ -42,9 +43,11 @@ async function runRoutingScenario(scenario: string): Promise<void> {
         healthEntered;
         constructor(type = "sdk") {
           super({ ...createDriverOptions(type, { driverId: "routing-" + type }), stallThresholdMs: 0 });
+          this.metered = type === "sdk";
         }
         getCapabilities() { return { ...super.getCapabilities(), usageAccounting: this.metered }; }
         async doHealthCheck() {
+          this.healthCalls++;
           this.healthEntered?.();
           await this.healthGate;
           return this.healthy;
@@ -85,9 +88,9 @@ async function runRoutingScenario(scenario: string): Promise<void> {
       }
       const driver = new RoutingDriver();
       const registry = new DriverRegistry();
-      const register = (backend) => registry.register({
+      const register = (backend, supportedProviders = ["claude"]) => registry.register({
         type: backend.driverType, description: "Model routing fixture",
-        supportedProviders: ["claude"], defaultCapabilities: backend.getCapabilities(), factory: async () => backend,
+        supportedProviders, defaultCapabilities: backend.getCapabilities(), factory: async () => backend,
       });
       register(driver);
       setDriverRegistry(registry);
@@ -155,7 +158,7 @@ test("creation only routes when explicitly enabled and runtime defaults are not 
   `);
 });
 
-test("skips adapters that cannot enforce models before choosing a real compatible backend", async () => {
+test("skips provider-incompatible pins and unavailable backends before executing work", async () => {
   await runRoutingScenario(`
     policy([{ provider: "openai", model: "external-model" }, { provider: "anthropic", model: "selected-model" }]);
     const result = await start({ routing: { enabled: true } });
@@ -164,8 +167,124 @@ test("skips adapters that cannot enforce models before choosing a real compatibl
     assert.equal(decision.steps[0].outcome, "skipped_unavailable");
     assert.match(decision.steps[0].reason, /cannot enforce/);
     assert.equal(driver.spawns.length, 1);
+    const unavailable = new RoutingDriver("ntm");
+    unavailable.healthy = false;
+    register(unavailable, ["claude", "codex", "gemini"]);
     await assert.rejects(start({ driver: "ntm", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
     assert.equal(driver.spawns.length, 1);
+    assert.equal(unavailable.spawns.length, 0);
+  `);
+});
+
+test("routes Codex and Gemini through explicitly selected model-aware terminal backends", async () => {
+  await runRoutingScenario(`
+    const terminal = new RoutingDriver("tmux");
+    const ntm = new RoutingDriver("ntm");
+    register(terminal, ["claude", "codex", "gemini"]);
+    register(ntm, ["claude", "codex", "gemini"]);
+    const selected = policy([{ provider: "openai", model: "codex-target" }]);
+    const codex = await start({ driver: "tmux", provider: "codex", routing: { enabled: true } });
+    assert.equal(codex.driver, "tmux");
+    assert.equal(codex.provider, "codex");
+    assert.equal(codex.model, "codex-target");
+    assert.equal(terminal.spawns[0].provider, "codex");
+    assert.equal(terminal.spawns[0].model, "codex-target");
+    assert.equal(terminal.spawns[0].workspaceId, "routing-workspace");
+    updateRoutingPolicy(selected.id, { route: { preferred: [{ provider: "google", model: "gemini-target" }] } });
+    const gemini = await start({ driver: "ntm", provider: "gemini", model: "gemini-target", routing: { enabled: true } });
+    assert.equal(gemini.driver, "ntm");
+    assert.equal(gemini.provider, "gemini");
+    assert.equal(gemini.model, "gemini-target");
+    assert.equal(ntm.spawns[0].provider, "gemini");
+    assert.equal(ntm.spawns[0].model, "gemini-target");
+    const decisions = listRoutingDecisions({ purpose: "execution" });
+    assert.equal(decisions.length, 2);
+    assert.equal(decisions.find(item => item.agentId === codex.agentId).effective.provider, "openai");
+    assert.equal(decisions.find(item => item.agentId === gemini.agentId).effective.provider, "google");
+    assert.ok(decisions.every(item => item.status === "spawned"));
+    assert.equal(driver.healthCalls, 0);
+    assert.equal(driver.spawns.length, 0);
+    assert.equal(terminal.sends.length + ntm.sends.length, 0);
+    assert.equal(db.select().from(costRecords).all().length, 0);
+  `);
+});
+
+test("unpinned provider routing falls back between compatible backends without probing Claude adapters", async () => {
+  await runRoutingScenario(`
+    const unavailable = new RoutingDriver("ntm");
+    unavailable.healthy = false;
+    const terminal = new RoutingDriver("tmux");
+    register(unavailable, ["claude", "codex", "gemini"]);
+    register(terminal, ["claude", "codex", "gemini"]);
+    policy([{ provider: "openai", model: "codex-target" }, { provider: "anthropic", model: "claude-fallback" }]);
+    const result = await start({ driver: undefined, routing: { enabled: true } });
+    assert.equal(result.driver, "tmux");
+    assert.equal(result.provider, "codex");
+    assert.equal(result.model, "codex-target");
+    assert.equal(terminal.spawns.length, 1);
+    assert.equal(unavailable.healthCalls, 1);
+    assert.equal(unavailable.spawns.length, 0);
+    assert.equal(driver.healthCalls, 0);
+    assert.equal(listRoutingDecisions({ agentId: result.agentId })[0].steps[0].outcome, "selected");
+  `);
+});
+
+test("preserves required system instructions by rejecting incompatible candidates before spawn", async () => {
+  await runRoutingScenario(`
+    const terminal = new RoutingDriver("tmux");
+    const ntm = new RoutingDriver("ntm");
+    register(terminal, ["claude", "codex", "gemini"]);
+    register(ntm, ["claude", "codex", "gemini"]);
+    policy([{ provider: "openai", model: "codex-target" }, { provider: "anthropic", model: "claude-fallback" }]);
+    const result = await start({ driver: undefined, systemPrompt: "Respect the project invariants", routing: { enabled: true } });
+    assert.equal(result.provider, "claude");
+    assert.equal(result.model, "claude-fallback");
+    assert.equal(driver.spawns[0].systemPrompt, "Respect the project invariants");
+    const decision = listRoutingDecisions({ agentId: result.agentId })[0];
+    assert.equal(decision.steps[0].outcome, "skipped_unavailable");
+    assert.match(decision.steps[0].reason, /system prompt/);
+    await assert.rejects(start({ driver: "tmux", provider: "codex", systemPrompt: "Required instruction", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(terminal.healthCalls + ntm.healthCalls, 0);
+    assert.equal(terminal.spawns.length + ntm.spawns.length, 0);
+    assert.equal(driver.spawns.length, 1);
+  `);
+});
+
+test("cost-controlled work cannot use unmetered terminal routing and can select a metered policy fallback", async () => {
+  await runRoutingScenario(`
+    const terminal = new RoutingDriver("tmux");
+    const ntm = new RoutingDriver("ntm");
+    register(terminal, ["claude", "codex", "gemini"]);
+    register(ntm, ["claude", "codex", "gemini"]);
+    await price("codex-target", "openai");
+    await price("claude-fallback");
+    policy([{ provider: "openai", model: "codex-target" }, { provider: "anthropic", model: "claude-fallback" }]);
+    cap({ onSoftCap: "notify", onHardCap: "pause" });
+    const result = await start({ driver: undefined, routing: { enabled: true } });
+    assert.equal(result.driver, "sdk");
+    assert.equal(result.model, "claude-fallback");
+    const decision = listRoutingDecisions({ agentId: result.agentId })[0];
+    assert.equal(decision.steps[0].outcome, "skipped_unavailable");
+    assert.match(decision.steps[0].reason, /capabilit/);
+    await assert.rejects(start({ driver: "tmux", provider: "codex", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(terminal.healthCalls + ntm.healthCalls, 0);
+    assert.equal(terminal.spawns.length + ntm.spawns.length, 0);
+    assert.equal(driver.spawns.length, 1);
+    assert.equal(db.select().from(costRecords).all().length, 0);
+  `);
+});
+
+test("provider and model pins cannot fall through to a different vendor's policy candidate", async () => {
+  await runRoutingScenario(`
+    const terminal = new RoutingDriver("tmux");
+    register(terminal, ["claude", "codex", "gemini"]);
+    policy([{ provider: "anthropic", model: "claude-first" }, { provider: "google", model: "gemini-pinned" }]);
+    const result = await start({ driver: "tmux", provider: "gemini", model: "gemini-pinned", routing: { enabled: true } });
+    assert.equal(result.provider, "gemini");
+    assert.equal(result.model, "gemini-pinned");
+    await assert.rejects(start({ driver: "tmux", provider: "codex", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(terminal.spawns.length, 1);
+    assert.equal(driver.spawns.length, 0);
   `);
 });
 

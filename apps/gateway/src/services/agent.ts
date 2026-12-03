@@ -722,29 +722,25 @@ const agentProviders: Record<RoutingModelProvider, ModelProvider> = {
   google: "gemini",
 };
 
-/**
- * Check only backends whose current adapters enforce the selected model.
- * NTM adopts an existing pane without applying config.model. Tmux's configured
- * binary is Claude, so vendor-name mapping cannot make it execute Codex/Gemini.
- */
+/** Check model-selecting backends without executing work or probing fallbacks. */
 async function getRoutingDriver(
   provider: ModelProvider,
   pinnedDriver: AgentDriverType | undefined,
   requiresUsageAccounting: boolean,
+  requiresSystemPrompt: boolean,
 ): Promise<AgentDriver> {
-  if (provider !== "claude") {
-    throw new AgentError(
-      "MODEL_ROUTING_UNAVAILABLE",
-      "The current " +
-        provider +
-        " adapters cannot enforce a routed model selection",
-    );
-  }
-  const supported = new Set<AgentDriverType>(["sdk", "acp", "tmux"]);
+  // SDK and the configured ACP adapter execute Claude. NTM verifies the
+  // requested provider/model in its new-pane receipt, and tmux passes --model
+  // to that provider's CLI. Neither terminal backend reports billable usage.
+  const supported = new Set<AgentDriverType>(
+    provider === "claude"
+      ? ["sdk", "acp", "ntm", "tmux"]
+      : ["ntm", "tmux"],
+  );
   if (pinnedDriver && !supported.has(pinnedDriver)) {
     throw new AgentError(
       "MODEL_ROUTING_UNAVAILABLE",
-      "Driver " + pinnedDriver + " cannot enforce a routed model selection",
+      `Driver ${pinnedDriver} cannot enforce a routed model for provider ${provider}`,
     );
   }
   registerDrivers();
@@ -755,16 +751,25 @@ async function getRoutingDriver(
           getConfig().agent.defaultDriver,
           "sdk",
           "acp",
+          "ntm",
           "tmux",
         ]),
       ].filter((type) => supported.has(type));
   let lastReason = "No compatible model-selecting backend is available";
   for (const type of order) {
+    // A model candidate is unusable if selecting it would discard the caller's
+    // instructions. Reject before admission so the policy can try its next
+    // candidate without starting or abandoning an agent.
+    if (requiresSystemPrompt && (type === "ntm" || type === "tmux")) {
+      lastReason = `Driver ${type} cannot apply the requested system prompt`;
+      continue;
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
         selectDriver({
           preferredType: type,
+          allowFallback: false,
           provider,
           ...(requiresUsageAccounting && {
             requiredCapabilities: ["usageAccounting" as const],
@@ -777,8 +782,7 @@ async function getRoutingDriver(
           );
         }),
       ]);
-      // Registry preference is a fallback policy, while an explicit routing
-      // driver is a pin. Never accept a backend selected as that fallback.
+      // A factory must still return the exact backend admitted for this policy.
       if (result.driver.driverType !== type) {
         lastReason =
           "Requested driver " + type + " is unavailable or incompatible";
@@ -2483,7 +2487,12 @@ export async function spawnAgent(config: {
     const key = provider + ":" + accounting;
     let pending = candidateDrivers.get(key);
     if (!pending) {
-      pending = getRoutingDriver(provider, config.driver, accounting);
+      pending = getRoutingDriver(
+        provider,
+        config.driver,
+        accounting,
+        Boolean(config.systemPrompt),
+      );
       candidateDrivers.set(key, pending);
     }
     return pending;
