@@ -130,8 +130,8 @@ export function generateOperatorNotifications(options: {
   limitPerSource?: number;
 }): Notification[] {
   const recipients = getOperatorNotificationRecipients();
-  // Revoking the operator audience also removes its pending digest input. Keep
-  // membership of already generated summaries so delivery can recheck it below.
+  // Revoking the operator audience also removes its pending digest input.
+  // Generated summaries carry their own durable operator provenance.
   sqlite
     .query(
       `DELETE FROM gateway_notification_digest_items
@@ -146,12 +146,13 @@ export function generateOperatorNotifications(options: {
   const limit = Math.min(100, Math.max(1, options.limitPerSource ?? 20));
   const generated: Notification[] = [];
   for (const recipientId of recipients) {
-    const notifications = sqlite
-      .transaction(() => {
-        const result: Notification[] = [];
-        const approvals = sqlite
-          .query<ApprovalRow, [number, string, number]>(
-            `SELECT a.id, a.agent_id, a.workspace_id, a.operation_type,
+    try {
+      const notifications = sqlite
+        .transaction(() => {
+          const result: Notification[] = [];
+          const approvals = sqlite
+            .query<ApprovalRow, [number, string, number]>(
+              `SELECT a.id, a.agent_id, a.workspace_id, a.operation_type,
                   a.priority, a.expires_at
            FROM approval_requests a
            WHERE a.status = 'pending' AND a.expires_at > ?
@@ -161,11 +162,11 @@ export function generateOperatorNotifications(options: {
                  AND r.recipient_id = ?
              )
            ORDER BY a.requested_at, a.id LIMIT ?`,
-          )
-          .all(nowSeconds, recipientId, limit);
-        const budgets = sqlite
-          .query<BudgetRow, [number, number, number, string, number]>(
-            `SELECT a.*, b.project_id FROM budget_alerts a
+            )
+            .all(nowSeconds, recipientId, limit);
+          const budgets = sqlite
+            .query<BudgetRow, [number, number, number, string, number]>(
+              `SELECT a.*, b.project_id FROM budget_alerts a
            JOIN budgets b ON b.id = a.budget_id
            WHERE a.acknowledged = 0 AND a.period_start <= ? AND a.period_end > ?
              AND b.enabled = 1 AND (b.expires_at IS NULL OR b.expires_at > ?)
@@ -182,31 +183,46 @@ export function generateOperatorNotifications(options: {
                  AND higher.threshold > a.threshold
              )
            ORDER BY a.created_at, a.id LIMIT ?`,
-          )
-          .all(nowSeconds, nowSeconds, nowSeconds, recipientId, limit);
-        const record = (
-          kind: SourceKind,
-          id: string,
-          request: CreateNotificationRequest,
-        ) => {
-          const notification = options.persist(request, options.now);
-          sqlite
-            .query(
-              `INSERT INTO gateway_notification_source_receipts
+            )
+            .all(nowSeconds, nowSeconds, nowSeconds, recipientId, limit);
+          const record = (
+            kind: SourceKind,
+            id: string,
+            request: CreateNotificationRequest,
+          ) => {
+            const notification = options.persist(request, options.now);
+            sqlite
+              .query(
+                `INSERT INTO gateway_notification_source_receipts
              (source_kind, source_id, recipient_id, notification_id, created_at)
              VALUES (?, ?, ?, ?, ?)`,
-            )
-            .run(kind, id, recipientId, notification.id, options.now.getTime());
-          result.push(notification);
-        };
-        for (const row of approvals)
-          record("approval", row.id, approvalNotification(row, recipientId));
-        for (const row of budgets)
-          record("budget", row.id, budgetNotification(row, recipientId));
-        return result;
-      })
-      .immediate();
-    generated.push(...notifications);
+              )
+              .run(
+                kind,
+                id,
+                recipientId,
+                notification.id,
+                options.now.getTime(),
+              );
+            result.push(notification);
+          };
+          for (const row of approvals)
+            record("approval", row.id, approvalNotification(row, recipientId));
+          for (const row of budgets)
+            record("budget", row.id, budgetNotification(row, recipientId));
+          return result;
+        })
+        .immediate();
+      generated.push(...notifications);
+    } catch {
+      // A recipient's unreadable encrypted preferences or failed persistence
+      // must not starve healthy operators or the already durable delivery queue.
+      // Their transaction remains unclaimed and is retried by a later pass.
+      logger.error(
+        { recipientId },
+        "[NOTIFY] Operator notification creation failed; this recipient will retry",
+      );
+    }
   }
   return generated;
 }
@@ -230,9 +246,8 @@ export function operatorNotificationIsActionable(
   if (!receipt) {
     const digestSource = sqlite
       .query<{ recipient_id: string }, [string]>(
-        `SELECT r.recipient_id FROM gateway_notification_source_receipts r
-         JOIN gateway_notification_digest_items i ON i.notification_id = r.notification_id
-         WHERE i.digest_notification_id = ? LIMIT 1`,
+        `SELECT recipient_id FROM gateway_notifications
+         WHERE id = ? AND json_extract(payload, '$.metadata.digest.operatorScoped') = 1`,
       )
       .get(notificationId);
     return (

@@ -1,9 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sqlite } from "../db/connection";
 import { recordAgentUsage } from "../services/agent-cost.service";
+import { encryptChannelConfig } from "../services/alert-channel.service";
 import {
   cancelApproval,
   createApprovalRequest,
@@ -21,6 +23,7 @@ import { upsertRateCard } from "../services/cost-tracker.service";
 import {
   clearNotifications,
   clearPreferences,
+  createNotification,
   deleteNotification,
   getNotification,
   getNotifications,
@@ -39,7 +42,7 @@ const rule: SafetyRule = {
   id: "notification-event-rule",
   name: "Operator review",
   description: "Review a tool operation",
-  category: "shell",
+  category: "execution",
   conditions: [],
   conditionLogic: "and",
   action: "approve",
@@ -66,7 +69,7 @@ async function approval() {
     workspaceId: "notification-event-workspace",
     rule,
     operation: {
-      type: "shell",
+      type: "execution",
       command: "echo secret-command-value",
       description: "secret-description-value",
       details: { token: "secret-parameter-value" },
@@ -248,7 +251,7 @@ describe("Production operator notification sources", () => {
     sqlite.exec(`CREATE TRIGGER fail_operator_receipt BEFORE INSERT ON gateway_notification_source_receipts
       WHEN NEW.recipient_id = 'broken-operator' BEGIN SELECT RAISE(ABORT, 'test disk failure'); END;`);
     process.env["GATEWAY_NOTIFICATION_RECIPIENTS"] = "broken-operator";
-    expect(() => processOperatorNotifications()).toThrow("test disk failure");
+    expect(processOperatorNotifications()).toEqual([]);
     expect(
       getNotifications({ recipientId: "broken-operator" }).notifications,
     ).toHaveLength(0);
@@ -271,6 +274,64 @@ describe("Production operator notification sources", () => {
     expect(
       getNotifications({ recipientId: "scoped-user" }).notifications,
     ).toHaveLength(0);
+  });
+
+  test("one unreadable operator preference cannot starve other recipients or existing deliveries", async () => {
+    await approval();
+    process.env["GATEWAY_NOTIFICATION_RECIPIENTS"] =
+      "healthy-first,broken-preferences,operator";
+    process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = "old-notification-key";
+    webhookPreferences("broken-preferences");
+    process.env["ALERT_CHANNEL_ENCRYPTION_KEY"] = "notification-event-test";
+    for (const recipient of ["healthy-first", "operator", "outbox-only"])
+      webhookPreferences(recipient);
+    await createNotification({
+      type: "test.already-queued",
+      category: "security",
+      priority: "high",
+      title: "An existing durable message",
+      body: "Deliver despite another recipient's broken preferences",
+      recipientId: "outbox-only",
+      source: { type: "system" },
+    });
+    const published: string[] = [];
+    const unsubscribe = onNotification((notification) =>
+      published.push(notification.recipientId),
+    );
+    const send = mock(async () => new Response("accepted"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    try {
+      const result = await processNotificationWork();
+      expect(result.operatorNotificationsGenerated).toBe(2);
+      expect(result.sent).toBe(3);
+      expect(published).toEqual(["healthy-first", "operator"]);
+      expect(
+        getNotifications({ recipientId: "broken-preferences" }).notifications,
+      ).toEqual([]);
+      expect((await processNotificationWork()).claimed).toBe(0);
+      // Restore this recipient's channel settings with the current key. Their
+      // failed source transaction left no receipt, so recovery creates it once.
+      sqlite
+        .query(`UPDATE gateway_kv_store
+        SET value_json = json_set(value_json, '$.encryptedChannelConfig', ?)
+        WHERE namespace = 'notification_preferences' AND key = 'broken-preferences'`)
+        .run(
+          encryptChannelConfig({
+            webhook: { url: "https://93.184.216.34/notifications" },
+          }),
+        );
+      const recovered = await processNotificationWork();
+      expect(recovered.operatorNotificationsGenerated).toBe(1);
+      expect(recovered.sent).toBe(1);
+      expect(send).toHaveBeenCalledTimes(4);
+      expect(published).toEqual([
+        "healthy-first",
+        "operator",
+        "broken-preferences",
+      ]);
+    } finally {
+      unsubscribe();
+    }
   });
 
   test("local default, explicit disable and invalid recipient config are safe", () => {
@@ -406,6 +467,125 @@ describe("Production operator notification sources", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  test("digest operator provenance survives ordinary source retention without restricting future private summaries", async () => {
+    await approval();
+    webhookPreferences();
+    const now = new Date();
+    const due = new Date(now.getTime() + 60_000);
+    updatePreferences("operator", {
+      defaultChannels: ["webhook"],
+      categories: {
+        security: { channels: ["in_app"] },
+        agents: { enabled: false },
+      },
+      digest: {
+        enabled: true,
+        frequency: "daily",
+        timeOfDay: `${String(due.getUTCHours()).padStart(2, "0")}:${String(due.getUTCMinutes()).padStart(2, "0")}`,
+        timezone: "UTC",
+      },
+    });
+    const source = processOperatorNotifications(now)[0]!;
+    const digest = processNotificationDigests(due)[0]!;
+    expect(
+      (digest.metadata?.["digest"] as { operatorScoped: boolean })
+        .operatorScoped,
+    ).toBe(true);
+    // These ordinary inbox entries do not create external work or digest input.
+    // Their real retention pass must eventually prune the consumed source.
+    for (let index = 0; index < 505; index++) {
+      await createNotification({
+        type: "retention.filler",
+        category: "agents",
+        priority: "low",
+        title: "Retention fixture",
+        body: `Entry ${index}`,
+        recipientId: "operator",
+        source: { type: "system" },
+      });
+    }
+    expect(getNotification("operator", source.id)).toBeUndefined();
+    expect(
+      sqlite
+        .query(
+          "SELECT 1 FROM gateway_notification_digest_items WHERE notification_id = ?",
+        )
+        .get(source.id),
+    ).toBeNull();
+    expect(
+      getNotification("operator", digest.id)?.deliveries?.webhook?.status,
+    ).toBe("pending");
+    process.env["GATEWAY_NOTIFICATION_RECIPIENTS"] = "";
+    const send = mock(async () => new Response("accepted"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    expect((await processNotificationWork({ now: due })).cancelled).toBe(1);
+    expect(send).not.toHaveBeenCalled();
+
+    await createNotification({
+      type: "private.update",
+      category: "system",
+      priority: "high",
+      title: "Personal update",
+      body: "This does not include gateway-wide operator events",
+      recipientId: "operator",
+      source: { type: "user" },
+    });
+    const nextDay = new Date(due.getTime() + 86_400_000);
+    const privateDigest = processNotificationDigests(nextDay)[0]!;
+    expect(
+      (privateDigest.metadata?.["digest"] as { operatorScoped: boolean })
+        .operatorScoped,
+    ).toBe(false);
+    expect((await processNotificationWork({ now: nextDay })).sent).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  test("migration protects older operator digests even when their source membership was pruned", async () => {
+    const database = new Database(":memory:");
+    try {
+      database.exec(`CREATE TABLE gateway_notifications (id TEXT, recipient_id TEXT, payload TEXT);
+        CREATE TABLE gateway_notification_source_receipts (recipient_id TEXT);`);
+      for (const recipient of ["operator", "private-user"]) {
+        database
+          .query("INSERT INTO gateway_notifications VALUES (?, ?, ?)")
+          .run(
+            recipient,
+            recipient,
+            JSON.stringify({
+              type: "notification.digest",
+              metadata: { digest: { count: 1 } },
+            }),
+          );
+      }
+      database
+        .query(
+          "INSERT INTO gateway_notification_source_receipts VALUES ('operator')",
+        )
+        .run();
+      database.exec(
+        await Bun.file(
+          new URL(
+            "../db/migrations/0026_operator_digest_provenance.sql",
+            import.meta.url,
+          ),
+        ).text(),
+      );
+      const rows = database
+        .query<{ id: string; payload: string }, []>(
+          "SELECT * FROM gateway_notifications ORDER BY id",
+        )
+        .all();
+      expect(JSON.parse(rows[0]!.payload).metadata.digest.operatorScoped).toBe(
+        true,
+      );
+      expect(
+        JSON.parse(rows[1]!.payload).metadata.digest.operatorScoped,
+      ).toBeUndefined();
+    } finally {
+      database.close();
+    }
+  });
+
   test("fresh processes recover a durable source, race safely and retain receipts after deletion", async () => {
     const directory = await mkdtemp(
       join(tmpdir(), "flywheel-operator-events-"),
@@ -447,7 +627,7 @@ describe("Production operator notification sources", () => {
       const approval = await import(process.env.APPROVAL_SERVICE_URL);
       const service = await import(process.env.NOTIFICATION_SERVICE_URL);
       service.updatePreferences('operator', { categories: { security: { channels: ['in_app'] } } });
-      const source = await approval.createApprovalRequest({ agentId: 'agent', sessionId: 'session', workspaceId: 'workspace', rule: ${JSON.stringify(rule)}, operation: { type: 'shell', description: 'review' } });
+      const source = await approval.createApprovalRequest({ agentId: 'agent', sessionId: 'session', workspaceId: 'workspace', rule: ${JSON.stringify(rule)}, operation: { type: 'execution', description: 'review' } });
       console.log(JSON.stringify({ id: source.id }));
     `);
     const processSource = `

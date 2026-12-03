@@ -305,6 +305,22 @@ export function generateScheduledNotificationDigests(
             options.prune(recipientId);
             return undefined;
           }
+          // Persist provenance on the summary itself. Consumed source rows and
+          // membership are eligible for retention before a queued digest sends.
+          const operatorScoped = Boolean(
+            sqlite
+              .query(
+                `SELECT 1 FROM gateway_notification_digest_items i
+                 JOIN gateway_notification_source_receipts r ON r.notification_id = i.notification_id
+                 WHERE i.recipient_id = ? AND i.digest_notification_id IS NULL AND i.created_at <= ?
+                   AND ${eligible.sql} LIMIT 1`,
+              )
+              .get(
+                recipientId,
+                period.scheduledAt.getTime(),
+                ...eligible.bindings,
+              ),
+          );
           const rows = sqlite
             .query(
               `SELECT n.payload FROM gateway_notification_digest_items i
@@ -358,6 +374,7 @@ export function generateScheduledNotificationDigests(
               source: { type: "scheduler", name: "notification-digest" },
               metadata: {
                 digest: {
+                  operatorScoped,
                   frequency: period.frequency,
                   periodKey: period.periodKey,
                   scheduledAt: period.scheduledAt.toISOString(),
