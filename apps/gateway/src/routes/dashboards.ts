@@ -447,6 +447,20 @@ dashboards.put("/:id", async (c) => {
       return sendValidationError(c, transformZodError(parsed.error));
     }
 
+    // Content editors cannot change the audience through this general update
+    // endpoint. Check ownership before applying any part of a combined update.
+    if (
+      parsed.data.sharing !== undefined &&
+      existingDashboard.ownerId !== userId
+    ) {
+      return sendError(
+        c,
+        "FORBIDDEN",
+        "Only the owner can update sharing settings",
+        403,
+      );
+    }
+
     const dashboard = await updateDashboard(
       id,
       parsed.data as UpdateDashboardInput,

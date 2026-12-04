@@ -19,6 +19,8 @@ import {
 import {
   clearDashboardStore,
   createDashboard,
+  getDashboard,
+  listPermissions,
 } from "../services/dashboard.service";
 import {
   _clearAllReservations,
@@ -27,7 +29,7 @@ import {
 } from "../services/reservation.service";
 import { getHub } from "../ws/hub";
 
-const TEST_JWT_SECRET = "test-secret-please-change";
+const TEST_JWT_SECRET = crypto.randomUUID();
 
 function createJwt(payload: Record<string, unknown>, secret: string) {
   const header = { alg: "HS256", typ: "JWT" };
@@ -47,6 +49,13 @@ function createApp() {
   app.route("/velocity", velocityRoutes);
   app.route("/collaboration", collaborationRoutes);
   return app;
+}
+
+function dashboardUserHeaders(userId: string) {
+  return {
+    Authorization: `Bearer ${createJwt({ sub: userId }, TEST_JWT_SECRET)}`,
+    "Content-Type": "application/json",
+  };
 }
 
 describe("Dashboard Routes", () => {
@@ -105,6 +114,221 @@ describe("Dashboard Routes", () => {
 
     const items = body.data as Array<{ name: string }>;
     expect(items.some((d) => d.name === "User B Dashboard")).toBe(true);
+  });
+
+  it("denies editor sharing changes through general updates without changing content or permissions", async () => {
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    const dashboard = await createDashboard(
+      {
+        name: "Private operations",
+        description: "Owner-controlled audience",
+        sharing: { editors: ["editor"], viewers: ["viewer"] },
+      },
+      "owner",
+    );
+    const initialPermissions = await listPermissions(dashboard.id);
+    const app = createApp();
+
+    for (const sharing of [
+      { visibility: "public" },
+      { teamId: "another-team" },
+      { viewers: ["outsider"] },
+      { editors: ["outsider"] },
+      { publicSlug: "exposed-operations" },
+      { requireAuth: false },
+      { embedEnabled: true },
+      {},
+    ]) {
+      const denied = await app.request(`/dashboards/${dashboard.id}`, {
+        method: "PUT",
+        headers: {
+          ...dashboardUserHeaders("editor"),
+          "X-User-Id": "owner",
+        },
+        body: JSON.stringify({ name: "Unapproved edit", sharing }),
+      });
+      expect(denied.status).toBe(403);
+      expect((await denied.json()).error.code).toBe("FORBIDDEN");
+      expect(await getDashboard(dashboard.id)).toEqual(dashboard);
+      expect(await listPermissions(dashboard.id)).toEqual(initialPermissions);
+    }
+
+    const outsider = await app.request(`/dashboards/${dashboard.id}`, {
+      headers: dashboardUserHeaders("outsider"),
+    });
+    expect(outsider.status).toBe(403);
+  });
+
+  it("lets editors update dashboard content while retaining the owner's audience", async () => {
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    const dashboard = await createDashboard(
+      {
+        name: "Original",
+        sharing: { editors: ["editor"], viewers: ["viewer"] },
+      },
+      "owner",
+    );
+    const app = createApp();
+    const edited = await app.request(`/dashboards/${dashboard.id}`, {
+      method: "PUT",
+      headers: dashboardUserHeaders("editor"),
+      body: JSON.stringify({
+        name: "Operations overview",
+        description: "Current status",
+        refreshInterval: 30,
+      }),
+    });
+    expect(edited.status).toBe(200);
+    const { data } = await edited.json();
+    expect(data.name).toBe("Operations overview");
+    expect(data.description).toBe("Current status");
+    expect(data.refreshInterval).toBe(30);
+    expect(data.sharing).toEqual(dashboard.sharing);
+
+    const viewer = await app.request(`/dashboards/${dashboard.id}`, {
+      method: "PUT",
+      headers: dashboardUserHeaders("viewer"),
+      body: JSON.stringify({ name: "Viewer edit" }),
+    });
+    expect(viewer.status).toBe(403);
+    expect((await getDashboard(dashboard.id))?.name).toBe(
+      "Operations overview",
+    );
+  });
+
+  it("allows owners to manage sharing through both update endpoints", async () => {
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    const dashboard = await createDashboard({ name: "Private" }, "owner");
+    const app = createApp();
+    const combined = await app.request(`/dashboards/${dashboard.id}`, {
+      method: "PUT",
+      headers: dashboardUserHeaders("owner"),
+      body: JSON.stringify({
+        name: "Shared operations",
+        sharing: { viewers: ["reader"], editors: ["editor"] },
+      }),
+    });
+    expect(combined.status).toBe(200);
+    expect((await combined.json()).data.name).toBe("Shared operations");
+    expect(
+      (
+        await app.request(`/dashboards/${dashboard.id}`, {
+          headers: dashboardUserHeaders("reader"),
+        })
+      ).status,
+    ).toBe(200);
+
+    const denied = await app.request(`/dashboards/${dashboard.id}/sharing`, {
+      method: "PUT",
+      headers: dashboardUserHeaders("editor"),
+      body: JSON.stringify({ visibility: "public" }),
+    });
+    expect(denied.status).toBe(403);
+
+    const published = await app.request(`/dashboards/${dashboard.id}/sharing`, {
+      method: "PUT",
+      headers: dashboardUserHeaders("owner"),
+      body: JSON.stringify({ visibility: "public", publicSlug: "operations" }),
+    });
+    expect(published.status).toBe(200);
+    expect(
+      (
+        await app.request("/dashboards/public/operations", {
+          headers: dashboardUserHeaders("outsider"),
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  it("removes revoked dashboard metadata from favorites while keeping authorized bookmarks", async () => {
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    const dashboard = await createDashboard(
+      {
+        name: "Sensitive project",
+        description: "Private future work",
+        sharing: { viewers: ["reader"], editors: ["editor"] },
+      },
+      "owner",
+    );
+    const app = createApp();
+    for (const userId of ["owner", "reader", "editor"]) {
+      const bookmarked = await app.request(
+        `/dashboards/${dashboard.id}/favorite`,
+        {
+          method: "POST",
+          headers: dashboardUserHeaders(userId),
+        },
+      );
+      expect(bookmarked.status).toBe(200);
+    }
+    const before = await app.request("/dashboards/favorites", {
+      headers: dashboardUserHeaders("reader"),
+    });
+    expect(
+      (await before.json()).data.map((item: { id: string }) => item.id),
+    ).toEqual([dashboard.id]);
+
+    const revoked = await app.request(
+      `/dashboards/${dashboard.id}/permissions/reader`,
+      {
+        method: "DELETE",
+        headers: dashboardUserHeaders("owner"),
+      },
+    );
+    expect(revoked.status).toBe(200);
+    const after = await app.request("/dashboards/favorites", {
+      headers: dashboardUserHeaders("reader"),
+    });
+    expect(after.status).toBe(200);
+    expect((await after.json()).data).toEqual([]);
+    expect(
+      (
+        await app.request(`/dashboards/${dashboard.id}`, {
+          headers: dashboardUserHeaders("reader"),
+        })
+      ).status,
+    ).toBe(403);
+    for (const userId of ["owner", "editor"]) {
+      const allowed = await app.request("/dashboards/favorites", {
+        headers: dashboardUserHeaders(userId),
+      });
+      expect(
+        (await allowed.json()).data.map((item: { id: string }) => item.id),
+      ).toEqual([dashboard.id]);
+    }
+  });
+
+  it("hides formerly public favorites after the owner makes a dashboard private", async () => {
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    const dashboard = await createDashboard(
+      { name: "Published", sharing: { visibility: "public" } },
+      "owner",
+    );
+    const app = createApp();
+    const bookmarked = await app.request(
+      `/dashboards/${dashboard.id}/favorite`,
+      {
+        method: "POST",
+        headers: dashboardUserHeaders("reader"),
+      },
+    );
+    expect(bookmarked.status).toBe(200);
+    const before = await app.request("/dashboards/favorites", {
+      headers: dashboardUserHeaders("reader"),
+    });
+    expect((await before.json()).data).toHaveLength(1);
+
+    const hidden = await app.request(`/dashboards/${dashboard.id}/sharing`, {
+      method: "PUT",
+      headers: dashboardUserHeaders("owner"),
+      body: JSON.stringify({ visibility: "private" }),
+    });
+    expect(hidden.status).toBe(200);
+    const after = await app.request("/dashboards/favorites", {
+      headers: dashboardUserHeaders("reader"),
+    });
+    expect(after.status).toBe(200);
+    expect((await after.json()).data).toEqual([]);
   });
 });
 

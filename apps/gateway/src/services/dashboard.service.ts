@@ -24,7 +24,7 @@ import type {
   Widget,
   WidgetData,
 } from "@flywheel/shared";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { ulid } from "ulid";
 import { db } from "../db";
 import {
@@ -772,7 +772,24 @@ export async function listFavorites(
     })
     .from(dashboardFavorites)
     .innerJoin(dashboards, eq(dashboardFavorites.dashboardId, dashboards.id))
-    .where(eq(dashboardFavorites.userId, userId));
+    .where(
+      and(
+        eq(dashboardFavorites.userId, userId),
+        // A favorite is a bookmark, not a lasting access grant. Evaluate the
+        // current audience in the same read so revoked shares stay private.
+        or(
+          eq(dashboards.ownerId, userId),
+          eq(dashboards.visibility, "public"),
+          inArray(
+            dashboards.id,
+            db
+              .select({ dashboardId: dashboardPermissions.dashboardId })
+              .from(dashboardPermissions)
+              .where(eq(dashboardPermissions.userId, userId)),
+          ),
+        ),
+      ),
+    );
 
   return rows.map(({ dashboard }) => ({
     id: dashboard.id,
