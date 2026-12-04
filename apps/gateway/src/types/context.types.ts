@@ -6,6 +6,8 @@
  * token budget to maximize effectiveness.
  */
 
+import { z } from "zod";
+
 // ============================================================================
 // Token Budget Types
 // ============================================================================
@@ -308,6 +310,68 @@ export type ContextPackSummary = Omit<
 // ============================================================================
 // Request/Response Types
 // ============================================================================
+
+/** Retrieval options shared by interactive builds and automated agent tasks.
+ * Session, workspace, and model scope always come from the managed agent.
+ */
+export const ContextPackOptionsSchema = z
+  .object({
+    maxTokens: z.number().int().min(1000).max(500000).optional(),
+    strategy: z
+      .object({
+        fixed: z
+          .object({
+            system: z.number().int().min(0).max(500000).optional(),
+            reserved: z.number().int().min(0).max(500000).optional(),
+          })
+          .optional(),
+        proportional: z
+          .object({
+            triage: z.number().min(0).max(1).optional(),
+            memory: z.number().min(0).max(1).optional(),
+            search: z.number().min(0).max(1).optional(),
+            history: z.number().min(0).max(1).optional(),
+          })
+          .optional(),
+        minimums: z
+          .object({
+            triage: z.number().int().min(0).max(500000).optional(),
+            memory: z.number().int().min(0).max(500000).optional(),
+            search: z.number().int().min(0).max(500000).optional(),
+            history: z.number().int().min(0).max(500000).optional(),
+          })
+          .optional(),
+        priority: z
+          .array(z.enum(["triage", "memory", "search", "history"]))
+          .length(4)
+          .optional(),
+      })
+      .optional(),
+    taskContext: z.string().max(50000).optional(),
+    searchQuery: z.string().max(10000).optional(),
+    triageOptions: z
+      .object({
+        maxBeads: z.number().int().min(1).max(100).optional(),
+        minScore: z.number().min(0).max(1).optional(),
+      })
+      .optional(),
+    searchOptions: z
+      .object({
+        maxResults: z.number().int().min(1).max(50).optional(),
+        minScore: z.number().min(0).max(1).optional(),
+      })
+      .optional(),
+    historyOptions: z
+      .object({
+        maxEntries: z.number().int().min(1).max(100).optional(),
+        maxAgeMs: z.number().min(0).optional(),
+        includeSystem: z.boolean().optional(),
+      })
+      .optional(),
+  })
+  .strict();
+
+export type ContextPackOptions = z.infer<typeof ContextPackOptionsSchema>;
 
 /**
  * Options for building the triage section.

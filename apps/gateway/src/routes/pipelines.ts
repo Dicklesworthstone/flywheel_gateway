@@ -46,6 +46,7 @@ import {
 } from "../services/pipeline.service";
 import { PipelineScheduleError } from "../services/pipeline-scheduler.service";
 import { triggerWebhookPipeline } from "../services/pipeline-trigger.service";
+import { ContextPackOptionsSchema } from "../types/context.types";
 import {
   sendError,
   sendInternalError,
@@ -75,6 +76,7 @@ const StepConfigSchema = z.discriminatedUnion("type", [
       model: z.string().min(1).optional(),
       driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),
       systemPrompt: z.string().optional(),
+      contextPack: ContextPackOptionsSchema.optional(),
       timeout: z.number().positive().optional(),
       maxTokens: z.number().positive().optional(),
       waitForCompletion: z.boolean().optional(),

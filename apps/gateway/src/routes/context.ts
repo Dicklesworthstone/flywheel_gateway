@@ -43,10 +43,11 @@ import {
   type RotationStrategy,
   setRotationConfig,
 } from "../services/context-rotation";
-import type {
-  ContextPack,
-  ContextPackBinding,
-  ContextPackRequest,
+import {
+  type ContextPack,
+  type ContextPackBinding,
+  ContextPackOptionsSchema,
+  type ContextPackRequest,
 } from "../types/context.types";
 import {
   sendCreated,
@@ -79,63 +80,9 @@ function removeUndefined<T extends object>(obj: T): T {
 // Validation Schemas
 // ============================================================================
 
-const BudgetStrategySchema = z.object({
-  fixed: z
-    .object({
-      system: z.number().int().min(0).max(500000).optional(),
-      reserved: z.number().int().min(0).max(500000).optional(),
-    })
-    .optional(),
-  proportional: z
-    .object({
-      triage: z.number().min(0).max(1).optional(),
-      memory: z.number().min(0).max(1).optional(),
-      search: z.number().min(0).max(1).optional(),
-      history: z.number().min(0).max(1).optional(),
-    })
-    .optional(),
-  minimums: z
-    .object({
-      triage: z.number().int().min(0).max(500000).optional(),
-      memory: z.number().int().min(0).max(500000).optional(),
-      search: z.number().int().min(0).max(500000).optional(),
-      history: z.number().int().min(0).max(500000).optional(),
-    })
-    .optional(),
-  priority: z
-    .array(z.enum(["triage", "memory", "search", "history"]))
-    .length(4)
-    .optional(),
+const ContextBuildRequestSchema = ContextPackOptionsSchema.extend({
+  model: z.string().optional(),
 });
-
-const ContextBuildRequestSchema = z
-  .object({
-    maxTokens: z.number().int().min(1000).max(500000).optional(),
-    strategy: BudgetStrategySchema.optional(),
-    taskContext: z.string().max(50000).optional(),
-    searchQuery: z.string().max(10000).optional(),
-    model: z.string().optional(),
-    triageOptions: z
-      .object({
-        maxBeads: z.number().int().min(1).max(100).optional(),
-        minScore: z.number().min(0).max(1).optional(),
-      })
-      .optional(),
-    searchOptions: z
-      .object({
-        maxResults: z.number().int().min(1).max(50).optional(),
-        minScore: z.number().min(0).max(1).optional(),
-      })
-      .optional(),
-    historyOptions: z
-      .object({
-        maxEntries: z.number().int().min(1).max(100).optional(),
-        maxAgeMs: z.number().min(0).optional(),
-        includeSystem: z.boolean().optional(),
-      })
-      .optional(),
-  })
-  .strict();
 
 /** Build and finish under one owner lease, including the durable write. */
 async function buildManagedContextPack<T>(

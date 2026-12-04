@@ -2655,7 +2655,10 @@ describe("Pipeline agent tasks", () => {
     });
     await waitUntil(() => send.mock.calls.length === 1);
     expect(subscribed).toBe(true);
-    expect(send).toHaveBeenCalledWith(agentId, "user", "Summarize testing");
+    expect(send).toHaveBeenCalledWith(agentId, "user", "Summarize testing", {
+      signal: expect.any(AbortSignal),
+    });
+    expect(send.mock.calls[0]?.[3]?.signal?.aborted).toBe(false);
     expect(spawn.mock.calls[0]?.[0]).toMatchObject({
       provider: "codex",
       model: "pipeline-test-model",
@@ -2686,6 +2689,7 @@ describe("Pipeline agent tasks", () => {
     expect(terminate).toHaveBeenCalledWith(agentId, true);
     expect(releaseRotationBlocker).not.toHaveBeenCalled();
     expect(subscriptionClosed).toBe(true);
+    expect(send.mock.calls[0]?.[3]?.signal?.aborted).toBe(true);
     _evictPipelineCacheForTesting();
     expect(getRun(run.id)?.context["answer"]).toBe("part ".repeat(1200));
   });

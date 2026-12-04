@@ -207,6 +207,8 @@ interface AgentRecord {
   toolCalls: number;
   /** A consumer still owns this exact ID and cannot follow a replacement. */
   contextRotationBlocker?: string;
+  /** Unserializable capability held only by the task that owns prompt admission. */
+  contextPackOwner?: symbol;
 }
 
 // A newly recovered owner must review old packs even when it reuses an agent ID.
@@ -859,6 +861,7 @@ export async function getManagedAgent(agentId: string): Promise<Agent> {
 /** Resolve pack scope and freshness from the actual owner, never request JSON. */
 export async function getAgentContextPackBinding(
   agentId: string,
+  contextPackOwner?: symbol,
 ): Promise<ContextPackBinding> {
   const record = agents.get(agentId);
   if (!record)
@@ -878,7 +881,11 @@ export async function getAgentContextPackBinding(
     );
   }
   const blocker = getAgentContextRotationBlocker(agentId);
-  if (blocker)
+  if (
+    (blocker && contextPackOwner === undefined) ||
+    (contextPackOwner !== undefined &&
+      record.contextPackOwner !== contextPackOwner)
+  )
     throw new ContextPackError(
       "CONTEXT_PACK_IN_USE",
       "A pipeline or job currently owns this agent's next prompt",
@@ -886,7 +893,12 @@ export async function getAgentContextPackBinding(
   const snapshot = driver.captureCheckpointState
     ? await driver.captureCheckpointState(agentId)
     : undefined;
-  if (agents.get(agentId) !== record || getAgentDriver(agentId) !== driver) {
+  if (
+    agents.get(agentId) !== record ||
+    getAgentDriver(agentId) !== driver ||
+    (contextPackOwner !== undefined &&
+      record.contextPackOwner !== contextPackOwner)
+  ) {
     throw new ContextPackError(
       "CONTEXT_PACK_STALE",
       "The agent owner changed while reading its context",
@@ -1420,7 +1432,10 @@ export async function prepareAgentContext(
 /** Release a completed/detached consumer's exact-ID rotation blocker. */
 export function releaseAgentContextRotationBlocker(agentId: string): void {
   const record = agents.get(agentId);
-  if (record) delete record.contextRotationBlocker;
+  if (record) {
+    delete record.contextRotationBlocker;
+    delete record.contextPackOwner;
+  }
 }
 
 /** A source ID held by a live task must not disappear underneath its consumer. */
@@ -2407,6 +2422,8 @@ export async function spawnAgent(config: {
   toolState?: Record<string, unknown>;
   /** Internal exact-ID consumer binding; not exposed by the creation API. */
   contextRotationBlocker?: string;
+  /** Internal capability for the consumer's own context build and attachment. */
+  contextPackOwner?: symbol;
   /** Internal recovery path: import before publishing a ready session. */
   initialCheckpoint?: Checkpoint;
   /** Internal recovery must stay on the source session's owning backend. */
@@ -2716,6 +2733,9 @@ export async function spawnAgent(config: {
       toolCalls: 0,
       ...(config.contextRotationBlocker && {
         contextRotationBlocker: config.contextRotationBlocker,
+        ...(config.contextPackOwner && {
+          contextPackOwner: config.contextPackOwner,
+        }),
       }),
     };
 
@@ -3304,7 +3324,13 @@ export async function sendMessage(
   agentId: string,
   type: "user" | "system",
   content: string,
-  options: { contextPackId?: string } = {},
+  options: {
+    contextPackId?: string;
+    /** Internal capability; public endpoints never accept this value. */
+    contextPackOwner?: symbol;
+    /** Cancel admission before the provider has received the prompt. */
+    signal?: AbortSignal;
+  } = {},
 ): Promise<{
   messageId: string;
   receivedAt: string;
@@ -3312,7 +3338,8 @@ export async function sendMessage(
   contextPackId?: string;
   contextPackDigest?: string;
 }> {
-  if (!options.contextPackId) return sendAgentMessage(agentId, type, content);
+  if (!options.contextPackId)
+    return sendAgentMessage(agentId, type, content, undefined, options.signal);
   if (type !== "user") {
     throw new ContextPackError(
       "INVALID_CONTEXT_PACK_MESSAGE",
@@ -3323,11 +3350,20 @@ export async function sendMessage(
   return withAgentContextMutation(
     agentId,
     (assertCurrent) =>
-      sendAgentMessage(agentId, type, content, {
-        assertCurrent,
-        contextPackId: options.contextPackId!,
-      }),
-    { respectPause: true },
+      sendAgentMessage(
+        agentId,
+        type,
+        content,
+        {
+          assertCurrent,
+          contextPackId: options.contextPackId!,
+          ...(options.contextPackOwner && {
+            contextPackOwner: options.contextPackOwner,
+          }),
+        },
+        options.signal,
+      ),
+    { respectPause: true, canProceed: () => !options.signal?.aborted },
   );
 }
 
@@ -3335,7 +3371,12 @@ async function sendAgentMessage(
   agentId: string,
   type: "user" | "system",
   content: string,
-  attachment?: { contextPackId: string; assertCurrent: () => void },
+  attachment?: {
+    contextPackId: string;
+    assertCurrent: () => void;
+    contextPackOwner?: symbol;
+  },
+  signal?: AbortSignal,
 ): Promise<{
   messageId: string;
   receivedAt: string;
@@ -3351,6 +3392,12 @@ async function sendAgentMessage(
   }
 
   const assertAdmission = () => {
+    if (signal?.aborted) {
+      throw new AgentError(
+        "AGENT_SEND_CANCELLED",
+        "Prompt admission was cancelled before provider dispatch",
+      );
+    }
     attachment?.assertCurrent();
     assertAgentAcceptsMessages(agentId, attachment !== undefined);
   };
@@ -3379,7 +3426,10 @@ async function sendAgentMessage(
   if (attachment) {
     // Cost admission can yield. Resolve the live owner and budget after it,
     // while the same lease still excludes ordinary sends and recovery.
-    const binding = await getAgentContextPackBinding(agentId);
+    const binding = await getAgentContextPackBinding(
+      agentId,
+      attachment.contextPackOwner,
+    );
     assertAdmission();
     const composed = composeContextPackPrompt(
       agentId,
@@ -3429,7 +3479,10 @@ async function sendAgentMessage(
           ...(contextPackDigest && { contextPackDigest }),
         },
       },
-      () => drv.send(agentId, messageContent),
+      () => {
+        assertAdmission();
+        return drv.send(agentId, messageContent);
+      },
     );
     record.messagesReceived++;
 

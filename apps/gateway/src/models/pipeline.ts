@@ -11,6 +11,7 @@
 
 import type { AgentDriverType, ModelProvider } from "@flywheel/agent-drivers";
 import type { AgentRoutingOptions } from "@flywheel/shared/schemas";
+import type { ContextPackOptions } from "../types/context.types";
 
 // ============================================================================
 // Pipeline Status Types
@@ -82,6 +83,8 @@ export interface AgentTaskConfig {
   driver?: AgentDriverType;
   /** System prompt override */
   systemPrompt?: string;
+  /** Build and attach scoped reference context before sending the task. */
+  contextPack?: ContextPackOptions;
   /** Timeout for the task in milliseconds */
   timeout?: number;
   /** Maximum tokens for the agent */

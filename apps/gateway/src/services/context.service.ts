@@ -1164,6 +1164,21 @@ export function listSavedContextPacks(sessionId: string): ContextPackSummary[] {
     });
 }
 
+function renderContextPackPrompt(
+  id: string,
+  rendered: string,
+  instruction: string,
+): string {
+  return `Reference context pack ${id}:\n${rendered}\n\nEnd of reference material.\n\nCurrent user task:\n${instruction}`;
+}
+
+/** Reserve the complete task and attachment envelope before retrieving sources.
+ * Composition still checks the final estimate because token counting is not additive.
+ */
+export function getContextPackPromptOverhead(instruction: string): number {
+  return countTokens(renderContextPackPrompt("0".repeat(26), "", instruction));
+}
+
 /** Revalidate under the owning agent's lease immediately before prompt admission. */
 export function composeContextPackPrompt(
   sessionId: string,
@@ -1196,7 +1211,7 @@ export function composeContextPackPrompt(
       "This driver cannot report active context usage; the pack can be reviewed but cannot be attached safely",
     );
   }
-  const content = `Reference context pack ${pack.id}:\n${pack.rendered}\n\nEnd of reference material.\n\nCurrent user task:\n${instruction}`;
+  const content = renderContextPackPrompt(pack.id, pack.rendered, instruction);
   const total =
     binding.contextTokens +
     countTokens(content) +

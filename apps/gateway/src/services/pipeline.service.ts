@@ -42,16 +42,31 @@ import {
   type WebhookConfig,
 } from "../models/pipeline";
 import {
+  ContextPackOptionsSchema,
+  type ContextPackRequest,
+  type SavedContextPack,
+} from "../types/context.types";
+import {
   fetchSafeExternalUrl,
   isPrivateNetworkUrl,
 } from "../utils/url-security";
 import {
+  getAgentContextPackBinding,
   releaseAgentContextRotationBlocker,
   sendMessage,
   spawnAgent,
   subscribeAgentEvents,
   terminateAgent,
+  withAgentContextMutation,
 } from "./agent";
+import {
+  buildContextPack,
+  ContextPackError,
+  composeContextPackPrompt,
+  getContextPackPromptOverhead,
+  saveContextPack,
+} from "./context.service";
+import { createStrategy } from "./context-budget.service";
 import { getMaintenanceState } from "./maintenance.service";
 import {
   nextPipelineSchedule,
@@ -1307,6 +1322,116 @@ async function withRetry<T>(
 // Step Executors
 // ============================================================================
 
+/** Build the same durable attachment used by interactive Send. The task owns a
+ * private capability; public context operations remain excluded from its session.
+ */
+async function prepareAgentTaskContext(
+  agentId: string,
+  owner: symbol,
+  configured: NonNullable<AgentTaskConfig["contextPack"]>,
+  prompt: string,
+  context: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<SavedContextPack> {
+  const parsed = ContextPackOptionsSchema.safeParse({
+    ...configured,
+    taskContext:
+      configured.taskContext === undefined
+        ? prompt
+        : substituteVariables(configured.taskContext, context),
+    searchQuery:
+      configured.searchQuery === undefined
+        ? prompt
+        : substituteVariables(configured.searchQuery, context),
+  });
+  if (!parsed.success) {
+    throw new ContextPackError(
+      "INVALID_CONTEXT_PACK",
+      `The expanded context retrieval options are invalid: ${parsed.error.message}`,
+      400,
+    );
+  }
+  const options = parsed.data;
+  return withAgentContextMutation(
+    agentId,
+    async (assertCurrent) => {
+      const prepare = async (): Promise<SavedContextPack> => {
+        const binding = await getAgentContextPackBinding(agentId, owner);
+        assertCurrent();
+        if (binding.contextTokens === null) {
+          throw new ContextPackError(
+            "CONTEXT_PACK_UNSUPPORTED",
+            "The task driver cannot report active context usage for a safe attachment",
+          );
+        }
+        const available =
+          binding.maxTokens -
+          binding.contextTokens -
+          getContextPackPromptOverhead(prompt);
+        if (available < 1000) {
+          throw new ContextPackError(
+            "CONTEXT_PACK_TOO_LARGE",
+            "The complete task leaves too little space for a context pack and response reserve",
+          );
+        }
+        const request = {
+          ...options,
+          sessionId: agentId,
+          model: binding.model,
+          workingDirectory: binding.workingDirectory,
+          maxTokens: Math.min(options.maxTokens ?? 16000, available),
+        } as ContextPackRequest;
+        const pack = await buildContextPack(request);
+        assertCurrent();
+        const current = await getAgentContextPackBinding(agentId, owner);
+        assertCurrent();
+        if (!isDeepStrictEqual(binding, current)) {
+          throw new ContextPackError(
+            "CONTEXT_PACK_STALE",
+            "The task agent changed while its reference sources were being retrieved",
+          );
+        }
+        const failedSources = Object.entries(pack.metadata.sources)
+          .filter(
+            ([, source]) =>
+              source.status === "unavailable" || source.status === "error",
+          )
+          .map(([source]) => source);
+        if (failedSources.length > 0) {
+          throw new ContextPackError(
+            "CONTEXT_PACK_SOURCE_UNAVAILABLE",
+            `Task context could not be retrieved from: ${failedSources.join(", ")}`,
+            503,
+          );
+        }
+        const saved = saveContextPack(pack, binding);
+        // Count the complete rendered prompt before releasing the build lease.
+        // Send rechecks this same immutable artifact under a fresh admission lease.
+        composeContextPackPrompt(agentId, saved.id, binding, prompt);
+        return saved;
+      };
+      assertCurrent();
+      let rejectCancelled: (error: Error) => void = () => {};
+      const cancelled = new Promise<never>((_, reject) => {
+        rejectCancelled = reject;
+      });
+      const onAbort = () =>
+        rejectCancelled(new Error("Context pack preparation cancelled"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        // The builder and state captures are read-only and may not support
+        // cancellation. Release the lease promptly, then stop the owned agent.
+        // Every late continuation rechecks the aborted policy before any save;
+        // Promise.race also observes late rejections from those source reads.
+        return await Promise.race([prepare(), cancelled]);
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+    },
+    { respectPause: true, canProceed: () => !signal.aborted },
+  );
+}
+
 /**
  * Execute an agent_task step.
  */
@@ -1346,6 +1471,8 @@ async function executeAgentTask(
     // replacement during the idle gap before send would orphan the task.
     contextRotationBlocker: "pipeline_task",
   };
+  const contextPackOwner = Symbol("pipeline-task-context");
+  if (config.contextPack) spawnConfig.contextPackOwner = contextPackOwner;
   if (workspaceId) spawnConfig.workspaceId = workspaceId;
   if (config.routing) spawnConfig.routing = config.routing;
   if (config.provider) spawnConfig.provider = config.provider;
@@ -1359,6 +1486,8 @@ async function executeAgentTask(
   const timeoutMs = config.timeout ?? 3_600_000;
   let agentId: string | undefined;
   let spawning: ReturnType<typeof spawnAgent> | undefined;
+  let preparing: Promise<SavedContextPack> | undefined;
+  let contextPack: SavedContextPack | undefined;
   let detached = false;
   let completed = false;
   let termination: Promise<void> | undefined;
@@ -1405,18 +1534,53 @@ async function executeAgentTask(
     });
     const spawned = await Promise.race([spawning, stopped]);
 
+    if (config.contextPack) {
+      if (eventController.signal.aborted) {
+        throw new Error("Execution cancelled");
+      }
+      preparing = prepareAgentTaskContext(
+        spawned.agentId,
+        contextPackOwner,
+        config.contextPack,
+        prompt,
+        context,
+        eventController.signal,
+      );
+      contextPack = await Promise.race([preparing, stopped]);
+    }
+    if (eventController.signal.aborted) {
+      throw new Error("Execution cancelled");
+    }
+    const messageOptions = {
+      signal: eventController.signal,
+      ...(contextPack && {
+        contextPackId: contextPack.id,
+        contextPackOwner,
+      }),
+    };
+    const provenance = contextPack
+      ? {
+          contextPackId: contextPack.id,
+          contextPackDigest: contextPack.digest,
+          contextPackTokens: contextPack.renderedTokens,
+          contextPackSources: contextPack.metadata.sources,
+        }
+      : {};
+
     if (config.waitForCompletion === false) {
       const message = await Promise.race([
-        sendMessage(spawned.agentId, "user", prompt),
+        sendMessage(spawned.agentId, "user", prompt, messageOptions),
         stopped,
       ]);
-      if (signal?.aborted) throw new Error("Execution cancelled");
+      if (eventController.signal.aborted)
+        throw new Error("Execution cancelled");
       detached = true;
       releaseAgentContextRotationBlocker(spawned.agentId);
       return {
         agentId: spawned.agentId,
         messageId: message.messageId,
         status: "submitted",
+        ...provenance,
       };
     }
 
@@ -1427,16 +1591,20 @@ async function executeAgentTask(
       eventController.signal,
     );
     const [message, output] = await Promise.race([
-      Promise.all([sendMessage(spawned.agentId, "user", prompt), completion]),
+      Promise.all([
+        sendMessage(spawned.agentId, "user", prompt, messageOptions),
+        completion,
+      ]),
       stopped,
     ]);
-    if (signal?.aborted) throw new Error("Execution cancelled");
+    if (eventController.signal.aborted) throw new Error("Execution cancelled");
     completed = true;
 
     return {
       agentId: spawned.agentId,
       messageId: message.messageId,
       status: "completed",
+      ...provenance,
       text: output
         .filter((line) => line.type === "text" || line.type === "markdown")
         .map((line) => line.content)
@@ -1448,6 +1616,7 @@ async function executeAgentTask(
     signal?.removeEventListener("abort", onAbort);
     eventController.abort();
     await spawning?.catch(() => {});
+    await preparing?.catch(() => {});
     await cleanupAgent();
   }
 }
@@ -3690,6 +3859,9 @@ async function executeStep(
 
   // Determine if error is retryable
   const isRetryable = (error: unknown): boolean => {
+    // A fresh agent cannot repair invalid budgets, unavailable context telemetry,
+    // or stale ownership. Only retrieval outages merit automatic context retries.
+    if (error instanceof ContextPackError && error.status !== 503) return false;
     // Leaf steps own their retries. Retrying a control-flow container repeats
     // children that already completed and can duplicate external effects.
     if (["loop", "parallel", "conditional", "sub_pipeline"].includes(step.type))
@@ -3941,6 +4113,34 @@ function getRootStepIds(steps: PipelineStep[]): string[] {
         "INVALID_PIPELINE",
         `Step ${step.id} has a mismatched configuration type`,
       );
+    }
+    if (
+      step.config.type === "agent_task" &&
+      step.config.config.contextPack !== undefined
+    ) {
+      const options = ContextPackOptionsSchema.safeParse(
+        step.config.config.contextPack,
+      );
+      if (!options.success) {
+        throw new PipelineExecutionError(
+          "INVALID_PIPELINE",
+          `Step ${step.id} has invalid context pack options: ${options.error.message}`,
+        );
+      }
+      if (options.data.strategy) {
+        try {
+          createStrategy(
+            options.data.strategy as NonNullable<
+              ContextPackRequest["strategy"]
+            >,
+          );
+        } catch (error) {
+          throw new PipelineExecutionError(
+            "INVALID_PIPELINE",
+            `Step ${step.id} has an invalid context budget: ${String(error)}`,
+          );
+        }
+      }
     }
     if (
       step.timeout !== undefined &&
