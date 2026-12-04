@@ -8,13 +8,24 @@ import {
   type BaseDriverConfig,
   createDriverOptions,
 } from "../base-driver";
-import type {
-  Agent,
-  AgentConfig,
-  AgentEvent,
-  OutputLine,
-  SendResult,
+import {
+  type Agent,
+  type AgentConfig,
+  type AgentEvent,
+  type OutputLine,
+  PartialAgentSpawnError,
+  type SendResult,
 } from "../types";
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
 
 /**
  * Concrete implementation of BaseDriver for testing.
@@ -25,12 +36,17 @@ class TestDriver extends BaseDriver {
   public terminated = false;
   public interrupted = false;
   public healthyState = true;
+  public spawnCalls: string[] = [];
+  public spawnGate?: Promise<void>;
+  public terminateGate?: Promise<void>;
 
   protected async doHealthCheck(): Promise<boolean> {
     return this.healthyState;
   }
 
   protected async doSpawn(config: AgentConfig): Promise<Agent> {
+    this.spawnCalls.push(config.id);
+    if (this.spawnGate) await this.spawnGate;
     this.spawned = true;
     const now = new Date();
     return {
@@ -58,6 +74,7 @@ class TestDriver extends BaseDriver {
     _agentId: string,
     _graceful: boolean,
   ): Promise<void> {
+    if (this.terminateGate) await this.terminateGate;
     this.terminated = true;
   }
 
@@ -216,6 +233,187 @@ describe("BaseDriver", () => {
       await expect(
         limitedDriver.spawn(createTestConfig("agent-2")),
       ).rejects.toThrow("at capacity");
+    });
+
+    it("reserves capacity before concurrently requested native spawns settle", async () => {
+      const limited = new TestDriver({
+        ...config,
+        maxConcurrentAgents: 2,
+        stallThresholdMs: 0,
+      });
+      await limited.spawn(createTestConfig("active"));
+      const gate = deferred<void>();
+      limited.spawnGate = gate.promise;
+
+      const admitted = limited.spawn(createTestConfig("pending"));
+      const rejected = limited.spawn(createTestConfig("over-capacity"));
+      const outcomes = Promise.allSettled([admitted, rejected]);
+      gate.resolve();
+
+      expect((await outcomes).map((result) => result.status)).toEqual([
+        "fulfilled",
+        "rejected",
+      ]);
+      await expect(rejected).rejects.toThrow("at capacity");
+      expect(limited.spawnCalls).toEqual(["active", "pending"]);
+      expect((await limited.getState("pending")).id).toBe("pending");
+      await limited.terminate("active");
+      await limited.terminate("pending");
+    });
+
+    it("rejects a duplicate pending identity without replacing the first session", async () => {
+      const controlled = new TestDriver({ ...config, stallThresholdMs: 0 });
+      const gate = deferred<void>();
+      controlled.spawnGate = gate.promise;
+      const originalConfig = { ...createTestConfig(), name: "original" };
+      const original = controlled.spawn(originalConfig);
+      const duplicate = controlled.spawn({
+        ...originalConfig,
+        name: "duplicate",
+      });
+      const outcomes = Promise.allSettled([original, duplicate]);
+      // Caller-side reuse cannot move the pending admission to a different ID.
+      originalConfig.id = "caller-reused";
+      gate.resolve();
+
+      expect((await outcomes).map((result) => result.status)).toEqual([
+        "fulfilled",
+        "rejected",
+      ]);
+      await expect(duplicate).rejects.toThrow("already exists");
+      expect(controlled.spawnCalls).toEqual(["test-agent"]);
+      expect(await controlled.getState("test-agent")).toMatchObject({
+        id: "test-agent",
+        config: { id: "test-agent", name: "original" },
+      });
+      await expect(controlled.getState("caller-reused")).rejects.toThrow(
+        "Agent not found",
+      );
+      await controlled.terminate("test-agent");
+    });
+
+    it("releases a failed spawn reservation for retrying the same identity", async () => {
+      const limited = new TestDriver({
+        ...config,
+        maxConcurrentAgents: 1,
+        stallThresholdMs: 0,
+      });
+      const gate = deferred<void>();
+      limited.spawnGate = gate.promise;
+      const failed = limited.spawn(createTestConfig());
+      const outcome = Promise.allSettled([failed]);
+      gate.reject(new Error("native launch failed"));
+      await outcome;
+      await expect(failed).rejects.toThrow("native launch failed");
+
+      delete limited.spawnGate;
+      const retried = await limited.spawn(createTestConfig());
+      expect(retried.agent.id).toBe("test-agent");
+      await limited.terminate("test-agent");
+      await limited.spawn(createTestConfig("another-agent"));
+      await limited.terminate("another-agent");
+      expect(limited.spawnCalls).toEqual([
+        "test-agent",
+        "test-agent",
+        "another-agent",
+      ]);
+    });
+
+    it("counts retained partial-spawn ownership once and preserves it after rollback fails", async () => {
+      const retained = deferred<void>();
+      const rollback = deferred<void>();
+      class PartialSpawnDriver extends TestDriver {
+        protected override async doSpawn(config: AgentConfig): Promise<Agent> {
+          const agent = await super.doSpawn(config);
+          if (config.id !== "partial") return agent;
+          const failedAgent: Agent = { ...agent, activityState: "error" };
+          // Match native drivers that retain ownership before attempting cleanup.
+          this.agents.set(config.id, {
+            ...failedAgent,
+            outputBuffer: [],
+            eventSubscribers: new Set(),
+          });
+          retained.resolve();
+          await rollback.promise;
+          throw new PartialAgentSpawnError(
+            failedAgent,
+            new Error("native rollback failed"),
+          );
+        }
+      }
+      const limited = new PartialSpawnDriver({
+        ...config,
+        maxConcurrentAgents: 2,
+        stallThresholdMs: 0,
+      });
+      const partial = limited.spawn(createTestConfig("partial"));
+      const outcome = Promise.allSettled([partial]);
+      await retained.promise;
+      const second = await limited.spawn(createTestConfig("second"));
+      expect(second.agent.id).toBe("second");
+      await expect(limited.spawn(createTestConfig("third"))).rejects.toThrow(
+        "at capacity",
+      );
+
+      rollback.resolve();
+      await outcome;
+      await expect(partial).rejects.toBeInstanceOf(PartialAgentSpawnError);
+      expect((await limited.getState("partial")).activityState).toBe("error");
+      await expect(limited.spawn(createTestConfig("partial"))).rejects.toThrow(
+        "already exists",
+      );
+      await expect(limited.spawn(createTestConfig("third"))).rejects.toThrow(
+        "at capacity",
+      );
+
+      await limited.terminate("partial");
+      await limited.spawn(createTestConfig("third"));
+      await limited.terminate("second");
+      await limited.terminate("third");
+      expect(limited.spawnCalls).toEqual(["partial", "second", "third"]);
+    });
+
+    it("keeps terminating agents counted until their backend confirms shutdown", async () => {
+      const limited = new TestDriver({
+        ...config,
+        maxConcurrentAgents: 1,
+        stallThresholdMs: 0,
+      });
+      await limited.spawn(createTestConfig());
+      const termination = deferred<void>();
+      limited.terminateGate = termination.promise;
+      const stopping = limited.terminate("test-agent");
+      await expect(
+        limited.spawn(createTestConfig("next-agent")),
+      ).rejects.toThrow("at capacity");
+      termination.resolve();
+      await stopping;
+      await limited.spawn(createTestConfig("next-agent"));
+      await limited.terminate("next-agent");
+    });
+
+    it("keeps failed termination ownership reserved until a successful cleanup retry", async () => {
+      const limited = new TestDriver({
+        ...config,
+        maxConcurrentAgents: 1,
+        stallThresholdMs: 0,
+      });
+      await limited.spawn(createTestConfig());
+      const termination = deferred<void>();
+      limited.terminateGate = termination.promise;
+      const stopping = limited.terminate("test-agent");
+      const outcome = Promise.allSettled([stopping]);
+      termination.reject(new Error("native process is still alive"));
+      await outcome;
+      await expect(stopping).rejects.toThrow("native process is still alive");
+      await expect(
+        limited.spawn(createTestConfig("next-agent")),
+      ).rejects.toThrow("at capacity");
+      expect((await limited.getState("test-agent")).id).toBe("test-agent");
+      delete limited.terminateGate;
+      await limited.terminate("test-agent");
+      await limited.spawn(createTestConfig("next-agent"));
+      await limited.terminate("next-agent");
     });
   });
 

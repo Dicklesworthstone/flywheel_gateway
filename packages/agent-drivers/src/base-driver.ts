@@ -117,6 +117,7 @@ export abstract class BaseDriver implements AgentDriver {
   protected readonly capabilities: DriverCapabilities;
   protected readonly config: BaseDriverConfig;
   protected agents = new Map<string, InternalAgentState>();
+  private readonly pendingSpawns = new Set<string>();
 
   constructor(config: BaseDriverConfig) {
     this.driverId = config.driverId;
@@ -177,40 +178,55 @@ export abstract class BaseDriver implements AgentDriver {
   }
 
   async spawn(config: AgentConfig): Promise<SpawnResult> {
-    // Check capacity
-    if (this.agents.size >= this.config.maxConcurrentAgents) {
+    // Pin the requested identity before yielding to a backend. A caller may
+    // reuse its config object while native creation is still in progress.
+    const spawnConfig = { ...config };
+    const agentId = spawnConfig.id;
+    if (this.agents.has(agentId) || this.pendingSpawns.has(agentId)) {
+      throw new Error(`Agent with ID ${agentId} already exists or is spawning`);
+    }
+
+    // A backend may retain a partially created agent while rollback is pending.
+    // Count that ID once, and keep its capacity occupied if rollback fails.
+    const occupiedIds = new Set([...this.agents.keys(), ...this.pendingSpawns]);
+    if (occupiedIds.size >= this.config.maxConcurrentAgents) {
       throw new Error(
         `Driver ${this.driverId} at capacity (${this.config.maxConcurrentAgents} agents)`,
       );
     }
 
-    // Check for duplicate ID
-    if (this.agents.has(config.id)) {
-      throw new Error(`Agent with ID ${config.id} already exists`);
+    // Reserve before the first await; checking only this.agents allows parallel
+    // requests to create duplicate sessions or exceed the configured limit.
+    this.pendingSpawns.add(agentId);
+    try {
+      const agent = await this.doSpawn(spawnConfig);
+
+      // Initialize internal state
+      const internalState: InternalAgentState = {
+        ...agent,
+        outputBuffer: [],
+        eventSubscribers: new Set(),
+      };
+
+      // Set up stall detection
+      if (this.config.stallThresholdMs > 0) {
+        internalState.stallCheckInterval = setInterval(
+          () => this.checkStall(agentId),
+          this.config.stallThresholdMs / 2,
+        );
+      }
+
+      this.agents.set(agentId, internalState);
+      this.updateContextHealth(agentId, internalState);
+
+      return {
+        agent: { ...agent, contextHealth: internalState.contextHealth },
+      };
+    } finally {
+      // Do not erase backend-owned state on failure: it may be the only handle
+      // available to retry cleanup of a partially spawned external process.
+      this.pendingSpawns.delete(agentId);
     }
-
-    // Spawn via concrete implementation
-    const agent = await this.doSpawn(config);
-
-    // Initialize internal state
-    const internalState: InternalAgentState = {
-      ...agent,
-      outputBuffer: [],
-      eventSubscribers: new Set(),
-    };
-
-    // Set up stall detection
-    if (this.config.stallThresholdMs > 0) {
-      internalState.stallCheckInterval = setInterval(
-        () => this.checkStall(config.id),
-        this.config.stallThresholdMs / 2,
-      );
-    }
-
-    this.agents.set(config.id, internalState);
-    this.updateContextHealth(config.id, internalState);
-
-    return { agent: { ...agent, contextHealth: internalState.contextHealth } };
   }
 
   async getState(agentId: string): Promise<AgentState> {
