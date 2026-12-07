@@ -14,20 +14,39 @@
 
 import { ulid } from "ulid";
 import { z } from "zod";
+import { sqlite } from "../db";
+import { kvClearNamespace, kvGet, kvSet } from "./kv-persistence.service";
 
 // ============================================================================
 // Schemas & Types
 // ============================================================================
 
 export const CheckpointStateInputSchema = z.object({
-  id: z.string().optional(),
+  id: z.string().min(1).optional(),
   sessionId: z.string().min(1),
-  files: z.record(z.string(), z.string()).default({}),
+  // Paths are data, including legal filenames such as "constructor".
+  files: z
+    .custom<Record<string, string>>(
+      (value) =>
+        isDictionary(value) &&
+        Object.values(value).every((entry) => typeof entry === "string"),
+      "Expected a map of file paths to string content",
+    )
+    .default({}),
   contextTokens: z.number().int().min(0).default(0),
   toolCalls: z.array(z.string()).default([]),
   decisions: z.array(z.string()).default([]),
-  metadata: z.record(z.string(), z.unknown()).default({}),
+  metadata: z.custom<Record<string, unknown>>(isDictionary).default({}),
 });
+
+function isDictionary(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (Object.getPrototypeOf(value) === Object.prototype ||
+      Object.getPrototypeOf(value) === null)
+  );
+}
 
 export type CheckpointState = z.infer<typeof CheckpointStateInputSchema> & {
   id: string;
@@ -54,7 +73,9 @@ export interface CheckpointDelta {
   modifications: DeltaEntry[];
   deletions: string[];
   contextTokensDelta: number;
+  toolCallsPrefix: number;
   addedToolCalls: string[];
+  decisionsPrefix: number;
   addedDecisions: string[];
   timestamp: string;
 }
@@ -85,14 +106,82 @@ export interface CheckpointDiffResult {
 // State Stores
 // ============================================================================
 
-const checkpointsById = new Map<string, CheckpointState>();
-const checkpointsBySession = new Map<string, CheckpointState[]>();
-const fullStateCache = new Map<
-  string,
-  z.infer<typeof CheckpointStateInputSchema>
->();
+type Snapshot = z.infer<typeof CheckpointStateInputSchema>;
+type StoredCheckpoint = {
+  sessionId: string;
+  sequence: number;
+  depth: number;
+} & (
+  | { snapshot: Snapshot }
+  | { delta: CheckpointDelta; metadata: Snapshot["metadata"] }
+);
+
+const checkpointNamespace = "incremental_checkpoints_v1";
+const headNamespace = "incremental_checkpoint_heads_v1";
+const required = { required: true };
+
+export class CheckpointIdConflictError extends Error {}
+
+function readStored(id: string): StoredCheckpoint | undefined {
+  return kvGet<StoredCheckpoint>(checkpointNamespace, id, required);
+}
+
+function commonPrefix(current: string[], previous: string[]): number {
+  let length = 0;
+  while (
+    length < current.length &&
+    length < previous.length &&
+    current[length] === previous[length]
+  )
+    length++;
+  return length;
+}
 
 const MAX_DELTA_CHAIN_LENGTH = 5;
+
+function changedFiles(
+  before: Snapshot["files"],
+  after: Snapshot["files"],
+): CheckpointDiffResult["fileChanges"] {
+  const added: string[] = [];
+  const modified: string[] = [];
+  for (const [path, content] of Object.entries(after)) {
+    if (!Object.hasOwn(before, path)) added.push(path);
+    else if (before[path] !== content) modified.push(path);
+  }
+  return {
+    added,
+    modified,
+    deleted: Object.keys(before).filter((path) => !Object.hasOwn(after, path)),
+  };
+}
+
+function buildDelta(
+  previousId: string,
+  before: Snapshot,
+  after: Snapshot,
+  sequence: number,
+  timestamp: string,
+): CheckpointDelta {
+  const changes = changedFiles(before.files, after.files);
+  const entry = (key: string): DeltaEntry => ({ key, value: after.files[key] });
+  const toolCallsPrefix = commonPrefix(after.toolCalls, before.toolCalls);
+  const decisionsPrefix = commonPrefix(after.decisions, before.decisions);
+  return {
+    id: `chkd_${ulid()}`,
+    baseCheckpointId: previousId,
+    sequence,
+    additions: changes.added.map(entry),
+    modifications: changes.modified.map(entry),
+    deletions: changes.deleted,
+    contextTokensDelta: after.contextTokens - before.contextTokens,
+    toolCallsPrefix,
+    addedToolCalls: after.toolCalls.slice(toolCallsPrefix),
+    decisionsPrefix,
+    addedDecisions: after.decisions.slice(decisionsPrefix),
+    timestamp,
+  };
+}
 
 // ============================================================================
 // Incremental Checkpoint Streaming (bd-1qxhc)
@@ -104,134 +193,145 @@ export function createIncrementalCheckpoint(
 ): CheckpointState {
   const parsed = CheckpointStateInputSchema.parse(input);
   const id = parsed.id ?? `chk_${ulid()}`;
-  const sessionList = checkpointsBySession.get(parsed.sessionId) ?? [];
-  const sequence = sessionList.length + 1;
   const maxChain = options?.maxChainLength ?? MAX_DELTA_CHAIN_LENGTH;
+  if (!Number.isSafeInteger(maxChain) || maxChain < 1)
+    throw new RangeError("maxChainLength must be a positive integer");
 
-  const prevCheckpoint = sessionList[sessionList.length - 1];
-  const prevState = prevCheckpoint
-    ? fullStateCache.get(prevCheckpoint.id)
-    : undefined;
+  // Selecting the parent and publishing the new head are one SQLite write.
+  // Independent gateways therefore agree on a single sequence per session.
+  return sqlite
+    .transaction(() => {
+      if (readStored(id))
+        throw new CheckpointIdConflictError(`Checkpoint ${id} already exists`);
+      const previousId = kvGet<string>(
+        headNamespace,
+        parsed.sessionId,
+        required,
+      );
+      const previous =
+        previousId === undefined ? undefined : readStored(previousId);
+      if (
+        previousId !== undefined &&
+        (!previous || previous.sessionId !== parsed.sessionId)
+      )
+        throw new Error("Invalid incremental checkpoint head");
+      const sequence = (previous?.sequence ?? 0) + 1;
+      const fullRow = {
+        sessionId: parsed.sessionId,
+        sequence,
+        depth: 0,
+        snapshot: parsed,
+      };
+      const fullSizeBytes = Buffer.byteLength(JSON.stringify(fullRow));
+      let row: StoredCheckpoint = fullRow;
+      let delta: CheckpointDelta | undefined;
+      const createdAt = new Date().toISOString();
 
-  // Periodic full snapshot every maxChainLength steps or on first checkpoint
-  const isFullSnapshot =
-    !prevCheckpoint || !prevState || (sequence - 1) % maxChain === 0;
-
-  const fullSerialized = JSON.stringify(parsed);
-  const fullSizeBytes = Buffer.byteLength(fullSerialized, "utf8");
-
-  let delta: CheckpointDelta | undefined;
-  let storedSizeBytes = fullSizeBytes;
-
-  if (!isFullSnapshot && prevCheckpoint && prevState) {
-    const additions: DeltaEntry[] = [];
-    const modifications: DeltaEntry[] = [];
-    const deletions: string[] = [];
-
-    for (const [filePath, content] of Object.entries(parsed.files)) {
-      if (!(filePath in prevState.files)) {
-        additions.push({ key: filePath, value: content });
-      } else if (prevState.files[filePath] !== content) {
-        modifications.push({ key: filePath, value: content });
+      if (
+        previous &&
+        previousId !== undefined &&
+        previous.depth < maxChain - 1
+      ) {
+        delta = buildDelta(
+          previousId,
+          materialize(previousId, previous),
+          parsed,
+          sequence,
+          createdAt,
+        );
+        row = {
+          sessionId: parsed.sessionId,
+          sequence,
+          depth: previous.depth + 1,
+          delta,
+          metadata: parsed.metadata,
+        };
       }
-    }
 
-    for (const filePath of Object.keys(prevState.files)) {
-      if (!(filePath in parsed.files)) {
-        deletions.push(filePath);
-      }
-    }
+      const storedSizeBytes = delta
+        ? Buffer.byteLength(JSON.stringify(row))
+        : fullSizeBytes;
+      const compressionRatio = Number(
+        (storedSizeBytes / fullSizeBytes).toFixed(4),
+      );
 
-    delta = {
-      id: `chkd_${ulid()}`,
-      baseCheckpointId: prevCheckpoint.id,
-      sequence,
-      additions,
-      modifications,
-      deletions,
-      contextTokensDelta: parsed.contextTokens - prevState.contextTokens,
-      addedToolCalls: parsed.toolCalls.slice(prevState.toolCalls.length),
-      addedDecisions: parsed.decisions.slice(prevState.decisions.length),
-      timestamp: new Date().toISOString(),
-    };
+      const checkpoint: CheckpointState = {
+        ...parsed,
+        id,
+        sequence,
+        isFullSnapshot: !delta,
+        baseCheckpointId: previousId ?? null,
+        ...(delta !== undefined && { delta }),
+        fullSizeBytes,
+        storedSizeBytes,
+        compressionRatio,
+        createdAt,
+      };
 
-    storedSizeBytes = Buffer.byteLength(JSON.stringify(delta), "utf8");
-  }
-
-  const compressionRatio =
-    fullSizeBytes > 0
-      ? Number((storedSizeBytes / fullSizeBytes).toFixed(4))
-      : 1;
-
-  const checkpoint: CheckpointState = {
-    ...parsed,
-    id,
-    sequence,
-    isFullSnapshot,
-    baseCheckpointId: prevCheckpoint?.id ?? null,
-    ...(delta !== undefined && { delta }),
-    fullSizeBytes,
-    storedSizeBytes,
-    compressionRatio,
-    createdAt: new Date().toISOString(),
-  };
-
-  checkpointsById.set(id, checkpoint);
-  fullStateCache.set(id, structuredClone(parsed));
-  sessionList.push(checkpoint);
-  checkpointsBySession.set(parsed.sessionId, sessionList);
-
-  return checkpoint;
+      kvSet(checkpointNamespace, id, row, required);
+      kvSet(headNamespace, parsed.sessionId, id, required);
+      return checkpoint;
+    })
+    .immediate();
 }
 
 export function reconstructCheckpointState(
   checkpointId: string,
 ): z.infer<typeof CheckpointStateInputSchema> | undefined {
-  const target = checkpointsById.get(checkpointId);
-  if (!target) return undefined;
+  return sqlite.transaction(() => {
+    const target = readStored(checkpointId);
+    return target && materialize(checkpointId, target);
+  })();
+}
 
-  // Walk back to nearest full snapshot in chain
-  const chain: CheckpointState[] = [];
-  let cursor: CheckpointState | undefined = target;
-  while (cursor) {
-    chain.unshift(cursor);
-    if (cursor.isFullSnapshot || !cursor.baseCheckpointId) break;
-    cursor = checkpointsById.get(cursor.baseCheckpointId);
+function materialize(checkpointId: string, target: StoredCheckpoint): Snapshot {
+  const chain: CheckpointDelta[] = [];
+  let cursor = target;
+  while ("delta" in cursor) {
+    chain.push(cursor.delta);
+    const parent = readStored(cursor.delta.baseCheckpointId);
+    if (
+      !parent ||
+      parent.sessionId !== target.sessionId ||
+      parent.sequence !== cursor.sequence - 1 ||
+      parent.depth !== cursor.depth - 1 ||
+      parent.depth < 0
+    )
+      throw new Error(
+        `Broken incremental checkpoint chain for ${checkpointId}`,
+      );
+    cursor = parent;
   }
 
-  const base = chain[0];
-  if (!base) return undefined;
-
-  const reconstructedFiles: Record<string, string> = { ...base.files };
-  let contextTokens = base.contextTokens;
-  const toolCalls = [...base.toolCalls];
-  const decisions = [...base.decisions];
-
-  for (let i = 1; i < chain.length; i++) {
-    const step = chain[i]!;
-    if (!step.delta) continue;
-    for (const add of step.delta.additions) {
-      reconstructedFiles[add.key] = String(add.value);
-    }
-    for (const mod of step.delta.modifications) {
-      reconstructedFiles[mod.key] = String(mod.value);
-    }
-    for (const del of step.delta.deletions) {
-      delete reconstructedFiles[del];
-    }
-    contextTokens += step.delta.contextTokensDelta;
-    toolCalls.push(...step.delta.addedToolCalls);
-    decisions.push(...step.delta.addedDecisions);
+  const base = cursor.snapshot;
+  // A null prototype permits every legal filename to be applied as ordinary data.
+  const files: Record<string, string> = Object.assign(
+    Object.create(null),
+    base.files,
+  );
+  let { contextTokens, toolCalls, decisions } = base;
+  for (const delta of chain.reverse()) {
+    for (const entry of delta.additions) files[entry.key] = String(entry.value);
+    for (const entry of delta.modifications)
+      files[entry.key] = String(entry.value);
+    for (const path of delta.deletions) delete files[path];
+    contextTokens += delta.contextTokensDelta;
+    toolCalls = toolCalls
+      .slice(0, delta.toolCallsPrefix)
+      .concat(delta.addedToolCalls);
+    decisions = decisions
+      .slice(0, delta.decisionsPrefix)
+      .concat(delta.addedDecisions);
   }
 
   return {
-    id: target.id,
+    id: checkpointId,
     sessionId: target.sessionId,
-    files: reconstructedFiles,
+    files: { ...files },
     contextTokens,
     toolCalls,
     decisions,
-    metadata: target.metadata,
+    metadata: "delta" in target ? target.metadata : base.metadata,
   };
 }
 
@@ -247,32 +347,9 @@ export function computeCheckpointDiff(
   const toState = reconstructCheckpointState(toId);
   if (!fromState || !toState) return undefined;
 
-  const added: string[] = [];
-  const modified: string[] = [];
-  const deleted: string[] = [];
-
-  for (const [path, content] of Object.entries(toState.files)) {
-    if (!(path in fromState.files)) {
-      added.push(path);
-    } else if (fromState.files[path] !== content) {
-      modified.push(path);
-    }
-  }
-
-  for (const path of Object.keys(fromState.files)) {
-    if (!(path in toState.files)) {
-      deleted.push(path);
-    }
-  }
-
-  const addedTools = toState.toolCalls.filter(
-    (t) => !fromState.toolCalls.includes(t),
-  );
-  const removedTools = fromState.toolCalls.filter(
-    (t) => !toState.toolCalls.includes(t),
-  );
-  const addedDecisions = toState.decisions.filter(
-    (d) => !fromState.decisions.includes(d),
+  const { added, modified, deleted } = changedFiles(
+    fromState.files,
+    toState.files,
   );
 
   return {
@@ -289,17 +366,28 @@ export function computeCheckpointDiff(
       deltaTokens: toState.contextTokens - fromState.contextTokens,
     },
     toolCallDelta: {
-      added: addedTools,
-      removed: removedTools,
+      added: addedEntries(fromState.toolCalls, toState.toolCalls),
+      removed: addedEntries(toState.toolCalls, fromState.toolCalls),
     },
     decisionNotesDelta: {
-      added: addedDecisions,
+      added: addedEntries(fromState.decisions, toState.decisions),
     },
   };
 }
 
+/** Preserve duplicate calls and notes, matching each prior occurrence at most once. */
+function addedEntries(before: string[], after: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const value of before) counts.set(value, (counts.get(value) ?? 0) + 1);
+  return after.filter((value) => {
+    const remaining = counts.get(value) ?? 0;
+    if (remaining === 0) return true;
+    counts.set(value, remaining - 1);
+    return false;
+  });
+}
+
 export function clearCheckpointDeltasForTesting(): void {
-  checkpointsById.clear();
-  checkpointsBySession.clear();
-  fullStateCache.clear();
+  kvClearNamespace(checkpointNamespace);
+  kvClearNamespace(headNamespace);
 }

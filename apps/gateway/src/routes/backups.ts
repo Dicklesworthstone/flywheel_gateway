@@ -22,6 +22,7 @@ import {
   runRetentionPurgeJob,
 } from "../services/backup-restore.service";
 import {
+  CheckpointIdConflictError,
   CheckpointStateInputSchema,
   computeCheckpointDiff,
   createIncrementalCheckpoint,
@@ -182,13 +183,19 @@ backups.post("/checkpoints", async (c) => {
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-  const chk = createIncrementalCheckpoint(parsed.data);
-  return sendCreated(
-    c,
-    "incremental_checkpoint",
-    chk,
-    `/backups/checkpoints/${chk.id}`,
-  );
+  try {
+    const chk = createIncrementalCheckpoint(parsed.data);
+    return sendCreated(
+      c,
+      "incremental_checkpoint",
+      chk,
+      `/backups/checkpoints/${encodeURIComponent(chk.id)}`,
+    );
+  } catch (error) {
+    if (error instanceof CheckpointIdConflictError)
+      return sendError(c, "CHECKPOINT_ALREADY_EXISTS", error.message, 409);
+    throw error;
+  }
 });
 
 backups.get("/checkpoints/:id", (c) => {
