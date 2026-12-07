@@ -22,6 +22,10 @@ const scenarios = [
   "shutdown-preparation",
   "shutdown-parallel",
   "overlap",
+  "sync-claim-scope",
+  "sync-pending-release",
+  "sync-approval",
+  "sync-legacy-claim",
   "recovery-review",
   "recovery-cas",
   "recovery-invalid",
@@ -117,9 +121,8 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
 
   // Real migrations and service instances run in a separate process, isolated
   // from the module mocks used by the rest of the gateway test suite.
-  const { db, fleetRepos, agentSweepSessions, agentSweepPlans } = await import(
-    "../db"
-  );
+  const { db, fleetRepos, fleetSyncOps, agentSweepSessions, agentSweepPlans } =
+    await import("../db");
   const sweep = await import("../services/ru-sweep.service");
   const maintenance = await import("../services/maintenance.service");
   const directory = mkdtempSync(join(tmpdir(), "flywheel-ru-test-"));
@@ -778,6 +781,198 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
     await assert.rejects(
       sweep.startAgentSweep("operator", { targetRepos: ["second"] }),
       sweep.SweepConflictError,
+    );
+    assert.deepEqual(await calls(), []);
+  } else if (scenario === "sync-claim-scope") {
+    const firstPath = join(directory, "checkouts", "first");
+    const aliasPath = join(directory, "checkouts", "sync-alias");
+    symlinkSync(firstPath, aliasPath, "dir");
+    await db.insert(fleetRepos).values({
+      id: "sync-alias",
+      owner: "test",
+      name: "sync-alias",
+      fullName: "test/sync-alias",
+      url: "https://example.invalid/test/sync-alias",
+      localPath: aliasPath,
+      isCloned: true,
+      addedAt: new Date(),
+    });
+    await db.insert(fleetSyncOps).values({
+      id: "sync-claim",
+      repoId: "first",
+      repoFullName: "test/first",
+      operation: "pull",
+      status: "running",
+      correlationId: "other-gateway-sync",
+      createdAt: new Date(),
+      executionReceipt: {
+        version: 1,
+        checkoutPath: firstPath,
+        owner: null,
+        dispatchStarted: false,
+        dispatchPending: false,
+        processes: [],
+      },
+    });
+    for (const id of ["first", "sync-alias"]) {
+      await assert.rejects(
+        sweep.startAgentSweep("operator", { targetRepos: [id] }),
+        sweep.SweepConflictError,
+      );
+    }
+    await db
+      .update(fleetRepos)
+      .set({ localPath: join(directory, "checkouts", "second") })
+      .where(eq(fleetRepos.id, "first"));
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["sync-alias"] }),
+      sweep.SweepConflictError,
+    );
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+      sweep.SweepConflictError,
+    );
+    const unrelated = await sweep.startAgentSweep("operator", {
+      targetRepos: ["second"],
+    });
+    await sweep.cancelSweepSession(unrelated.id);
+    assert.equal(
+      db
+        .select()
+        .from(fleetSyncOps)
+        .where(eq(fleetSyncOps.id, "sync-claim"))
+        .get()?.status,
+      "running",
+    );
+    assert.deepEqual(await calls(), []);
+  } else if (scenario === "sync-pending-release") {
+    await db.insert(fleetSyncOps).values({
+      id: "queued-sync",
+      repoId: "first",
+      repoFullName: "test/first",
+      operation: "pull",
+      status: "pending",
+      correlationId: "other-gateway-sync",
+      createdAt: new Date(),
+      executionReceipt: {
+        version: 1,
+        checkoutPath: join(directory, "checkouts", "first"),
+        owner: null,
+        dispatchStarted: false,
+        dispatchPending: false,
+        processes: [],
+      },
+    });
+    await assert.rejects(
+      sweep.startAgentSweep("operator", {
+        targetRepos: ["first"],
+        autoApprove: true,
+      }),
+      sweep.SweepConflictError,
+    );
+    assert.equal(db.select().from(agentSweepSessions).all().length, 0);
+    for (const status of ["success", "failed", "cancelled"]) {
+      await db
+        .update(fleetSyncOps)
+        .set({ status, completedAt: new Date() })
+        .where(eq(fleetSyncOps.id, "queued-sync"));
+      const next = await sweep.startAgentSweep("operator", {
+        targetRepos: ["first"],
+      });
+      await sweep.cancelSweepSession(next.id);
+    }
+    assert.deepEqual(await calls(), []);
+  } else if (scenario === "sync-approval") {
+    const pending = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+      dryRun: true,
+    });
+    // Models a pre-existing claim made by another process before shared fencing.
+    await db.insert(fleetSyncOps).values({
+      id: "approval-sync",
+      repoId: "first",
+      repoFullName: "test/first",
+      operation: "pull",
+      status: "running",
+      correlationId: "other-gateway-sync",
+      createdAt: new Date(),
+      executionReceipt: {
+        version: 1,
+        checkoutPath: join(directory, "checkouts", "first"),
+        owner: null,
+        dispatchStarted: false,
+        dispatchPending: false,
+        processes: [],
+      },
+    });
+    await assert.rejects(
+      sweep.approveSweepSession(pending.id, "reviewer"),
+      sweep.SweepConflictError,
+    );
+    assert.equal((await sweep.getSweepSession(pending.id))?.status, "pending");
+    assert.equal((await sweep.getSweepSession(pending.id))?.startedAt, null);
+    assert.deepEqual(await calls(), []);
+    await db
+      .update(fleetSyncOps)
+      .set({ status: "success", completedAt: new Date() })
+      .where(eq(fleetSyncOps.id, "approval-sync"));
+    await sweep.approveSweepSession(pending.id, "reviewer");
+    await waitForStatus(pending.id, "completed");
+    assert.equal(
+      (await calls()).filter((call) => call.mode === "plan").length,
+      1,
+    );
+  } else if (scenario === "sync-legacy-claim") {
+    await db.insert(fleetSyncOps).values({
+      id: "legacy-sync",
+      repoId: "first",
+      repoFullName: "test/first",
+      operation: "pull",
+      status: "running",
+      correlationId: "old-gateway-sync",
+      createdAt: new Date(),
+    });
+    await db
+      .update(fleetRepos)
+      .set({ localPath: join(directory, "checkouts", "second") })
+      .where(eq(fleetRepos.id, "first"));
+    const receipts = [
+      null,
+      {
+        version: 1 as const,
+        checkoutPath: null,
+        owner: null,
+        dispatchStarted: false,
+        dispatchPending: false,
+        processes: [],
+      },
+      {
+        version: 1 as const,
+        checkoutPath: "relative-checkout",
+        owner: null,
+        dispatchStarted: false,
+        dispatchPending: false,
+        processes: [],
+      },
+    ];
+    for (const executionReceipt of receipts) {
+      await db
+        .update(fleetSyncOps)
+        .set({ executionReceipt })
+        .where(eq(fleetSyncOps.id, "legacy-sync"));
+      await assert.rejects(
+        sweep.startAgentSweep("operator", { targetRepos: ["second"] }),
+        sweep.SweepConflictError,
+      );
+    }
+    assert.equal(db.select().from(agentSweepSessions).all().length, 0);
+    assert.equal(
+      db
+        .select()
+        .from(fleetSyncOps)
+        .where(eq(fleetSyncOps.id, "legacy-sync"))
+        .get()?.status,
+      "running",
     );
     assert.deepEqual(await calls(), []);
   } else if (scenario === "recovery-review") {

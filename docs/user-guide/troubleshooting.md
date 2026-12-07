@@ -305,3 +305,19 @@ Upgrade the database through the normal migration command before using this
 feature. Migration `0028_fleet_sync_execution_receipts` adds nullable execution
 receipts; existing operation history remains intact and is reviewed as legacy
 work when no original execution evidence exists.
+
+## A sync and sweep target the same checkout
+
+Syncs and sweeps share durable checkout reservations. Admission checks both kinds
+of work in the same SQLite transaction that records the new claim, including
+when separate gateway processes use the same database. A pending sync, pending
+sweep, active worker, or interrupted sweep can reserve a checkout. Repository
+aliases and later registration changes cannot bypass its original saved path.
+
+The conflict response identifies unfinished work; inspect its owning session
+before starting more work there. Unrelated known checkouts remain available.
+Unknown legacy checkout claims block admission until resolved through the
+appropriate recovery flow. Sweep approval rechecks these reservations before it
+starts a worker, so approval cannot override an intervening sync claim. These
+checks coordinate gateway-admitted work; independently launched external tools
+do not participate in the gateway's database reservations.

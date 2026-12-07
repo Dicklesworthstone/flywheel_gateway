@@ -30,6 +30,10 @@ import {
   fleetSyncOps,
 } from "../db/schema";
 import { getCorrelationId } from "../middleware/correlation";
+import {
+  findFleetCheckoutConflict,
+  parseFleetSyncExecutionReceipt as parseExecutionReceipt,
+} from "./fleet-checkout-claims";
 import { logger } from "./logger";
 import { getMaintenanceState } from "./maintenance.service";
 import {
@@ -192,60 +196,6 @@ const activeSessions = new Map<string, ActiveSyncSession>();
 const activePreparations = new Set<ActiveSyncSession>();
 // Reserve pending repositories too, before any worker yields to the event loop.
 const repositoryOwners = new Map<string, string>();
-
-const processScopeSchema = z.object({
-  bootId: z.string().min(1).max(128).nullable(),
-  startTicks: z.string().regex(/^\d+$/).nullable(),
-  pidNamespace: z.string().min(1).max(128).nullable(),
-});
-const executionReceiptSchema = z
-  .object({
-    version: z.literal(1),
-    checkoutPath: z
-      .string()
-      .min(1)
-      .max(4096)
-      .refine((path) => isAbsolute(path) && !path.includes("\0"))
-      .nullable(),
-    owner: processScopeSchema
-      .extend({
-        instanceId: z.string().min(1).max(128),
-        hostname: z.string().min(1).max(255),
-        pid: z.number().int().positive(),
-      })
-      .passthrough()
-      .nullable(),
-    dispatchStarted: z.boolean(),
-    dispatchPending: z.boolean(),
-    processes: z
-      .array(
-        processScopeSchema
-          .extend({
-            pid: z.number().int().positive(),
-            processGroupId: z.number().int().min(2).nullable(),
-          })
-          .passthrough(),
-      )
-      .max(64),
-    resolution: z
-      .object({
-        outcome: z.enum(["success", "failed"]),
-        reviewedBy: z.string().min(1),
-        reviewedAt: z.string().datetime(),
-        notes: z.string().min(1),
-        verification: z.enum(["processes_absent", "operator_reviewed"]),
-      })
-      .passthrough()
-      .optional(),
-  })
-  .passthrough();
-
-function parseExecutionReceipt(
-  value: unknown,
-): FleetSyncExecutionReceipt | null {
-  const parsed = executionReceiptSchema.safeParse(value);
-  return parsed.success ? (parsed.data as FleetSyncExecutionReceipt) : null;
-}
 
 function readProcessScope(): {
   bootId: string | null;
@@ -993,12 +943,6 @@ export async function startFleetSync(
     };
   });
 
-  const targetPaths = new Set(targets.map((target) => target.path));
-  const conflictRepoIds = new Set(targets.map((target) => target.repo.id));
-  for (const [repoId, path] of canonicalPaths) {
-    if (targetPaths.has(path)) conflictRepoIds.add(repoId);
-  }
-
   requireSyncAdmission();
   const claimedKeys = new Set<string>();
   for (const target of targets) {
@@ -1042,32 +986,15 @@ export async function startFleetSync(
             "Fleet checkout registrations changed during sync admission; retry the request",
           );
         }
-        const outstanding = tx
-          .select({
-            repoId: fleetSyncOps.repoId,
-            repoFullName: fleetSyncOps.repoFullName,
-            sessionId: fleetSyncOps.correlationId,
-            localPath: fleetRepos.localPath,
-            executionReceipt: fleetSyncOps.executionReceipt,
-          })
-          .from(fleetSyncOps)
-          .leftJoin(fleetRepos, eq(fleetSyncOps.repoId, fleetRepos.id))
-          .where(inArray(fleetSyncOps.status, ["pending", "running"]))
-          .all()
-          .find((operation) => {
-            if (operation.repoId && conflictRepoIds.has(operation.repoId))
-              return true;
-            const receipt = parseExecutionReceipt(operation.executionReceipt);
-            if (receipt?.checkoutPath)
-              return targetPaths.has(receipt.checkoutPath);
-            // A changed registration cannot erase an immutable checkout claim.
-            // Today's registration cannot prove a legacy operation's target.
-            // Unknown checkout claims block the fleet until reviewed explicitly.
-            return true;
-          });
+        const outstanding = findFleetCheckoutConflict(
+          tx,
+          Object.fromEntries(
+            targets.map((target) => [target.repo.id, target.path]),
+          ),
+        );
         if (outstanding)
           throw new SyncStateError(
-            `${outstanding.repoFullName} has unfinished sync ${outstanding.sessionId}${outstanding.localPath ? "" : " without a recorded checkout path"}; confirm its process outcome before starting another sync`,
+            `An unfinished ${outstanding.kind} ${outstanding.sessionId ?? outstanding.id}${outstanding.reason === "unknown_checkout" ? " without a recorded checkout path" : ""} reserves this checkout; review its outcome before starting another sync`,
           );
         // Commit default-path ownership with the journal claim. A preview
         // records its own operation, but never edits checkout registration.

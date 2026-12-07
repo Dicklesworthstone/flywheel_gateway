@@ -48,14 +48,24 @@ const scenarios = [
   "recovery-identities",
   "recovery-checkout",
   "recovery-dispatch-journal",
+  "sweep-claim-admission",
+  "sweep-claim-legacy",
+  "mixed-worker-race",
 ] as const;
 type Scenario = (typeof scenarios)[number];
 
 async function exerciseSync(scenario: Scenario): Promise<void> {
   const directory = mkdtempSync(join(tmpdir(), "flywheel-ru-sync-"));
-  if (["cross-worker-alias", "cross-worker-default-alias"].includes(scenario))
+  if (
+    [
+      "cross-worker-alias",
+      "cross-worker-default-alias",
+      "mixed-worker-race",
+    ].includes(scenario)
+  )
     process.env["DB_FILE_NAME"] = join(directory, "gateway.sqlite");
-  const { db, sqlite, fleetRepos, fleetSyncOps } = await import("../db");
+  const { db, sqlite, fleetRepos, fleetSyncOps, agentSweepSessions } =
+    await import("../db");
   const { eq } = await import("drizzle-orm");
   const sync = await import("../services/ru-sync.service");
   const callsFile = join(directory, "calls.jsonl");
@@ -169,7 +179,7 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
       'const record = value => appendFileSync(process.env.RU_SYNC_TEST_CALLS, JSON.stringify(value) + "\\n");',
       "const mode = process.env.RU_SYNC_TEST_MODE;",
       "record({ repo, spec, path, pid: process.pid, args });",
-      'if (["cancel-isolation", "cancel-force", "deadline", "ownership", "shutdown", "maintenance-admission", "shutdown-journal-failure", "cross-worker-alias", "cross-worker-default-alias", "recovery-live-owner"].includes(mode)) {',
+      'if (["cancel-isolation", "cancel-force", "deadline", "ownership", "shutdown", "maintenance-admission", "shutdown-journal-failure", "cross-worker-alias", "cross-worker-default-alias", "recovery-live-owner", "mixed-worker-race"].includes(mode)) {',
       '  const ignoreTerm = mode === "cancel-force" || (mode === "shutdown-journal-failure" && repo === "test/second");',
       '  process.on("SIGTERM", () => { if (ignoreTerm) return; writeFileSync(join(directory, name + "-cleanup"), "settled"); process.exit(0); });',
       '  const descendant = Bun.spawn([process.execPath, "--eval", ' +
@@ -1021,6 +1031,215 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
         .get()!.executionReceipt!;
       assert.equal(receipt.dispatchStarted, false);
       assert.deepEqual(receipt.processes, []);
+    } else if (scenario === "sweep-claim-admission") {
+      const sweep = await import("../services/ru-sweep.service");
+      const reserved = await sweep.startAgentSweep("reviewer", {
+        targetRepos: ["first"],
+        autoApprove: false,
+      });
+      await assert.rejects(
+        sync.syncSingleRepo("first", "operator"),
+        sync.SyncStateError,
+      );
+      const alias = join(directory, "sweep-alias");
+      symlinkSync(paths.get("first")!, alias, "dir");
+      db.update(fleetRepos)
+        .set({ localPath: alias })
+        .where(eq(fleetRepos.id, "third"))
+        .run();
+      db.update(fleetRepos)
+        .set({ localPath: paths.get("second")! })
+        .where(eq(fleetRepos.id, "first"))
+        .run();
+      for (const status of ["pending", "running", "interrupted"]) {
+        db.update(agentSweepSessions)
+          .set({ status })
+          .where(eq(agentSweepSessions.id, reserved.id))
+          .run();
+        await assert.rejects(
+          sync.syncSingleRepo("third", "operator"),
+          sync.SyncStateError,
+        );
+      }
+      assert.deepEqual(
+        await calls(),
+        [],
+        "Sweep reservations block aliases and survive changed registrations",
+      );
+      const unrelated = await sync.syncSingleRepo("second", "operator");
+      assert.equal((await finished(unrelated.sessionId))[0]?.status, "success");
+      for (const status of ["completed", "failed", "cancelled", "paused"]) {
+        db.update(agentSweepSessions)
+          .set({ status })
+          .where(eq(agentSweepSessions.id, reserved.id))
+          .run();
+        const released = await sync.syncSingleRepo("third", "operator");
+        assert.equal(
+          (await finished(released.sessionId))[0]?.status,
+          "success",
+        );
+      }
+      const stored = db
+        .select()
+        .from(agentSweepSessions)
+        .where(eq(agentSweepSessions.id, reserved.id))
+        .get()!;
+      assert.equal(
+        (stored.config as { repositoryPaths: Record<string, string> })
+          .repositoryPaths.first,
+        paths.get("first"),
+      );
+    } else if (scenario === "sweep-claim-legacy") {
+      const cases = [
+        { status: "running", targetRepos: '["first"]', config: null },
+        {
+          status: "pending",
+          targetRepos: '["first"]',
+          config: { repositoryPaths: { first: "relative-checkout" } },
+        },
+        {
+          status: "interrupted",
+          targetRepos: '["first"]',
+          config: { repositoryPaths: { third: paths.get("third") } },
+        },
+        {
+          status: "running",
+          targetRepos: "invalid-json",
+          config: { repositoryPaths: { first: paths.get("first") } },
+        },
+      ];
+      for (const [index, entry] of cases.entries()) {
+        const id = `legacy-sweep-${index}`;
+        db.insert(agentSweepSessions)
+          .values({ id, repoCount: 1, createdAt: new Date(), ...entry })
+          .run();
+        await assert.rejects(
+          sync.syncSingleRepo("second", "operator"),
+          /without a recorded checkout path/,
+        );
+        assert.equal(
+          (await sync.getSyncHistory()).total,
+          0,
+          "Rejected syncs never acquire a journal claim",
+        );
+        db.update(agentSweepSessions)
+          .set({ status: "failed" })
+          .where(eq(agentSweepSessions.id, id))
+          .run();
+      }
+      assert.deepEqual(await calls(), []);
+      const released = await sync.syncSingleRepo("second", "operator");
+      assert.equal((await finished(released.sessionId))[0]?.status, "success");
+    } else if (scenario === "mixed-worker-race") {
+      const alias = join(directory, "race-alias");
+      symlinkSync(paths.get("first")!, alias, "dir");
+      db.update(fleetRepos)
+        .set({ localPath: alias })
+        .where(eq(fleetRepos.id, "third"))
+        .run();
+      const startFile = join(directory, "race-start");
+      const finishFile = join(directory, "race-finish");
+      const competitors = ["sync", "sweep"].map((kind) => {
+        const readyFile = join(directory, `${kind}-ready`);
+        const resultFile = join(directory, `${kind}-result`);
+        const child = Bun.spawn(
+          [
+            process.execPath,
+            "--eval",
+            [
+              `const kind = ${JSON.stringify(kind)};`,
+              `const sync = await import(${JSON.stringify(new URL("../services/ru-sync.service.ts", import.meta.url).href)});`,
+              `const sweep = await import(${JSON.stringify(new URL("../services/ru-sweep.service.ts", import.meta.url).href)});`,
+              `await Bun.write(${JSON.stringify(readyFile)}, "ready");`,
+              `while (!(await Bun.file(${JSON.stringify(startFile)}).exists())) await Bun.sleep(5);`,
+              "let sessionId; let result;",
+              "try {",
+              '  if (kind === "sync") sessionId = (await sync.syncSingleRepo("first", "racing-sync")).sessionId;',
+              '  else sessionId = (await sweep.startAgentSweep("racing-sweep", {targetRepos:["third"],autoApprove:false})).id;',
+              "  result = {kind, admitted:true, sessionId};",
+              "} catch (error) {",
+              "  if (!(error instanceof sync.SyncStateError) && !(error instanceof sweep.SweepConflictError)) throw error;",
+              "  result = {kind, admitted:false};",
+              "}",
+              `await Bun.write(${JSON.stringify(resultFile)}, JSON.stringify(result));`,
+              `while (!(await Bun.file(${JSON.stringify(finishFile)}).exists())) await Bun.sleep(5);`,
+              "if (sessionId) {",
+              '  if (kind === "sync") await sync.cancelSync(sessionId);',
+              "  else await sweep.cancelSweepSession(sessionId);",
+              "}",
+            ].join("\n"),
+          ],
+          {
+            env: { ...process.env, DB_AUTO_MIGRATE: "false" },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        recoveryProcesses.add(child);
+        const completion = Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        const timer = setTimeout(() => {
+          if (child.exitCode === null) child.kill("SIGKILL");
+        }, 8000);
+        return { child, readyFile, resultFile, completion, timer };
+      });
+      try {
+        await waitFor(
+          async () =>
+            (
+              await Promise.all(
+                competitors.map((entry) => Bun.file(entry.readyFile).exists()),
+              )
+            ).every(Boolean),
+          "both independent gateway workers ready",
+        );
+        await Bun.write(startFile, "race");
+        await waitFor(
+          async () =>
+            (
+              await Promise.all(
+                competitors.map((entry) => Bun.file(entry.resultFile).exists()),
+              )
+            ).every(Boolean),
+          "both admission results while the winner still owns its claim",
+        );
+        const results = (await Promise.all(
+          competitors.map((entry) => Bun.file(entry.resultFile).json()),
+        )) as Array<{ kind: string; admitted: boolean; sessionId?: string }>;
+        assert.equal(
+          results.filter((result) => result.admitted).length,
+          1,
+          JSON.stringify(results),
+        );
+        const syncClaims = db.select().from(fleetSyncOps).all();
+        const sweepClaims = db.select().from(agentSweepSessions).all();
+        assert.equal(
+          syncClaims.length + sweepClaims.length,
+          1,
+          "The losing transaction must not leave a durable claim",
+        );
+        if (results.find((result) => result.admitted)?.kind === "sync") {
+          assert.ok(["pending", "running"].includes(syncClaims[0]!.status));
+        } else {
+          assert.equal(sweepClaims[0]?.status, "pending");
+          assert.deepEqual(
+            await calls(),
+            [],
+            "A sweep reservation prevents the losing sync from spawning RU",
+          );
+        }
+      } finally {
+        await Bun.write(finishFile, "release");
+        await Promise.all(competitors.map((entry) => entry.completion));
+        for (const entry of competitors) clearTimeout(entry.timer);
+      }
+      for (const entry of competitors) {
+        const [exitCode, stdout, stderr] = await entry.completion;
+        assert.equal(exitCode, 0, stdout + stderr);
+      }
     } else if (scenario === "unknown-owner") {
       db.insert(fleetSyncOps)
         .values({

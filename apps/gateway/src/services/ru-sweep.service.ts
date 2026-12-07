@@ -28,6 +28,10 @@ import {
   fleetRepos,
 } from "../db/schema";
 import { getCorrelationId } from "../middleware/correlation";
+import {
+  findFleetCheckoutConflict,
+  parseFleetSweepRepositoryPaths as reservationPaths,
+} from "./fleet-checkout-claims";
 import { logger } from "./logger";
 import { isMaintenanceActive } from "./maintenance.service";
 import {
@@ -207,7 +211,7 @@ export class SweepConflictError extends Error {
   readonly code = "RU_SWEEP_CHECKOUT_BUSY";
   constructor() {
     super(
-      "A pending, running, or interrupted sweep already reserves a selected checkout. Inspect and resolve that sweep before starting overlapping work.",
+      "An unfinished fleet sync or sweep reserves a selected checkout. Inspect and resolve that operation before starting overlapping work.",
     );
   }
 }
@@ -999,37 +1003,6 @@ function countActionsByType(plan: unknown): {
 // Session Management
 // ============================================================================
 
-type LegacyReservation = {
-  targetRepos: string;
-  paths: Record<string, string> | null;
-};
-
-function reservationPaths(
-  session: typeof agentSweepSessions.$inferSelect,
-): Record<string, string> | null {
-  const paths = (session.config as StoredSweepConfig | null)?.repositoryPaths;
-  try {
-    const ids: unknown = JSON.parse(session.targetRepos);
-    if (
-      !Array.isArray(ids) ||
-      ids.length === 0 ||
-      !paths ||
-      !ids.every(
-        (id) =>
-          typeof id === "string" &&
-          typeof paths[id] === "string" &&
-          isAbsolute(paths[id]),
-      )
-    )
-      return null;
-    return Object.fromEntries(
-      ids.map((id: string) => [id, paths[id] as string]),
-    );
-  } catch {
-    return null;
-  }
-}
-
 async function resolveRepositoryPaths(
   repos: FleetRepo[],
 ): Promise<Record<string, string>> {
@@ -1049,56 +1022,10 @@ async function resolveRepositoryPaths(
   return Object.fromEntries(entries);
 }
 
-/** Resolve legacy reservations before the transaction; unknown identities remain blocking. */
-async function resolveLegacyReservations(
-  excludeId?: string,
-): Promise<Map<string, LegacyReservation>> {
-  const sessions = db
-    .select()
-    .from(agentSweepSessions)
-    .where(
-      inArray(agentSweepSessions.status, ["pending", "running", "interrupted"]),
-    )
-    .all();
-  const legacy = new Map<string, LegacyReservation>();
-  await Promise.all(
-    sessions.map(async (session) => {
-      if (session.id === excludeId || reservationPaths(session)) return;
-      let paths: Record<string, string> | null = null;
-      if (!hasNoExecutableWorker(session)) {
-        // Current repository metadata cannot identify an older worker's checkout.
-        legacy.set(session.id, { targetRepos: session.targetRepos, paths });
-        return;
-      }
-      try {
-        const ids: unknown = JSON.parse(session.targetRepos);
-        if (
-          Array.isArray(ids) &&
-          ids.length > 0 &&
-          ids.every((id) => typeof id === "string")
-        ) {
-          const repos = db
-            .select()
-            .from(fleetRepos)
-            .where(inArray(fleetRepos.id, ids))
-            .all() as FleetRepo[];
-          if (repos.length === new Set(ids).size)
-            paths = await resolveRepositoryPaths(repos);
-        }
-      } catch {
-        /* Missing legacy metadata cannot establish a safe checkout identity. */
-      }
-      legacy.set(session.id, { targetRepos: session.targetRepos, paths });
-    }),
-  );
-  return legacy;
-}
-
 function assertCheckoutReservations(
   tx: Pick<typeof db, "select">,
   repos: FleetRepo[],
   paths: Record<string, string>,
-  legacy: Map<string, LegacyReservation>,
   excludeId?: string,
 ): void {
   for (const repo of repos) {
@@ -1118,29 +1045,14 @@ function assertCheckoutReservations(
       );
     }
   }
-  const selectedIds = new Set(repos.map((repo) => repo.id));
-  const selectedPaths = new Set(Object.values(paths));
-  const reservations = tx
-    .select()
-    .from(agentSweepSessions)
-    .where(
-      inArray(agentSweepSessions.status, ["pending", "running", "interrupted"]),
+  if (
+    findFleetCheckoutConflict(
+      tx,
+      paths,
+      excludeId ? { excludeSweepId: excludeId } : undefined,
     )
-    .all();
-  for (const session of reservations) {
-    if (session.id === excludeId) continue;
-    const prior = legacy.get(session.id);
-    const reservedPaths =
-      reservationPaths(session) ??
-      (prior?.targetRepos === session.targetRepos ? prior.paths : null);
-    if (
-      !reservedPaths ||
-      Object.entries(reservedPaths).some(
-        ([id, path]) => selectedIds.has(id) || selectedPaths.has(path),
-      )
-    ) {
-      throw new SweepConflictError();
-    }
+  ) {
+    throw new SweepConflictError();
   }
 }
 
@@ -1212,7 +1124,6 @@ export async function startAgentSweep(
       );
 
     const repositoryPaths = await resolveRepositoryPaths(repos);
-    const legacy = await resolveLegacyReservations();
     assertSweepAdmission(owner);
     const storedConfig: StoredSweepConfig = { ...config, repositoryPaths };
     delete storedConfig.recoveryResolution;
@@ -1244,7 +1155,7 @@ export async function startAgentSweep(
     db.transaction(
       (tx) => {
         assertSweepAdmission(owner);
-        assertCheckoutReservations(tx, repos, repositoryPaths, legacy);
+        assertCheckoutReservations(tx, repos, repositoryPaths);
         tx.insert(agentSweepSessions).values(session).run();
       },
       { behavior: "immediate" },
@@ -1331,7 +1242,6 @@ export async function approveSweepSession(
         "A reserved sweep checkout changed before approval",
       );
     }
-    const legacy = await resolveLegacyReservations(sessionId);
     const storedConfig: StoredSweepConfig = { ...config, repositoryPaths };
     delete storedConfig.recoveryResolution;
     assertSweepAdmission(owner);
@@ -1340,13 +1250,7 @@ export async function approveSweepSession(
     const claimed = db.transaction(
       (tx) => {
         assertSweepAdmission(owner);
-        assertCheckoutReservations(
-          tx,
-          repos,
-          repositoryPaths,
-          legacy,
-          sessionId,
-        );
+        assertCheckoutReservations(tx, repos, repositoryPaths, sessionId);
         return tx
           .update(agentSweepSessions)
           .set({
