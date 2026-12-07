@@ -5,6 +5,11 @@ manually, on a schedule, by an authenticated webhook, or by a Gateway bead mutat
 Runs keep an immutable copy of the definition they started with. Editing a pipeline
 changes future runs, while an active run continues with its original steps.
 
+When multiple gateways share a database, any gateway can show a run's latest
+persisted status, step results, and approval votes. The history view includes
+runs started by other gateways. Send live approvals and webhook callbacks to
+the gateway executing the run.
+
 ## Create and edit a workflow
 
 Open **Pipelines**, select **New Pipeline**, and add the steps in execution order.

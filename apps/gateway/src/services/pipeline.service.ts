@@ -827,157 +827,17 @@ function hydratePipelinesAndRunsFromDb(): number {
     for (const row of runRows) {
       const runId = String(row["id"]);
       if (runs.has(runId)) continue;
-      const pipelineId = String(row["pipeline_id"]);
-      const pipelineVersion = Number(row["pipeline_version"]);
-      const parentPipeline = pipelines.get(pipelineId);
-      const savedSteps = stepsByRunId.get(runId) ?? [];
-      const savedStepMap = new Map(
-        savedSteps.map((s) => [String(s["step_id"]), s]),
-      );
-
       const snapshot = snapshotsByRunId.get(runId);
-      let definition: RunDefinition | undefined;
-      let executionState: RunExecutionState = { approvals: {} };
-      if (snapshot) {
-        definition = parseJsonColumn<RunDefinition | undefined>(
-          snapshot["definition"],
-          undefined,
-        );
-        const state = parseJsonColumn<RunExecutionState | undefined>(
-          snapshot["execution_state"],
-          undefined,
-        );
-        if (
-          !definition ||
-          definition.version !== pipelineVersion ||
-          !Array.isArray(definition.steps) ||
-          !state ||
-          !state.approvals ||
-          typeof state.approvals !== "object" ||
-          (state.owner !== undefined && !isPipelineRunOwner(state.owner))
-        ) {
-          throw new Error(
-            `Invalid persisted definition or checkpoint for run ${runId}`,
-          );
-        }
-        executionState = state;
-        for (const approval of Object.values(executionState.approvals)) {
-          approval.records = approval.records.map((record) => ({
-            ...record,
-            timestamp: new Date(record.timestamp),
-          }));
-        }
-      } else if (parentPipeline?.version === pipelineVersion) {
-        // Upgrade old runs only when their recorded version is still available.
-        // A changed definition cannot safely reconstruct an older execution.
-        definition = {
-          version: pipelineVersion,
-          steps: structuredClone(parentPipeline.steps),
-          ...(parentPipeline.retryPolicy && {
-            retryPolicy: structuredClone(parentPipeline.retryPolicy),
-          }),
-        };
-      }
+      const { run, definition, executionState } = decodeStoredRun(
+        row,
+        stepsByRunId.get(runId) ?? [],
+        snapshot,
+        pipelines.get(String(row["pipeline_id"])),
+      );
       if (definition) runDefinitions.set(runId, definition);
       runExecutionStates.set(runId, executionState);
-
-      const baseSteps: PipelineStep[] = definition
-        ? structuredClone(definition.steps)
-        : savedSteps.map((s) => ({
-            id: String(s["step_id"]),
-            name: String(s["step_name"]),
-            type: String(s["step_type"]) as PipelineStep["type"],
-            config: {} as PipelineStep["config"],
-            status: "pending" as StepStatus,
-          }));
-
-      const hydratedSteps: PipelineStep[] = baseSteps.map((s) => {
-        const sr = savedStepMap.get(s.id);
-        if (!sr) return s;
-        const parsedOutput = parseJsonColumn<unknown>(sr["output"], undefined);
-        const parsedErrorDetails = parseJsonColumn<
-          Record<string, unknown> | undefined
-        >(sr["error_details"], undefined);
-        const stepResult: StepResult | undefined =
-          sr["success"] !== null && sr["success"] !== undefined
-            ? {
-                success: Boolean(sr["success"]),
-                ...(parsedOutput !== undefined && { output: parsedOutput }),
-                ...(typeof sr["error_code"] === "string" && {
-                  error: {
-                    code: sr["error_code"],
-                    message: String(sr["error_message"] ?? ""),
-                    ...(parsedErrorDetails !== undefined && {
-                      details: parsedErrorDetails,
-                    }),
-                  },
-                }),
-                durationMs: Number(sr["duration_ms"] ?? 0),
-                retryCount: Number(sr["retry_count"] ?? 0),
-              }
-            : undefined;
-        const startedAt = fromEpochTimestamp(sr["started_at"] as number | null);
-        const completedAt = fromEpochTimestamp(
-          sr["completed_at"] as number | null,
-        );
-        return {
-          ...s,
-          status: String(sr["status"] ?? "pending") as StepStatus,
-          ...(executionState.approvals[s.id] && {
-            approvals: executionState.approvals[s.id]!.records,
-          }),
-          ...(startedAt !== undefined && { startedAt }),
-          ...(completedAt !== undefined && { completedAt }),
-          ...(stepResult !== undefined && { result: stepResult }),
-        };
-      });
-
-      const triggerParams = parseJsonColumn<
-        Record<string, unknown> | undefined
-      >(row["trigger_params"], undefined);
-      const completedAt = fromEpochTimestamp(
-        row["completed_at"] as number | null,
-      );
-      const run: PipelineRun = {
-        id: runId,
-        pipelineId,
-        pipelineVersion,
-        status: String(row["status"]) as PipelineRun["status"],
-        currentStepIndex: Number(row["current_step_index"] ?? 0),
-        executedStepIds: parseJsonColumn<string[]>(
-          row["executed_step_ids"],
-          [],
-        ),
-        context: parseJsonColumn<Record<string, unknown>>(row["context"], {}),
-        ...(triggerParams !== undefined && { triggerParams }),
-        triggeredBy: {
-          type: String(
-            row["triggered_by_type"] ?? "api",
-          ) as PipelineRun["triggeredBy"]["type"],
-          ...(typeof row["triggered_by_id"] === "string" && {
-            id: row["triggered_by_id"],
-          }),
-        },
-        startedAt: new Date(Number(row["started_at"])),
-        ...(completedAt !== undefined && { completedAt }),
-        ...(row["duration_ms"] !== null &&
-          row["duration_ms"] !== undefined && {
-            durationMs: Number(row["duration_ms"]),
-          }),
-        steps: hydratedSteps,
-        ...(typeof row["error_code"] === "string" && {
-          error: {
-            code: row["error_code"],
-            message: String(row["error_message"] ?? ""),
-            ...(typeof row["error_step_id"] === "string" && {
-              stepId: row["error_step_id"],
-            }),
-          },
-        }),
-      };
       if (!snapshot && definition) {
-        // Preserve the last available copy of a legacy run's definition before
-        // any subsequent edit advances its parent pipeline's version.
+        // Preserve the last available copy before an edit advances the definition.
         persistRunToDb(run);
       }
       runs.set(runId, run);
@@ -988,6 +848,157 @@ function hydratePipelinesAndRunsFromDb(): number {
     getLogger().error({ error }, "Failed to restore pipeline state");
     throw error;
   }
+}
+
+/** Decode a read snapshot without claiming a run or dispatching any work. */
+function decodeStoredRun(
+  row: Record<string, unknown>,
+  savedSteps: Array<Record<string, unknown>>,
+  snapshot: Record<string, unknown> | undefined,
+  parentPipeline?: Pipeline,
+): {
+  run: PipelineRun;
+  definition: RunDefinition | undefined;
+  executionState: RunExecutionState;
+} {
+  const runId = String(row["id"]);
+  const pipelineId = String(row["pipeline_id"]);
+  const pipelineVersion = Number(row["pipeline_version"]);
+  const savedStepMap = new Map(
+    savedSteps.map((s) => [String(s["step_id"]), s]),
+  );
+
+  let definition: RunDefinition | undefined;
+  let executionState: RunExecutionState = { approvals: {} };
+  if (snapshot) {
+    definition = parseJsonColumn<RunDefinition | undefined>(
+      snapshot["definition"],
+      undefined,
+    );
+    const state = parseJsonColumn<RunExecutionState | undefined>(
+      snapshot["execution_state"],
+      undefined,
+    );
+    if (
+      !definition ||
+      definition.version !== pipelineVersion ||
+      !Array.isArray(definition.steps) ||
+      !state ||
+      !state.approvals ||
+      typeof state.approvals !== "object" ||
+      (state.owner !== undefined && !isPipelineRunOwner(state.owner))
+    ) {
+      throw new Error(
+        `Invalid persisted definition or checkpoint for run ${runId}`,
+      );
+    }
+    executionState = state;
+    for (const approval of Object.values(executionState.approvals)) {
+      approval.records = approval.records.map((record) => ({
+        ...record,
+        timestamp: new Date(record.timestamp),
+      }));
+    }
+  } else if (parentPipeline?.version === pipelineVersion) {
+    // Upgrade old runs only when their recorded version is still available.
+    // A changed definition cannot safely reconstruct an older execution.
+    definition = {
+      version: pipelineVersion,
+      steps: structuredClone(parentPipeline.steps),
+      ...(parentPipeline.retryPolicy && {
+        retryPolicy: structuredClone(parentPipeline.retryPolicy),
+      }),
+    };
+  }
+  const baseSteps: PipelineStep[] = definition
+    ? structuredClone(definition.steps)
+    : savedSteps.map((s) => ({
+        id: String(s["step_id"]),
+        name: String(s["step_name"]),
+        type: String(s["step_type"]) as PipelineStep["type"],
+        config: {} as PipelineStep["config"],
+        status: "pending" as StepStatus,
+      }));
+
+  const hydratedSteps: PipelineStep[] = baseSteps.map((s) => {
+    const sr = savedStepMap.get(s.id);
+    if (!sr) return s;
+    const parsedOutput = parseJsonColumn<unknown>(sr["output"], undefined);
+    const parsedErrorDetails = parseJsonColumn<
+      Record<string, unknown> | undefined
+    >(sr["error_details"], undefined);
+    const stepResult: StepResult | undefined =
+      sr["success"] !== null && sr["success"] !== undefined
+        ? {
+            success: Boolean(sr["success"]),
+            ...(parsedOutput !== undefined && { output: parsedOutput }),
+            ...(typeof sr["error_code"] === "string" && {
+              error: {
+                code: sr["error_code"],
+                message: String(sr["error_message"] ?? ""),
+                ...(parsedErrorDetails !== undefined && {
+                  details: parsedErrorDetails,
+                }),
+              },
+            }),
+            durationMs: Number(sr["duration_ms"] ?? 0),
+            retryCount: Number(sr["retry_count"] ?? 0),
+          }
+        : undefined;
+    const startedAt = fromEpochTimestamp(sr["started_at"] as number | null);
+    const completedAt = fromEpochTimestamp(sr["completed_at"] as number | null);
+    return {
+      ...s,
+      status: String(sr["status"] ?? "pending") as StepStatus,
+      ...(executionState.approvals[s.id] && {
+        approvals: executionState.approvals[s.id]!.records,
+      }),
+      ...(startedAt !== undefined && { startedAt }),
+      ...(completedAt !== undefined && { completedAt }),
+      ...(stepResult !== undefined && { result: stepResult }),
+    };
+  });
+
+  const triggerParams = parseJsonColumn<Record<string, unknown> | undefined>(
+    row["trigger_params"],
+    undefined,
+  );
+  const completedAt = fromEpochTimestamp(row["completed_at"] as number | null);
+  const run: PipelineRun = {
+    id: runId,
+    pipelineId,
+    pipelineVersion,
+    status: String(row["status"]) as PipelineRun["status"],
+    currentStepIndex: Number(row["current_step_index"] ?? 0),
+    executedStepIds: parseJsonColumn<string[]>(row["executed_step_ids"], []),
+    context: parseJsonColumn<Record<string, unknown>>(row["context"], {}),
+    ...(triggerParams !== undefined && { triggerParams }),
+    triggeredBy: {
+      type: String(
+        row["triggered_by_type"] ?? "api",
+      ) as PipelineRun["triggeredBy"]["type"],
+      ...(typeof row["triggered_by_id"] === "string" && {
+        id: row["triggered_by_id"],
+      }),
+    },
+    startedAt: new Date(Number(row["started_at"])),
+    ...(completedAt !== undefined && { completedAt }),
+    ...(row["duration_ms"] !== null &&
+      row["duration_ms"] !== undefined && {
+        durationMs: Number(row["duration_ms"]),
+      }),
+    steps: hydratedSteps,
+    ...(typeof row["error_code"] === "string" && {
+      error: {
+        code: row["error_code"],
+        message: String(row["error_message"] ?? ""),
+        ...(typeof row["error_step_id"] === "string" && {
+          stepId: row["error_step_id"],
+        }),
+      },
+    }),
+  };
+  return { run, definition, executionState };
 }
 
 function recoverOrphanedRuns(): number {
@@ -5119,103 +5130,24 @@ function readTriggerRun(runId: string): PipelineRun {
       "SELECT definition, execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
     )
     .get(runId) as { definition: unknown; execution_state: unknown } | null;
-  const definition = parseJsonColumn<RunDefinition | undefined>(
-    snapshot?.definition,
-    undefined,
-  );
-  const executionState = parseJsonColumn<RunExecutionState | undefined>(
-    snapshot?.execution_state,
-    undefined,
-  );
-  if (
-    !row ||
-    !definition ||
-    !Array.isArray(definition.steps) ||
-    !executionState?.approvals ||
-    definition.version !== Number(row["pipeline_version"])
-  ) {
-    throw new PipelineTriggerError(
-      "TRIGGER_RECEIPT_UNAVAILABLE",
-      "The accepted trigger's durable run cannot be read; inspect recovery state before retrying",
-      503,
-    );
+  if (row && snapshot) {
+    const steps = sqlite
+      .query("SELECT * FROM pipeline_step_results WHERE run_id = ?")
+      .all(runId) as Array<Record<string, unknown>>;
+    try {
+      return decodeStoredRun(row, steps, snapshot).run;
+    } catch (error) {
+      getLogger().error(
+        { runId, error },
+        "Invalid durable run for pipeline trigger receipt",
+      );
+    }
   }
-  const savedSteps = sqlite
-    .query("SELECT * FROM pipeline_step_results WHERE run_id = ?")
-    .all(runId) as Array<Record<string, unknown>>;
-  const stepRows = new Map(
-    savedSteps.map((step) => [String(step["step_id"]), step]),
+  throw new PipelineTriggerError(
+    "TRIGGER_RECEIPT_UNAVAILABLE",
+    "The accepted trigger's durable run cannot be read; inspect recovery state before retrying",
+    503,
   );
-  return {
-    id: runId,
-    pipelineId: String(row["pipeline_id"]),
-    pipelineVersion: definition.version,
-    status: String(row["status"]) as PipelineRun["status"],
-    currentStepIndex: Number(row["current_step_index"]),
-    executedStepIds: parseJsonColumn(row["executed_step_ids"], []),
-    context: parseJsonColumn(row["context"], {}),
-    triggerParams: parseJsonColumn(row["trigger_params"], undefined),
-    triggeredBy: {
-      type: String(
-        row["triggered_by_type"],
-      ) as PipelineRun["triggeredBy"]["type"],
-      ...(typeof row["triggered_by_id"] === "string" && {
-        id: row["triggered_by_id"],
-      }),
-    },
-    startedAt: new Date(Number(row["started_at"])),
-    ...(row["completed_at"] != null && {
-      completedAt: new Date(Number(row["completed_at"])),
-    }),
-    ...(row["duration_ms"] != null && {
-      durationMs: Number(row["duration_ms"]),
-    }),
-    ...(typeof row["error_code"] === "string" && {
-      error: {
-        code: row["error_code"],
-        message: String(row["error_message"] ?? ""),
-        ...(typeof row["error_step_id"] === "string" && {
-          stepId: row["error_step_id"],
-        }),
-      },
-    }),
-    steps: definition.steps.map((step) => {
-      const saved = stepRows.get(step.id);
-      if (!saved) return structuredClone(step);
-      return {
-        ...structuredClone(step),
-        status: String(saved["status"]) as StepStatus,
-        ...(executionState.approvals[step.id] && {
-          approvals: executionState.approvals[step.id]!.records.map(
-            (record) => ({
-              ...record,
-              timestamp: new Date(record.timestamp),
-            }),
-          ),
-        }),
-        ...(saved["started_at"] != null && {
-          startedAt: new Date(Number(saved["started_at"])),
-        }),
-        ...(saved["completed_at"] != null && {
-          completedAt: new Date(Number(saved["completed_at"])),
-        }),
-        ...(saved["success"] != null && {
-          result: {
-            success: Boolean(saved["success"]),
-            output: parseJsonColumn(saved["output"], undefined),
-            durationMs: Number(saved["duration_ms"] ?? 0),
-            retryCount: Number(saved["retry_count"] ?? 0),
-            ...(typeof saved["error_code"] === "string" && {
-              error: {
-                code: saved["error_code"],
-                message: String(saved["error_message"] ?? ""),
-              },
-            }),
-          },
-        }),
-      };
-    }),
-  };
 }
 
 export interface PipelineTriggerAdmission {
@@ -5751,7 +5683,71 @@ export function cancelRun(runId: string): PipelineRun | undefined {
  */
 export function getRun(runId: string): PipelineRun | undefined {
   hydratePipelinesAndRunsFromDb();
-  return runs.get(runId);
+  const live = localExecution(runId);
+  if (live) return live;
+  return sqlite.transaction(() => {
+    const rows = sqlite
+      .query(`${RUN_VIEW_SELECT} WHERE r.id = ?`)
+      .all(runId) as Array<Record<string, unknown>>;
+    return readRunViews(rows)[0];
+  })();
+}
+
+const RUN_VIEW_SELECT = `SELECT r.*, s.run_id AS snapshot_id, s.definition, s.execution_state
+  FROM pipeline_runs r LEFT JOIN pipeline_run_snapshots s ON s.run_id = r.id`;
+
+function localExecution(runId: string): PipelineRun | undefined {
+  if (activeRunExecutions.has(runId) || activeRunControllers.has(runId))
+    return runs.get(runId);
+  return undefined;
+}
+
+/** Called inside a read transaction so the status, votes, context and step
+ * results describe the same instant, even while another executor advances. */
+function readRunViews(rows: Array<Record<string, unknown>>): PipelineRun[] {
+  const storedIds = rows
+    .map((row) => String(row["id"]))
+    .filter((id) => !localExecution(id));
+  const stepsByRun = new Map<string, Array<Record<string, unknown>>>();
+  if (storedIds.length) {
+    const steps = sqlite
+      .query(`SELECT * FROM pipeline_step_results
+      WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid`)
+      .all(JSON.stringify(storedIds)) as Array<Record<string, unknown>>;
+    for (const step of steps) {
+      const id = String(step["run_id"]);
+      const group = stepsByRun.get(id) ?? [];
+      group.push(step);
+      stepsByRun.set(id, group);
+    }
+  }
+  return rows.map((row) => {
+    const id = String(row["id"]);
+    // Pending webhook callbacks and in-flight local execution are runtime-only.
+    const live = localExecution(id);
+    if (live) return live;
+    const snapshot = row["snapshot_id"] != null ? row : undefined;
+    const parent = snapshot
+      ? undefined
+      : refreshPipelineFromDb(String(row["pipeline_id"]));
+    const { run, executionState } = decodeStoredRun(
+      row,
+      stepsByRun.get(id) ?? [],
+      snapshot,
+      parent,
+    );
+    // Existing callers can follow a locally paused run object through resume.
+    // Preserve its identity only while the durable checkpoint still agrees.
+    const cached = runs.get(id);
+    if (
+      cached?.status === "paused" &&
+      run.status === "paused" &&
+      ((executionState.owner && isCurrentRunOwner(executionState.owner)) ||
+        isDeepStrictEqual(cached, run))
+    )
+      return cached;
+    return run;
+  });
 }
 
 /**
@@ -5767,50 +5763,47 @@ export function listRuns(
   nextCursor?: string;
 } {
   hydratePipelinesAndRunsFromDb();
-  let result = Array.from(runs.values()).filter(
-    (r) => r.pipelineId === pipelineId,
-  );
-
-  // Apply filters
+  const criteria = ["r.pipeline_id = ?"];
+  const params: Array<string | number> = [pipelineId];
   if (filter.status?.length) {
-    result = result.filter((r) => filter.status?.includes(r.status));
+    criteria.push("r.status IN (SELECT value FROM json_each(?))");
+    params.push(JSON.stringify(filter.status));
   }
-
   if (filter.since) {
-    result = result.filter((r) => r.startedAt >= filter.since!);
+    criteria.push("r.started_at >= ?");
+    params.push(filter.since.getTime());
   }
-
   if (filter.until) {
-    result = result.filter((r) => r.startedAt <= filter.until!);
+    criteria.push("r.started_at <= ?");
+    params.push(filter.until.getTime());
   }
-
-  // Sort by startedAt descending
-  result.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime());
-
-  const total = result.length;
-
-  // Apply cursor pagination
-  let startIndex = 0;
-  if (filter.cursor) {
-    const cursorIndex = result.findIndex((r) => r.id === filter.cursor);
-    if (cursorIndex !== -1) {
-      startIndex = cursorIndex + 1;
+  return sqlite.transaction(() => {
+    const where = criteria.join(" AND ");
+    const { total } = sqlite
+      .query(`SELECT COUNT(*) AS total FROM pipeline_runs r WHERE ${where}`)
+      .get(...params) as { total: number };
+    if (filter.cursor) {
+      const cursor = sqlite
+        .query(
+          `SELECT r.started_at FROM pipeline_runs r WHERE ${where} AND r.id = ?`,
+        )
+        .get(...params, filter.cursor) as { started_at: number } | null;
+      if (cursor) {
+        criteria.push("(r.started_at, r.id) < (?, ?)");
+        params.push(cursor.started_at, filter.cursor);
+      }
     }
-  }
-
-  const limit = filter.limit ?? 50;
-  const paginatedResult = result.slice(startIndex, startIndex + limit);
-  const hasMore = startIndex + limit < total;
-  const nextCursor = hasMore
-    ? paginatedResult[paginatedResult.length - 1]?.id
-    : undefined;
-
-  return {
-    runs: paginatedResult,
-    total,
-    hasMore,
-    ...(nextCursor && { nextCursor }),
-  };
+    const limit = Math.max(0, filter.limit ?? 50);
+    const rows = sqlite
+      .query(`${RUN_VIEW_SELECT} WHERE ${criteria.join(" AND ")}
+      ORDER BY r.started_at DESC, r.id DESC LIMIT ?`)
+      .all(...params, limit + 1) as Array<Record<string, unknown>>;
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
+    const page = readRunViews(rows);
+    const nextCursor = hasMore ? page.at(-1)?.id : undefined;
+    return { runs: page, total, hasMore, ...(nextCursor && { nextCursor }) };
+  })();
 }
 
 /**

@@ -483,16 +483,21 @@ describe("Durable pipeline recovery", () => {
         prelude +
           `
           const pipeline = p.createPipeline(${JSON.stringify(definition)});
+          const history = p.createPipeline(${JSON.stringify(executionPipeline([markerStep("done")]))});
           const run = await p.runPipeline(pipeline.id);
           await waitFor(() => run.steps[1].approvals !== undefined);
-          await Bun.write(${JSON.stringify(ownerReady)}, JSON.stringify({runId:run.id,pipelineId:pipeline.id}));
+          await Bun.write(${JSON.stringify(ownerReady)}, JSON.stringify({runId:run.id,pipelineId:pipeline.id,historyId:history.id}));
           await waitFor(() => Bun.file(${JSON.stringify(advanceOwner)}).exists());
           for (const userId of ["alice","bob"]) {
             if (!p.submitApproval(run.id,"gate",{userId,decision:"approved",timestamp:new Date()})) throw new Error("First gate vote failed");
           }
           await waitFor(() => run.steps[3].approvals !== undefined);
           if (!p.submitApproval(run.id,"second-gate",{userId:"alice",decision:"approved",timestamp:new Date()})) throw new Error("Second gate vote failed");
-          await Bun.write(${JSON.stringify(ownerAdvanced)}, "ready");
+          const first = await p.runPipeline(history.id);
+          await waitFor(() => first.status === "completed");
+          const second = await p.runPipeline(history.id);
+          await waitFor(() => second.status === "completed");
+          await Bun.write(${JSON.stringify(ownerAdvanced)}, JSON.stringify({first:first.id,second:second.id}));
           setInterval(() => {}, 1000);
           await new Promise(() => {});
         `,
@@ -528,12 +533,26 @@ describe("Durable pipeline recovery", () => {
             `
             const initialRecovered = p.recoverInterruptedPipelineRuns();
             const initial = p.getRun(${JSON.stringify(ids.runId)});
+            if (p.listRuns(${JSON.stringify(ids.historyId)}).total !== 0) throw new Error("Expected empty initial history");
             const conflicts = [];
             for (const mutate of [p.pauseRun,p.cancelRun]) {
               try { mutate(initial.id); conflicts.push("allowed"); }
               catch (error) { conflicts.push(error.code); }
             }
             await Bun.write(${JSON.stringify(observerReady)}, JSON.stringify({initialRecovered,status:initial.status,conflicts}));
+            await waitFor(() => Bun.file(${JSON.stringify(ownerAdvanced)}).exists());
+            const historyIds = await Bun.file(${JSON.stringify(ownerAdvanced)}).json();
+            const latest = p.getRun(initial.id);
+            const history = p.listRuns(${JSON.stringify(ids.historyId)}, {status:["completed"],limit:1});
+            const older = p.listRuns(${JSON.stringify(ids.historyId)}, {status:["completed"],limit:1,cursor:history.nextCursor});
+            const created = p.getRun(historyIds.second);
+            await Bun.write(${JSON.stringify(ownerAdvanced + ".seen")}, JSON.stringify({
+              status:latest.status, advanced:latest.context.advanced, votes:latest.steps[3].approvals?.length,
+              total:history.total, hasMore:history.hasMore, lastPage:!older.hasMore,
+              ids:[history.runs[0]?.id,older.runs[0]?.id].sort(),
+              detail:created?.status, output:created?.context.done, step:created?.steps[0].result?.success,
+              unmatched:p.listRuns(${JSON.stringify(ids.historyId)},{status:["running"]}).total,
+            }));
             await waitFor(() => Bun.file(${JSON.stringify(recoverOwner)}).exists());
             const recovered = p.recoverInterruptedPipelineRuns();
             const run = p.getRun(initial.id);
@@ -561,6 +580,21 @@ describe("Durable pipeline recovery", () => {
       });
       await Bun.write(advanceOwner, "continue");
       await waitForFile(ownerAdvanced);
+      await waitForFile(ownerAdvanced + ".seen");
+      const historyIds = await Bun.file(ownerAdvanced).json();
+      expect(await Bun.file(ownerAdvanced + ".seen").json()).toEqual({
+        status: "running",
+        advanced: true,
+        votes: 1,
+        total: 2,
+        hasMore: true,
+        lastPage: true,
+        ids: [historyIds.first, historyIds.second].sort(),
+        detail: "completed",
+        output: true,
+        step: true,
+        unmatched: 0,
+      });
       owner.kill("SIGTERM");
       await owner.exited;
       await Bun.write(recoverOwner, "recover");
