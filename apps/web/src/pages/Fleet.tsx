@@ -40,6 +40,7 @@ import {
   useFleetRepos,
   useFleetStats,
   useReconcileSweep,
+  useRecoverAbandonedSweep,
   useRejectPlan,
   useRemoveRepo,
   useReposNeedingSync,
@@ -403,12 +404,15 @@ function RepoList({ repos, groups, onRemove, isRemoving }: RepoListProps) {
 
 function SweepRecoveryPanel({
   sessionId,
+  onRecovered,
   onRecorded,
 }: {
   sessionId: string;
+  onRecovered: () => void;
   onRecorded: () => void;
 }) {
   const inspection = useSweepRecovery(sessionId, true);
+  const recover = useRecoverAbandonedSweep();
   const reconcile = useReconcileSweep();
   const [notes, setNotes] = useState("");
   const [confirmed, setConfirmed] = useState(false);
@@ -420,13 +424,14 @@ function SweepRecoveryPanel({
     evidence?.state === "review_required" &&
     !inspection.isFetching &&
     !inspection.error &&
+    !recover.isPending &&
     !reconcile.isPending &&
     notes.trim().length >= 8 &&
     confirmed;
 
   return (
     <section aria-label="Interrupted sweep review">
-      <h4>Review interrupted sweep</h4>
+      <h4>Recover and review sweep</h4>
       {inspection.isPending && <p>Loading sweep recovery evidence…</p>}
       {inspection.error && (
         <p role="alert">Recovery evidence: {inspection.error.message}</p>
@@ -434,6 +439,13 @@ function SweepRecoveryPanel({
       {evidence && (
         <>
           <p>{evidence.reason}</p>
+          {evidence.execution?.processes === "alive" && (
+            <p>
+              Recorded sweep processes are still running. Their checkout
+              reservations remain held until the processes stop and their
+              changes are reviewed.
+            </p>
+          )}
           <ul aria-label="Interrupted sweep checkouts">
             {evidence.repositoryPaths.map((path) => (
               <li key={path}>
@@ -441,6 +453,46 @@ function SweepRecoveryPanel({
               </li>
             ))}
           </ul>
+          {evidence.state === "recoverable" && (
+            <div>
+              <p>
+                The original gateway owner is no longer running. Recovering this
+                sweep marks it interrupted and keeps its checkouts reserved for
+                review. No work will be restarted.
+              </p>
+              <button
+                type="button"
+                className="btn btn--primary btn--sm"
+                disabled={
+                  inspection.isFetching ||
+                  !!inspection.error ||
+                  recover.isPending ||
+                  reconcile.isPending
+                }
+                onClick={() => {
+                  if (
+                    inspection.isFetching ||
+                    inspection.error ||
+                    recover.isPending ||
+                    reconcile.isPending
+                  )
+                    return;
+                  setConfirmed(false);
+                  void recover
+                    .mutateAsync({
+                      sessionId,
+                      expectedRevision: evidence.expectedRevision,
+                    })
+                    .then(onRecovered)
+                    .catch(() => {});
+                }}
+              >
+                {recover.isPending
+                  ? "Recovering sweep…"
+                  : "Recover interrupted sweep"}
+              </button>
+            </div>
+          )}
           <p>
             Inspect RU’s tmux agents and the listed checkouts on the originating
             host. Recording this review marks the interrupted sweep failed and
@@ -450,6 +502,7 @@ function SweepRecoveryPanel({
           <fieldset
             disabled={
               evidence.state !== "review_required" ||
+              recover.isPending ||
               reconcile.isPending ||
               inspection.isFetching ||
               !!inspection.error
@@ -497,6 +550,11 @@ function SweepRecoveryPanel({
           </button>
         </>
       )}
+      {recover.error && (
+        <p role="alert">
+          Sweep recovery was not recorded: {recover.error.message}
+        </p>
+      )}
       {reconcile.error && (
         <p role="alert">
           Sweep review was not recorded: {reconcile.error.message}
@@ -505,7 +563,9 @@ function SweepRecoveryPanel({
       <button
         type="button"
         className="btn btn--secondary btn--sm"
-        disabled={inspection.isFetching || reconcile.isPending}
+        disabled={
+          inspection.isFetching || recover.isPending || reconcile.isPending
+        }
         onClick={() => {
           setConfirmed(false);
           void inspection.refetch();
@@ -619,15 +679,23 @@ function SweepsTab({
           {activeSession.status === "running" && !activeSession.localOwner && (
             <p aria-live="polite">
               This gateway does not own the running sweep. Use the gateway that
-              started it to cancel, or inspect its RU and tmux processes before
-              starting more work in these repositories.
+              started it to cancel. If that gateway has stopped, the recovery
+              evidence below determines whether this sweep can be recovered.
             </p>
           )}
 
-          {activeSession.status === "interrupted" && (
+          {(activeSession.status === "interrupted" ||
+            (activeSession.status === "running" &&
+              !activeSession.localOwner)) && (
             <SweepRecoveryPanel
               key={activeSession.id}
               sessionId={activeSession.id}
+              onRecovered={() => {
+                setRecoveryNotice(
+                  "Sweep marked interrupted. Repository reservations remain held until the stopped work and checkout changes are reviewed.",
+                );
+                onRefresh();
+              }}
               onRecorded={() => {
                 setRecoveryNotice(
                   "Sweep review recorded. Repository reservations were released; no work was replayed.",

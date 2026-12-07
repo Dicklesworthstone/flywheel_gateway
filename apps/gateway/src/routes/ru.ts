@@ -50,6 +50,7 @@ import {
   type PlanApprovalStatus,
   type PlanExecutionStatus,
   reconcileSweepSession,
+  recoverAbandonedSweepSession,
   rejectSweepPlan,
   SweepCapabilityError,
   type SweepConfig,
@@ -770,6 +771,41 @@ ru.get("/sweeps/:id/recovery", (c) => {
   }
 });
 
+async function readSweepRecoveryRequestBody(c: Context): Promise<unknown> {
+  try {
+    return await c.req.json();
+  } catch {
+    throw new SweepRecoveryError(
+      "RU_SWEEP_RECOVERY_INVALID",
+      "Sweep recovery request body must be valid JSON",
+      400,
+    );
+  }
+}
+
+/** Mark a proven abandoned execution interrupted while retaining its claims. */
+ru.post("/sweeps/:id/recover", async (c) => {
+  try {
+    const input = z
+      .object({
+        expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+      })
+      .strict()
+      .parse(await readSweepRecoveryRequestBody(c));
+    return sendResource(
+      c,
+      "sweep_recovery",
+      await recoverAbandonedSweepSession(
+        c.req.param("id"),
+        input,
+        resolveSweepActor(c),
+      ),
+    );
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
 ru.post("/sweeps/:id/reconcile", async (c) => {
   try {
     const input = z
@@ -779,7 +815,7 @@ ru.post("/sweeps/:id/reconcile", async (c) => {
         acknowledgeStopped: z.literal(true),
       })
       .strict()
-      .parse(await c.req.json());
+      .parse(await readSweepRecoveryRequestBody(c));
     return sendResource(
       c,
       "sweep_recovery",
@@ -1352,7 +1388,14 @@ ru.post("/sync/operations/:opId/reconcile", async (c) => {
     );
     const inspection = await reconcileSyncOperation(
       c.req.param("opId"),
-      input,
+      {
+        expectedRevision: input.expectedRevision,
+        outcome: input.outcome,
+        notes: input.notes,
+        ...(input.acknowledgeUnverifiedStop !== undefined
+          ? { acknowledgeUnverifiedStop: input.acknowledgeUnverifiedStop }
+          : {}),
+      },
       resolveSweepActor(c),
     );
     return sendResource(c, "fleet_sync_recovery", inspection);

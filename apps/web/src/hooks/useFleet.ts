@@ -141,9 +141,15 @@ export interface SweepPlan {
 export interface SweepRecoveryInspection {
   sessionId: string;
   expectedRevision: string;
-  state: "blocked" | "review_required" | "resolved";
+  state: "blocked" | "recoverable" | "review_required" | "resolved";
   reason: string;
   repositoryPaths: string[];
+  execution?: {
+    owner: "alive" | "absent" | "settled" | "unknown";
+    processes: "alive" | "absent" | "unknown" | "not_dispatched";
+    dispatchPending: boolean;
+    recordedProcessCount: number;
+  };
   resolution?: {
     actor: string;
     reviewedAt: string;
@@ -594,6 +600,29 @@ export function useSweepRecovery(sessionId: string, enabled: boolean) {
       ),
     enabled: enabled && !mockMode,
     retry: false,
+  });
+}
+
+export function useRecoverAbandonedSweep() {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { sessionId: string; expectedRevision: string }) => {
+      if (mockMode)
+        throw new Error("Connect to the live fleet before recovering a sweep");
+      return fetchAPI<SweepRecoveryInspection>(
+        `/sweeps/${encodeURIComponent(input.sessionId)}/recover`,
+        {
+          method: "POST",
+          body: JSON.stringify({ expectedRevision: input.expectedRevision }),
+        },
+      );
+    },
+    retry: false,
+    onSettled: (_data, _error, input) =>
+      client.invalidateQueries({
+        queryKey: ["fleet-sweep-recovery", input.sessionId],
+      }),
   });
 }
 

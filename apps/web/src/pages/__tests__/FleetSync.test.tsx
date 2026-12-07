@@ -7,6 +7,8 @@ import type {
   FleetSyncOperation,
   FleetSyncRecoveryInspection,
   FleetSyncSession,
+  SweepRecoveryInspection,
+  SweepSession,
 } from "../../hooks/useFleet";
 import { useUiStore } from "../../stores/ui";
 import { FleetPage } from "../Fleet";
@@ -58,6 +60,31 @@ function session(
     triggeredBy: "operator",
     createdAt: timestamp,
     completedAt: null,
+    ...patch,
+  };
+}
+
+function sweepSession(
+  id: string,
+  patch: Partial<SweepSession> = {},
+): SweepSession {
+  return {
+    id,
+    repoCount: 1,
+    parallelism: 1,
+    currentPhase: 3,
+    status: "running",
+    localOwner: false,
+    cancellationAvailable: false,
+    reposAnalyzed: 1,
+    reposPlanned: 1,
+    reposExecuted: 0,
+    reposFailed: 0,
+    reposSkipped: 0,
+    slbApprovalRequired: false,
+    triggeredBy: "operator",
+    createdAt: timestamp,
+    updatedAt: timestamp,
     ...patch,
   };
 }
@@ -425,6 +452,237 @@ describe("Fleet sync operator workflow", () => {
         acknowledgeStopped: true,
       },
     );
+  });
+
+  test("recovers an abandoned sweep without releasing checkouts until its live work stops and is reviewed", async () => {
+    let recovered = false;
+    let reviewed = false;
+    let processesRunning = true;
+    const evidence = (): SweepRecoveryInspection => ({
+      sessionId: "abandoned-sweep",
+      expectedRevision: (recovered
+        ? processesRunning
+          ? "b"
+          : "c"
+        : "a"
+      ).repeat(64),
+      state: reviewed
+        ? "resolved"
+        : !recovered
+          ? "recoverable"
+          : processesRunning
+            ? "blocked"
+            : "review_required",
+      reason: !recovered
+        ? "The recorded gateway owner is absent."
+        : processesRunning
+          ? "Recorded RU processes are still alive."
+          : "Recorded process groups are absent. Review the repository effects.",
+      repositoryPaths: ["/repos/abandoned-checkout"],
+      execution: {
+        owner: "absent",
+        processes: processesRunning ? "alive" : "absent",
+        dispatchPending: false,
+        recordedProcessCount: 1,
+      },
+    });
+    const requests = connect({ sessions: [], operations: new Map() }, (url) => {
+      if (url.pathname === "/api/ru/sweeps")
+        return resource([
+          sweepSession("abandoned-sweep", {
+            status: reviewed ? "failed" : recovered ? "interrupted" : "running",
+          }),
+        ]);
+      if (url.pathname === "/api/ru/sweeps/abandoned-sweep/recovery")
+        return resource(evidence());
+      if (url.pathname === "/api/ru/sweeps/abandoned-sweep/recover") {
+        recovered = true;
+        return resource(evidence());
+      }
+      if (url.pathname === "/api/ru/sweeps/abandoned-sweep/reconcile") {
+        reviewed = true;
+        return resource(evidence());
+      }
+      return undefined;
+    });
+    const view = renderPanel({ page: true });
+    await view.findByText("team/alpha");
+    fireEvent.click(view.getByRole("button", { name: /Sweeps/ }));
+    const review = await view.findByRole("region", {
+      name: "Interrupted sweep review",
+    });
+    const recover = await within(review).findByRole("button", {
+      name: "Recover interrupted sweep",
+    });
+    expect(requests.filter((request) => request.method === "POST")).toEqual([]);
+    fireEvent.click(recover);
+    await view.findByText(
+      /Sweep marked interrupted. Repository reservations remain held/,
+    );
+    await within(review).findByText("Recorded RU processes are still alive.");
+    expect(
+      (view.getByRole("button", { name: "Start Sweep" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (view.getByRole("button", { name: "Cancel" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    const record = within(review).getByRole("button", {
+      name: "Record sweep review",
+    });
+    expect((record as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(record);
+    expect(
+      requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+
+    processesRunning = false;
+    fireEvent.click(
+      within(review).getByRole("button", {
+        name: "Refresh sweep recovery evidence",
+      }),
+    );
+    await within(review).findByText(
+      "Recorded process groups are absent. Review the repository effects.",
+    );
+    fireEvent.change(within(review).getByLabelText("Sweep review notes"), {
+      target: {
+        value: "Verified RU and tmux exited and inspected every checkout.",
+      },
+    });
+    expect((record as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(
+      within(review).getByLabelText(/I confirmed that this sweep/),
+    );
+    fireEvent.click(record);
+    await view.findByText(
+      /Sweep review recorded. Repository reservations were released/,
+    );
+    expect(
+      requests
+        .filter((request) => request.method === "POST")
+        .map((request) => ({ path: request.url.pathname, body: request.body })),
+    ).toEqual([
+      {
+        path: "/api/ru/sweeps/abandoned-sweep/recover",
+        body: { expectedRevision: "a".repeat(64) },
+      },
+      {
+        path: "/api/ru/sweeps/abandoned-sweep/reconcile",
+        body: {
+          expectedRevision: "c".repeat(64),
+          notes: "Verified RU and tmux exited and inspected every checkout.",
+          acknowledgeStopped: true,
+        },
+      },
+    ]);
+  });
+
+  for (const owner of ["alive", "unknown"] as const) {
+    test(`does not recover a sweep with an ${owner} owner`, async () => {
+      const requests = connect(
+        { sessions: [], operations: new Map() },
+        (url) => {
+          if (url.pathname === "/api/ru/sweeps")
+            return resource([sweepSession("blocked-sweep")]);
+          if (url.pathname === "/api/ru/sweeps/blocked-sweep/recovery")
+            return resource({
+              sessionId: "blocked-sweep",
+              expectedRevision: "a".repeat(64),
+              state: "blocked",
+              reason: "The original gateway owner has not been proven absent.",
+              repositoryPaths: ["/repos/blocked-checkout"],
+              execution: {
+                owner,
+                processes: "unknown",
+                dispatchPending: true,
+                recordedProcessCount: 0,
+              },
+            });
+          return undefined;
+        },
+      );
+      const view = renderPanel({ page: true });
+      await view.findByText("team/alpha");
+      fireEvent.click(view.getByRole("button", { name: /Sweeps/ }));
+      const review = await view.findByRole("region", {
+        name: "Interrupted sweep review",
+      });
+      await within(review).findByText(
+        "The original gateway owner has not been proven absent.",
+      );
+      expect(
+        within(review).queryByRole("button", {
+          name: "Recover interrupted sweep",
+        }),
+      ).toBeNull();
+      expect(
+        (
+          within(review).getByRole("button", {
+            name: "Record sweep review",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+      expect(requests.filter((request) => request.method === "POST")).toEqual(
+        [],
+      );
+    });
+  }
+
+  test("refreshes stale sweep recovery evidence without retrying the mutation", async () => {
+    let attempted = false;
+    const requests = connect({ sessions: [], operations: new Map() }, (url) => {
+      if (url.pathname === "/api/ru/sweeps")
+        return resource([sweepSession("stale-sweep")]);
+      if (url.pathname === "/api/ru/sweeps/stale-sweep/recovery")
+        return resource({
+          sessionId: "stale-sweep",
+          expectedRevision: (attempted ? "b" : "a").repeat(64),
+          state: attempted ? "blocked" : "recoverable",
+          reason: attempted
+            ? "A current gateway owner prevents recovery."
+            : "The original gateway owner is absent.",
+          repositoryPaths: ["/repos/stale-checkout"],
+        });
+      if (url.pathname === "/api/ru/sweeps/stale-sweep/recover") {
+        attempted = true;
+        return failure("Sweep recovery evidence changed; inspect it again.");
+      }
+      return undefined;
+    });
+    const view = renderPanel({ page: true });
+    await view.findByText("team/alpha");
+    fireEvent.click(view.getByRole("button", { name: /Sweeps/ }));
+    const review = await view.findByRole("region", {
+      name: "Interrupted sweep review",
+    });
+    fireEvent.click(
+      await within(review).findByRole("button", {
+        name: "Recover interrupted sweep",
+      }),
+    );
+    await within(review).findByText(
+      /Sweep recovery was not recorded: Sweep recovery evidence changed/,
+    );
+    await within(review).findByText(
+      "A current gateway owner prevents recovery.",
+    );
+    expect(
+      within(review).queryByRole("button", {
+        name: "Recover interrupted sweep",
+      }),
+    ).toBeNull();
+    expect(
+      (
+        within(review).getByRole("button", {
+          name: "Record sweep review",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
   });
 
   test("previews selected repositories and tracks the accepted session through completion", async () => {

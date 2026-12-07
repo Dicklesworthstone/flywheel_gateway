@@ -1086,7 +1086,7 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
         .get()!;
       assert.equal(
         (stored.config as { repositoryPaths: Record<string, string> })
-          .repositoryPaths.first,
+          .repositoryPaths["first"],
         paths.get("first"),
       );
     } else if (scenario === "sweep-claim-legacy") {
@@ -1794,7 +1794,7 @@ if (import.meta.main && childScenario) {
   await exerciseSync(childScenario as Scenario);
   process.stdout.write("passed\n");
 } else {
-  test.each(scenarios)("RU sync lifecycle: %s", async (scenario) => {
+  test.each([...scenarios])("RU sync lifecycle: %s", async (scenario) => {
     const child = Bun.spawn([process.execPath, import.meta.path], {
       cwd: resolve(import.meta.dir, "../../../.."),
       env: {

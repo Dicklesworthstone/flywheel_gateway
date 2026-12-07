@@ -6,6 +6,7 @@
  * callers provide canonical paths captured during their read-only preparation.
  */
 
+import { readFileSync, readlinkSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { inArray } from "drizzle-orm";
 import { z } from "zod";
@@ -15,6 +16,92 @@ import {
   type FleetSyncExecutionReceipt,
   fleetSyncOps,
 } from "../db/schema";
+
+export interface FleetProcessScope {
+  bootId: string | null;
+  pidNamespace: string | null;
+}
+
+export interface FleetProcessIdentity extends FleetProcessScope {
+  pid: number;
+  startTicks: string | null;
+}
+
+export type FleetProcessPresence = "alive" | "absent" | "unknown";
+
+export function readFleetProcessScope(): FleetProcessScope {
+  try {
+    return {
+      bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+      pidNamespace: readlinkSync("/proc/self/ns/pid"),
+    };
+  } catch {
+    // A foreign host, PID namespace, or platform cannot be inspected safely.
+    return { bootId: null, pidNamespace: null };
+  }
+}
+
+export function readFleetProcessStartTicks(pid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // comm (field 2) can itself contain whitespace and parentheses.
+    const fields = stat
+      .slice(stat.lastIndexOf(")") + 1)
+      .trim()
+      .split(/\s+/);
+    const startTicks = fields[19]; // Field 22, with field 3 at index zero.
+    return startTicks && /^\d+$/.test(startTicks) ? startTicks : null;
+  } catch {
+    return null;
+  }
+}
+
+export function hasLocalFleetProcessScope(scope: FleetProcessScope): boolean {
+  const current = readFleetProcessScope();
+  return (
+    scope.bootId !== null &&
+    scope.pidNamespace !== null &&
+    scope.bootId === current.bootId &&
+    scope.pidNamespace === current.pidNamespace
+  );
+}
+
+export function inspectFleetProcess(
+  identity: FleetProcessIdentity,
+): FleetProcessPresence {
+  if (!hasLocalFleetProcessScope(identity)) return "unknown";
+  try {
+    process.kill(identity.pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH"
+      ? "absent"
+      : "unknown";
+  }
+  const startTicks = readFleetProcessStartTicks(identity.pid);
+  if (startTicks === null || identity.startTicks === null) return "unknown";
+  // A reused PID belongs to a different process; never signal that process.
+  return startTicks === identity.startTicks ? "alive" : "absent";
+}
+
+export function inspectFleetProcessGroup(
+  identity: FleetProcessIdentity & { processGroupId: number | null },
+): FleetProcessPresence {
+  if (
+    identity.processGroupId === null ||
+    !hasLocalFleetProcessScope(identity) ||
+    process.platform === "win32"
+  )
+    return "unknown";
+  try {
+    // Probe only. Recovery never sends a termination signal to recorded PIDs.
+    process.kill(-identity.processGroupId, 0);
+    return "alive";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH"
+      ? "absent"
+      : "unknown";
+  }
+}
 
 function isCanonicalCheckoutPath(path: unknown): path is string {
   return (

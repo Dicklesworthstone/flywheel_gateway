@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { eq } from "drizzle-orm";
 
@@ -29,6 +29,14 @@ const scenarios = [
   "recovery-review",
   "recovery-cas",
   "recovery-invalid",
+  "recovery-abandoned",
+  "recovery-live-child",
+  "recovery-identity",
+  "recovery-dispatch-gap",
+  "recovery-audit-failure",
+  "receipt-before-dispatch",
+  "receipt-after-dispatch",
+  "receipt-owner-fence",
   "deadline",
   "malformed-plan",
   "execution-failure",
@@ -47,7 +55,7 @@ async function exerciseDcgBoundary(): Promise<void> {
   await Bun.write(
     executable,
     [
-      "#!" + process.execPath,
+      `#!${process.execPath}`,
       'import assert from "node:assert/strict";',
       "const args = process.argv.slice(2);",
       'assert.deepEqual(args.slice(0, 4), ["test", "--format", "json", "--"]);',
@@ -61,57 +69,79 @@ async function exerciseDcgBoundary(): Promise<void> {
   chmodSync(executable, 0o755);
   process.env["PATH"] = directory;
 
-  for (const mode of ["allow", "deny", "invalid"]) {
-    process.env["FLYWHEEL_DCG_TEST_MODE"] = mode;
-    const result = await integration.executeActionWithDCG(
+  // Bun's implicit child environment is its startup snapshot. This fixture
+  // changes PATH and its fake CLI mode at runtime, so forward them explicitly
+  // while still executing the real CLI process and production DCG parser.
+  const originalSpawn = Bun.spawn;
+  Object.defineProperty(Bun, "spawn", {
+    value: (
+      command: string[],
+      options: Bun.SpawnOptions.SpawnOptions<"ignore", "pipe", "pipe">,
+    ) =>
+      originalSpawn(command, {
+        ...options,
+        env: options.env ?? { ...process.env },
+      }),
+  });
+  try {
+    for (const mode of ["allow", "deny", "invalid"]) {
+      process.env["FLYWHEEL_DCG_TEST_MODE"] = mode;
+      const result = await integration.executeActionWithDCG(
+        "session",
+        "plan",
+        0,
+        { type: "shell", command: "echo guarded" },
+      );
+      assert.equal(result.success, false);
+      assert.equal(
+        result.blockedByDCG,
+        mode !== "allow",
+        JSON.stringify(result),
+      );
+      if (mode === "allow")
+        assert.match(result.error ?? "", /no command was executed/);
+    }
+
+    const exception = await pending.createPendingException({
+      command: "echo approved",
+      pack: "core.git",
+      ruleId: "core.git:example",
+      reason: "Reviewable test command",
+      severity: "high",
+    });
+    await pending.approvePendingException(exception.shortCode, "reviewer");
+    const approvedResult = await integration.executeActionWithDCG(
       "session",
       "plan",
-      0,
-      { type: "shell", command: "echo guarded" },
+      1,
+      { type: "shell", command: "echo approved" },
     );
-    assert.equal(result.success, false);
-    assert.equal(result.blockedByDCG, mode !== "allow");
-    if (mode === "allow")
-      assert.match(result.error ?? "", /no command was executed/);
+    assert.equal(approvedResult.success, false);
+    assert.equal(approvedResult.blockedByDCG, false);
+    const unchanged = await pending.getPendingException(exception.shortCode);
+    assert.equal(unchanged?.status, "approved");
+    assert.equal(unchanged?.executedAt, undefined);
+
+    process.env["PATH"] = mkdtempSync(join(tmpdir(), "flywheel-no-dcg-"));
+    const unavailable = await integration.executeActionWithDCG(
+      "session",
+      "plan",
+      2,
+      { type: "shell", command: "echo unchecked" },
+    );
+    assert.equal(unavailable.success, false);
+    assert.equal(unavailable.blockedByDCG, true);
+    assert.match(unavailable.blockDetails?.reason ?? "", /could not complete/);
+  } finally {
+    Object.defineProperty(Bun, "spawn", { value: originalSpawn });
   }
-
-  const exception = await pending.createPendingException({
-    command: "echo approved",
-    pack: "core.git",
-    ruleId: "core.git:example",
-    reason: "Reviewable test command",
-    severity: "high",
-  });
-  await pending.approvePendingException(exception.shortCode, "reviewer");
-  const approvedResult = await integration.executeActionWithDCG(
-    "session",
-    "plan",
-    1,
-    { type: "shell", command: "echo approved" },
-  );
-  assert.equal(approvedResult.success, false);
-  assert.equal(approvedResult.blockedByDCG, false);
-  const unchanged = await pending.getPendingException(exception.shortCode);
-  assert.equal(unchanged?.status, "approved");
-  assert.equal(unchanged?.executedAt, undefined);
-
-  process.env["PATH"] = mkdtempSync(join(tmpdir(), "flywheel-no-dcg-"));
-  const unavailable = await integration.executeActionWithDCG(
-    "session",
-    "plan",
-    2,
-    { type: "shell", command: "echo unchecked" },
-  );
-  assert.equal(unavailable.success, false);
-  assert.equal(unavailable.blockedByDCG, true);
-  assert.match(unavailable.blockDetails?.reason ?? "", /could not complete/);
 }
 
 async function exerciseSweep(scenario: Scenario): Promise<void> {
   if (scenario === "dcg-boundary") return exerciseDcgBoundary();
 
   const recoveryDatabase =
-    scenario === "recovery-review"
+    scenario === "recovery-review" || scenario === "recovery-abandoned"
       ? join(
           mkdtempSync(join(tmpdir(), "flywheel-sweep-recovery-")),
           "gateway.db",
@@ -121,9 +151,18 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
 
   // Real migrations and service instances run in a separate process, isolated
   // from the module mocks used by the rest of the gateway test suite.
-  const { db, fleetRepos, fleetSyncOps, agentSweepSessions, agentSweepPlans } =
-    await import("../db");
+  const {
+    db,
+    sqlite,
+    fleetRepos,
+    fleetSyncOps,
+    agentSweepSessions,
+    agentSweepPlans,
+  } = await import("../db");
   const sweep = await import("../services/ru-sweep.service");
+  const { readFleetProcessScope, readFleetProcessStartTicks } = await import(
+    "../services/fleet-checkout-claims"
+  );
   const maintenance = await import("../services/maintenance.service");
   const directory = mkdtempSync(join(tmpdir(), "flywheel-ru-test-"));
   const callsFile = join(directory, "calls.jsonl");
@@ -289,6 +328,84 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
     };
   }
 
+  function processIdentity(pid: number) {
+    const identity = {
+      pid,
+      ...readFleetProcessScope(),
+      startTicks: readFleetProcessStartTicks(pid),
+    };
+    assert.ok(identity.bootId && identity.pidNamespace && identity.startTicks);
+    return identity;
+  }
+
+  type Receipt = {
+    version: 1;
+    owner: ReturnType<typeof processIdentity> & {
+      instanceId: string;
+      hostname: string;
+    };
+    dispatches: Array<{
+      repoId: string;
+      startedAt: string;
+      process:
+        | (ReturnType<typeof processIdentity> & {
+            processGroupId: number | null;
+          })
+        | null;
+    }>;
+  };
+  const startRecoveryProcess = () =>
+    Bun.spawn([process.execPath, "--eval", "await Bun.sleep(30000);"], {
+      detached: true,
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+  async function abandonedReceipt(): Promise<Receipt> {
+    const owner = startRecoveryProcess();
+    try {
+      return {
+        version: 1,
+        owner: {
+          ...processIdentity(owner.pid),
+          instanceId: "departed-gateway-instance",
+          hostname: hostname(),
+        },
+        dispatches: [],
+      };
+    } finally {
+      owner.kill("SIGKILL");
+      await owner.exited;
+    }
+  }
+  function insertAbandonedSweep(id: string, executionReceipt: unknown) {
+    db.insert(agentSweepSessions)
+      .values({
+        id,
+        status: "running",
+        targetRepos: JSON.stringify(["first"]),
+        repoCount: 1,
+        reposExecuted: 1,
+        currentPhase: "phase3_execution",
+        config: {
+          targetRepos: ["first"],
+          repositoryPaths: { first: join(directory, "checkouts", "first") },
+          executionReceipt,
+        },
+        createdAt: new Date(),
+        startedAt: new Date(),
+      })
+      .run();
+  }
+  function savedReceipt(id: string): Receipt {
+    const session = db
+      .select()
+      .from(agentSweepSessions)
+      .where(eq(agentSweepSessions.id, id))
+      .get();
+    assert.ok(session);
+    return (session.config as { executionReceipt: Receipt }).executionReceipt;
+  }
+
   if (scenario === "review") {
     const created = await sweep.startAgentSweep("operator", {
       targetRepos: ["first", "second"],
@@ -391,6 +508,26 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
     const firstRun = (await calls()).find((call) => call.repo === "test/first");
     assert.ok(firstRun);
     assert.equal(firstRun.mode, "apply");
+    const receipt = savedReceipt(created.id);
+    assert.deepEqual(receipt.owner, {
+      ...processIdentity(process.pid),
+      hostname: hostname(),
+      instanceId: receipt.owner.instanceId,
+    });
+    assert.ok(receipt.owner.instanceId);
+    assert.deepEqual(
+      receipt.dispatches.map((dispatch) => dispatch.repoId).sort(),
+      ["first", "second"],
+    );
+    assert.ok(
+      receipt.dispatches.every(
+        (dispatch) =>
+          dispatch.process?.pid &&
+          dispatch.process.processGroupId === dispatch.process.pid &&
+          dispatch.process.bootId === receipt.owner.bootId &&
+          dispatch.process.startTicks,
+      ),
+    );
     const second = await sweep.startAgentSweep("operator", {
       targetRepos: ["first"],
       autoApprove: true,
@@ -481,9 +618,10 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
     Object.defineProperty(Bun, "file", {
       value: (...args: Parameters<typeof Bun.file>) => {
         const file = original(...args);
+        const filename: unknown = args[0];
         if (
-          typeof args[0] !== "string" ||
-          !args[0].endsWith("commit_plan.json")
+          typeof filename !== "string" ||
+          !filename.endsWith("commit_plan.json")
         )
           return file;
         return new Proxy(file, {
@@ -975,6 +1113,430 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
       "running",
     );
     assert.deepEqual(await calls(), []);
+  } else if (
+    scenario === "receipt-before-dispatch" ||
+    scenario === "receipt-after-dispatch"
+  ) {
+    sqlite.exec(`CREATE TRIGGER reject_sweep_receipt
+      BEFORE UPDATE OF config ON agent_sweep_sessions
+      WHEN ${
+        scenario === "receipt-before-dispatch"
+          ? "json_array_length(CAST(NEW.config AS TEXT), '$.executionReceipt.dispatches') > 0"
+          : "json_extract(CAST(NEW.config AS TEXT), '$.executionReceipt.dispatches[0].process.pid') IS NOT NULL"
+      }
+      BEGIN SELECT RAISE(ABORT, 'sweep receipt unavailable'); END;`);
+    const created = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+      autoApprove: true,
+    });
+    await waitForStatus(
+      created.id,
+      scenario === "receipt-before-dispatch" ? "failed" : "interrupted",
+    );
+    await waitFor(
+      async () => !sweep.getSweepExecutionState(created.id).localOwner,
+      "receipt failure cleanup",
+    );
+    if (scenario === "receipt-before-dispatch") {
+      assert.deepEqual(
+        await calls(),
+        [],
+        "RU must not launch before its dispatch intent commits",
+      );
+      assert.deepEqual(savedReceipt(created.id).dispatches, []);
+    } else {
+      const inspection = sweep.inspectSweepRecovery(created.id);
+      assert.equal(inspection.state, "review_required");
+      assert.equal(inspection.execution?.dispatchPending, true);
+      assert.equal(inspection.execution?.processes, "unknown");
+      assert.equal(savedReceipt(created.id).dispatches[0]?.process, null);
+      await assert.rejects(
+        sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+        sweep.SweepConflictError,
+      );
+    }
+  } else if (scenario === "receipt-owner-fence") {
+    const paused = pauseConfigurationWrite();
+    const created = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+      autoApprove: true,
+    });
+    try {
+      await waitFor(
+        async () => paused.entered(),
+        "preparation before RU dispatch",
+      );
+      const session = db
+        .select()
+        .from(agentSweepSessions)
+        .where(eq(agentSweepSessions.id, created.id))
+        .get()!;
+      const receipt = savedReceipt(created.id);
+      receipt.owner.instanceId = "another-owner-instance";
+      db.update(agentSweepSessions)
+        .set({
+          config: { ...(session.config as object), executionReceipt: receipt },
+        })
+        .where(eq(agentSweepSessions.id, created.id))
+        .run();
+    } finally {
+      paused.release();
+      paused.restore();
+    }
+    await waitFor(
+      async () => !sweep.getSweepExecutionState(created.id).localOwner,
+      "stale worker to settle",
+    );
+    assert.deepEqual(
+      await calls(),
+      [],
+      "A stale owner cannot dispatch after awaited preparation",
+    );
+    assert.equal((await sweep.getSweepSession(created.id))?.status, "running");
+    assert.equal(
+      savedReceipt(created.id).owner.instanceId,
+      "another-owner-instance",
+    );
+    assert.equal(sweep.inspectSweepRecovery(created.id).state, "blocked");
+  } else if (scenario === "recovery-abandoned") {
+    assert.ok(recoveryDatabase);
+    const owner = Bun.spawn(
+      [
+        process.execPath,
+        "--eval",
+        [
+          `const service = await import(${JSON.stringify(resolve(import.meta.dir, "../services/ru-sweep.service.ts"))});`,
+          "const original = Bun.write; let preparing = false;",
+          "Object.defineProperty(Bun, 'write', { value: async (...args) => { if (typeof args[0] === 'string' && args[0].endsWith('gateway.txt')) { preparing = true; await new Promise(() => {}); } return original(...args); }});",
+          "const created = await service.startAgentSweep('departed-operator', { targetRepos: ['first'], autoApprove: true });",
+          "while (!preparing) await Bun.sleep(5);",
+          "process.stdout.write(created.id); process.exit(0);",
+        ].join("\n"),
+      ],
+      {
+        env: { ...process.env, DB_FILE_NAME: recoveryDatabase },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [exitCode, id, stderr] = await Promise.all([
+      owner.exited,
+      new Response(owner.stdout).text(),
+      new Response(owner.stderr).text(),
+    ]);
+    assert.equal(exitCode, 0, stderr);
+    assert.ok(id);
+    assert.equal(savedReceipt(id).owner.pid, owner.pid);
+    assert.deepEqual(savedReceipt(id).dispatches, []);
+    const inspection = sweep.inspectSweepRecovery(id);
+    assert.equal(inspection.state, "recoverable");
+    assert.equal(inspection.execution?.owner, "absent");
+    assert.equal(inspection.execution?.processes, "not_dispatched");
+    assert.equal(
+      (await sweep.getSweepSession(id))?.status,
+      "running",
+      "Inspection must remain read-only",
+    );
+    const results = await Promise.allSettled([
+      sweep.recoverAbandonedSweepSession(
+        id,
+        { expectedRevision: inspection.expectedRevision },
+        "first-administrator",
+      ),
+      sweep.recoverAbandonedSweepSession(
+        id,
+        { expectedRevision: inspection.expectedRevision },
+        "second-administrator",
+      ),
+    ]);
+    assert.equal(
+      results.filter((result) => result.status === "fulfilled").length,
+      1,
+    );
+    const rejected = results.find((result) => result.status === "rejected");
+    assert.ok(
+      rejected?.status === "rejected" &&
+        rejected.reason instanceof sweep.SweepRecoveryError &&
+        rejected.reason.code === "RU_SWEEP_RECOVERY_CONFLICT",
+    );
+    const interrupted = await sweep.getSweepSession(id);
+    assert.equal(interrupted?.status, "interrupted");
+    assert.equal(interrupted?.completedAt, null);
+    assert.equal(
+      interrupted?.logs.filter((log) => log.phase === "recovery").length,
+      1,
+    );
+    assert.ok(
+      interrupted?.logs.some((log) =>
+        JSON.stringify(log.data).includes("first-administrator"),
+      ),
+    );
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+      sweep.SweepConflictError,
+    );
+    const review = sweep.inspectSweepRecovery(id);
+    assert.equal(review.state, "review_required");
+    const resolved = await sweep.reconcileSweepSession(
+      id,
+      {
+        expectedRevision: review.expectedRevision,
+        notes:
+          "Reviewed the departed gateway and checkout; no RU or detached work remains.",
+        acknowledgeStopped: true,
+      },
+      "reviewer",
+    );
+    assert.equal(resolved.state, "resolved");
+    assert.equal(
+      (await sweep.getSweepSession(id))?.logs.filter(
+        (log) => log.phase === "recovery",
+      ).length,
+      2,
+    );
+    const next = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+    });
+    await sweep.cancelSweepSession(next.id);
+    assert.deepEqual(
+      await calls(),
+      [],
+      "Owner recovery must not replay RU work",
+    );
+  } else if (scenario === "recovery-live-child") {
+    const receipt = await abandonedReceipt();
+    const child = startRecoveryProcess();
+    try {
+      receipt.dispatches.push({
+        repoId: "first",
+        startedAt: new Date().toISOString(),
+        process: { ...processIdentity(child.pid), processGroupId: child.pid },
+      });
+      insertAbandonedSweep("surviving-child", receipt);
+      const inspection = sweep.inspectSweepRecovery("surviving-child");
+      assert.equal(inspection.state, "recoverable");
+      assert.equal(inspection.execution?.processes, "alive");
+      const recovered = await sweep.recoverAbandonedSweepSession(
+        "surviving-child",
+        {
+          expectedRevision: inspection.expectedRevision,
+        },
+        "administrator",
+      );
+      assert.equal(recovered.state, "blocked");
+      assert.equal(recovered.execution?.processes, "alive");
+      assert.equal(
+        child.exitCode,
+        null,
+        "Recovery must never signal the surviving process",
+      );
+      await assert.rejects(
+        sweep.reconcileSweepSession(
+          "surviving-child",
+          {
+            expectedRevision: recovered.expectedRevision,
+            notes: "The recorded child is still running",
+            acknowledgeStopped: true,
+          },
+          "administrator",
+        ),
+        (error: unknown) =>
+          error instanceof sweep.SweepRecoveryError &&
+          error.code === "RU_SWEEP_RECOVERY_BLOCKED",
+      );
+      await assert.rejects(
+        sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+        sweep.SweepConflictError,
+      );
+      child.kill("SIGKILL");
+      await child.exited;
+      const stopped = sweep.inspectSweepRecovery("surviving-child");
+      assert.equal(stopped.state, "review_required");
+      assert.equal(stopped.execution?.processes, "absent");
+      assert.notEqual(stopped.expectedRevision, recovered.expectedRevision);
+      await assert.rejects(
+        sweep.reconcileSweepSession(
+          "surviving-child",
+          {
+            expectedRevision: recovered.expectedRevision,
+            notes: "Stale process liveness evidence",
+            acknowledgeStopped: true,
+          },
+          "administrator",
+        ),
+        (error: unknown) =>
+          error instanceof sweep.SweepRecoveryError &&
+          error.code === "RU_SWEEP_RECOVERY_CONFLICT",
+      );
+      const resolved = await sweep.reconcileSweepSession(
+        "surviving-child",
+        {
+          expectedRevision: stopped.expectedRevision,
+          notes: "Confirmed all recorded and detached workers have stopped",
+          acknowledgeStopped: true,
+        },
+        "administrator",
+      );
+      assert.equal(resolved.state, "resolved");
+      assert.equal(
+        (await sweep.getSweepSession("surviving-child"))?.reposExecuted,
+        1,
+      );
+      assert.deepEqual(
+        savedReceipt("surviving-child").dispatches,
+        receipt.dispatches,
+      );
+      assert.deepEqual(await calls(), []);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited;
+    }
+  } else if (scenario === "recovery-identity") {
+    const receipt = await abandonedReceipt();
+    const current = processIdentity(process.pid);
+    const invalid = [
+      { ...receipt, owner: { ...receipt.owner, hostname: "foreign-host" } },
+      { ...receipt, owner: { ...receipt.owner, bootId: "foreign-boot" } },
+      {
+        ...receipt,
+        owner: { ...receipt.owner, pidNamespace: "pid:[foreign-namespace]" },
+      },
+      { ...receipt, owner: { ...receipt.owner, startTicks: null } },
+      { ...receipt, owner: { ...receipt.owner, ...current } },
+      { ...receipt, version: 2 },
+      {
+        ...receipt,
+        dispatches: [
+          {
+            repoId: "not-an-original-target",
+            startedAt: new Date().toISOString(),
+            process: null,
+          },
+        ],
+      },
+      {
+        ...receipt,
+        dispatches: [
+          {
+            repoId: "first",
+            startedAt: new Date().toISOString(),
+            process: {
+              ...current,
+              bootId: "foreign-boot",
+              processGroupId: null,
+            },
+          },
+        ],
+      },
+    ];
+    for (const [index, unverified] of invalid.entries()) {
+      const id = `unverified-${index}`;
+      insertAbandonedSweep(id, unverified);
+      const inspection = sweep.inspectSweepRecovery(id);
+      assert.equal(inspection.state, "blocked", id);
+      await assert.rejects(
+        sweep.recoverAbandonedSweepSession(
+          id,
+          { expectedRevision: inspection.expectedRevision },
+          "administrator",
+        ),
+        (error: unknown) =>
+          error instanceof sweep.SweepRecoveryError &&
+          error.code === "RU_SWEEP_RECOVERY_BLOCKED",
+      );
+      assert.equal((await sweep.getSweepSession(id))?.status, "running");
+    }
+    assert.ok(current.startTicks);
+    insertAbandonedSweep("reused-pid", {
+      ...receipt,
+      owner: {
+        ...receipt.owner,
+        ...current,
+        startTicks: String(BigInt(current.startTicks) - 1n),
+      },
+    });
+    const reused = sweep.inspectSweepRecovery("reused-pid");
+    assert.equal(
+      reused.state,
+      "recoverable",
+      "A reused PID must not be mistaken for the original owner",
+    );
+    await sweep.recoverAbandonedSweepSession(
+      "reused-pid",
+      { expectedRevision: reused.expectedRevision },
+      "administrator",
+    );
+    assert.deepEqual(await calls(), []);
+  } else if (
+    scenario === "recovery-dispatch-gap" ||
+    scenario === "recovery-audit-failure"
+  ) {
+    const receipt = await abandonedReceipt();
+    receipt.dispatches.push({
+      repoId: "first",
+      startedAt: new Date().toISOString(),
+      process: null,
+    });
+    insertAbandonedSweep("dispatch-gap", receipt);
+    const inspection = sweep.inspectSweepRecovery("dispatch-gap");
+    assert.equal(inspection.state, "recoverable");
+    assert.equal(inspection.execution?.dispatchPending, true);
+    if (scenario === "recovery-audit-failure") {
+      sqlite.exec(`CREATE TRIGGER reject_sweep_recovery_audit BEFORE INSERT ON agent_sweep_logs
+        WHEN NEW.phase = 'recovery'
+        BEGIN SELECT RAISE(ABORT, 'recovery audit unavailable'); END;`);
+      try {
+        await assert.rejects(
+          sweep.recoverAbandonedSweepSession(
+            "dispatch-gap",
+            {
+              expectedRevision: inspection.expectedRevision,
+            },
+            "administrator",
+          ),
+          /recovery audit unavailable/,
+        );
+        assert.equal(
+          (await sweep.getSweepSession("dispatch-gap"))?.status,
+          "running",
+        );
+        assert.deepEqual(
+          savedReceipt("dispatch-gap"),
+          receipt,
+          "Failed audit persistence must roll back interruption atomically",
+        );
+      } finally {
+        sqlite.exec("DROP TRIGGER reject_sweep_recovery_audit");
+      }
+    }
+    const recovered = await sweep.recoverAbandonedSweepSession(
+      "dispatch-gap",
+      {
+        expectedRevision: inspection.expectedRevision,
+      },
+      "administrator",
+    );
+    assert.equal(recovered.state, "review_required");
+    assert.equal(recovered.execution?.processes, "unknown");
+    assert.equal(recovered.execution?.dispatchPending, true);
+    assert.match(recovered.reason, /dispatch without a saved child identity/);
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+      sweep.SweepConflictError,
+    );
+    const resolved = await sweep.reconcileSweepSession(
+      "dispatch-gap",
+      {
+        expectedRevision: recovered.expectedRevision,
+        notes:
+          "Inspected origin host, RU and tmux agents; no work remains despite the missing child receipt",
+        acknowledgeStopped: true,
+      },
+      "administrator",
+    );
+    assert.equal(resolved.state, "resolved");
+    assert.equal(savedReceipt("dispatch-gap").dispatches[0]?.process, null);
+    assert.deepEqual(await calls(), []);
   } else if (scenario === "recovery-review") {
     process.env["RU_TEST_HANG_MODE"] = "apply";
     process.env["RU_TEST_SLOW_TERM_REPO"] = "test/first";
@@ -1403,6 +1965,87 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
       (await app.request("/ru/sweeps", { method: "POST" })).status,
       401,
     );
+    const receipt = await abandonedReceipt();
+    insertAbandonedSweep("route-abandoned", receipt);
+    const recovery = sweep.inspectSweepRecovery("route-abandoned");
+    const path = "/sweeps/route-abandoned/recover";
+    assert.equal(
+      (await app.request(`/ru${path}`, { method: "POST", headers, body: "{" }))
+        .status,
+      400,
+    );
+    assert.equal(
+      (
+        await app.request("/ru/sweeps/route-abandoned/reconcile", {
+          method: "POST",
+          headers,
+          body: "{",
+        })
+      ).status,
+      400,
+    );
+    assert.equal((await request(path, {})).status, 400);
+    assert.equal(
+      (await request(path, { expectedRevision: "invalid" })).status,
+      400,
+    );
+    assert.equal(
+      (
+        await request(path, {
+          expectedRevision: recovery.expectedRevision,
+          actor: "forged",
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (await request(path, { expectedRevision: "0".repeat(64) })).status,
+      409,
+    );
+    assert.equal(
+      (
+        await app.request(`/ru${path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ expectedRevision: recovery.expectedRevision }),
+        })
+      ).status,
+      401,
+    );
+    assert.equal(
+      (await request(path, { expectedRevision: recovery.expectedRevision }))
+        .status,
+      200,
+    );
+    const recoveredSession = await sweep.getSweepSession("route-abandoned");
+    assert.equal(recoveredSession?.status, "interrupted");
+    const recoveryLog = recoveredSession?.logs.find(
+      (log) => log.phase === "recovery",
+    );
+    assert.equal(
+      (recoveryLog?.data as { recordedBy?: string }).recordedBy,
+      "verified-admin",
+    );
+    assert.equal(
+      (await request(path, { expectedRevision: recovery.expectedRevision }))
+        .status,
+      409,
+    );
+    const review = sweep.inspectSweepRecovery("route-abandoned");
+    assert.equal(
+      (
+        await request("/sweeps/route-abandoned/reconcile", {
+          expectedRevision: review.expectedRevision,
+          notes: "Inspected origin host and checkout; no detached work remains",
+          acknowledgeStopped: true,
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      sweep.inspectSweepRecovery("route-abandoned").resolution?.actor,
+      "verified-admin",
+    );
   }
 }
 
@@ -1412,7 +2055,7 @@ if (import.meta.main && childScenario) {
   await exerciseSweep(childScenario as Scenario);
   process.stdout.write("passed\n");
 } else {
-  test.each(scenarios)("RU sweep lifecycle: %s", async (scenario) => {
+  test.each([...scenarios])("RU sweep lifecycle: %s", async (scenario) => {
     const child = Bun.spawn([process.execPath, import.meta.path], {
       cwd: resolve(import.meta.dir, "../../../.."),
       env: {

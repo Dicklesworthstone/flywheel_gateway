@@ -6,7 +6,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync, readlinkSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -32,7 +31,12 @@ import {
 import { getCorrelationId } from "../middleware/correlation";
 import {
   findFleetCheckoutConflict,
+  hasLocalFleetProcessScope as hasLocalProcessScope,
+  inspectFleetProcess as inspectProcess,
+  inspectFleetProcessGroup as inspectProcessGroup,
   parseFleetSyncExecutionReceipt as parseExecutionReceipt,
+  readFleetProcessScope as readProcessScope,
+  readFleetProcessStartTicks as readProcessStartTicks,
 } from "./fleet-checkout-claims";
 import { logger } from "./logger";
 import { getMaintenanceState } from "./maintenance.service";
@@ -197,36 +201,6 @@ const activePreparations = new Set<ActiveSyncSession>();
 // Reserve pending repositories too, before any worker yields to the event loop.
 const repositoryOwners = new Map<string, string>();
 
-function readProcessScope(): {
-  bootId: string | null;
-  pidNamespace: string | null;
-} {
-  try {
-    return {
-      bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
-      pidNamespace: readlinkSync("/proc/self/ns/pid"),
-    };
-  } catch {
-    // A foreign host, PID namespace, or platform cannot be inspected safely.
-    return { bootId: null, pidNamespace: null };
-  }
-}
-
-function readProcessStartTicks(pid: number): string | null {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    // comm (field 2) can itself contain whitespace and parentheses.
-    const fields = stat
-      .slice(stat.lastIndexOf(")") + 1)
-      .trim()
-      .split(/\s+/);
-    const startTicks = fields[19]; // Field 22, with field 3 at index zero.
-    return startTicks && /^\d+$/.test(startTicks) ? startTicks : null;
-  } catch {
-    return null;
-  }
-}
-
 const syncProcessOwner: NonNullable<FleetSyncExecutionReceipt["owner"]> = {
   instanceId: crypto.randomUUID(),
   hostname: hostname(),
@@ -246,61 +220,6 @@ function createExecutionReceipt(
     dispatchPending: false,
     processes: [],
   };
-}
-
-function hasLocalProcessScope(scope: {
-  bootId: string | null;
-  pidNamespace: string | null;
-}): boolean {
-  const current = readProcessScope();
-  return (
-    scope.bootId !== null &&
-    scope.pidNamespace !== null &&
-    scope.bootId === current.bootId &&
-    scope.pidNamespace === current.pidNamespace
-  );
-}
-
-type ProcessPresence = "alive" | "absent" | "unknown";
-
-function inspectProcess(identity: {
-  pid: number;
-  bootId: string | null;
-  startTicks: string | null;
-  pidNamespace: string | null;
-}): ProcessPresence {
-  if (!hasLocalProcessScope(identity)) return "unknown";
-  try {
-    process.kill(identity.pid, 0);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH"
-      ? "absent"
-      : "unknown";
-  }
-  const startTicks = readProcessStartTicks(identity.pid);
-  if (startTicks === null || identity.startTicks === null) return "unknown";
-  // A reused PID belongs to a different process; never signal that process.
-  return startTicks === identity.startTicks ? "alive" : "absent";
-}
-
-function inspectProcessGroup(
-  identity: FleetSyncExecutionReceipt["processes"][number],
-): ProcessPresence {
-  if (
-    identity.processGroupId === null ||
-    !hasLocalProcessScope(identity) ||
-    process.platform === "win32"
-  )
-    return "unknown";
-  try {
-    // Probe only. Recovery never sends a termination signal to recorded PIDs.
-    process.kill(-identity.processGroupId, 0);
-    return "alive";
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH"
-      ? "absent"
-      : "unknown";
-  }
 }
 
 /** Persist every command's dispatch intent before starting its process. */

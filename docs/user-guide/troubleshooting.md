@@ -244,29 +244,52 @@ bun run diagnostics
 
 ## Interrupted fleet sweeps
 
-Fleet sweeps are owned by the gateway that starts their RU processes. Shutdown
-closes admission, interrupts locally owned work, and waits for all parallel
-workers and their direct processes within the overall shutdown deadline. A
-gateway cannot cancel a running sweep owned by another process.
+Fleet sweeps record the gateway that starts them and a dispatch receipt for each
+repository before launching RU. Shutdown closes admission, interrupts locally
+owned work, and waits for all parallel workers and their direct processes within
+the overall shutdown deadline. A gateway cannot cancel a running sweep owned by
+another process.
 
 RU can create tmux agents outside its process group. Interrupting its main
 process does not prove those agents stopped, so an interrupted command retains
 the `interrupted` state and reserves its original checkout locations. The Fleet
 page displays the uncertainty and disables ordinary cancellation and approval.
 
-After the local worker settles, open **Sweeps → Review interrupted sweep**.
+If a gateway exits before recording a sweep outcome, open its recovery details
+in **Fleet → Sweeps**. **Recover interrupted sweep** becomes available only when
+the recorded gateway process can be proved absent using its host, boot, PID
+namespace, PID, and process start identity. Recording this recovery changes the
+sweep from running to interrupted and retains the original checkout reservations.
+It does not restart RU, terminate surviving processes, or claim that they stopped.
+
+The recovery details show whether a recorded RU process or process group is
+still alive. A known live process blocks the final review even after its gateway
+owner exits. Wait for that work to stop on the originating host and refresh the
+inspection. A missing child receipt means dispatch may have occurred; recovery
+retains this uncertainty for the administrator's explicit review.
+
+After the local worker settles, open **Fleet → Sweeps → Recover and review sweep**.
 Inspect RU, its tmux agents and children on the originating host, and the changes
 in every recorded checkout. Provide review notes and explicitly confirm that
 the work has stopped. Recording the review marks the sweep failed and releases
 its reservations. It preserves plan outcomes and counters; it neither rolls back
 changes nor executes the plans again.
 
-The administrator API exposes `GET /ru/sweeps/:id/recovery` and
-`POST /ru/sweeps/:id/reconcile`. Submit the inspected `expectedRevision`, notes
-between 8 and 2000 characters, and `acknowledgeStopped: true`. Changed evidence,
-an active local owner, or missing original checkout locations prevents release.
-Older running sweeps with no known local owner remain blocked for investigation;
-the gateway does not infer that they stopped after a restart.
+The administrator API exposes read-only `GET /ru/sweeps/:id/recovery`. For a
+`recoverable` running sweep, send its inspected `expectedRevision` to
+`POST /ru/sweeps/:id/recover`, then inspect the interrupted sweep again. When its
+state is `review_required`, send `expectedRevision`, notes between 8 and 2000
+characters, and `acknowledgeStopped: true` to `POST /ru/sweeps/:id/reconcile`.
+Both changes record the authenticated administrator and audit evidence. Changed
+evidence requires a fresh inspection. An active owner, known live process, or
+missing original checkout locations prevents release.
+
+Older running sweeps without a durable ownership receipt remain blocked for
+investigation, as do running sweeps whose owner identity cannot be verified on
+this host. Malformed receipts cannot be overwritten through recovery. A restart
+alone is never evidence that the previous gateway or its agents stopped. These
+sweep receipts use the existing session configuration; no schema migration is
+needed.
 
 ## Resolve a stranded fleet sync
 

@@ -252,7 +252,7 @@ function SyncRecoveryPanel({
                   className="btn btn--primary btn--sm"
                   disabled={!canResolve}
                   onClick={() => {
-                    if (!canResolve || !current || outcome === "") return;
+                    if (!canResolve || !current) return;
                     void reconcile
                       .mutateAsync({
                         operationId,

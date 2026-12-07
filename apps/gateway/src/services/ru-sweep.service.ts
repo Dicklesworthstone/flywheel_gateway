@@ -8,7 +8,7 @@
 
 import { createHash } from "node:crypto";
 import { mkdir, realpath, stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import {
   basename,
   dirname,
@@ -17,7 +17,7 @@ import {
   relative,
   resolve,
 } from "node:path";
-import { spawn } from "bun";
+import { type Subprocess, spawn } from "bun";
 import { and, count, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db";
@@ -30,6 +30,11 @@ import {
 import { getCorrelationId } from "../middleware/correlation";
 import {
   findFleetCheckoutConflict,
+  hasLocalFleetProcessScope,
+  inspectFleetProcess,
+  inspectFleetProcessGroup,
+  readFleetProcessScope,
+  readFleetProcessStartTicks,
   parseFleetSweepRepositoryPaths as reservationPaths,
 } from "./fleet-checkout-claims";
 import { logger } from "./logger";
@@ -240,9 +245,15 @@ export interface SweepRecoveryResolution {
 export interface SweepRecoveryInspection {
   sessionId: string;
   expectedRevision: string;
-  state: "blocked" | "review_required" | "resolved";
+  state: "blocked" | "recoverable" | "review_required" | "resolved";
   reason: string;
   repositoryPaths: string[];
+  execution?: {
+    owner: "alive" | "absent" | "settled" | "unknown";
+    processes: "alive" | "absent" | "unknown" | "not_dispatched";
+    dispatchPending: boolean;
+    recordedProcessCount: number;
+  };
   resolution?: SweepRecoveryResolution;
 }
 
@@ -267,7 +278,132 @@ interface SweepOwner {
 interface StoredSweepConfig extends SweepConfig {
   /** Computed by the gateway; caller-supplied snapshots are never trusted. */
   repositoryPaths?: Record<string, string>;
+  executionReceipt?: SweepExecutionReceipt;
   recoveryResolution?: SweepRecoveryResolution;
+}
+
+const sweepProcessIdentitySchema = z.object({
+  pid: z.number().int().positive(),
+  bootId: z.string().min(1).max(128).nullable(),
+  startTicks: z.string().regex(/^\d+$/).nullable(),
+  pidNamespace: z.string().min(1).max(128).nullable(),
+});
+const sweepExecutionReceiptSchema = z
+  .object({
+    version: z.literal(1),
+    owner: sweepProcessIdentitySchema
+      .extend({
+        instanceId: z.string().min(1).max(128),
+        hostname: z.string().min(1).max(255),
+      })
+      .strict(),
+    dispatches: z.array(
+      z
+        .object({
+          repoId: z.string().min(1),
+          startedAt: z.string().datetime(),
+          process: sweepProcessIdentitySchema
+            .extend({ processGroupId: z.number().int().min(2).nullable() })
+            .strict()
+            .nullable(),
+        })
+        .strict(),
+    ),
+    interruption: z
+      .object({
+        reason: z.literal("owner_absent"),
+        recordedBy: z.string().min(1).max(200),
+        recordedAt: z.string().datetime(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+type SweepExecutionReceipt = z.infer<typeof sweepExecutionReceiptSchema>;
+
+const sweepProcessOwner: SweepExecutionReceipt["owner"] = {
+  instanceId: crypto.randomUUID(),
+  hostname: hostname(),
+  pid: process.pid,
+  ...readFleetProcessScope(),
+  startTicks: readFleetProcessStartTicks(process.pid),
+};
+
+function createSweepExecutionReceipt(): SweepExecutionReceipt {
+  return { version: 1, owner: { ...sweepProcessOwner }, dispatches: [] };
+}
+
+/** Every recorded dispatch must belong to the original reserved target set. */
+function parseSweepExecutionReceipt(
+  session: typeof agentSweepSessions.$inferSelect,
+): SweepExecutionReceipt | null {
+  const parsed = sweepExecutionReceiptSchema.safeParse(
+    (session.config as StoredSweepConfig | null)?.executionReceipt,
+  );
+  if (!parsed.success) return null;
+  const paths = reservationPaths(session);
+  if (!paths) return null;
+  const seen = new Set<string>();
+  for (const dispatch of parsed.data.dispatches) {
+    if (!Object.hasOwn(paths, dispatch.repoId) || seen.has(dispatch.repoId))
+      return null;
+    seen.add(dispatch.repoId);
+    if (
+      dispatch.process &&
+      (dispatch.process.bootId !== parsed.data.owner.bootId ||
+        dispatch.process.pidNamespace !== parsed.data.owner.pidNamespace)
+    )
+      return null;
+  }
+  return parsed.data;
+}
+
+function isCurrentSweepOwner(receipt: SweepExecutionReceipt): boolean {
+  return (
+    receipt.owner.instanceId === sweepProcessOwner.instanceId &&
+    receipt.owner.hostname === sweepProcessOwner.hostname &&
+    receipt.owner.pid === sweepProcessOwner.pid &&
+    receipt.owner.bootId === sweepProcessOwner.bootId &&
+    receipt.owner.startTicks === sweepProcessOwner.startTicks &&
+    receipt.owner.pidNamespace === sweepProcessOwner.pidNamespace
+  );
+}
+
+/** A dispatch receipt must commit before the process it authorizes can start. */
+function updateSweepExecutionReceipt(
+  sessionId: string,
+  update: (receipt: SweepExecutionReceipt) => SweepExecutionReceipt,
+): void {
+  db.transaction(
+    (tx) => {
+      const session = tx
+        .select()
+        .from(agentSweepSessions)
+        .where(eq(agentSweepSessions.id, sessionId))
+        .get();
+      const receipt = session ? parseSweepExecutionReceipt(session) : null;
+      if (
+        session?.status !== "running" ||
+        !receipt ||
+        !isCurrentSweepOwner(receipt) ||
+        receipt.interruption ||
+        !activeSweeps.get(sessionId)?.claimed
+      )
+        throw new SweepOwnershipError();
+      tx.update(agentSweepSessions)
+        .set({
+          config: {
+            ...getSweepConfig(session),
+            executionReceipt: update(receipt),
+          },
+          updatedAt: new Date(),
+        })
+        .where(eq(agentSweepSessions.id, sessionId))
+        .run();
+    },
+    { behavior: "immediate" },
+  );
 }
 
 const activeSweeps = new Map<string, SweepOwner>();
@@ -377,11 +513,55 @@ export function getSweepExecutionState(sessionId: string): {
   };
 }
 
+function inspectSweepExecution(
+  sessionId: string,
+  receipt: SweepExecutionReceipt,
+): NonNullable<SweepRecoveryInspection["execution"]> {
+  const owner =
+    isCurrentSweepOwner(receipt) && !activeSweeps.has(sessionId)
+      ? "settled"
+      : receipt.owner.startTicks === null ||
+          receipt.owner.hostname !== hostname() ||
+          !hasLocalFleetProcessScope(receipt.owner)
+        ? "unknown"
+        : inspectFleetProcess(receipt.owner);
+  const dispatchPending = receipt.dispatches.some(
+    (dispatch) => dispatch.process === null,
+  );
+  let processes: NonNullable<
+    SweepRecoveryInspection["execution"]
+  >["processes"] =
+    receipt.dispatches.length === 0
+      ? "not_dispatched"
+      : dispatchPending
+        ? "unknown"
+        : "absent";
+  let recordedProcessCount = 0;
+  for (const dispatch of receipt.dispatches) {
+    if (!dispatch.process) continue;
+    recordedProcessCount++;
+    const child = inspectFleetProcess(dispatch.process);
+    const group = inspectFleetProcessGroup(dispatch.process);
+    if (child === "alive" || group === "alive") processes = "alive";
+    else if (
+      processes !== "alive" &&
+      (child === "unknown" || group === "unknown")
+    )
+      processes = "unknown";
+  }
+  return { owner, processes, dispatchPending, recordedProcessCount };
+}
+
 function recoveryInspection(
   session: typeof agentSweepSessions.$inferSelect,
 ): SweepRecoveryInspection {
   const locallyOwned = activeSweeps.has(session.id);
   const paths = reservationPaths(session);
+  const receipt = parseSweepExecutionReceipt(session);
+  const rawReceipt = (session.config as StoredSweepConfig | null)
+    ?.executionReceipt;
+  const malformedReceipt =
+    rawReceipt !== undefined && rawReceipt !== null && !receipt;
   const storedResolution = (session.config as StoredSweepConfig | null)
     ?.recoveryResolution;
   const resolution =
@@ -396,38 +576,82 @@ function recoveryInspection(
     storedResolution.previousStatus === "interrupted"
       ? storedResolution
       : undefined;
+  // A recorded final review is durable history, independent of which gateway
+  // later reads it or whether an unrelated process reuses an old PID.
+  const execution =
+    receipt && !(session.status === "failed" && resolution)
+      ? inspectSweepExecution(session.id, receipt)
+      : undefined;
   const expectedRevision = createHash("sha256")
-    .update(JSON.stringify({ session, locallyOwned }))
+    .update(JSON.stringify({ session, locallyOwned, execution }))
     .digest("hex");
-  const state = locallyOwned
-    ? "blocked"
-    : session.status === "failed" && resolution
-      ? "resolved"
-      : session.status === "interrupted" && paths
-        ? "review_required"
-        : "blocked";
-  const reason = locallyOwned
-    ? "This gateway still owns sweep preparation or a worker. Wait for every local operation to settle before reviewing recovery."
-    : state === "resolved"
-      ? "An administrator reviewed the interrupted workflow. It remains failed; its checkout reservation has been released without replay or rollback."
-      : state === "review_required"
-        ? "Inspect all RU and detached agent sessions and the affected repository changes. An administrator must explicitly confirm they have stopped before releasing this reservation."
-        : session.status === "running"
-          ? "The running sweep has no local ownership receipt. This API cannot establish that its worker stopped."
-          : session.status === "interrupted"
-            ? "The interrupted sweep has no reliable original checkout snapshot. Its reservation cannot be released through this API."
-            : "Only an interrupted sweep can be closed through recovery review.";
+  let state: SweepRecoveryInspection["state"] = "blocked";
+  let reason: string;
+  if (locallyOwned) {
+    reason =
+      "This gateway still owns sweep preparation or a worker. Wait for every local operation to settle before reviewing recovery.";
+  } else if (session.status === "failed" && resolution) {
+    state = "resolved";
+    reason =
+      "An administrator reviewed the interrupted workflow. It remains failed; its checkout reservation has been released without replay or rollback.";
+  } else if (malformedReceipt) {
+    reason =
+      "The saved sweep execution receipt is malformed or inconsistent with its original targets. Preserve it for investigation; recovery cannot overwrite this evidence.";
+  } else if (!paths) {
+    reason =
+      "The sweep has no reliable original checkout snapshot. Its reservation cannot be released through this API.";
+  } else if (session.status === "running") {
+    if (!receipt) {
+      reason =
+        "The running sweep has no durable ownership receipt. This API cannot establish that its gateway worker stopped.";
+    } else if (receipt.interruption) {
+      reason =
+        "The saved interruption receipt conflicts with the running sweep. Preserve it for investigation.";
+    } else if (execution?.owner === "absent") {
+      state = "recoverable";
+      reason =
+        execution.processes === "alive"
+          ? "The recorded gateway owner has exited, but an RU process or process group is still alive. Marking this sweep interrupted preserves its checkout reservation; final review remains blocked while that process is alive."
+          : "The recorded gateway owner has exited. This sweep can be marked interrupted without replaying work or releasing its checkout reservation. RU and detached agent effects still require a separate review.";
+    } else if (execution?.owner === "unknown") {
+      reason =
+        "The recorded gateway owner's host, boot, PID namespace, or process start identity cannot be verified here. A running sweep cannot be recovered without proof that its owner exited.";
+    } else {
+      reason =
+        "The gateway process that admitted this running sweep has not exited. Recovery cannot take over or release its checkout reservation.";
+    }
+  } else if (session.status === "interrupted") {
+    if (execution?.owner === "alive") {
+      reason =
+        "The recorded gateway owner is still alive. Wait for its worker to settle on the originating gateway before reviewing recovery.";
+    } else if (execution?.processes === "alive") {
+      reason =
+        "A recorded RU process or process group is still alive. Recovery does not terminate it and cannot release its checkout reservation.";
+    } else {
+      state = "review_required";
+      reason =
+        execution?.dispatchPending ||
+        execution?.processes === "unknown" ||
+        execution?.owner === "unknown"
+          ? "Some execution could not be verified, including any dispatch without a saved child identity. Inspect the originating gateway, all RU and detached agent sessions, and repository changes; explicitly confirm that all work stopped before releasing this reservation."
+          : "Inspect all RU and detached agent sessions and the affected repository changes. An administrator must explicitly confirm they have stopped before releasing this reservation.";
+    }
+  } else {
+    reason =
+      "Only an abandoned running sweep or an interrupted sweep can be recovered here.";
+  }
   return {
     sessionId: session.id,
     expectedRevision,
     state,
     reason,
     repositoryPaths: paths ? [...new Set(Object.values(paths))].sort() : [],
+    ...(execution ? { execution } : {}),
     ...(resolution ? { resolution } : {}),
   };
 }
 
-/** Read-only metadata inspection; this does not probe or terminate external processes. */
+/** Read-only identity and process probes; never signal, restart, or relabel work. */
 export function inspectSweepRecovery(
   sessionId: string,
 ): SweepRecoveryInspection {
@@ -438,6 +662,109 @@ export function inspectSweepRecovery(
     .get();
   if (!session) throw new Error(`Sweep session not found: ${sessionId}`);
   return recoveryInspection(session);
+}
+
+/** Record proven gateway loss without claiming its RU or detached agents stopped. */
+export async function recoverAbandonedSweepSession(
+  sessionId: string,
+  input: { expectedRevision: string },
+  actor: string,
+): Promise<SweepRecoveryInspection> {
+  if (
+    typeof input.expectedRevision !== "string" ||
+    !/^[a-f0-9]{64}$/.test(input.expectedRevision) ||
+    typeof actor !== "string" ||
+    actor.trim().length === 0 ||
+    actor.trim().length > 200
+  )
+    throw new SweepRecoveryError(
+      "RU_SWEEP_RECOVERY_INVALID",
+      "Recovery requires a current inspection revision and an identified administrator.",
+      400,
+    );
+  const result = db.transaction(
+    (tx) => {
+      const session = tx
+        .select()
+        .from(agentSweepSessions)
+        .where(eq(agentSweepSessions.id, sessionId))
+        .get();
+      if (!session) throw new Error(`Sweep session not found: ${sessionId}`);
+      const inspection = recoveryInspection(session);
+      if (input.expectedRevision !== inspection.expectedRevision)
+        throw new SweepRecoveryError(
+          "RU_SWEEP_RECOVERY_CONFLICT",
+          "Sweep ownership or execution evidence changed. Inspect it again before recovery.",
+        );
+      const receipt = parseSweepExecutionReceipt(session);
+      if (
+        inspection.state !== "recoverable" ||
+        inspection.execution?.owner !== "absent" ||
+        !receipt
+      )
+        throw new SweepRecoveryError(
+          "RU_SWEEP_RECOVERY_BLOCKED",
+          inspection.reason,
+        );
+      const interruption: NonNullable<SweepExecutionReceipt["interruption"]> = {
+        reason: "owner_absent",
+        recordedBy: actor.trim(),
+        recordedAt: new Date().toISOString(),
+      };
+      const updated = tx
+        .update(agentSweepSessions)
+        .set({
+          status: "interrupted",
+          notes:
+            "The recorded gateway owner exited before recording an outcome. RU and detached agent effects remain unresolved; the original checkout reservations are retained.",
+          config: {
+            ...getSweepConfig(session),
+            executionReceipt: { ...receipt, interruption },
+          },
+          completedAt: null,
+          totalDurationMs: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(agentSweepSessions.id, sessionId),
+            eq(agentSweepSessions.status, "running"),
+          ),
+        )
+        .returning()
+        .get();
+      if (!updated)
+        throw new SweepRecoveryError(
+          "RU_SWEEP_RECOVERY_CONFLICT",
+          "The sweep changed before abandoned execution could be recorded.",
+        );
+      tx.insert(agentSweepLogs)
+        .values({
+          id: generateId("log_"),
+          sessionId,
+          phase: "recovery",
+          level: "warn",
+          message:
+            "Abandoned running sweep marked interrupted; no work was replayed and checkout reservations remain held",
+          data: {
+            action: "sweep.recover_abandoned",
+            expectedRevision: input.expectedRevision,
+            execution: inspection.execution,
+            ...interruption,
+          },
+          timestamp: new Date(),
+        })
+        .run();
+      return recoveryInspection(updated);
+    },
+    { behavior: "immediate" },
+  );
+  publishSweepInterrupted(sessionId, SWEEP_INTERRUPTION_REASON);
+  logger.warn(
+    { sessionId, actor: actor.trim() },
+    "Abandoned sweep marked interrupted; reservations retained",
+  );
+  return result;
 }
 
 /** Close only an explicitly reviewed interruption; never resume or roll back work. */
@@ -537,6 +864,7 @@ export async function reconcileSweepSession(
           data: {
             action: "sweep.reconcile",
             expectedRevision: input.expectedRevision,
+            execution: inspection.execution,
             ...resolution,
           },
           timestamp: now,
@@ -596,6 +924,12 @@ async function finishSweepOwnerCancellation(
     .where(eq(agentSweepSessions.id, sessionId))
     .get();
   if (session && ["pending", "running", "paused"].includes(session.status)) {
+    const receipt = parseSweepExecutionReceipt(session);
+    if (
+      session.status === "running" &&
+      (!receipt || !isCurrentSweepOwner(receipt))
+    )
+      return;
     await markSweepCancelled(sessionId, session.status);
   }
 }
@@ -662,14 +996,13 @@ function throwIfCancelled(signal: AbortSignal): void {
   if (signal.aborted) throw new Error("Agent sweep cancelled");
 }
 
-function assertSweepDispatch(sessionId: string, signal: AbortSignal): void {
+function assertSweepOwnership(sessionId: string, signal: AbortSignal): void {
   throwIfCancelled(signal);
-  assertSweepAvailable();
   const owner = activeSweeps.get(sessionId);
   if (!owner?.claimed || owner.controller.signal !== signal)
     throw new SweepOwnershipError();
   const session = db
-    .select({ status: agentSweepSessions.status })
+    .select()
     .from(agentSweepSessions)
     .where(eq(agentSweepSessions.id, sessionId))
     .get();
@@ -678,44 +1011,64 @@ function assertSweepDispatch(sessionId: string, signal: AbortSignal): void {
       "The sweep no longer permits subprocess dispatch",
     );
   }
+  const receipt = parseSweepExecutionReceipt(session);
+  if (!receipt || !isCurrentSweepOwner(receipt) || receipt.interruption)
+    throw new SweepOwnershipError();
+}
+
+function assertSweepDispatch(sessionId: string, signal: AbortSignal): void {
+  assertSweepOwnership(sessionId, signal);
+  assertSweepAvailable();
 }
 
 function markSweepInterrupted(sessionId: string): void {
   const owner = activeSweeps.get(sessionId);
   if (owner) owner.interrupted = true;
   try {
-    db.transaction((tx) => {
-      const changed = tx
-        .update(agentSweepSessions)
-        .set({
-          status: "interrupted",
-          notes: SWEEP_INTERRUPTION_REASON,
-          completedAt: null,
-          totalDurationMs: null,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(agentSweepSessions.id, sessionId),
-            eq(agentSweepSessions.status, "running"),
-          ),
-        )
-        .returning({ id: agentSweepSessions.id })
-        .get();
-      if (!changed) return;
-      tx.insert(agentSweepLogs)
-        .values({
-          id: generateId("log_"),
-          sessionId,
-          phase: "sweep",
-          level: "error",
-          message: SWEEP_INTERRUPTION_REASON,
-          data: { code: "RU_SWEEP_STOP_UNCONFIRMED" },
-          timestamp: new Date(),
-        })
-        .run();
-    });
-    publishSweepInterrupted(sessionId, SWEEP_INTERRUPTION_REASON);
+    const changed = db.transaction(
+      (tx) => {
+        const session = tx
+          .select()
+          .from(agentSweepSessions)
+          .where(eq(agentSweepSessions.id, sessionId))
+          .get();
+        const receipt = session ? parseSweepExecutionReceipt(session) : null;
+        if (!receipt || !isCurrentSweepOwner(receipt) || receipt.interruption)
+          return false;
+        const changed = tx
+          .update(agentSweepSessions)
+          .set({
+            status: "interrupted",
+            notes: SWEEP_INTERRUPTION_REASON,
+            completedAt: null,
+            totalDurationMs: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(agentSweepSessions.id, sessionId),
+              eq(agentSweepSessions.status, "running"),
+            ),
+          )
+          .returning({ id: agentSweepSessions.id })
+          .get();
+        if (!changed) return false;
+        tx.insert(agentSweepLogs)
+          .values({
+            id: generateId("log_"),
+            sessionId,
+            phase: "sweep",
+            level: "error",
+            message: SWEEP_INTERRUPTION_REASON,
+            data: { code: "RU_SWEEP_STOP_UNCONFIRMED" },
+            timestamp: new Date(),
+          })
+          .run();
+        return true;
+      },
+      { behavior: "immediate" },
+    );
+    if (changed) publishSweepInterrupted(sessionId, SWEEP_INTERRUPTION_REASON);
   } catch (error) {
     // An unchanged running row still blocks overlapping work after a restart.
     logger.error({ sessionId, error }, "Could not persist sweep interruption");
@@ -734,14 +1087,39 @@ async function runSweepCommand(
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   // No await may separate this final ownership/admission check from spawn.
   assertSweepDispatch(sessionId, signal);
-  const proc = spawn(["ru", "agent-sweep", ...args], {
-    env,
-    detached: process.platform !== "win32",
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+  updateSweepExecutionReceipt(sessionId, (receipt) => {
+    if (receipt.dispatches.some((dispatch) => dispatch.repoId === repoId))
+      throw new SweepStateError(
+        "A sweep cannot replay a recorded repository dispatch",
+      );
+    return {
+      ...receipt,
+      dispatches: [
+        ...receipt.dispatches,
+        { repoId, startedAt: new Date().toISOString(), process: null },
+      ],
+    };
   });
   activeSweeps.get(sessionId)?.unsettledRepositories.add(repoId);
+  let proc: Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    proc = spawn(["ru", "agent-sweep", ...args], {
+      env,
+      detached: process.platform !== "win32",
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (error) {
+    // A dispatch intent without a child receipt remains uncertain after loss.
+    // Preserve that fact instead of releasing the checkout as a clean failure.
+    logger.error(
+      { sessionId, repoId, error },
+      "RU dispatch has no child receipt",
+    );
+    markSweepInterrupted(sessionId);
+    throw new SweepStopUnconfirmedError();
+  }
   const outputController = new AbortController();
   let stopped: Error | undefined;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -793,6 +1171,31 @@ async function runSweepCommand(
     outputController.signal,
   );
   try {
+    updateSweepExecutionReceipt(sessionId, (receipt) => {
+      if (
+        !receipt.dispatches.some(
+          (dispatch) => dispatch.repoId === repoId && dispatch.process === null,
+        )
+      )
+        throw new SweepOwnershipError();
+      return {
+        ...receipt,
+        dispatches: receipt.dispatches.map((dispatch) =>
+          dispatch.repoId === repoId
+            ? {
+                ...dispatch,
+                process: {
+                  pid: proc.pid,
+                  processGroupId:
+                    process.platform === "win32" ? null : proc.pid,
+                  ...readFleetProcessScope(),
+                  startTicks: readFleetProcessStartTicks(proc.pid),
+                },
+              }
+            : dispatch,
+        ),
+      };
+    });
     const [exitCode, output, errors] = await Promise.all([
       proc.exited,
       stdout,
@@ -1127,6 +1530,9 @@ export async function startAgentSweep(
     assertSweepAdmission(owner);
     const storedConfig: StoredSweepConfig = { ...config, repositoryPaths };
     delete storedConfig.recoveryResolution;
+    delete storedConfig.executionReceipt;
+    if (config.autoApprove)
+      storedConfig.executionReceipt = createSweepExecutionReceipt();
 
     // Create session
     const now = new Date();
@@ -1242,7 +1648,11 @@ export async function approveSweepSession(
         "A reserved sweep checkout changed before approval",
       );
     }
-    const storedConfig: StoredSweepConfig = { ...config, repositoryPaths };
+    const storedConfig: StoredSweepConfig = {
+      ...config,
+      repositoryPaths,
+      executionReceipt: createSweepExecutionReceipt(),
+    };
     delete storedConfig.recoveryResolution;
     assertSweepAdmission(owner);
 
@@ -1585,7 +1995,7 @@ async function runRepositoryWorkflow(
     signal,
     context.env,
   );
-  throwIfCancelled(signal);
+  assertSweepOwnership(sessionId, signal);
   let output: unknown;
   try {
     output = JSON.parse(result.stdout);
@@ -1662,7 +2072,7 @@ async function runRepositoryWorkflow(
   if (file.size > MAX_LOG_BYTES)
     throw new Error("RU commit plan exceeds the supported size");
   const nativePlan = ruCommitPlanSchema.parse(await file.json());
-  throwIfCancelled(signal);
+  assertSweepOwnership(sessionId, signal);
   const actions = [
     ...nativePlan.commits.map((commit) => ({ ...commit, type: "commit" })),
     ...(nativePlan.push
@@ -1767,14 +2177,14 @@ async function runRepositoryWorkflows(
               config,
               signal,
             );
-            throwIfCancelled(signal);
+            assertSweepOwnership(sessionId, signal);
             analyzed += result.planned ? 1 : 0;
             planned += result.planned ? 1 : 0;
             executed += result.executed ? 1 : 0;
             skipped += result.skipped ? 1 : 0;
             failed += result.failed ? 1 : 0;
           } catch (error) {
-            throwIfCancelled(signal);
+            assertSweepOwnership(sessionId, signal);
             failed++;
             await logSweepEvent(
               sessionId,
@@ -1786,7 +2196,7 @@ async function runRepositoryWorkflows(
               { repoId: repo.id },
             );
           }
-          throwIfCancelled(signal);
+          assertSweepOwnership(sessionId, signal);
           db.update(agentSweepSessions)
             .set({
               reposAnalyzed: analyzed,
@@ -1817,7 +2227,7 @@ async function runRepositoryWorkflows(
       },
     ),
   );
-  throwIfCancelled(signal);
+  assertSweepOwnership(sessionId, signal);
   const failure = workers.find((worker) => worker.status === "rejected");
   if (failure?.status === "rejected") throw failure.reason;
   db.update(agentSweepSessions)
@@ -1850,7 +2260,7 @@ async function runSweepPhases(
   const correlationId = getCorrelationId();
 
   try {
-    throwIfCancelled(signal);
+    assertSweepOwnership(sessionId, signal);
     await db
       .update(agentSweepSessions)
       .set({
@@ -1869,7 +2279,7 @@ async function runSweepPhases(
 
     publishSweepStarted(sessionId);
     await runRepositoryWorkflows(sessionId, repos, config, signal);
-    throwIfCancelled(signal);
+    assertSweepOwnership(sessionId, signal);
 
     if (!config.dryRun && !config.autoApprove) {
       // Check and pause synchronously so the last review cannot be lost.
@@ -1909,7 +2319,7 @@ async function runSweepPhases(
         return;
       }
     }
-    throwIfCancelled(signal);
+    assertSweepOwnership(sessionId, signal);
 
     // Complete
     const session = db
@@ -1924,7 +2334,7 @@ async function runSweepPhases(
       : 0;
 
     const failed = (session?.reposFailed ?? 0) > 0;
-    throwIfCancelled(signal);
+    assertSweepOwnership(sessionId, signal);
     const finished = db
       .update(agentSweepSessions)
       .set({
@@ -1958,6 +2368,23 @@ async function runSweepPhases(
     );
   } catch (error) {
     if (signal.aborted) return;
+    try {
+      assertSweepOwnership(sessionId, signal);
+    } catch {
+      logger.warn(
+        { sessionId, error },
+        "Sweep outcome withheld after durable ownership changed",
+      );
+      return;
+    }
+    if (activeSweeps.get(sessionId)?.unsettledRepositories.size) {
+      markSweepInterrupted(sessionId);
+      logger.error(
+        { sessionId, error },
+        "Sweep stopped with an unsettled dispatch receipt",
+      );
+      return;
+    }
     const errorMessage = error instanceof Error ? error.message : String(error);
 
     const failedSession = db
