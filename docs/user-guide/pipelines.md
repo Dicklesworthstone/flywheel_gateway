@@ -157,9 +157,10 @@ parallel combinations before starting any work.
 
 An iteration failure stops new admission and waits for active workers to stop.
 Leaf steps apply their retry policy; control-flow containers do not automatically
-repeat already completed children. Waited sub-pipelines are cancelled and settled
-with their parent. `waitForCompletion: false` explicitly detaches a child after
-successful handoff. Unconfirmed child cleanup pauses both runs for review.
+repeat already completed children. Pausing a parent pauses and settles its waited
+sub-pipelines; cancellation or timeout cancels them. `waitForCompletion: false`
+explicitly detaches a child after its handoff result is saved. Unconfirmed child
+cleanup pauses the parent for review.
 An interrupted loop cannot be resumed automatically; inspect completed iteration
 effects before starting replacement work when its checkpoint is unavailable or its
 unfinished operation has an uncertain outcome.
@@ -167,8 +168,8 @@ unfinished operation has an uncertain outcome.
 ### Resume sequential loops
 
 Explicit **Resume** can continue a sequential `times` or `for_each` loop whose body
-contains only agent tasks, scripts, outbound webhooks, transforms, waits, or approval
-gates. This applies to top-level loops and loops inside parallel branches. The Gateway
+contains only agent tasks, scripts, outbound webhooks, transforms, waits, approval
+gates, or sub-pipelines. This applies to top-level loops and loops inside parallel branches. The Gateway
 saves each completed child with its context and the current iteration cursor. Resume
 skips completed children and iterations, including their external effects. A `for_each`
 collection is frozen before the first iteration, so changing its source variable
@@ -191,8 +192,42 @@ Nested loop bodies, concurrent iterations, `while`/`until` loops, and loops insi
 conditional containers still require review and a new run after interruption. The
 Gateway also rejects missing, inconsistent, or older iteration checkpoints. It never
 starts replacement work merely because an earlier process stopped responding.
-Interrupted sub-pipelines retain their existing review requirement; Resume cannot
-launch another child that may repeat completed work.
+
+### Resume sub-pipelines
+
+Before a child starts, the Gateway saves its run and the parent's admission receipt
+in one transaction. Both records identify the same parent invocation, child run,
+immutable definition, input parameters, workspace, and original deadline. If this
+transaction fails, the child does not start. A sequential loop records a distinct
+child identity for each iteration, including when the loop belongs to a parallel
+branch.
+
+Explicit **Resume** reattaches the original child. A completed child's saved result
+is consumed without running it again. A paused child continues from its own saved
+checkpoint, preserving completed steps and approval votes. Editing or disabling the
+child's pipeline changes future runs while the admitted child keeps its original
+definition. Resume does not extend the child's deadline or accept changed input or
+workspace identities.
+
+The child's existing recovery rules still apply. A dispatched agent task, an
+unfinished script or outbound webhook, an unsupported loop checkpoint, or uncertain
+cleanup can require review before the parent continues. Missing or inconsistent
+child receipts return `UNSAFE_SUB_PIPELINE_RESUME`; older interrupted sub-pipelines
+without admission receipts retain this review requirement. The Gateway does not
+create a replacement child to work around these cases. Conditional containers
+without a saved branch decision still cannot recover an interrupted child.
+
+A child executing on another live gateway can be observed through its durable
+status, but this gateway cannot claim or confirm stopping that gateway's work.
+Unconfirmed cancellation leaves the parent paused with a cleanup error. Cancelling
+a recovered parent attempts to settle every child it still owns, including when
+another child requires operator attention.
+
+A detached child becomes independent only when its handoff commits with the parent
+step result. If the Gateway stops before that write, Resume recovers the exact child
+before acknowledging the handoff, and Cancel retains responsibility for stopping
+it. Once the handoff is saved, cancelling the parent leaves the detached child
+running independently.
 
 ## Schedules
 

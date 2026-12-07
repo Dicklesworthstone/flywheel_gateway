@@ -9,7 +9,7 @@
  * - Retry with exponential backoff
  */
 
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { hostname } from "node:os";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -162,6 +162,26 @@ interface LoopExecutionFrame {
   bindings: Array<{ key: string; present: boolean; value?: unknown }>;
 }
 
+/** Both runs save the same admission before the child can execute any work. */
+interface SubPipelineInvocation {
+  version: 1;
+  parentRunId: string;
+  parentPipelineId: string;
+  parentPipelineVersion: number;
+  invocationKey: string;
+  stepId: string;
+  childRunId: string;
+  pipelineId: string;
+  pipelineVersion: number;
+  definitionHash: string;
+  inputs: Record<string, unknown>;
+  initialContext: Record<string, unknown>;
+  waitForCompletion: boolean;
+  startedAt: number;
+  /** Includes any shorter enclosing deadline and never resets on Resume. */
+  deadline: number;
+}
+
 type AgentTaskAttemptStatus =
   | "spawning"
   | "preparing"
@@ -225,6 +245,10 @@ interface RunExecutionState {
   agentTasks?: Record<string, AgentTaskJournal>;
   parallelFrames?: Record<string, ParallelExecutionFrame>;
   loopFrames?: Record<string, LoopExecutionFrame>;
+  subPipelines?: Record<string, SubPipelineInvocation>;
+  /** Detached ownership transfers only with the parent's durable step result. */
+  detachedSubPipelines?: string[];
+  parentInvocation?: SubPipelineInvocation;
   owner?: PipelineRunOwner;
   completionRecorded?: boolean;
   executionSettled?: boolean;
@@ -1556,6 +1580,7 @@ function supportsLoopCheckpoint(
           "transform",
           "wait",
           "approval",
+          "sub_pipeline",
         ].includes(step.type)
       );
     })
@@ -1763,6 +1788,296 @@ function assertLoopsResumable(
       !checkpointed.has(step.id)
     ) {
       reject(step.id, "no supported iteration checkpoint was saved");
+    }
+  }
+}
+
+function subPipelineRecoveryError(message: string): PipelineResumeError {
+  return new PipelineResumeError("UNSAFE_SUB_PIPELINE_RESUME", message);
+}
+
+function resolveSubPipelineInputs(
+  config: SubPipelineConfig,
+  context: Record<string, unknown>,
+): Record<string, unknown> {
+  const inputs: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(config.inputs)) {
+    setContextKey(
+      inputs,
+      key,
+      typeof value === "string" ? substituteVariables(value, context) : value,
+    );
+  }
+  // Receipts and trigger parameters use the same durable JSON representation.
+  return JSON.parse(JSON.stringify(inputs)) as Record<string, unknown>;
+}
+
+function isSubPipelineInvocation(
+  value: unknown,
+): value is SubPipelineInvocation {
+  if (!isLoopContext(value)) return false;
+  const invocation = value as unknown as SubPipelineInvocation;
+  return (
+    invocation.version === 1 &&
+    invocation.parentRunId !== invocation.childRunId &&
+    [
+      invocation.parentRunId,
+      invocation.parentPipelineId,
+      invocation.invocationKey,
+      invocation.stepId,
+      invocation.childRunId,
+      invocation.pipelineId,
+    ].every((id) => typeof id === "string" && id.length > 0) &&
+    [invocation.parentPipelineVersion, invocation.pipelineVersion].every(
+      (version) => Number.isSafeInteger(version) && version > 0,
+    ) &&
+    typeof invocation.definitionHash === "string" &&
+    /^[a-f0-9]{64}$/.test(invocation.definitionHash) &&
+    isLoopContext(invocation.inputs) &&
+    isLoopContext(invocation.initialContext) &&
+    typeof invocation.waitForCompletion === "boolean" &&
+    Number.isSafeInteger(invocation.startedAt) &&
+    invocation.startedAt > 0 &&
+    Number.isSafeInteger(invocation.deadline) &&
+    invocation.deadline > 0
+  );
+}
+
+/** Read the exact child without changing its owner or consulting stale caches. */
+function readSubPipelineChild(invocation: SubPipelineInvocation): {
+  run: PipelineRun;
+  definition: RunDefinition;
+  executionState: RunExecutionState;
+} {
+  const row = sqlite
+    .query("SELECT * FROM pipeline_runs WHERE id = ?")
+    .get(invocation.childRunId) as Record<string, unknown> | null;
+  const snapshot = sqlite
+    .query("SELECT * FROM pipeline_run_snapshots WHERE run_id = ?")
+    .get(invocation.childRunId) as Record<string, unknown> | null;
+  if (!row || !snapshot) {
+    throw subPipelineRecoveryError(
+      `The admitted child ${invocation.childRunId} is unavailable. Resume cannot create a replacement.`,
+    );
+  }
+  const steps = sqlite
+    .query(
+      "SELECT * FROM pipeline_step_results WHERE run_id = ? ORDER BY rowid",
+    )
+    .all(invocation.childRunId) as Array<Record<string, unknown>>;
+  const child = decodeStoredRun(row, steps, snapshot);
+  if (
+    !child.definition ||
+    child.run.pipelineId !== invocation.pipelineId ||
+    child.run.pipelineVersion !== invocation.pipelineVersion ||
+    createHash("sha256")
+      .update(JSON.stringify(child.definition))
+      .digest("hex") !== invocation.definitionHash ||
+    child.run.startedAt.getTime() !== invocation.startedAt ||
+    child.run.triggeredBy.type !== "api" ||
+    child.run.triggeredBy.id !== invocation.parentRunId ||
+    !isDeepStrictEqual(child.run.triggerParams, invocation.inputs) ||
+    !isDeepStrictEqual(child.executionState.parentInvocation, invocation) ||
+    ["workspaceId", "workingDirectory"].some(
+      (key) =>
+        !isDeepStrictEqual(
+          child.run.context[key],
+          invocation.initialContext[key],
+        ),
+    )
+  ) {
+    throw subPipelineRecoveryError(
+      `Child ${invocation.childRunId} does not match its saved parent, definition, inputs, or workspace. Inspect the admission receipt before continuing.`,
+    );
+  }
+  return { ...child, definition: child.definition };
+}
+
+function assertSubPipelineInvocation(
+  invocation: unknown,
+  run: PipelineRun,
+  step: PipelineStep,
+  key: string,
+  context: Record<string, unknown>,
+): asserts invocation is SubPipelineInvocation {
+  const config = step.config;
+  if (
+    !isSubPipelineInvocation(invocation) ||
+    config.type !== "sub_pipeline" ||
+    invocation.parentRunId !== run.id ||
+    invocation.parentPipelineId !== run.pipelineId ||
+    invocation.parentPipelineVersion !== run.pipelineVersion ||
+    invocation.invocationKey !== key ||
+    invocation.stepId !== step.id ||
+    invocation.pipelineId !== config.config.pipelineId ||
+    (config.config.version !== undefined &&
+      invocation.pipelineVersion !== config.config.version) ||
+    invocation.waitForCompletion !==
+      (config.config.waitForCompletion !== false) ||
+    !isDeepStrictEqual(
+      invocation.inputs,
+      resolveSubPipelineInputs(config.config, context),
+    )
+  ) {
+    throw subPipelineRecoveryError(
+      `Sub-pipeline ${step.id} has no matching durable admission for this invocation. Resume cannot launch a child that might repeat completed work.`,
+    );
+  }
+}
+
+/** Existing task and loop guards also apply when resuming through a parent. */
+function assertSubPipelineChildResumable(
+  child: ReturnType<typeof readSubPipelineChild>,
+  visited: Set<string>,
+): void {
+  const { run, executionState } = child;
+  if (executionState.cleanupError) {
+    throw subPipelineRecoveryError(
+      `Child ${run.id} has unconfirmed cleanup. Review its owned execution before resuming its parent.`,
+    );
+  }
+  const abandoned =
+    run.status === "running" &&
+    !activeRunExecutions.has(run.id) &&
+    isRunOwnerGone(executionState.owner);
+  if (run.status !== "paused" && !abandoned) {
+    if (
+      ["completed", "failed", "cancelled"].includes(run.status) &&
+      executionState.executionSettled !== true &&
+      !activeRunExecutions.has(run.id)
+    ) {
+      throw subPipelineRecoveryError(
+        `Child ${run.id} has no terminal cleanup receipt.`,
+      );
+    }
+    return;
+  }
+  assertRunMutationOwnership(executionState.owner);
+  try {
+    assertLoopsResumable(run, executionState);
+    assertAgentTasksResumable(run, executionState);
+    assertSubPipelinesResumable(run, executionState, visited);
+    if (
+      run.steps.some(
+        (step) =>
+          ["script", "webhook"].includes(step.type) &&
+          step.startedAt &&
+          !["completed", "skipped"].includes(step.status),
+      )
+    ) {
+      throw new Error(
+        "An unfinished child script or webhook may have executed external work",
+      );
+    }
+  } catch (error) {
+    throw subPipelineRecoveryError(
+      `Child ${run.id} cannot safely resume: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/** Resolve the current invocation from saved branch and iteration ownership. */
+function assertSubPipelinesResumable(
+  run: PipelineRun,
+  state: RunExecutionState,
+  visited = new Set<string>(),
+): void {
+  if (visited.has(run.id) || visited.size >= 64) {
+    throw subPipelineRecoveryError(
+      "The saved child ownership chain is cyclic or too deep.",
+    );
+  }
+  visited.add(run.id);
+  const journals = state.subPipelines;
+  if (
+    journals !== undefined &&
+    (!isLoopContext(journals) ||
+      !Object.values(journals).every(isSubPipelineInvocation) ||
+      new Set(Object.values(journals).map((entry) => entry.childRunId)).size !==
+        Object.keys(journals).length)
+  ) {
+    throw subPipelineRecoveryError(
+      "The saved child admission journal is invalid.",
+    );
+  }
+  if (
+    state.detachedSubPipelines !== undefined &&
+    (!Array.isArray(state.detachedSubPipelines) ||
+      state.detachedSubPipelines.some(
+        (key) =>
+          typeof key !== "string" ||
+          !journals?.[key] ||
+          journals[key].waitForCompletion,
+      ))
+  ) {
+    throw subPipelineRecoveryError(
+      "The saved child handoff receipts are invalid.",
+    );
+  }
+  const checked = new Set<string>();
+  const steps = new Map(run.steps.map((step) => [step.id, step]));
+  const visit = (
+    ids: string[],
+    path: string[],
+    context: Record<string, unknown>,
+    completed: readonly string[],
+  ): void => {
+    for (const id of ids) {
+      const step = steps.get(id)!;
+      if (completed.includes(id)) continue;
+      const key = JSON.stringify([...path, id]);
+      if (step.config.type === "sub_pipeline" && step.startedAt) {
+        const invocation = journals?.[key];
+        assertSubPipelineInvocation(invocation, run, step, key, context);
+        const child = readSubPipelineChild(invocation);
+        // A detached admission still belongs to the parent until its handoff
+        // result commits. A never-started child must run before that handoff.
+        if (
+          invocation.waitForCompletion ||
+          !state.detachedSubPipelines?.includes(key)
+        )
+          assertSubPipelineChildResumable(child, new Set(visited));
+        checked.add(id);
+      } else if (step.config.type === "parallel") {
+        const frame = state.parallelFrames?.[key];
+        for (const childId of step.config.config.steps) {
+          const branch = frame?.branches?.[JSON.stringify(childId)];
+          if (
+            branch &&
+            isLoopContext(branch.context) &&
+            Array.isArray(branch.completed)
+          )
+            visit(
+              [childId],
+              [...path, id, childId],
+              branch.context,
+              branch.completed,
+            );
+        }
+      } else if (step.config.type === "loop") {
+        const frame = state.loopFrames?.[key];
+        if (frame?.activeStepId) {
+          visit(
+            [frame.activeStepId],
+            [...path, id, String(frame.nextIteration)],
+            frame.context,
+            frame.completedChildren,
+          );
+        }
+      }
+    }
+  };
+  visit(getRootStepIds(run.steps), [], run.context, run.executedStepIds);
+  for (const step of run.steps) {
+    if (
+      step.type === "sub_pipeline" &&
+      step.startedAt &&
+      !["completed", "skipped"].includes(step.status) &&
+      !checked.has(step.id)
+    ) {
+      throw subPipelineRecoveryError(
+        `Sub-pipeline ${step.id} has no supported current invocation checkpoint. Inspect its child before starting replacement work.`,
+      );
     }
   }
 }
@@ -4761,7 +5076,8 @@ async function executeWebhook(
  */
 async function executeSubPipeline(
   config: SubPipelineConfig,
-  context: Record<string, unknown>,
+  step: PipelineStep,
+  scope: StepExecutionScope,
   parentRun: PipelineRun,
   signal?: AbortSignal,
 ): Promise<unknown> {
@@ -4770,11 +5086,13 @@ async function executeSubPipeline(
   const timeout = config.timeout ?? 300000;
   if (
     config.waitForCompletion !== false &&
-    (!Number.isFinite(timeout) || timeout <= 0)
+    (!Number.isSafeInteger(timeout) ||
+      timeout <= 0 ||
+      timeout > MAX_STEP_TIMEOUT_MS)
   ) {
     throw new PipelineExecutionError(
       "INVALID_PIPELINE",
-      "Sub-pipeline timeout must be positive and finite",
+      "Sub-pipeline timeout must be a positive supported integer",
     );
   }
 
@@ -4783,72 +5101,150 @@ async function executeSubPipeline(
     "[PIPELINE] Starting sub-pipeline step",
   );
 
-  // Get the sub-pipeline
-  const subPipeline = getPipeline(config.pipelineId);
-  if (!subPipeline) {
-    throw new Error(`Sub-pipeline not found: ${config.pipelineId}`);
-  }
-
-  // Check version if specified
-  if (config.version && subPipeline.version !== config.version) {
-    throw new Error(
-      `Sub-pipeline version mismatch: expected ${config.version}, got ${subPipeline.version}`,
+  const state = runExecutionStates.get(parentRun.id);
+  const parentDefinition = runDefinitions.get(parentRun.id);
+  if (!state || !parentDefinition)
+    throw subPipelineRecoveryError("The parent run snapshot is unavailable.");
+  const key = JSON.stringify([...scope.path, step.id]);
+  let invocation = state.subPipelines?.[key];
+  let admittedChild:
+    | { pipeline: Pipeline; prepared: PreparedPipelineRun }
+    | undefined;
+  if (invocation !== undefined) {
+    assertSubPipelineInvocation(
+      invocation,
+      parentRun,
+      step,
+      key,
+      scope.context,
     );
-  }
-
-  // Substitute variables in inputs
-  const inputs: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(config.inputs)) {
-    if (typeof value === "string") {
-      inputs[key] = substituteVariables(value, context);
-    } else {
-      inputs[key] = value;
-    }
-  }
-
-  // Run the sub-pipeline
-  const run = await runPipeline(config.pipelineId, {
-    params: inputs,
-    triggeredBy: { type: "api" },
-  });
-  let detached = false;
-  const startTime = Date.now();
-  const settleOwnedChild = async (): Promise<void> => {
-    try {
-      // Never automatically acknowledge a child's uncertain cleanup. Preserve
-      // that evidence and pause the parent for the operator as well.
-      const currentRun = getRun(run.id);
-      if (runExecutionStates.get(run.id)?.cleanupError) {
-        throw new Error("Child cleanup requires operator review");
-      }
-      if (currentRun?.status === "running" || currentRun?.status === "paused") {
-        cancelRun(run.id);
-      }
-      await activeRunExecutions.get(run.id);
-      const saved = readPersistedRunState(run.id);
-      if (
-        !saved ||
-        !["completed", "failed", "cancelled"].includes(saved.status) ||
-        saved.executionState?.executionSettled !== true ||
-        saved.executionState.cleanupError
-      ) {
-        throw new Error(
-          "Child execution has no verified terminal cleanup receipt",
+    readSubPipelineChild(invocation);
+  } else {
+    const admitted = sqlite
+      .transaction(() => {
+        const saved = readPersistedRunState(parentRun.id);
+        if (
+          saved?.status !== "running" ||
+          !saved.executionState?.owner ||
+          !isCurrentRunOwner(saved.executionState.owner) ||
+          saved.executionState.subPipelines?.[key] !== undefined
+        ) {
+          throw subPipelineRecoveryError(
+            "The parent no longer owns this child admission.",
+          );
+        }
+        const pipeline = refreshPipelineFromDb(config.pipelineId);
+        if (!pipeline || !pipeline.enabled)
+          throw new Error(
+            `Sub-pipeline is unavailable or disabled: ${config.pipelineId}`,
+          );
+        if (config.version !== undefined && pipeline.version !== config.version)
+          throw new Error(
+            `Sub-pipeline version mismatch: expected ${config.version}, got ${pipeline.version}`,
+          );
+        const now = new Date();
+        const inputs = resolveSubPipelineInputs(config, scope.context);
+        const prepared = preparePipelineRun(
+          pipeline,
+          { params: inputs, triggeredBy: { type: "api", id: parentRun.id } },
+          now,
         );
-      }
-    } catch (error) {
-      const message = `Sub-pipeline ${run.id} could not be safely stopped. Review its execution before resuming or cancelling this pipeline: ${error instanceof Error ? error.message : String(error)}`;
-      const parentState = runExecutionStates.get(parentRun.id);
-      if (parentState) parentState.cleanupError = message;
-      throw new PipelineExecutionError("RUN_CLEANUP_FAILED", message);
-    }
-  };
+        const receipt: SubPipelineInvocation = {
+          version: 1,
+          parentRunId: parentRun.id,
+          parentPipelineId: parentRun.pipelineId,
+          parentPipelineVersion: parentRun.pipelineVersion,
+          invocationKey: key,
+          stepId: step.id,
+          childRunId: prepared.run.id,
+          pipelineId: pipeline.id,
+          pipelineVersion: pipeline.version,
+          definitionHash: createHash("sha256")
+            .update(JSON.stringify(prepared.definition))
+            .digest("hex"),
+          inputs,
+          initialContext: JSON.parse(JSON.stringify(prepared.run.context)),
+          waitForCompletion: config.waitForCompletion !== false,
+          startedAt: now.getTime(),
+          deadline: Math.min(
+            now.getTime() +
+              (config.waitForCompletion === false ? 300000 : timeout),
+            scope.deadline ?? Infinity,
+          ),
+        };
+        prepared.executionState.parentInvocation = structuredClone(receipt);
+        const subPipelines = { ...state.subPipelines, [key]: receipt };
+        persistRunToDb(prepared.run, prepared);
+        persistRunToDb(parentRun, {
+          definition: parentDefinition,
+          executionState: { ...state, subPipelines },
+        });
+        return { pipeline, prepared, receipt, subPipelines };
+      })
+      .immediate();
+    // No runtime map or child execution changes until BOTH snapshots commit.
+    state.subPipelines = admitted.subPipelines;
+    invocation = admitted.receipt;
+    admittedChild = admitted;
+  }
+  const receipt = invocation;
+  const context = scope.context;
+  let detached = false;
 
   try {
     // Cancellation can race child admission. A detached child is independent
     // only after its handoff succeeds, not merely because it was spawned.
     if (signal?.aborted) throw new Error("Sub-pipeline execution cancelled");
+    if (admittedChild) {
+      // Synchronous admission can outlast the deadline before its timer runs.
+      // The owned finally block settles a committed but never-started child.
+      if (Date.now() >= receipt.deadline)
+        throw new Error(`Sub-pipeline timeout after ${timeout}ms`);
+      activatePipelineRun(admittedChild.pipeline, admittedChild.prepared);
+    }
+    // Reclaim only this exact, durably admitted child. Live foreign owners are
+    // observed without claiming their execution; all paused children use the
+    // same replay guards and atomic ownership claim as an explicit child Resume.
+    let child = sqlite.transaction(() => readSubPipelineChild(receipt))();
+    assertSubPipelineChildResumable(child, new Set([parentRun.id]));
+    if (
+      child.run.status === "running" &&
+      !activeRunExecutions.has(child.run.id) &&
+      isRunOwnerGone(child.executionState.owner)
+    ) {
+      sqlite
+        .transaction(() => {
+          const current = readSubPipelineChild(receipt);
+          if (
+            current.run.status !== "running" ||
+            !isRunOwnerGone(current.executionState.owner)
+          )
+            return;
+          sqlite
+            .query(`UPDATE pipeline_runs SET status = 'paused', error_code = 'RUN_INTERRUPTED',
+          error_message = 'The owning gateway stopped; the exact child awaits explicit recovery'
+          WHERE id = ? AND status = 'running'`)
+            .run(receipt.childRunId);
+          sqlite
+            .query(
+              "UPDATE pipeline_step_results SET status = 'pending' WHERE run_id = ? AND status = 'running'",
+            )
+            .run(receipt.childRunId);
+        })
+        .immediate();
+      child = readSubPipelineChild(receipt);
+    }
+    if (child.run.status === "paused" && Date.now() < receipt.deadline) {
+      refreshPipelineFromDb(receipt.pipelineId);
+      await resumeRun(receipt.childRunId);
+    }
+    if (signal?.aborted) throw new Error("Sub-pipeline execution cancelled");
     if (config.waitForCompletion === false) {
+      const { run, executionState } = readSubPipelineChild(receipt);
+      if (run.status === "paused" || executionState.cleanupError)
+        throw subPipelineRecoveryError(
+          "The admitted child has not started or still requires recovery; its handoff cannot be acknowledged.",
+        );
       const result = {
         runId: run.id,
         pipelineId: config.pipelineId,
@@ -4861,9 +5257,9 @@ async function executeSubPipeline(
 
     for (;;) {
       if (signal?.aborted) throw new Error("Sub-pipeline execution cancelled");
-      const currentRun = getRun(run.id);
-      if (!currentRun) throw new Error(`Sub-pipeline run not found: ${run.id}`);
-      if (runExecutionStates.get(run.id)?.cleanupError) {
+      const current = readSubPipelineChild(receipt);
+      const currentRun = current.run;
+      if (current.executionState.cleanupError) {
         throw new PipelineExecutionError(
           "RUN_CLEANUP_FAILED",
           "Sub-pipeline cleanup requires operator review",
@@ -4872,7 +5268,13 @@ async function executeSubPipeline(
       if (["completed", "failed", "cancelled"].includes(currentRun.status)) {
         // A visible terminal status can precede subprocess/agent cleanup.
         // Retain the parent's worker slot until that execution is settled.
-        await activeRunExecutions.get(run.id);
+        await activeRunExecutions.get(receipt.childRunId);
+        if (
+          readSubPipelineChild(receipt).executionState.executionSettled !== true
+        )
+          throw subPipelineRecoveryError(
+            "The child has no terminal cleanup receipt.",
+          );
         const result = {
           runId: currentRun.id,
           pipelineId: config.pipelineId,
@@ -4882,7 +5284,7 @@ async function executeSubPipeline(
         setContextKey(context, config.outputVariable, result);
         if (currentRun.status !== "completed") {
           throw new Error(
-            `Sub-pipeline ${currentRun.status}: ${currentRun.error?.message ?? run.id}`,
+            `Sub-pipeline ${currentRun.status}: ${currentRun.error?.message ?? receipt.childRunId}`,
           );
         }
         log.info(
@@ -4891,13 +5293,65 @@ async function executeSubPipeline(
         );
         return result;
       }
-      const remaining = timeout - (Date.now() - startTime);
+      const remaining = receipt.deadline - Date.now();
       if (remaining <= 0)
         throw new Error(`Sub-pipeline timeout after ${timeout}ms`);
       await sleep(Math.min(100, remaining), signal);
     }
   } finally {
-    if (!detached) await settleOwnedChild();
+    if (!detached)
+      await settleSubPipelineChild(
+        receipt,
+        parentRun,
+        parentRun.status === "paused",
+      );
+  }
+}
+
+async function settleSubPipelineChild(
+  invocation: SubPipelineInvocation,
+  parentRun: PipelineRun,
+  pause: boolean,
+): Promise<void> {
+  try {
+    const child = readSubPipelineChild(invocation);
+    if (child.executionState.cleanupError)
+      throw new Error("Child cleanup requires operator review");
+    if (child.run.status === "running" || child.run.status === "paused") {
+      assertRunMutationOwnership(child.executionState.owner);
+      if (!activeRunExecutions.has(child.run.id)) {
+        // A dead gateway is not proof that its external command stopped.
+        if (child.executionState.executionSettled !== true)
+          assertSubPipelineChildResumable(
+            { ...child, run: { ...child.run, status: "paused" } },
+            new Set([parentRun.id]),
+          );
+        runs.set(child.run.id, child.run);
+        runDefinitions.set(child.run.id, child.definition);
+        runExecutionStates.set(child.run.id, child.executionState);
+      }
+      if (pause) {
+        if (child.run.status === "running") pauseRun(child.run.id);
+      } else cancelRun(child.run.id);
+    }
+    await activeRunExecutions.get(child.run.id);
+    const saved = readSubPipelineChild(invocation);
+    if (
+      !(
+        pause
+          ? ["paused", "completed", "failed", "cancelled"]
+          : ["completed", "failed", "cancelled"]
+      ).includes(saved.run.status) ||
+      saved.executionState.executionSettled !== true ||
+      saved.executionState.cleanupError
+    ) {
+      throw new Error("Child execution has no verified cleanup receipt");
+    }
+  } catch (error) {
+    const message = `Sub-pipeline ${invocation.childRunId} could not be safely stopped. Review its execution before resuming or cancelling this pipeline: ${error instanceof Error ? error.message : String(error)}`;
+    const state = runExecutionStates.get(parentRun.id);
+    if (state) state.cleanupError = message;
+    throw new PipelineExecutionError("RUN_CLEANUP_FAILED", message);
   }
 }
 
@@ -5071,7 +5525,9 @@ async function executeStep(
     (step.type === "loop" &&
       checkpoint?.loopFrames?.[invocationKey] !== undefined) ||
     (step.type === "parallel" &&
-      checkpoint?.parallelFrames?.[invocationKey] !== undefined);
+      checkpoint?.parallelFrames?.[invocationKey] !== undefined) ||
+    (step.type === "sub_pipeline" &&
+      checkpoint?.subPipelines?.[invocationKey] !== undefined);
   if (step.condition && !admittedContainer) {
     const shouldExecute = evaluateCondition(step.condition, scope);
     if (!shouldExecute) {
@@ -5311,7 +5767,13 @@ async function executeStep(
             };
             return executeSubPipeline(
               config.config,
-              scope.context,
+              step,
+              {
+                ...scope,
+                ...(Number.isFinite(inheritedDeadline) && {
+                  deadline: inheritedDeadline,
+                }),
+              },
               run,
               stepSignal,
             );
@@ -5854,6 +6316,17 @@ async function executePipeline(
         scope.iterationCompleted?.add(stepId);
         if (!run.executedStepIds.includes(stepId))
           run.executedStepIds.push(stepId);
+      }
+      if (
+        result.success &&
+        step.config.type === "sub_pipeline" &&
+        step.config.config.waitForCompletion === false
+      ) {
+        const state = runExecutionStates.get(run.id)!;
+        state.detachedSubPipelines ??= [];
+        const key = JSON.stringify([...scope.path, stepId]);
+        if (!state.detachedSubPipelines.includes(key))
+          state.detachedSubPipelines.push(key);
       }
       if (step.type === "loop" && result.success) {
         const frames = runExecutionStates.get(run.id)?.loopFrames;
@@ -6856,20 +7329,7 @@ export async function resumeRun(
       }
       assertLoopsResumable(saved.run, saved.executionState);
       assertAgentTasksResumable(saved.run, saved.executionState);
-      const interruptedChild = saved.run.steps.find(
-        (step) =>
-          step.type === "sub_pipeline" &&
-          step.startedAt &&
-          step.status !== "completed" &&
-          step.status !== "skipped" &&
-          !saved.run.executedStepIds.includes(step.id),
-      );
-      if (interruptedChild) {
-        throw new PipelineResumeError(
-          "UNSAFE_SUB_PIPELINE_RESUME",
-          `Sub-pipeline ${interruptedChild.id} was interrupted. Inspect its child run before starting replacement work; Resume cannot launch another child that may repeat completed agent work.`,
-        );
-      }
+      assertSubPipelinesResumable(saved.run, saved.executionState);
       const previousRun = { ...run };
       const previousCached = runs.get(runId);
       const previousState = runExecutionStates.get(runId);
@@ -6925,6 +7385,7 @@ export function cancelRun(runId: string): PipelineRun | undefined {
   hydratePipelinesAndRunsFromDb();
   const log = getLogger();
   const run = runs.get(runId);
+  let ownedChildren: SubPipelineInvocation[] = [];
 
   if (!run || (run.status !== "running" && run.status !== "paused")) {
     return undefined;
@@ -6937,20 +7398,109 @@ export function cancelRun(runId: string): PipelineRun | undefined {
         return false;
       }
       assertRunMutationOwnership(saved.executionState?.owner);
+      const previousRun = { ...run };
+      const previousState = runExecutionStates.get(runId);
+      if (!activeRunExecutions.has(runId)) {
+        const state = saved.executionState;
+        if (state) {
+          const journals = state.subPipelines;
+          if (
+            journals !== undefined &&
+            (!isLoopContext(journals) ||
+              !Object.entries(journals).every(
+                ([key, child]) =>
+                  isSubPipelineInvocation(child) &&
+                  child.invocationKey === key &&
+                  child.parentRunId === runId,
+              ))
+          ) {
+            throw subPipelineRecoveryError(
+              "The saved child ownership receipts are invalid.",
+            );
+          }
+          if (
+            state.detachedSubPipelines !== undefined &&
+            (!Array.isArray(state.detachedSubPipelines) ||
+              state.detachedSubPipelines.some(
+                (key) =>
+                  typeof key !== "string" ||
+                  !journals?.[key] ||
+                  journals[key].waitForCompletion,
+              ))
+          ) {
+            throw subPipelineRecoveryError(
+              "The saved child handoff receipts are invalid.",
+            );
+          }
+          ownedChildren = Object.values(journals ?? {}).filter(
+            (child) =>
+              child.waitForCompletion ||
+              !state.detachedSubPipelines?.includes(child.invocationKey),
+          );
+          runExecutionStates.set(runId, {
+            ...state,
+            owner: createPipelineRunOwner(),
+            ...(ownedChildren.length > 0 && { executionSettled: false }),
+          });
+          delete runExecutionStates.get(runId)!.cleanupError;
+        }
+      }
       activeRunControllers.get(runId)?.abort();
       run.status = "cancelled";
       run.completedAt = new Date();
       run.durationMs = run.completedAt.getTime() - run.startedAt.getTime();
-      if (!activeRunExecutions.has(runId)) {
-        const state = runExecutionStates.get(runId);
-        if (state) delete state.cleanupError;
+      try {
+        if (activeRunExecutions.has(runId) || ownedChildren.length > 0)
+          persistRunToDb(run);
+        else persistRunCompletion(run);
+      } catch (error) {
+        if (!activeRunExecutions.has(runId)) {
+          for (const key of Object.keys(run)) Reflect.deleteProperty(run, key);
+          Object.assign(run, previousRun);
+          if (previousState) runExecutionStates.set(runId, previousState);
+          else runExecutionStates.delete(runId);
+        }
+        throw error;
       }
-      if (activeRunExecutions.has(runId)) persistRunToDb(run);
-      else persistRunCompletion(run);
       return true;
     })
     .immediate();
   if (!cancelled) return undefined;
+
+  if (ownedChildren.length > 0) {
+    // A recovered parent has no live executor whose finally block can stop its
+    // children. Keep its execution unsettled until every owned child is settled.
+    const cleanup = (async () => {
+      try {
+        const outcomes = await Promise.allSettled(
+          ownedChildren.map((child) =>
+            settleSubPipelineChild(child, run, false),
+          ),
+        );
+        const failure = outcomes.find(
+          (outcome) => outcome.status === "rejected",
+        );
+        if (failure?.status === "rejected") throw failure.reason;
+      } catch (error) {
+        log.error(
+          { error, runId },
+          "Interrupted parent child cleanup requires review",
+        );
+      } finally {
+        persistRunCompletion(run);
+      }
+    })().catch((error: unknown) => {
+      log.error(
+        { error, runId },
+        "Unable to persist interrupted parent cleanup",
+      );
+    });
+    activeRunExecutions.set(runId, cleanup);
+    void cleanup.then(() => {
+      if (activeRunExecutions.get(runId) === cleanup)
+        activeRunExecutions.delete(runId);
+    });
+  }
 
   log.info({ runId }, "[PIPELINE] Run cancelled");
 

@@ -6281,6 +6281,672 @@ describe("Pipeline Triggers", () => {
   });
 });
 
+describe("Durable sub-pipeline recovery", () => {
+  function approvalStep(): CreatePipelineInput["steps"][number] {
+    return {
+      id: "gate",
+      name: "Approve",
+      type: "approval",
+      config: {
+        type: "approval",
+        config: {
+          approvers: ["alice", "bob"],
+          minApprovals: 2,
+          message: "Continue?",
+        },
+      },
+    };
+  }
+
+  function recoverableLoop(
+    config: Partial<LoopConfig>,
+  ): CreatePipelineInput["steps"][number] {
+    return {
+      id: "loop",
+      name: "Child loop",
+      type: "loop",
+      config: {
+        type: "loop",
+        config: {
+          mode: "times",
+          count: 2,
+          maxIterations: 3,
+          itemVariable: "item",
+          indexVariable: "index",
+          outputVariable: "results",
+          steps: ["child"],
+          ...config,
+        },
+      },
+    };
+  }
+
+  function childIds(pipelineId: string): string[] {
+    return (
+      sqlite
+        .query(
+          "SELECT id FROM pipeline_runs WHERE pipeline_id = ? ORDER BY started_at",
+        )
+        .all(pipelineId) as Array<{ id: string }>
+    ).map((row) => row.id);
+  }
+
+  interface ChildReceipt {
+    parentRunId: string;
+    childRunId: string;
+    invocationKey: string;
+    inputs: Record<string, unknown>;
+    deadline: number;
+  }
+
+  function snapshot(runId: string): {
+    executionSettled?: boolean;
+    subPipelines: Record<string, ChildReceipt>;
+    parentInvocation: ChildReceipt;
+    detachedSubPipelines?: string[];
+  } {
+    const row = sqlite
+      .query(
+        "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+      )
+      .get(runId) as { execution_state: string };
+    return JSON.parse(row.execution_state);
+  }
+
+  function childStep(
+    pipelineId: string,
+    timeout = 30_000,
+  ): CreatePipelineInput["steps"][number] {
+    return {
+      id: "child",
+      name: "Durable child",
+      type: "sub_pipeline",
+      config: {
+        type: "sub_pipeline",
+        config: {
+          pipelineId,
+          inputs: { value: "${context.item}" },
+          outputVariable: "child_result",
+          timeout,
+        },
+      },
+    };
+  }
+
+  function gateChild(markerPath?: string) {
+    return createPipeline({
+      ...executionPipeline([
+        ...(markerPath
+          ? [
+              {
+                id: "write",
+                name: "Write once",
+                type: "script" as const,
+                config: {
+                  type: "script" as const,
+                  config: {
+                    script: 'printf "%s|" "$PIPELINE_VALUE" >> "$MARKER_PATH"',
+                    env: { MARKER_PATH: markerPath },
+                  },
+                },
+              },
+            ]
+          : []),
+        approvalStep(),
+        markerStep("child_finished"),
+      ]),
+      contextDefaults: { workspaceId: "original-workspace" },
+    });
+  }
+
+  function approve(runId: string): void {
+    for (const userId of ["alice", "bob"])
+      expect(
+        submitApproval(runId, "gate", {
+          userId,
+          decision: "approved",
+          timestamp: new Date(),
+        }),
+      ).toBe(true);
+  }
+
+  async function pauseParent(runId: string): Promise<void> {
+    expect(pauseRun(runId)?.status).toBe("paused");
+    await waitForPipeline(() => snapshot(runId)["executionSettled"] === true);
+  }
+
+  test("child admission rolls back both snapshots before any child work when the parent receipt cannot commit", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-child-admission-"));
+    const markerPath = join(directory, "work.txt");
+    const child = gateChild(markerPath);
+    const parent = createPipeline(executionPipeline([childStep(child.id)]));
+    sqlite.exec(`CREATE TEMP TRIGGER reject_sub_pipeline_admission BEFORE UPDATE ON pipeline_run_snapshots
+      WHEN (SELECT pipeline_id FROM pipeline_runs WHERE id = NEW.run_id) = '${parent.id}'
+        AND json_extract(NEW.execution_state, '$.subPipelines') IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'parent receipt unavailable'); END`);
+    try {
+      const run = await runPipeline(parent.id);
+      await waitForPipeline(
+        () => snapshot(run.id)["executionSettled"] === true,
+      );
+      expect(run.status).toBe("failed");
+      expect(run.error?.message).toContain("parent receipt unavailable");
+      expect(childIds(child.id)).toEqual([]);
+      expect(existsSync(markerPath)).toBe(false);
+      expect(snapshot(run.id)["subPipelines"]).toBeUndefined();
+    } finally {
+      sqlite.exec("DROP TRIGGER reject_sub_pipeline_admission");
+    }
+  });
+
+  test("pause and cache reload resume the original child and version without repeating completed work", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-child-resume-"));
+    const markerPath = join(directory, "work.txt");
+    const child = gateChild(markerPath);
+    const parent = createPipeline(
+      executionPipeline([childStep(child.id), markerStep("parent_finished")]),
+    );
+    const run = await runPipeline(parent.id, { params: { item: "first" } });
+    await waitForPipeline(
+      () =>
+        childIds(child.id).length === 1 &&
+        getRun(childIds(child.id)[0]!)?.steps.find((step) => step.id === "gate")
+          ?.approvals !== undefined,
+    );
+    const childId = childIds(child.id)[0]!;
+    const receipt = snapshot(run.id)["subPipelines"]['["child"]']!;
+    expect(snapshot(childId)["parentInvocation"]).toEqual(receipt);
+    await pauseParent(run.id);
+    expect(getRun(childId)?.status).toBe("paused");
+    updatePipeline(child.id, {
+      steps: [markerStep("replacement")],
+      enabled: false,
+    });
+    _evictPipelineCacheForTesting();
+    const resumed = (await resumeRun(run.id))!;
+    await waitForPipeline(
+      () =>
+        getRun(childId)?.steps.find((step) => step.id === "gate")?.status ===
+        "running",
+    );
+    approve(childId);
+    await waitForPipeline(() => resumed.status !== "running");
+    expect(resumed.status).toBe("completed");
+    expect(resumed.context["parent_finished"]).toBe(true);
+    expect(resumed.context["child_result"]).toMatchObject({
+      runId: childId,
+      status: "completed",
+      context: { child_finished: true, workspaceId: "original-workspace" },
+    });
+    expect(getRun(childId)?.pipelineVersion).toBe(1);
+    expect(getRun(childId)?.context["replacement"]).toBeUndefined();
+    expect(readFileSync(markerPath, "utf8")).toBe("first|");
+    expect(childIds(child.id)).toEqual([childId]);
+    expect(snapshot(run.id)["subPipelines"]['["child"]']).toEqual(receipt);
+  });
+
+  test("a completed child is consumed after interruption before the parent records its result", async () => {
+    const child = createPipeline(executionPipeline([markerStep("done")]));
+    const parent = createPipeline(executionPipeline([childStep(child.id)]));
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(
+      () =>
+        childIds(child.id).length === 1 &&
+        getRun(childIds(child.id)[0]!)?.status === "completed",
+    );
+    const childId = childIds(child.id)[0]!;
+    expect(run.steps[0]?.status).toBe("running");
+    await pauseParent(run.id);
+    _evictPipelineCacheForTesting();
+    const resumed = (await resumeRun(run.id))!;
+    await waitForPipeline(() => resumed.status === "completed");
+    expect(resumed.context["child_result"]).toMatchObject({
+      runId: childId,
+      context: { done: true },
+    });
+    expect(childIds(child.id)).toEqual([childId]);
+  });
+
+  test("an expired original deadline never resumes or replaces a paused child", async () => {
+    const child = gateChild();
+    const parent = createPipeline(executionPipeline([childStep(child.id, 80)]));
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(() => childIds(child.id).length === 1);
+    const childId = childIds(child.id)[0]!;
+    await pauseParent(run.id);
+    const deadline = snapshot(run.id)["subPipelines"]['["child"]']!.deadline;
+    await Bun.sleep(Math.max(0, deadline - Date.now() + 5));
+    const resumed = (await resumeRun(run.id))!;
+    await waitForPipeline(() => snapshot(run.id)["executionSettled"] === true);
+    expect(resumed.status).toBe("failed");
+    expect(resumed.error?.message).toContain("Sub-pipeline timeout after 80ms");
+    expect(getRun(childId)?.status).toBe("cancelled");
+    expect(getRun(childId)?.context["child_finished"]).toBeUndefined();
+    expect(snapshot(run.id)["subPipelines"]['["child"]']!.deadline).toBe(
+      deadline,
+    );
+    expect(childIds(child.id)).toEqual([childId]);
+  });
+
+  test("a deadline elapsed during durable admission never activates the admitted child", async () => {
+    const directory = mkdtempSync(
+      join(tmpdir(), "pipeline-child-admission-deadline-"),
+    );
+    const markerPath = join(directory, "work.txt");
+    const child = gateChild(markerPath);
+    const parent = createPipeline(
+      executionPipeline([{ ...childStep(child.id), timeout: 1000 }]),
+    );
+    const realNow = Date.now.bind(Date);
+    const clock = spyOn(Date, "now").mockImplementation(() => {
+      const admitted = sqlite
+        .query(`SELECT r.id FROM pipeline_runs r
+        JOIN pipeline_run_snapshots s ON s.run_id = r.id
+        WHERE r.pipeline_id = ? AND json_extract(s.execution_state, '$.subPipelines') IS NOT NULL`)
+        .get(parent.id);
+      return realNow() + (admitted ? 10_000 : 0);
+    });
+    try {
+      const run = await runPipeline(parent.id);
+      await waitForPipeline(
+        () => snapshot(run.id)["executionSettled"] === true,
+      );
+      expect(run.status).toBe("failed");
+      expect(existsSync(markerPath)).toBe(false);
+      const ids = childIds(child.id);
+      expect(ids).toHaveLength(1);
+      const admitted = getRun(ids[0]!)!;
+      expect(admitted.status).toBe("cancelled");
+      expect(admitted.steps.every((step) => step.startedAt === undefined)).toBe(
+        true,
+      );
+      expect(snapshot(ids[0]!)["executionSettled"]).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  for (const corruption of [
+    "missing receipt",
+    "wrong invocation",
+    "changed inputs",
+    "changed workspace",
+    "changed definition",
+    "wrong child backlink",
+  ]) {
+    test(`resume rejects ${corruption} without admitting replacement work`, async () => {
+      const child = gateChild();
+      const parent = createPipeline(executionPipeline([childStep(child.id)]));
+      const run = await runPipeline(parent.id, {
+        params: { item: "original" },
+      });
+      await waitForPipeline(() => childIds(child.id).length === 1);
+      const childId = childIds(child.id)[0]!;
+      await pauseParent(run.id);
+      const state = snapshot(run.id);
+      const receipt = state["subPipelines"]['["child"]']!;
+      if (corruption === "missing receipt") state["subPipelines"] = {};
+      else if (corruption === "wrong invocation")
+        receipt.invocationKey = '["another"]';
+      else if (corruption === "changed inputs")
+        receipt.inputs.value = "replacement";
+      else if (corruption === "changed workspace")
+        sqlite
+          .query(
+            "UPDATE pipeline_runs SET context = json_set(context, '$.workspaceId', 'other-workspace') WHERE id = ?",
+          )
+          .run(childId);
+      else if (corruption === "changed definition")
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET definition = json_set(definition, '$.steps[0].config.config.message', 'Changed after admission') WHERE run_id = ?",
+          )
+          .run(childId);
+      else {
+        const childState = snapshot(childId);
+        childState["parentInvocation"].parentRunId = "another-parent";
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+          )
+          .run(JSON.stringify(childState), childId);
+      }
+      sqlite
+        .query(
+          "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+        )
+        .run(JSON.stringify(state), run.id);
+      _evictPipelineCacheForTesting();
+      await expect(resumeRun(run.id)).rejects.toMatchObject({
+        code: "UNSAFE_SUB_PIPELINE_RESUME",
+      });
+      expect(getRun(run.id)?.status).toBe("paused");
+      expect(childIds(child.id)).toEqual([childId]);
+    });
+  }
+
+  test("sequential-loop recovery attaches the current iteration's child and retains previous child results", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-loop-child-"));
+    const markerPath = join(directory, "work.txt");
+    const child = gateChild(markerPath);
+    const parent = createPipeline(
+      executionPipeline([
+        recoverableLoop({
+          mode: "for_each",
+          collection: "items",
+          steps: ["child"],
+        }),
+        childStep(child.id),
+        markerStep("parent_finished"),
+      ]),
+    );
+    const run = await runPipeline(parent.id, {
+      params: { items: ["first", "second"], item: "outer" },
+    });
+    await waitForPipeline(
+      () =>
+        childIds(child.id).length === 1 &&
+        getRun(childIds(child.id)[0]!)?.steps[1]?.approvals !== undefined,
+    );
+    approve(childIds(child.id)[0]!);
+    await waitForPipeline(
+      () =>
+        childIds(child.id).length === 2 &&
+        getRun(childIds(child.id)[1]!)?.steps[1]?.approvals !== undefined,
+    );
+    const ids = childIds(child.id);
+    await pauseParent(run.id);
+    _evictPipelineCacheForTesting();
+    const resumed = (await resumeRun(run.id))!;
+    await waitForPipeline(
+      () => getRun(ids[1]!)?.steps[1]?.status === "running",
+    );
+    approve(ids[1]!);
+    await waitForPipeline(() => resumed.status !== "running");
+    expect(resumed.status).toBe("completed");
+    expect(resumed.context["results"]).toMatchObject([
+      { runId: ids[0] },
+      { runId: ids[1] },
+    ]);
+    expect(resumed.context["item"]).toBe("outer");
+    expect(readFileSync(markerPath, "utf8")).toBe("first|second|");
+    expect(childIds(child.id)).toEqual(ids);
+  });
+
+  test("cancelling a recovered paused parent settles its recorded child even without a live parent executor", async () => {
+    const child = gateChild();
+    const parent = createPipeline(executionPipeline([childStep(child.id)]));
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(() => childIds(child.id).length === 1);
+    const childId = childIds(child.id)[0]!;
+    await pauseParent(run.id);
+    _evictPipelineCacheForTesting();
+    expect(cancelRun(run.id)?.status).toBe("cancelled");
+    await waitForPipeline(() => snapshot(run.id)["executionSettled"] === true);
+    expect(getRun(run.id)?.status).toBe("cancelled");
+    expect(getRun(childId)?.status).toBe("cancelled");
+    expect(snapshot(childId)["executionSettled"]).toBe(true);
+    expect(childIds(child.id)).toEqual([childId]);
+  });
+
+  for (const operation of ["cancel", "resume"] as const) {
+    test(`${operation} retains a detached child whose handoff write never committed`, async () => {
+      const child = gateChild();
+      const step = childStep(child.id);
+      if (step.config.type === "sub_pipeline")
+        step.config.config.waitForCompletion = false;
+      const parent = createPipeline(executionPipeline([step]));
+      sqlite.exec(`CREATE TEMP TRIGGER reject_child_handoff BEFORE UPDATE ON pipeline_run_snapshots
+        WHEN NEW.run_id IN (SELECT id FROM pipeline_runs WHERE pipeline_id = '${parent.id}')
+          AND json_array_length(json_extract(NEW.execution_state, '$.detachedSubPipelines')) > 0
+        BEGIN SELECT RAISE(ABORT, 'handoff unavailable'); END`);
+      let runId = "";
+      try {
+        const run = await runPipeline(parent.id);
+        runId = run.id;
+        await waitForPipeline(
+          () => run.status === "failed" && getRun(run.id)?.status === "running",
+        );
+        expect(childIds(child.id)).toHaveLength(1);
+        expect(snapshot(run.id)["detachedSubPipelines"]).toBeUndefined();
+      } finally {
+        sqlite.exec("DROP TRIGGER reject_child_handoff");
+      }
+      const childId = childIds(child.id)[0]!;
+      if (operation === "resume") {
+        // A child recovered before activation also starts from a paused run;
+        // handoff must resume the existing run instead of acknowledging it idle.
+        pauseRun(childId);
+        await waitForPipeline(
+          () => snapshot(childId)["executionSettled"] === true,
+        );
+      }
+      _evictPipelineCacheForTesting();
+      expect(getRun(runId)?.status).toBe("paused");
+      if (operation === "cancel") {
+        cancelRun(runId);
+        await waitForPipeline(
+          () => snapshot(runId)["executionSettled"] === true,
+        );
+        expect(getRun(runId)?.status).toBe("cancelled");
+        expect(getRun(childId)?.status).toBe("cancelled");
+      } else {
+        const resumed = (await resumeRun(runId))!;
+        await waitForPipeline(() => resumed.status === "completed");
+        expect(resumed.context["child_result"]).toMatchObject({
+          runId: childId,
+          status: "running",
+        });
+        expect(getRun(childId)?.status).toBe("running");
+        expect(snapshot(runId)["detachedSubPipelines"]).toEqual(['["child"]']);
+        cancelRun(childId);
+        await waitForPipeline(
+          () => snapshot(childId)["executionSettled"] === true,
+        );
+      }
+      expect(childIds(child.id)).toEqual([childId]);
+    });
+  }
+
+  test("a committed detached handoff survives cancellation of its recovered parent", async () => {
+    const child = gateChild();
+    const step = childStep(child.id);
+    if (step.config.type === "sub_pipeline")
+      step.config.config.waitForCompletion = false;
+    const parent = createPipeline(executionPipeline([step, approvalStep()]));
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(() => run.steps[1]?.approvals !== undefined);
+    const childId = childIds(child.id)[0]!;
+    await pauseParent(run.id);
+    _evictPipelineCacheForTesting();
+    cancelRun(run.id);
+    expect(getRun(run.id)?.status).toBe("cancelled");
+    expect(getRun(childId)?.status).toBe("running");
+    expect(snapshot(run.id)["detachedSubPipelines"]).toEqual(['["child"]']);
+    cancelRun(childId);
+    await waitForPipeline(() => snapshot(childId)["executionSettled"] === true);
+  });
+
+  test("an unowned child cannot prevent cancellation of the parent's other owned children", async () => {
+    const first = gateChild();
+    const second = gateChild();
+    const otherStep = {
+      ...childStep(second.id),
+      id: "other-child",
+      name: "Other child",
+    };
+    if (otherStep.config.type === "sub_pipeline")
+      otherStep.config.config.outputVariable = "other_result";
+    const parent = createPipeline(
+      executionPipeline([
+        {
+          id: "parallel",
+          name: "Both children",
+          type: "parallel",
+          config: {
+            type: "parallel",
+            config: { steps: ["child", "other-child"] },
+          },
+        },
+        childStep(first.id),
+        otherStep,
+      ]),
+    );
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(
+      () => childIds(first.id).length === 1 && childIds(second.id).length === 1,
+    );
+    await pauseParent(run.id);
+    const firstId = childIds(first.id)[0]!;
+    const secondId = childIds(second.id)[0]!;
+    sqlite
+      .query(
+        "UPDATE pipeline_run_snapshots SET execution_state = json_set(execution_state, '$.owner', json(?)) WHERE run_id = ?",
+      )
+      .run(
+        JSON.stringify({
+          id: "foreign-owner",
+          pid: 1234,
+          hostname: "remote-gateway",
+        }),
+        firstId,
+      );
+    _evictPipelineCacheForTesting();
+    cancelRun(run.id);
+    await waitForPipeline(() => snapshot(run.id)["executionSettled"] === true);
+    expect(getRun(firstId)?.status).toBe("paused");
+    expect(getRun(secondId)?.status).toBe("cancelled");
+    expect(getRun(run.id)?.status).toBe("paused");
+    expect(getRun(run.id)?.error?.code).toBe("RUN_CLEANUP_FAILED");
+  });
+
+  test("a killed gateway resumes the exact child after its durable external step", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-child-process-"));
+    const databasePath = join(directory, "gateway.db");
+    const markerPath = join(directory, "work.txt");
+    const readyPath = join(directory, "ready.json");
+    const modulePath = new URL(
+      "../services/pipeline.service.ts",
+      import.meta.url,
+    ).pathname;
+    const dbPath = new URL("../db/index.ts", import.meta.url).pathname;
+    const prelude = `
+      import * as p from ${JSON.stringify(modulePath)};
+      import { sqlite } from ${JSON.stringify(dbPath)};
+      const waitFor = async (check) => {
+        const deadline = Date.now() + 10000;
+        while (!check()) {
+          if (Date.now() > deadline) throw new Error("Child recovery timed out");
+          await Bun.sleep(2);
+        }
+      };
+    `;
+    const childDefinition = executionPipeline([
+      {
+        id: "write",
+        name: "Write once",
+        type: "script",
+        config: {
+          type: "script",
+          config: {
+            script: 'printf "once|" >> "$MARKER_PATH"',
+            env: { MARKER_PATH: markerPath },
+          },
+        },
+      },
+      approvalStep(),
+      markerStep("finished"),
+    ]);
+    const parentDefinition = executionPipeline([childStep("child-id")]);
+    const environment = {
+      ...process.env,
+      DB_FILE_NAME: databasePath,
+      LOG_LEVEL: "silent",
+      NODE_ENV: "test",
+    };
+    const owner = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        prelude +
+          `
+      const child = p.createPipeline(${JSON.stringify(childDefinition)});
+      const definition = ${JSON.stringify(parentDefinition)};
+      definition.steps[0].config.config.pipelineId = child.id;
+      const parent = p.createPipeline(definition);
+      const run = await p.runPipeline(parent.id);
+      let childId;
+      await waitFor(() => {
+        childId = sqlite.query("SELECT id FROM pipeline_runs WHERE pipeline_id = ?").get(child.id)?.id;
+        return childId && p.getRun(childId).steps[1].approvals !== undefined;
+      });
+      await Bun.write(${JSON.stringify(readyPath)}, JSON.stringify({parentId:run.id,childId,childPipelineId:child.id}));
+      setInterval(() => {}, 1000);
+      await new Promise(() => {});
+    `,
+      ],
+      { env: environment, stdout: "ignore", stderr: "pipe" },
+    );
+    const ownerErrors = new Response(owner.stderr).text();
+    let recovery: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+    try {
+      const deadline = Date.now() + 10000;
+      while (!existsSync(readyPath)) {
+        if (owner.exitCode !== null) throw new Error(await ownerErrors);
+        if (Date.now() >= deadline)
+          throw new Error("Owner did not checkpoint its child");
+        await Bun.sleep(5);
+      }
+      const saved = JSON.parse(readFileSync(readyPath, "utf8"));
+      expect(readFileSync(markerPath, "utf8")).toBe("once|");
+      owner.kill("SIGKILL");
+      await owner.exited;
+      recovery = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          prelude +
+            `
+        const saved = ${JSON.stringify(saved)};
+        const run = p.getRun(saved.parentId);
+        if (run.status !== "paused" || p.getRun(saved.childId).status !== "paused") throw new Error("Both interrupted runs must await Resume");
+        await p.resumeRun(run.id);
+        await waitFor(() => p.getRun(saved.childId).steps[1].status === "running");
+        for (const userId of ["alice", "bob"])
+          if (!p.submitApproval(saved.childId, "gate", {userId,decision:"approved",timestamp:new Date()})) throw new Error("Vote rejected");
+        await waitFor(() => run.status !== "running");
+        console.log(JSON.stringify({status:run.status,child:run.context.child_result,count:sqlite.query("SELECT COUNT(*) AS n FROM pipeline_runs WHERE pipeline_id = ?").get(saved.childPipelineId).n}));
+        process.exit(0);
+      `,
+        ],
+        { env: environment, stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(recovery.stdout).text(),
+        new Response(recovery.stderr).text(),
+        recovery.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(stderr || stdout);
+      expect(JSON.parse(stdout.trim())).toMatchObject({
+        status: "completed",
+        child: {
+          runId: saved.childId,
+          status: "completed",
+          context: { finished: true },
+        },
+        count: 1,
+      });
+      expect(readFileSync(markerPath, "utf8")).toBe("once|");
+    } finally {
+      if (owner.exitCode === null) owner.kill("SIGKILL");
+      if (recovery?.exitCode === null) recovery.kill("SIGKILL");
+      await owner.exited;
+      await recovery?.exited;
+      await ownerErrors;
+    }
+  }, 30000);
+});
+
 describe("Owned sub-pipeline cancellation", () => {
   function childIds(pipelineId: string): string[] {
     return (
