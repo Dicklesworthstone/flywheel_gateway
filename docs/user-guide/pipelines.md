@@ -28,6 +28,28 @@ leaves the newer definition intact. Reload before applying changes to that versi
 Invalid step references, duplicate IDs, control-flow cycles, and impossible dependency
 ordering are rejected before the API saves the definition.
 
+## Agent task attempts
+
+Before starting an agent, the Gateway saves an attempt record. It records dispatch
+before calling Send, because the provider can begin work before an acknowledgement
+returns. A missing response, a lost acknowledgement, or a rate-limit refusal does
+not establish that the task had no effects.
+
+An agent task's retry policy can retry preparation failures after its exact agent
+has been confirmed stopped. Once dispatch begins, failures stop the task without
+automatically sending its prompt again. This rule also applies when the error code
+is listed in `retryableErrors`. Unknown startup outcomes and unconfirmed cleanup
+cannot authorize another attempt. One invocation retains at most 64 attempts.
+
+Successful step output includes `agentAttempts`. Failed or paused steps expose the
+same trace in `error.details.agentAttempts`. Each entry records its account ID when
+configured, agent and message IDs when known, status, a stable error code when
+applicable, and the `dispatched` and `stopped` flags. `dispatched` means dispatch
+was started; it does not confirm delivery. `stopped` confirms that the owned agent
+was stopped, or that no spawn began. Explicitly detached tasks remain running
+after submission, so their `stopped` flag stays false. The trace contains no prompt
+text or credentials and survives a Gateway restart.
+
 ## Workflow conditions
 
 Step guards, conditional branches, and `while` or `until` loops use the same
@@ -257,7 +279,12 @@ before its result was saved.
 
 A live or remote Gateway retains run ownership, so mutation requests must reach that
 Gateway. An agent cleanup failure pauses the pipeline with `RUN_CLEANUP_FAILED`;
-inspect the agent before explicitly resuming or cancelling the paused run.
+inspect the recorded agent before cancelling the paused run or starting replacement
+work. Resume returns `UNSAFE_AGENT_TASK_RESUME` when an unfinished agent task was
+dispatched or its cleanup is unconfirmed. Older unfinished tasks without a durable
+attempt journal are also blocked conservatively. A started, unfinished sub-pipeline
+returns `UNSAFE_SUB_PIPELINE_RESUME`, because relaunching its child could repeat work.
+Review those attempts and their external effects before starting a new run.
 
 Maintenance and shutdown suspend trigger admission. Instance-backup restoration keeps
 pipelines and triggers disabled until an operator explicitly re-enables them. A

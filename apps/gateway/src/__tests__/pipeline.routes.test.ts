@@ -127,6 +127,28 @@ async function waitForPipeline(check: () => boolean): Promise<void> {
   }
 }
 
+function storedTaskState(runId: string): {
+  agentTasks?: Record<
+    string,
+    { stepId: string; attempts: Array<Record<string, unknown>> }
+  >;
+  executionSettled?: boolean;
+} {
+  const row = sqlite
+    .query(
+      "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+    )
+    .get(runId) as { execution_state: string };
+  return JSON.parse(row.execution_state);
+}
+
+function storedAttempts(runId: string): Array<Record<string, unknown>> {
+  return (
+    storedTaskState(runId).agentTasks?.[JSON.stringify(["task"])]?.attempts ??
+    []
+  );
+}
+
 describe("Pipeline step execution deadlines", () => {
   function slowStep(id = "wait"): CreatePipelineInput["steps"][number] {
     return {
@@ -2807,6 +2829,18 @@ describe("Pipeline agent tasks", () => {
   });
 
   test("waits for real completion and passes all streamed output to later steps", async () => {
+    send.mockImplementation(async () => {
+      const row = sqlite
+        .query("SELECT execution_state FROM pipeline_run_snapshots LIMIT 1")
+        .get() as { execution_state: string };
+      const journal = JSON.parse(row.execution_state).agentTasks[
+        JSON.stringify(["task"])
+      ];
+      expect(journal.attempts).toEqual([
+        { agentId, status: "dispatching", dispatched: true, stopped: false },
+      ]);
+      return receipt;
+    });
     const pipeline = createTaskPipeline({
       provider: "codex",
       model: "pipeline-test-model",
@@ -2847,6 +2881,15 @@ describe("Pipeline agent tasks", () => {
       agentId,
       messageId: receipt.messageId,
       status: "completed",
+      agentAttempts: [
+        {
+          agentId,
+          messageId: receipt.messageId,
+          status: "completed",
+          dispatched: true,
+          stopped: true,
+        },
+      ],
     });
     expect(terminate).toHaveBeenCalledWith(agentId, true);
     expect(releaseRotationBlocker).not.toHaveBeenCalled();
@@ -2854,6 +2897,10 @@ describe("Pipeline agent tasks", () => {
     expect(send.mock.calls[0]?.[3]?.signal?.aborted).toBe(true);
     _evictPipelineCacheForTesting();
     expect(getRun(run.id)?.context["answer"]).toBe("part ".repeat(1200));
+    expect(
+      (getRun(run.id)?.steps[0]?.result?.output as { agentAttempts: unknown })
+        .agentAttempts,
+    ).toEqual(storedAttempts(run.id));
   });
 
   test("passes routing and explicit account pins into execution with configured workspace precedence", async () => {
@@ -3033,13 +3080,189 @@ describe("Pipeline agent tasks", () => {
     expect(subscriptionClosed).toBe(true);
   });
 
+  for (const partial of [false, true]) {
+    test(`never retries a dispatched ${partial ? "partial response" : "rate refusal without output"}, even when its code is allowlisted`, async () => {
+      const code = partial
+        ? "TRANSIENT_PROVIDER_FAILURE"
+        : "ACCOUNT_RATE_LIMITED";
+      const pipeline = createTaskPipeline({ accountId: "selected-account" });
+      updatePipeline(pipeline.id, {
+        retryPolicy: {
+          maxRetries: 3,
+          initialDelay: 0,
+          maxDelay: 0,
+          retryableErrors: [code],
+        },
+      });
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => send.mock.calls.length === 1);
+      if (partial) output("A change may already have been applied");
+      emit({
+        type: "error",
+        agentId,
+        timestamp: new Date(),
+        recoverable: true,
+        error: Object.assign(new Error("Provider request failed"), { code }),
+        ...(!partial && { providerFailure: { code: "rate_limit" as const } }),
+      });
+      await waitUntil(() => run.status !== "running");
+      expect(run.status).toBe("failed");
+      expect(run.steps[0]?.result?.error?.code).toBe(code);
+      expect(run.steps[0]?.result?.retryCount).toBe(0);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(run.steps[1]?.status).toBe("pending");
+      const trace = storedAttempts(run.id);
+      expect(trace).toEqual([
+        {
+          accountId: "selected-account",
+          agentId,
+          messageId: receipt.messageId,
+          status: "failed",
+          code,
+          dispatched: true,
+          stopped: true,
+        },
+      ]);
+      _evictPipelineCacheForTesting();
+      expect(
+        getRun(run.id)?.steps[0]?.result?.error?.details?.["agentAttempts"],
+      ).toEqual(trace);
+    });
+  }
+
+  test("a rejected Send without a receipt is never treated as proof that work did not start", async () => {
+    send.mockRejectedValue(
+      Object.assign(new Error("Acknowledgement lost"), {
+        code: "SEND_CONNECTION_LOST",
+      }),
+    );
+    const pipeline = createTaskPipeline();
+    updatePipeline(pipeline.id, {
+      retryPolicy: {
+        maxRetries: 4,
+        initialDelay: 0,
+        maxDelay: 0,
+        retryableErrors: ["SEND_CONNECTION_LOST"],
+      },
+    });
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => run.status !== "running");
+    expect(run.steps[0]?.result?.retryCount).toBe(0);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(storedAttempts(run.id)).toEqual([
+      {
+        agentId,
+        status: "failed",
+        code: "SEND_CONNECTION_LOST",
+        dispatched: true,
+        stopped: true,
+      },
+    ]);
+  });
+
+  test("pre-dispatch retries require confirmed cleanup and preserve every attempt", async () => {
+    subscribe.mockImplementationOnce(() => {
+      throw Object.assign(new Error("Subscription temporarily unavailable"), {
+        code: "SUBSCRIPTION_UNAVAILABLE",
+      });
+    });
+    const pipeline = createTaskPipeline();
+    updatePipeline(pipeline.id, {
+      retryPolicy: { maxRetries: 1, initialDelay: 0, maxDelay: 0 },
+    });
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => send.mock.calls.length === 1);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(terminate).toHaveBeenCalledTimes(1);
+    state("idle", "thinking");
+    output("Completed safely");
+    state("working", "idle");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    expect(run.steps[0]?.result?.retryCount).toBe(1);
+    expect(storedAttempts(run.id)).toEqual([
+      {
+        agentId,
+        status: "failed",
+        code: "SUBSCRIPTION_UNAVAILABLE",
+        dispatched: false,
+        stopped: true,
+      },
+      {
+        agentId,
+        messageId: receipt.messageId,
+        status: "completed",
+        dispatched: true,
+        stopped: true,
+      },
+    ]);
+  });
+
+  test("an unknown rejected spawn cannot be retried or treated as a stopped session", async () => {
+    spawn.mockRejectedValue(new Error("Startup outcome unavailable"));
+    const pipeline = createTaskPipeline();
+    updatePipeline(pipeline.id, {
+      retryPolicy: { maxRetries: 3, initialDelay: 0, maxDelay: 0 },
+    });
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => run.status !== "running");
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(terminate).not.toHaveBeenCalled();
+    expect(storedAttempts(run.id)).toEqual([
+      {
+        status: "failed",
+        code: "STEP_FAILED",
+        dispatched: false,
+        stopped: false,
+      },
+    ]);
+  });
+
+  test("journal publication must succeed before the prompt can be dispatched", async () => {
+    sqlite.exec(`CREATE TEMP TRIGGER reject_agent_dispatch BEFORE UPDATE ON pipeline_run_snapshots
+      WHEN INSTR(NEW.execution_state, '"status":"dispatching"') > 0
+      BEGIN SELECT RAISE(ABORT, 'dispatch journal unavailable'); END;`);
+    try {
+      const pipeline = createTaskPipeline();
+      updatePipeline(pipeline.id, {
+        retryPolicy: { maxRetries: 3, initialDelay: 0, maxDelay: 0 },
+      });
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => run.status !== "running");
+      expect(run.status).toBe("failed");
+      expect(send).not.toHaveBeenCalled();
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(terminate).toHaveBeenCalledWith(agentId, false);
+      expect(storedAttempts(run.id)).toMatchObject([
+        { agentId, status: "failed", dispatched: true, stopped: true },
+      ]);
+    } finally {
+      sqlite.exec("DROP TRIGGER reject_agent_dispatch");
+    }
+  });
+
   test("times out silent agents and releases their subscription and process", async () => {
-    const run = await runPipeline(createTaskPipeline({ timeout: 25 }).id);
+    const pipeline = createTaskPipeline({ timeout: 25 });
+    updatePipeline(pipeline.id, {
+      retryPolicy: {
+        maxRetries: 3,
+        initialDelay: 0,
+        maxDelay: 0,
+        retryableErrors: ["AGENT_TASK_TIMEOUT"],
+      },
+    });
+    const run = await runPipeline(pipeline.id);
     await waitUntil(() => run.status !== "running");
     expect(run.status).toBe("failed");
     expect(run.steps[0]?.result?.error?.code).toBe("AGENT_TASK_TIMEOUT");
     expect(terminate).toHaveBeenCalledWith(agentId, false);
     expect(subscriptionClosed).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(run.steps[0]?.result?.retryCount).toBe(0);
   });
 
   test("a step deadline waits for agent termination before publishing durable failure", async () => {
@@ -3111,6 +3334,199 @@ describe("Pipeline agent tasks", () => {
     accept?.(receipt);
   });
 
+  test("pause and Resume cannot replay a pending send, and a late receipt cannot rewrite its trace", async () => {
+    let accept: ((value: typeof receipt) => void) | undefined;
+    send.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+    );
+    const run = await runPipeline(createTaskPipeline().id);
+    await waitUntil(() => send.mock.calls.length === 1);
+    pauseRun(run.id);
+    await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+    const trace = storedAttempts(run.id);
+    expect(trace).toEqual([
+      {
+        agentId,
+        status: "cancelled",
+        code: "STEP_FAILED",
+        dispatched: true,
+        stopped: true,
+      },
+    ]);
+    expect(run.steps[0]?.result?.error?.details?.["agentAttempts"]).toEqual(
+      trace,
+    );
+    await expect(resumeRun(run.id)).rejects.toMatchObject({
+      code: "UNSAFE_AGENT_TASK_RESUME",
+    });
+    accept?.(receipt);
+    await Bun.sleep(1);
+    expect(storedAttempts(run.id)).toEqual(trace);
+    _evictPipelineCacheForTesting();
+    await expect(resumeRun(run.id)).rejects.toMatchObject({
+      code: "UNSAFE_AGENT_TASK_RESUME",
+    });
+    expect(getRun(run.id)?.status).toBe("paused");
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  test("Resume can continue after a pre-send pause once the late owned spawn is stopped", async () => {
+    let finishSpawn: ((value: typeof spawnResult) => void) | undefined;
+    spawn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSpawn = resolve;
+        }),
+    );
+    const run = await runPipeline(createTaskPipeline().id);
+    await waitUntil(() => spawn.mock.calls.length === 1);
+    pauseRun(run.id);
+    finishSpawn?.(spawnResult);
+    await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+    expect(storedAttempts(run.id)).toMatchObject([
+      { agentId, status: "cancelled", dispatched: false, stopped: true },
+    ]);
+    expect(await resumeRun(run.id)).toBe(run);
+    await waitUntil(() => send.mock.calls.length === 1);
+    state("idle", "thinking");
+    output("First actual dispatch");
+    state("working", "idle");
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(storedAttempts(run.id)).toMatchObject([
+      { status: "cancelled", dispatched: false, stopped: true },
+      { status: "completed", dispatched: true, stopped: true },
+    ]);
+  });
+
+  test("Resume preserves a completed agent task while continuing its later approval", async () => {
+    const pipeline = createTaskPipeline();
+    updatePipeline(pipeline.id, {
+      steps: [
+        pipeline.steps[0]!,
+        {
+          id: "review",
+          name: "Review response",
+          type: "approval",
+          config: {
+            type: "approval",
+            config: { approvers: ["reviewer"], message: "Continue?" },
+          },
+        },
+        pipeline.steps[1]!,
+      ],
+    });
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => send.mock.calls.length === 1);
+    state("idle", "thinking");
+    output("Saved result");
+    state("working", "idle");
+    await waitUntil(() => run.steps[1]?.approvals !== undefined);
+    pauseRun(run.id);
+    await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+    expect(await resumeRun(run.id)).toBe(run);
+    expect(
+      submitApproval(run.id, "review", {
+        userId: "reviewer",
+        decision: "approved",
+        timestamp: new Date(),
+      }),
+    ).toBe(true);
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    expect(run.context["answer"]).toBe("Saved result");
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(storedAttempts(run.id)).toMatchObject([
+      { status: "completed", dispatched: true, stopped: true },
+    ]);
+  });
+
+  for (const legacy of [false, true]) {
+    test(`restart recovery refuses to replay ${legacy ? "legacy unjournaled" : "journaled"} dispatched agent work`, async () => {
+      const run = await runPipeline(createTaskPipeline().id);
+      await waitUntil(() => send.mock.calls.length === 1);
+      pauseRun(run.id);
+      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+      // Restore the durable shape left by a process that stopped mid-request.
+      // Cache eviction exercises the same decoder and orphan recovery as boot.
+      sqlite
+        .query(
+          "UPDATE pipeline_runs SET status = 'running', error_code = NULL, error_message = NULL WHERE id = ?",
+        )
+        .run(run.id);
+      sqlite
+        .query(
+          "UPDATE pipeline_step_results SET status = 'running', success = NULL, output = NULL, error_code = NULL, error_message = NULL, error_details = NULL WHERE run_id = ? AND step_id = 'task'",
+        )
+        .run(run.id);
+      sqlite
+        .query(
+          "UPDATE pipeline_run_snapshots SET execution_state = json_set(execution_state, '$.executionSettled', json('false')) WHERE run_id = ?",
+        )
+        .run(run.id);
+      if (legacy) {
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET execution_state = json_remove(execution_state, '$.agentTasks') WHERE run_id = ?",
+          )
+          .run(run.id);
+      }
+      _evictPipelineCacheForTesting();
+      expect(recoverInterruptedPipelineRuns()).toBe(1);
+      expect(getRun(run.id)?.status).toBe("paused");
+      expect(getRun(run.id)?.error?.code).toBe("RUN_INTERRUPTED");
+      await expect(resumeRun(run.id)).rejects.toMatchObject({
+        code: "UNSAFE_AGENT_TASK_RESUME",
+      });
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  test("pausing a parent after its child sends cannot relaunch the child through Resume", async () => {
+    const child = createTaskPipeline();
+    const parent = createPipeline(
+      executionPipeline([
+        {
+          id: "child-run",
+          name: "Run child",
+          type: "sub_pipeline",
+          config: {
+            type: "sub_pipeline",
+            config: {
+              pipelineId: child.id,
+              inputs: {},
+              outputVariable: "child_result",
+            },
+          },
+        },
+        markerStep("after-child"),
+      ]),
+    );
+    const run = await runPipeline(parent.id);
+    await waitUntil(() => send.mock.calls.length === 1);
+    pauseRun(run.id);
+    await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+    await expect(resumeRun(run.id)).rejects.toMatchObject({
+      code: "UNSAFE_SUB_PIPELINE_RESUME",
+    });
+    _evictPipelineCacheForTesting();
+    await expect(resumeRun(run.id)).rejects.toMatchObject({
+      code: "UNSAFE_SUB_PIPELINE_RESUME",
+    });
+    expect(getRun(run.id)?.status).toBe("paused");
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(terminate).toHaveBeenCalledWith(agentId, false);
+  });
+
   test("releases an agent that finishes spawning after cancellation", async () => {
     let finishSpawn: ((value: typeof spawnResult) => void) | undefined;
     spawn.mockImplementation(
@@ -3137,6 +3553,146 @@ describe("Pipeline agent tasks", () => {
     expect(run.status).toBe("cancelled");
     expect(send).not.toHaveBeenCalled();
     expect(terminate).toHaveBeenCalledWith(agentId, false);
+  });
+
+  test("a late retained-spawn receipt after cancellation is cleaned up using only its owned ID", async () => {
+    let rejectSpawn: ((error: Error) => void) | undefined;
+    spawn.mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectSpawn = reject;
+        }),
+    );
+    const run = await runPipeline(createTaskPipeline().id);
+    await waitUntil(() => spawn.mock.calls.length === 1);
+    cancelRun(run.id);
+    const ownedId = "owned-late-startup-session";
+    rejectSpawn?.(new agentService.AgentSpawnCleanupError(ownedId));
+    await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(terminate).toHaveBeenCalledWith(ownedId, false);
+    expect(send).not.toHaveBeenCalled();
+    expect(storedAttempts(run.id)).toMatchObject([
+      {
+        agentId: ownedId,
+        status: "cancelled",
+        dispatched: false,
+        stopped: true,
+      },
+    ]);
+  });
+
+  test("a retained spawn that still cannot be stopped pauses and cannot be replayed", async () => {
+    const ownedId = "owned-retained-startup-session";
+    spawn.mockRejectedValue(new agentService.AgentSpawnCleanupError(ownedId));
+    terminate.mockRejectedValue(new Error("Stop unconfirmed"));
+    const pipeline = createTaskPipeline();
+    updatePipeline(pipeline.id, {
+      retryPolicy: { maxRetries: 3, initialDelay: 0, maxDelay: 0 },
+    });
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+    expect(run.status).toBe("paused");
+    expect(run.error?.code).toBe("RUN_CLEANUP_FAILED");
+    expect(terminate).toHaveBeenCalledWith(ownedId, false);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(storedAttempts(run.id)).toEqual([
+      {
+        agentId: ownedId,
+        status: "cleanup_failed",
+        code: "RUN_CLEANUP_FAILED",
+        dispatched: false,
+        stopped: false,
+      },
+    ]);
+    await expect(resumeRun(run.id)).rejects.toMatchObject({
+      code: "UNSAFE_AGENT_TASK_RESUME",
+    });
+  });
+
+  test("concurrent loop invocations keep separate durable agent attempt traces", async () => {
+    let nextAgent = 0;
+    spawn.mockImplementation(async () => ({
+      ...spawnResult,
+      agentId: `loop-agent-${nextAgent++}`,
+    }));
+    subscribe.mockImplementation(
+      async function* (id): AsyncIterable<AgentEvent> {
+        yield {
+          type: "state_change",
+          agentId: id,
+          timestamp: new Date(),
+          previousState: "idle",
+          newState: "thinking",
+        };
+        yield {
+          type: "output",
+          agentId: id,
+          timestamp: new Date(),
+          output: { type: "text", content: "Finished", timestamp: new Date() },
+        };
+        yield {
+          type: "state_change",
+          agentId: id,
+          timestamp: new Date(),
+          previousState: "thinking",
+          newState: "idle",
+        };
+      },
+    );
+    const pipeline = createPipeline(
+      executionPipeline([
+        {
+          id: "items",
+          name: "Parallel items",
+          type: "loop",
+          config: {
+            type: "loop",
+            config: {
+              mode: "times",
+              count: 2,
+              maxIterations: 2,
+              parallel: true,
+              parallelLimit: 2,
+              steps: ["task"],
+              itemVariable: "item",
+              indexVariable: "index",
+              outputVariable: "results",
+            },
+          },
+        },
+        {
+          id: "task",
+          name: "Each task",
+          type: "agent_task",
+          config: {
+            type: "agent_task",
+            config: { prompt: "Process ${context.index}", timeout: 1000 },
+          },
+        },
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    const journals = storedTaskState(run.id).agentTasks ?? {};
+    expect(Object.keys(journals).sort()).toEqual([
+      JSON.stringify(["items", "0", "task"]),
+      JSON.stringify(["items", "1", "task"]),
+    ]);
+    const attempts = Object.values(journals).flatMap(
+      (journal) => journal.attempts,
+    );
+    expect(new Set(attempts.map((attempt) => attempt["agentId"])).size).toBe(2);
+    expect(
+      attempts.every(
+        (attempt) =>
+          attempt["dispatched"] === true && attempt["stopped"] === true,
+      ),
+    ).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   test("a failed agent cleanup pauses for review without retrying or continuing", async () => {

@@ -51,6 +51,7 @@ import {
   isPrivateNetworkUrl,
 } from "../utils/url-security";
 import {
+  AgentSpawnCleanupError,
   getAgentContextPackBinding,
   releaseAgentContextRotationBlocker,
   sendMessage,
@@ -132,6 +133,47 @@ interface ParallelExecutionFrame {
   >;
 }
 
+type AgentTaskAttemptStatus =
+  | "spawning"
+  | "preparing"
+  | "dispatching"
+  | "submitted"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "skipped"
+  | "cleanup_failed";
+
+interface AgentTaskAttempt {
+  accountId?: string;
+  agentId?: string;
+  messageId?: string;
+  status: AgentTaskAttemptStatus;
+  code?: string;
+  /** Set durably before calling Send, whose rejection does not prove no work. */
+  dispatched: boolean;
+  /** True only when no spawn began or the exact owned session was stopped. */
+  stopped: boolean;
+}
+
+interface AgentTaskJournal {
+  stepId: string;
+  attempts: AgentTaskAttempt[];
+}
+
+const MAX_AGENT_TASK_ATTEMPTS = 64;
+const AGENT_TASK_ATTEMPT_STATUSES = new Set<AgentTaskAttemptStatus>([
+  "spawning",
+  "preparing",
+  "dispatching",
+  "submitted",
+  "completed",
+  "failed",
+  "cancelled",
+  "skipped",
+  "cleanup_failed",
+]);
+
 type ExecuteSteps = (
   stepIds: string[],
   signal?: AbortSignal,
@@ -140,6 +182,7 @@ type ExecuteSteps = (
 
 interface RunExecutionState {
   approvals: Record<string, { records: ApprovalRecord[]; deadline?: number }>;
+  agentTasks?: Record<string, AgentTaskJournal>;
   parallelFrames?: Record<string, ParallelExecutionFrame>;
   owner?: PipelineRunOwner;
   completionRecorded?: boolean;
@@ -1176,6 +1219,189 @@ class PipelineExecutionError extends Error {
   }
 }
 
+function agentTaskErrorCode(error: unknown): string {
+  const code =
+    error instanceof Error
+      ? (error as Error & { code?: unknown }).code
+      : undefined;
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(code)
+    ? code
+    : "STEP_FAILED";
+}
+
+/** Public traces contain identifiers and outcomes, never prompts or raw errors. */
+function copyAgentTaskAttempts(
+  attempts: readonly AgentTaskAttempt[],
+): AgentTaskAttempt[] {
+  return attempts.map((attempt) => ({
+    ...(attempt.accountId !== undefined && { accountId: attempt.accountId }),
+    ...(attempt.agentId !== undefined && { agentId: attempt.agentId }),
+    ...(attempt.messageId !== undefined && { messageId: attempt.messageId }),
+    status: attempt.status,
+    ...(attempt.code !== undefined && { code: attempt.code }),
+    dispatched: attempt.dispatched,
+    stopped: attempt.stopped,
+  }));
+}
+
+class AgentTaskExecutionError extends PipelineExecutionError {
+  readonly details: { agentAttempts: AgentTaskAttempt[] };
+
+  constructor(
+    readonly originalCause: unknown,
+    attempts: readonly AgentTaskAttempt[],
+    readonly retrySafe: boolean,
+  ) {
+    super(
+      agentTaskErrorCode(originalCause),
+      originalCause instanceof Error
+        ? originalCause.message
+        : String(originalCause),
+    );
+    this.name = "AgentTaskExecutionError";
+    this.details = { agentAttempts: copyAgentTaskAttempts(attempts) };
+  }
+}
+
+function isAgentTaskJournal(value: unknown): value is AgentTaskJournal {
+  if (!value || typeof value !== "object") return false;
+  const journal = value as Partial<AgentTaskJournal>;
+  return (
+    typeof journal.stepId === "string" &&
+    Array.isArray(journal.attempts) &&
+    journal.attempts.length <= MAX_AGENT_TASK_ATTEMPTS &&
+    journal.attempts.every(
+      (attempt) =>
+        attempt &&
+        typeof attempt === "object" &&
+        AGENT_TASK_ATTEMPT_STATUSES.has(attempt.status) &&
+        typeof attempt.dispatched === "boolean" &&
+        typeof attempt.stopped === "boolean" &&
+        [attempt.accountId, attempt.agentId, attempt.messageId].every(
+          (id) => id === undefined || typeof id === "string",
+        ) &&
+        (attempt.code === undefined ||
+          (typeof attempt.code === "string" &&
+            /^[A-Z][A-Z0-9_]{0,79}$/.test(attempt.code))),
+    )
+  );
+}
+
+function agentTaskInvocationKey(scope: StepExecutionScope, stepId: string) {
+  return JSON.stringify([...scope.path, stepId]);
+}
+
+function getAgentTaskJournal(
+  run: PipelineRun,
+  scope: StepExecutionScope,
+  stepId: string,
+): AgentTaskJournal {
+  const state = runExecutionStates.get(run.id);
+  if (!state) {
+    throw new AgentTaskExecutionError(
+      new PipelineExecutionError(
+        "RUN_STATE_UNAVAILABLE",
+        "The task execution journal is unavailable; no agent was started",
+      ),
+      [],
+      false,
+    );
+  }
+  state.agentTasks ??= {};
+  const key = agentTaskInvocationKey(scope, stepId);
+  const previous = state.agentTasks[key];
+  if (previous !== undefined && !isAgentTaskJournal(previous)) {
+    throw new AgentTaskExecutionError(
+      new PipelineExecutionError(
+        "RUN_STATE_UNAVAILABLE",
+        "The saved task execution journal is invalid; inspect this run before starting replacement work",
+      ),
+      [],
+      false,
+    );
+  }
+  const journal: AgentTaskJournal = previous ?? { stepId, attempts: [] };
+  if (
+    journal.stepId !== stepId ||
+    journal.attempts.some((attempt) => attempt.dispatched || !attempt.stopped)
+  ) {
+    throw new AgentTaskExecutionError(
+      new PipelineExecutionError(
+        "UNSAFE_AGENT_TASK_RETRY",
+        "An earlier task attempt may have executed work or retained an agent. Inspect its recorded agents before starting replacement work.",
+      ),
+      journal.attempts,
+      false,
+    );
+  }
+  if (journal.attempts.length >= MAX_AGENT_TASK_ATTEMPTS) {
+    throw new AgentTaskExecutionError(
+      new PipelineExecutionError(
+        "AGENT_TASK_ATTEMPT_LIMIT",
+        `An agent task cannot exceed ${MAX_AGENT_TASK_ATTEMPTS} attempts in one invocation`,
+      ),
+      journal.attempts,
+      false,
+    );
+  }
+  state.agentTasks[key] = journal;
+  return journal;
+}
+
+function assertAgentTasksResumable(
+  run: PipelineRun,
+  state: RunExecutionState | undefined,
+): void {
+  const saved = state?.agentTasks;
+  if (
+    saved !== undefined &&
+    (!saved ||
+      typeof saved !== "object" ||
+      Array.isArray(saved) ||
+      !Object.values(saved).every(isAgentTaskJournal))
+  ) {
+    throw new PipelineResumeError(
+      "RUN_STATE_UNAVAILABLE",
+      "The saved task execution journal is invalid; inspect this run before starting replacement work",
+    );
+  }
+  const journals = Object.values(saved ?? {});
+  for (const [index, step] of run.steps.entries()) {
+    if (
+      step.type !== "agent_task" ||
+      step.status === "completed" ||
+      step.status === "skipped" ||
+      run.executedStepIds.includes(step.id)
+    ) {
+      continue;
+    }
+    const taskJournals = journals.filter(
+      (journal) => journal.stepId === step.id,
+    );
+    const started =
+      step.startedAt !== undefined ||
+      step.status === "running" ||
+      taskJournals.length > 0 ||
+      (saved === undefined &&
+        run.error?.code === "RUN_INTERRUPTED" &&
+        index <= run.currentStepIndex);
+    if (
+      started &&
+      (taskJournals.length === 0 ||
+        taskJournals.some((journal) =>
+          journal.attempts.some(
+            (attempt) => attempt.dispatched || !attempt.stopped,
+          ),
+        ))
+    ) {
+      throw new PipelineResumeError(
+        "UNSAFE_AGENT_TASK_RESUME",
+        `Agent task ${step.id} may have executed work or retained an agent. Review its attempt trace and external effects before starting a new run; Resume cannot replay this task.`,
+      );
+    }
+  }
+}
+
 const APPROVAL_FAILURE_CODES = new Set([
   "APPROVAL_REJECTED",
   "APPROVAL_TIMEOUT",
@@ -1376,14 +1602,25 @@ async function prepareAgentTaskContext(
  */
 async function executeAgentTask(
   config: AgentTaskConfig,
-  context: Record<string, unknown>,
+  scope: StepExecutionScope,
   run: PipelineRun,
+  stepId: string,
   signal?: AbortSignal,
 ): Promise<unknown> {
   const log = getLogger();
   if (signal?.aborted) {
     throw new Error("Execution cancelled");
   }
+
+  const context = scope.context;
+  const journal = getAgentTaskJournal(run, scope, stepId);
+  const attempt: AgentTaskAttempt = {
+    ...(config.accountId !== undefined && { accountId: config.accountId }),
+    status: "spawning",
+    dispatched: false,
+    stopped: false,
+  };
+  journal.attempts.push(attempt);
 
   const prompt = substituteVariables(config.prompt, context);
   const workingDirectory =
@@ -1430,6 +1667,10 @@ async function executeAgentTask(
   let contextPack: SavedContextPack | undefined;
   let detached = false;
   let completed = false;
+  let spawnInvoked = false;
+  let result: Record<string, unknown> | undefined;
+  let failed = false;
+  let failure: unknown;
   let termination: Promise<void> | undefined;
   let rejectStopped: (error: Error) => void = () => {};
   const stopped = new Promise<never>((_, reject) => {
@@ -1453,7 +1694,9 @@ async function executeAgentTask(
     if (!agentId || detached) return Promise.resolve();
     if (!termination) {
       termination = terminateAgent(agentId, completed)
-        .then(() => {})
+        .then(() => {
+          attempt.stopped = true;
+        })
         .catch((err: unknown) => {
           log.warn({ err, agentId }, "[PIPELINE] Failed to terminate agent");
           const message = `Agent ${agentId} could not be stopped. Review its execution before explicitly resuming or cancelling this pipeline.`;
@@ -1466,12 +1709,30 @@ async function executeAgentTask(
   };
 
   try {
+    // Persist ownership uncertainty before starting even an idle session. A
+    // rejected spawn is not evidence that its external process was stopped.
+    persistRunToDb(run);
+    spawnInvoked = true;
     // Spawning is not cancellable in every driver. Keep execution unsettled
     // until even a late spawn has resolved and its agent has been stopped.
-    spawning = spawnAgent(spawnConfig).then((result) => {
-      agentId = result.agentId;
-      return result;
-    });
+    spawning = spawnAgent(spawnConfig).then(
+      (result) => {
+        agentId = result.agentId;
+        attempt.agentId = agentId;
+        attempt.status = "preparing";
+        persistRunToDb(run);
+        return result;
+      },
+      (error: unknown) => {
+        // Cancellation can win the race before this owned failure receipt
+        // arrives. Preserve it for the finally block's exact-ID cleanup too.
+        if (error instanceof AgentSpawnCleanupError) {
+          agentId = error.agentId;
+          attempt.agentId = agentId;
+        }
+        throw error;
+      },
+    );
     const spawned = await Promise.race([spawning, stopped]);
 
     if (config.contextPack) {
@@ -1507,58 +1768,131 @@ async function executeAgentTask(
         }
       : {};
 
+    const submit = async () => {
+      if (eventController.signal.aborted)
+        throw new Error("Execution cancelled");
+      // Send may start work before returning, or reject after delivery. This
+      // durable marker is the replay boundary, independent of receipts/output.
+      attempt.dispatched = true;
+      attempt.status = "dispatching";
+      persistRunToDb(run);
+      const message = await sendMessage(
+        spawned.agentId,
+        "user",
+        prompt,
+        messageOptions,
+      );
+      if (!eventController.signal.aborted) {
+        attempt.messageId = message.messageId;
+        attempt.status = "submitted";
+        persistRunToDb(run);
+      }
+      return message;
+    };
+
     if (config.waitForCompletion === false) {
-      const message = await Promise.race([
-        sendMessage(spawned.agentId, "user", prompt, messageOptions),
-        stopped,
-      ]);
+      const message = await Promise.race([submit(), stopped]);
       if (eventController.signal.aborted)
         throw new Error("Execution cancelled");
       detached = true;
       releaseAgentContextRotationBlocker(spawned.agentId);
-      return {
+      result = {
         agentId: spawned.agentId,
         messageId: message.messageId,
         status: "submitted",
         ...provenance,
       };
+    } else {
+      // Subscribe before sending: a fast driver may finish before sendMessage
+      // returns its receipt. The receipt alone never means the task is complete.
+      const completion = collectAgentTaskOutput(
+        subscribeAgentEvents(spawned.agentId, eventController.signal),
+        eventController.signal,
+      );
+      const [message, output] = await Promise.race([
+        Promise.all([submit(), completion]),
+        stopped,
+      ]);
+      if (eventController.signal.aborted)
+        throw new Error("Execution cancelled");
+      completed = true;
+      attempt.status = "completed";
+
+      result = {
+        agentId: spawned.agentId,
+        messageId: message.messageId,
+        status: "completed",
+        ...provenance,
+        text: output
+          .filter((line) => line.type === "text" || line.type === "markdown")
+          .map((line) => line.content)
+          .join(""),
+        output,
+      };
     }
-
-    // Subscribe before sending: a fast driver may finish before sendMessage
-    // returns its receipt. The receipt alone never means the task is complete.
-    const completion = collectAgentTaskOutput(
-      subscribeAgentEvents(spawned.agentId, eventController.signal),
-      eventController.signal,
-    );
-    const [message, output] = await Promise.race([
-      Promise.all([
-        sendMessage(spawned.agentId, "user", prompt, messageOptions),
-        completion,
-      ]),
-      stopped,
-    ]);
-    if (eventController.signal.aborted) throw new Error("Execution cancelled");
-    completed = true;
-
-    return {
-      agentId: spawned.agentId,
-      messageId: message.messageId,
-      status: "completed",
-      ...provenance,
-      text: output
-        .filter((line) => line.type === "text" || line.type === "markdown")
-        .map((line) => line.content)
-        .join(""),
-      output,
-    };
+  } catch (error) {
+    failed = true;
+    failure = error;
+    if (error instanceof AgentSpawnCleanupError) {
+      // Only this explicit receipt authorizes stopping a failed spawn's owner.
+      agentId = error.agentId;
+      attempt.agentId = agentId;
+    }
+    attempt.status = signal?.aborted ? "cancelled" : "failed";
+    attempt.code = agentTaskErrorCode(error);
   } finally {
     clearTimeout(timeoutId);
     signal?.removeEventListener("abort", onAbort);
     eventController.abort();
     await spawning?.catch(() => {});
     await preparing?.catch(() => {});
-    await cleanupAgent();
+    if (failed) {
+      attempt.status = signal?.aborted ? "cancelled" : "failed";
+      attempt.code = agentTaskErrorCode(failure);
+    }
+    try {
+      await cleanupAgent();
+      if (!spawnInvoked) attempt.stopped = true;
+    } catch (error) {
+      failed = true;
+      failure = error;
+      attempt.status = "cleanup_failed";
+      attempt.code = "RUN_CLEANUP_FAILED";
+    }
+    try {
+      persistRunToDb(run);
+    } catch (error) {
+      if (
+        !(
+          failure instanceof PipelineExecutionError &&
+          failure.code === "RUN_CLEANUP_FAILED"
+        )
+      ) {
+        failed = true;
+        failure = new PipelineExecutionError(
+          "AGENT_TASK_JOURNAL_UNAVAILABLE",
+          "The task outcome could not be saved. Inspect its recorded agent before starting replacement work.",
+        );
+        attempt.code = "AGENT_TASK_JOURNAL_UNAVAILABLE";
+      }
+      log.error(
+        { error, runId: run.id, stepId },
+        "Agent task journal update failed",
+      );
+    }
   }
+
+  if (failed) {
+    throw new AgentTaskExecutionError(
+      failure,
+      journal.attempts,
+      !attempt.dispatched &&
+        attempt.stopped &&
+        !(failure instanceof AgentSpawnCleanupError) &&
+        attempt.code !== "AGENT_TASK_JOURNAL_UNAVAILABLE",
+    );
+  }
+  return { ...result, agentAttempts: copyAgentTaskAttempts(journal.attempts) };
 }
 
 /** Capture a complete task response, including output beyond the replay buffer. */
@@ -1590,6 +1924,12 @@ async function collectAgentTaskOutput(
         );
       }
     } else if (event.type === "error") {
+      if (event.providerFailure?.code === "rate_limit") {
+        throw new PipelineExecutionError(
+          "ACCOUNT_RATE_LIMITED",
+          "The provider rate limited this task. Review its attempt before starting replacement work; a refusal does not prove that no work ran.",
+        );
+      }
       throw event.error;
     } else if (event.type === "interrupt") {
       throw new PipelineExecutionError(
@@ -3969,9 +4309,15 @@ async function executeStep(
 
   // Determine if error is retryable
   const isRetryable = (error: unknown): boolean => {
+    // Invocation of Send is irreversible even when its receipt is absent.
+    // No configured error allowlist may turn uncertain task work into a replay.
+    if (error instanceof AgentTaskExecutionError && !error.retrySafe)
+      return false;
+    const cause =
+      error instanceof AgentTaskExecutionError ? error.originalCause : error;
     // A fresh agent cannot repair invalid budgets, unavailable context telemetry,
     // or stale ownership. Only retrieval outages merit automatic context retries.
-    if (error instanceof ContextPackError && error.status !== 503) return false;
+    if (cause instanceof ContextPackError && cause.status !== 503) return false;
     // Leaf steps own their retries. Retrying a control-flow container repeats
     // children that already completed and can duplicate external effects.
     if (["loop", "parallel", "conditional", "sub_pipeline"].includes(step.type))
@@ -4013,8 +4359,9 @@ async function executeStep(
             };
             return executeAgentTask(
               config.config,
-              scope.context,
+              scope,
               run,
+              step.id,
               stepSignal,
             );
           }
@@ -4170,6 +4517,18 @@ async function executeStep(
         ? executionError
         : (timeoutError ?? executionError);
 
+    const journal =
+      step.type === "agent_task"
+        ? runExecutionStates.get(run.id)?.agentTasks?.[
+            agentTaskInvocationKey(scope, step.id)
+          ]
+        : undefined;
+    const taskDetails = isAgentTaskJournal(journal)
+      ? { agentAttempts: copyAgentTaskAttempts(journal.attempts) }
+      : executionError instanceof AgentTaskExecutionError
+        ? executionError.details
+        : undefined;
+
     return {
       success: false,
       error: {
@@ -4182,6 +4541,7 @@ async function executeStep(
           originalError instanceof Error
             ? originalError.message
             : String(originalError),
+        ...(taskDetails && { details: taskDetails }),
       },
       durationMs: Date.now() - startTime,
       retryCount: actualRetryCount,
@@ -4571,12 +4931,29 @@ async function executePipeline(
 
       if (executionSignal.aborted) {
         step.status = run.status === "paused" ? "pending" : "cancelled";
+        const agentAttempts =
+          step.type === "agent_task"
+            ? (result.error?.details?.["agentAttempts"] ??
+              (result.output as Record<string, unknown> | undefined)?.[
+                "agentAttempts"
+              ])
+            : undefined;
         step.result =
-          run.status === "paused"
+          run.status === "paused" && agentAttempts === undefined
             ? undefined
             : {
                 success: false,
-                error: { code: "CANCELLED", message: "Execution cancelled" },
+                error: {
+                  code:
+                    run.status === "paused" ? "AGENT_TASK_PAUSED" : "CANCELLED",
+                  message:
+                    run.status === "paused"
+                      ? "Execution paused; review the task attempt before resuming"
+                      : "Execution cancelled",
+                  ...(agentAttempts !== undefined && {
+                    details: { agentAttempts },
+                  }),
+                },
                 durationMs: result.durationMs,
                 retryCount: result.retryCount,
               };
@@ -5598,6 +5975,20 @@ export async function resumeRun(
       `Loop ${interruptedLoop.id} was interrupted without an iteration checkpoint. Inspect completed iterations and start a new run to avoid repeating their side effects.`,
     );
   }
+  const interruptedChild = run.steps.find(
+    (step) =>
+      step.type === "sub_pipeline" &&
+      step.startedAt &&
+      step.status !== "completed" &&
+      step.status !== "skipped" &&
+      !run.executedStepIds.includes(step.id),
+  );
+  if (interruptedChild) {
+    throw new PipelineResumeError(
+      "UNSAFE_SUB_PIPELINE_RESUME",
+      `Sub-pipeline ${interruptedChild.id} was interrupted. Inspect its child run before starting replacement work; Resume cannot launch another child that may repeat completed agent work.`,
+    );
+  }
 
   const resumed = sqlite
     .transaction(() => {
@@ -5606,6 +5997,7 @@ export async function resumeRun(
       assertRunMutationOwnership(saved.executionState?.owner);
       const previousError = run.error;
       const previousState = runExecutionStates.get(runId);
+      assertAgentTasksResumable(run, saved.executionState ?? previousState);
       // Claim the paused row and its execution owner in the same transaction.
       // A competing gateway cannot resume the same snapshot a second time.
       runExecutionStates.set(runId, {
