@@ -39,11 +39,16 @@ const AcpAdapterSchema = z
       .record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), processString)
       .optional(),
     authMethodId: z.string().min(1).optional(),
+    /** Operator confirms the adapter honors CAAM's isolated child environment. */
+    accountIsolation: z.boolean().optional(),
     rpcTimeoutMs: z.number().int().positive().optional(),
     promptTimeoutMs: z.number().int().positive().optional(),
     cancellationTimeoutMs: z.number().int().positive().optional(),
   })
-  .strict();
+  .strict()
+  .refine((adapter) => !adapter.accountIsolation || !adapter.authMethodId, {
+    message: "Isolated ACP accounts cannot start an authentication flow",
+  });
 const AcpAdaptersSchema = z
   .object({
     claude: AcpAdapterSchema.optional(),
@@ -76,7 +81,7 @@ export function readAcpAdapters(
   if (!parsed.success) {
     // Do not include JSON, environment values, or argument contents in logs.
     throw new Error(
-      "Invalid ACP adapter configuration: FLYWHEEL_ACP_ADAPTERS must map one or more of claude, codex, gemini to a non-empty binary, optional string args/env, authMethodId, and positive integer timeouts; unknown fields are not allowed",
+      "Invalid ACP adapter configuration: FLYWHEEL_ACP_ADAPTERS must map one or more of claude, codex, gemini to a non-empty binary, optional string args/env, authMethodId, boolean accountIsolation, and positive integer timeouts; accountIsolation cannot be combined with authMethodId; unknown fields are not allowed",
     );
   }
   const adapters: Partial<
@@ -119,6 +124,14 @@ function createConfiguredAcpEntry(
         ...(adapter.args && { agentArgs: [...adapter.args] }),
         ...(adapter.env && { agentEnv: { ...adapter.env } }),
         ...(adapter.authMethodId && { authMethodId: adapter.authMethodId }),
+        ...(adapter.accountIsolation && {
+          resolveAccountEnvironment: (binding) =>
+            resolveIsolatedProfileEnvironment(
+              binding.accountId,
+              binding.workspaceId,
+              binding.provider,
+            ),
+        }),
         ...(adapter.rpcTimeoutMs !== undefined && {
           rpcTimeoutMs: adapter.rpcTimeoutMs,
         }),
@@ -134,7 +147,9 @@ function createConfiguredAcpEntry(
     },
     description: "ACP (Agent Client Protocol) Driver",
     defaultCapabilities: {
-      accountIsolation: false,
+      accountIsolation: supportedProviders.some(
+        (provider) => adapters[provider]?.accountIsolation === true,
+      ),
       usageAccounting: false,
       streaming: true,
       interrupt: true,

@@ -430,7 +430,6 @@ export function AgentsPage() {
             ...(workspaceId && { workspaceId }),
             ...(newSessionOptions.accountId && {
               accountId: newSessionOptions.accountId,
-              driver: "sdk",
             }),
             ...(driver && { driver }),
           }),

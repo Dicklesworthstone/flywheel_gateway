@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AcpDriver, type AcpDriverOptions, createAcpDriver } from "../acp";
-import type { AgentConfig, AgentEvent } from "../types";
+import { AcpDriver, type AcpDriverOptions, createAcpDriver } from "../acp";
+import { createDriverOptions } from "../base-driver";
+import type { AgentAccountBinding, AgentConfig, AgentEvent } from "../types";
 
 const workspace = await mkdtemp(join(tmpdir(), "flywheel-acp-protocol-"));
 const running: { driver: AcpDriver; id: string }[] = [];
@@ -30,6 +31,11 @@ const configs = () => [{id:"model",name:"Model",category:"model",type:"select",c
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const result = (id, value) => send({jsonrpc:"2.0",id,result:value});
 const update = (value) => send({jsonrpc:"2.0",method:"session/update",params:{sessionId,update:value}});
+const accountEnvironment = () => Object.fromEntries([
+  "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+  "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+  "CLOUDSDK_CONFIG", "OPENAI_FLYWHEEL_TEST_SECRET", "FLYWHEEL_TEST_KEEP", "FLYWHEEL_TEST_REMOVE",
+].map(name => [name, process.env[name] ?? null]));
 const finish = (reason="end_turn") => { if(active) {result(active.id,{stopReason:reason});active=undefined;} };
 const permission = (id=77) => send({jsonrpc:"2.0",id,method:"session/request_permission",params:{
   sessionId,toolCall:{toolCallId:"tool-1",title:"Run tests",kind:"execute",rawInput:{command:"bun test"}},
@@ -42,6 +48,7 @@ createInterface({input:process.stdin}).on("line", async (line) => {
   appendFileSync(record,JSON.stringify(message)+"\n");
   const {id,method,params} = message;
   if(method === "initialize") {
+    if(scenario === "isolated-account") appendFileSync(record,JSON.stringify({environment:accountEnvironment()})+"\n");
     if(scenario === "init-timeout") return;
     if(scenario === "init-null") return result(id,null);
     if(scenario === "init-error-malformed") return send({jsonrpc:"2.0",id,error:{code:-1}});
@@ -112,7 +119,8 @@ createInterface({input:process.stdin}).on("line", async (line) => {
       return finish();
     }
     update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:JSON.stringify({
-      turns,model,cwd:process.cwd(),prompt:params.prompt})}});
+      turns,model,cwd:process.cwd(),prompt:params.prompt,
+      ...(scenario === "isolated-account" ? {environment:accountEnvironment()} : {})})}});
     return finish();
   }
   if(method === "session/cancel") {
@@ -139,12 +147,16 @@ async function fixture(scenario = "normal", options: AcpDriverOptions = {}) {
   const driver = await createAcpDriver({
     agentBinary: process.execPath,
     agentArgs: ["-e", adapterSource],
-    agentEnv: { ACP_TEST_SCENARIO: scenario, ACP_TEST_RECORD: record },
     rpcTimeoutMs: 5000,
     promptTimeoutMs: 2000,
     cancellationTimeoutMs: 300,
     outputDrainTimeoutMs: 1000,
     ...options,
+    agentEnv: {
+      ACP_TEST_SCENARIO: scenario,
+      ACP_TEST_RECORD: record,
+      ...options.agentEnv,
+    },
   });
   const config: AgentConfig = {
     id,
@@ -276,6 +288,219 @@ describe("ACP v1 subprocess client", () => {
       agentBinary: "/missing/flywheel-acp-adapter",
     });
     expect(await absent.isHealthy()).toBe(false);
+  });
+
+  it("requires an explicit isolated environment contract and never authenticates a bound account", async () => {
+    const advertised = createDriverOptions("acp");
+    const driver = new AcpDriver({
+      ...advertised,
+      capabilities: { ...advertised.capabilities, accountIsolation: true },
+    });
+    const binding: AgentAccountBinding = {
+      accountId: "selected-account",
+      workspaceId: "workspace-a",
+      provider: "claude",
+    };
+    expect(driver.getCapabilities().accountIsolation).toBe(false);
+    expect(await driver.isAccountHealthy(binding)).toBe(false);
+    await expect(
+      driver.spawn({
+        id: "unbound-contract",
+        model: "model-a",
+        workingDirectory: workspace,
+        ...binding,
+      }),
+    ).rejects.toThrow("opted-in adapter");
+    await expect(
+      createAcpDriver({
+        authMethodId: "existing",
+        resolveAccountEnvironment: async () => ({ set: {}, unset: [] }),
+      }),
+    ).rejects.toThrow("without an authentication flow");
+  });
+
+  it("probes and runs simultaneous selected accounts in separate private process environments", async () => {
+    const bindings: AgentAccountBinding[] = [];
+    const previousAmbient = process.env["OPENAI_FLYWHEEL_TEST_SECRET"];
+    process.env["OPENAI_FLYWHEEL_TEST_SECRET"] = "ambient-test-secret";
+    try {
+      const peer = await fixture("isolated-account", {
+        provider: "codex",
+        agentEnv: {
+          HOME: "/configured-ambient-home",
+          USERPROFILE: "/configured-user-home",
+          XDG_CONFIG_HOME: "/configured-config",
+          XDG_DATA_HOME: "/configured-data",
+          CODEX_HOME: "/configured-codex",
+          CLAUDE_CONFIG_DIR: "/configured-claude",
+          OPENAI_API_KEY: "configured-openai-secret",
+          ANTHROPIC_API_KEY: "configured-anthropic-secret",
+          GEMINI_API_KEY: "configured-gemini-secret",
+          GOOGLE_APPLICATION_CREDENTIALS: "/configured-google-secret",
+          CLOUDSDK_CONFIG: "/configured-cloudsdk",
+          FLYWHEEL_TEST_KEEP: "trusted-launch-setting",
+          FLYWHEEL_TEST_REMOVE: "removed-by-profile",
+        },
+        resolveAccountEnvironment: async (binding) => {
+          bindings.push(structuredClone(binding));
+          return {
+            set: {
+              HOME: `/private/${binding.accountId}`,
+              CODEX_HOME: `/private/${binding.accountId}/codex`,
+              OPENAI_API_KEY: `selected-key-${binding.accountId}`,
+            },
+            unset: ["FLYWHEEL_TEST_REMOVE"],
+          };
+        },
+      });
+      const account = (accountId: string): AgentAccountBinding => ({
+        accountId,
+        workspaceId: "workspace-a",
+        provider: "codex",
+      });
+      expect(peer.driver.getCapabilities()).toMatchObject({
+        accountIsolation: true,
+        usageAccounting: false,
+        checkpoint: false,
+      });
+      expect(await peer.driver.isAccountHealthy(account("one"))).toBe(true);
+      expect(
+        (await peer.messages())
+          .filter((message) => message.method)
+          .map((message) => message.method),
+      ).toEqual(["initialize"]);
+      const agents = await Promise.all(
+        ["one", "two"].map((accountId) =>
+          peer.spawn({
+            ...account(accountId),
+            id: `isolated-${accountId}`,
+            model: "model-b",
+          }),
+        ),
+      );
+      for (const { agent } of agents) {
+        await peer.driver.send(agent.id, "inspect isolated runtime");
+        await settled(peer.driver, agent.id);
+        const output = JSON.parse(
+          (await peer.driver.getOutput(agent.id))[0]!.content,
+        );
+        const accountId = agent.config.accountId!;
+        expect(output.environment).toEqual({
+          HOME: `/private/${accountId}`,
+          CODEX_HOME: `/private/${accountId}/codex`,
+          OPENAI_API_KEY: `selected-key-${accountId}`,
+          FLYWHEEL_TEST_KEEP: "trusted-launch-setting",
+          USERPROFILE: null,
+          XDG_CONFIG_HOME: null,
+          XDG_DATA_HOME: null,
+          CLAUDE_CONFIG_DIR: null,
+          ANTHROPIC_API_KEY: null,
+          GEMINI_API_KEY: null,
+          GOOGLE_APPLICATION_CREDENTIALS: null,
+          CLOUDSDK_CONFIG: null,
+          OPENAI_FLYWHEEL_TEST_SECRET: null,
+          FLYWHEEL_TEST_REMOVE: null,
+        });
+        expect(output.model).toBe("model-b");
+        const state = JSON.stringify(await peer.driver.getState(agent.id));
+        expect(state).not.toContain("selected-key-");
+        expect(state).not.toContain("/private/");
+        expect(agent.config).toMatchObject(account(accountId));
+      }
+      expect(bindings).toEqual([
+        account("one"),
+        account("one"),
+        account("two"),
+      ]);
+      const messages = (await peer.messages()).filter(
+        (message) => message.method,
+      );
+      expect(
+        messages.some((message) => message.method === "authenticate"),
+      ).toBe(false);
+      expect(JSON.stringify(messages)).not.toContain("selected-key-");
+      expect(JSON.stringify(messages)).not.toContain("/private/");
+      expect(process.env["OPENAI_FLYWHEEL_TEST_SECRET"]).toBe(
+        "ambient-test-secret",
+      );
+    } finally {
+      if (previousAmbient === undefined)
+        delete process.env["OPENAI_FLYWHEEL_TEST_SECRET"];
+      else process.env["OPENAI_FLYWHEEL_TEST_SECRET"] = previousAmbient;
+    }
+  });
+
+  it("revalidates the exact account at spawn and never reuses another account's health", async () => {
+    let ready = true;
+    const calls: AgentAccountBinding[] = [];
+    const peer = await fixture("normal", {
+      provider: "gemini",
+      resolveAccountEnvironment: async (binding) => {
+        calls.push(structuredClone(binding));
+        if (
+          !ready ||
+          binding.accountId !== "accepted" ||
+          binding.workspaceId !== "workspace-a"
+        )
+          throw new Error("synthetic-private-resolver-failure");
+        return { set: { HOME: "/private/gemini" }, unset: [] };
+      },
+    });
+    const accepted: AgentAccountBinding = {
+      provider: "gemini",
+      accountId: "accepted",
+      workspaceId: "workspace-a",
+    };
+    expect(await peer.driver.isHealthy()).toBe(true);
+    expect(await peer.driver.isAccountHealthy(accepted)).toBe(true);
+    expect(
+      await peer.driver.isAccountHealthy({
+        ...accepted,
+        accountId: "rejected",
+      }),
+    ).toBe(false);
+    expect(
+      await peer.driver.isAccountHealthy({ ...accepted, provider: "codex" }),
+    ).toBe(false);
+    expect(
+      await peer.driver.isAccountHealthy({
+        ...accepted,
+        workspaceId: "other-workspace",
+      }),
+    ).toBe(false);
+    ready = false;
+    await expect(peer.spawn(accepted)).rejects.toThrow(
+      "The selected isolated ACP account could not be verified",
+    );
+    expect(calls).toEqual([
+      accepted,
+      { ...accepted, accountId: "rejected" },
+      { ...accepted, workspaceId: "other-workspace" },
+      accepted,
+    ]);
+    expect((await peer.messages()).map((message) => message.method)).toEqual([
+      "initialize",
+      "initialize",
+    ]);
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow(
+      "not found",
+    );
+    const malformed = await fixture("normal", {
+      provider: "codex",
+      resolveAccountEnvironment: async () => ({
+        set: { HOME: "/private/codex" },
+        unset: [],
+      }),
+    });
+    expect(
+      await malformed.driver.isAccountHealthy({
+        ...accepted,
+        provider: "codex",
+      }),
+    ).toBe(false);
+    await expect(
+      malformed.spawn({ ...accepted, provider: "codex" }),
+    ).rejects.toThrow("invalid isolated environment");
   });
 
   it.each([

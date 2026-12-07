@@ -399,16 +399,29 @@ function describeSavedAgent(
     ...(saved?.recoveryCheckpointId && {
       recoveryCheckpointId: saved.recoveryCheckpointId,
     }),
-    config: saved?.config ?? {
-      // repoUrl may be a remote URL in a legacy row. Do not invent a local cwd,
-      // workspace, backend, provider, or policy from that value/model name.
-      workingDirectory: null,
-      workspaceId: null,
-      model: row.model,
-      timeout: null,
-      maxTokens: null,
-      pty: null,
-    },
+    config: saved
+      ? {
+          workingDirectory: saved.config.workingDirectory,
+          workspaceId: saved.config.workspaceId,
+          ...(saved.config.accountId !== undefined && {
+            accountId: saved.config.accountId,
+          }),
+          provider: saved.config.provider,
+          model: saved.config.model,
+          timeout: saved.config.timeout,
+          maxTokens: saved.config.maxTokens,
+          pty: saved.config.pty,
+        }
+      : {
+          // repoUrl may be a remote URL in a legacy row. Do not invent a local cwd,
+          // workspace, backend, provider, or policy from that value/model name.
+          workingDirectory: null,
+          workspaceId: null,
+          model: row.model,
+          timeout: null,
+          maxTokens: null,
+          pty: null,
+        },
     stats: saved?.stats ?? {
       messagesReceived: null,
       messagesSent: null,
@@ -3111,16 +3124,23 @@ export async function spawnAgent(config: {
         409,
       );
     }
-    if (
-      profile.credentialSource !== "isolated" ||
-      profile.provider !== "claude" ||
-      (config.driver !== undefined && config.driver !== "sdk") ||
-      (config.recoveryDriver !== undefined &&
-        config.recoveryDriver.driverType !== "sdk")
-    ) {
+    if (profile.credentialSource !== "isolated") {
       throw new AccountOperationError(
         "PROFILE_NOT_READY",
-        "Account-bound execution requires an isolated Claude profile and the SDK driver",
+        "Account-bound execution requires an isolated CAAM profile and a backend configured to use it",
+        409,
+      );
+    }
+    if (
+      config.driver === "tmux" ||
+      config.driver === "ntm" ||
+      (config.driver === "sdk" && profile.provider !== "claude")
+    ) {
+      // An unsupported explicit backend is a configuration error, not a failed
+      // account preflight that a runbook could repair by switching accounts.
+      throw new AccountOperationError(
+        "PROFILE_NOT_READY",
+        "The selected driver does not support this isolated account provider",
         409,
       );
     }
@@ -3144,7 +3164,12 @@ export async function spawnAgent(config: {
     account = { accountId, workspaceId, provider: profile.provider };
     accountProfileName = profile.name;
   }
-  const requestedDriver = account ? "sdk" : config.driver;
+  // Keep Claude's native default while allowing explicitly configured ACP
+  // adapters to use isolated profiles for their own provider. Account selection
+  // still disables fallback: an unavailable profile never uses ambient auth.
+  const requestedDriver =
+    config.driver ??
+    (account ? (requestedProvider === "claude" ? "sdk" : "acp") : undefined);
   let verifiedAccountDriver: AgentDriver | undefined;
   if (account && routingOptions?.enabled) {
     // Resolve the exact account before routing turns backend failures into
@@ -3335,6 +3360,16 @@ export async function spawnAgent(config: {
       config.recoveryDriver ??
       drv ??
       (await getDriver(requestedDriver, provider, account));
+    if (
+      account &&
+      (!drv.getCapabilities().accountIsolation || !drv.isAccountHealthy)
+    ) {
+      throw new AccountOperationError(
+        "PROFILE_NOT_READY",
+        "The selected backend cannot execute with an isolated account",
+        409,
+      );
+    }
     requireUsageAccounting(drv, requiresUsageAccounting);
     if (config.initialCheckpoint && !drv.applyCheckpoint) {
       throw new Error(
@@ -3388,6 +3423,18 @@ export async function spawnAgent(config: {
     spawned = true;
     spawnedAgent = result.agent;
     let agent = result.agent;
+    if (
+      account &&
+      (agent.config.accountId !== account.accountId ||
+        agent.config.workspaceId !== account.workspaceId ||
+        agent.config.provider !== account.provider)
+    ) {
+      throw new AccountOperationError(
+        "PROFILE_SCOPE_MISMATCH",
+        "The backend did not preserve the selected account and workspace",
+        409,
+      );
+    }
     if (
       routingDecision &&
       (agent.config.provider !== provider ||

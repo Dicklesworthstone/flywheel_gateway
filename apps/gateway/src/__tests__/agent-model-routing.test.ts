@@ -22,7 +22,12 @@ createInterface({input:process.stdin}).on("line", line => {
   if (method === "session/prompt") {
     send({jsonrpc:"2.0", method:"session/update", params:{sessionId, update:{
       sessionUpdate:"agent_message_chunk", content:{type:"text", text:JSON.stringify({
-        provider, model, turns:++turns, prompt:params.prompt})}}}});
+        provider, model, turns:++turns, prompt:params.prompt,
+        ...(process.env.FLYWHEEL_ROUTING_TEST_ISOLATED === "1" ? {accountEnvironment:{
+          profile:process.env.FLYWHEEL_ROUTING_TEST_PROFILE,
+          home:process.env.HOME, codexHome:process.env.CODEX_HOME,
+          ambientCredential:process.env.OPENAI_FLYWHEEL_TEST_CREDENTIAL ?? null,
+        }} : {})})}}}});
     return reply(id, {stopReason:"end_turn"});
   }
 });
@@ -148,11 +153,14 @@ async function runRoutingScenario(scenario: string): Promise<void> {
       });
       register(driver);
       setDriverRegistry(registry);
-      const registerConfiguredAcp = async (providers) => {
+      const registerConfiguredAcp = async (providers, isolatedProviders = []) => {
         const { registerDrivers } = await import(${JSON.stringify(new URL("../config/drivers.ts", import.meta.url).href)});
         registerDrivers(registry, { FLYWHEEL_ACP_ADAPTERS: JSON.stringify(Object.fromEntries(providers.map(provider => [provider, {
           binary: process.execPath, args: ["-e", ${JSON.stringify(routingAdapterSource)}],
-          env: { FLYWHEEL_ROUTING_TEST_PROVIDER: provider }, rpcTimeoutMs: 1500, promptTimeoutMs: 1500,
+          env: { FLYWHEEL_ROUTING_TEST_PROVIDER: provider,
+            FLYWHEEL_ROUTING_TEST_ISOLATED: isolatedProviders.includes(provider) ? "1" : "0",
+            OPENAI_FLYWHEEL_TEST_CREDENTIAL: "configured-ambient-test-secret" },
+          accountIsolation: isolatedProviders.includes(provider), rpcTimeoutMs: 1500, promptTimeoutMs: 1500,
         }]))) });
       };
       const start = (options = {}) => spawnAgent({
@@ -686,6 +694,145 @@ test("REST account creation preserves the binding and returns actionable scope e
     assert.equal(unavailable.status, 409);
     assert.equal((await unavailable.json()).error.code, "PROFILE_NOT_READY");
     assert.equal(driver.spawns.length, 1);
+  `);
+});
+
+async function runIsolatedAcpRoutingScenario(scenario: string): Promise<void> {
+  await runRoutingScenario(`
+    const { CaamRunner, setCaamRunnerForTesting } = await import(${JSON.stringify(new URL("../caam/runner.ts", import.meta.url).href)});
+    const caamCalls = [];
+    const rejectedProfiles = new Set();
+    setCaamRunnerForTesting(new CaamRunner({
+      isLocalWorkspace: workspaceId => workspaceId === "routing-workspace",
+      exec: async ({ workspaceId, args }) => {
+        assert.equal(workspaceId, "routing-workspace");
+        caamCalls.push([...args]);
+        const provider = args[0] === "env" ? args[1] : args[2];
+        const profile = args[0] === "env" ? args[2] : args[3];
+        if (rejectedProfiles.has(profile))
+          return { exitCode: 1, stdout: "synthetic-private-caam-error", stderr: "synthetic-private-caam-error" };
+        const home = "/private/isolated/" + provider + "/" + profile;
+        const result = args[0] === "env" ? { set: {
+          HOME: home, XDG_CONFIG_HOME: home + "/config",
+          ...(provider === "claude" && { CLAUDE_CONFIG_DIR: home + "/claude" }),
+          ...(provider === "codex" && { CODEX_HOME: home + "/codex" }),
+          FLYWHEEL_ROUTING_TEST_PROFILE: profile,
+          FLYWHEEL_ROUTING_TEST_SECRET: "isolated-private-key-" + profile,
+        }, unset: [] } : [{ provider, profile, valid: true, source: "isolated", method: "active", outcome: "accepted" }];
+        return { exitCode: 0, stdout: JSON.stringify(result), stderr: "" };
+      },
+    }));
+    const { Hono } = await import(${JSON.stringify(import.meta.resolve("hono"))});
+    const { agents: routes } = await import(${JSON.stringify(new URL("../routes/agents.ts", import.meta.url).href)});
+    const app = new Hono();
+    app.use("*", async (context, next) => { context.set("auth", { isAdmin: true, userId: "isolated-acp-test", workspaceIds: [] }); await next(); });
+    app.route("/agents", routes);
+    const request = (profile, options = {}) => app.request("/agents", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workingDirectory: "/tmp", workspaceId: "routing-workspace",
+        provider: profile.provider, accountId: profile.id, model: profile.provider + "-selected", ...options }),
+    });
+    const running = [];
+    try {
+      ${scenario}
+    } finally {
+      for (const id of running) await terminateAgent(id, false);
+      setCaamRunnerForTesting(null);
+    }
+  `);
+}
+
+test("REST creates provider-scoped ACP sessions with the exact isolated account and model", async () => {
+  await runIsolatedAcpRoutingScenario(`
+    await registerConfiguredAcp(["claude", "codex", "gemini"], ["claude", "codex", "gemini"]);
+    policy([{ provider: "openai", model: "codex-selected" },
+      { provider: "google", model: "gemini-selected" }, { provider: "anthropic", model: "claude-selected" }]);
+    const profiles = await Promise.all([
+      newAccount({ provider: "codex", name: "codex-one" }),
+      newAccount({ provider: "codex", name: "codex-two" }),
+      newAccount({ provider: "gemini", name: "gemini-work" }),
+      newAccount({ provider: "claude", name: "claude-work" }),
+    ]);
+    const owners = [];
+    for (const profile of profiles) {
+      const response = await request(profile, {
+        ...(profile.provider !== "codex" && { driver: "acp" }), routing: { enabled: true },
+      });
+      assert.equal(response.status, 201, await response.clone().text());
+      const result = (await response.json()).data;
+      running.push(result.agentId);
+      assert.equal(result.driver, "acp");
+      assert.equal(result.provider, profile.provider);
+      assert.equal(result.accountId, profile.id);
+      assert.equal(result.model, profile.provider + "-selected");
+      const managed = await getManagedAgent(result.agentId);
+      assert.equal(managed.config.workspaceId, "routing-workspace");
+      const owner = registry.getInstance(managed.driverId);
+      owners.push(owner);
+      assert.ok(owner.getCapabilities().accountIsolation);
+      assert.equal(owner.getCapabilities().usageAccounting, false);
+      const decision = listRoutingDecisions({ agentId: result.agentId })[0];
+      assert.equal(decision.status, "spawned");
+      assert.equal(decision.effective.provider, { claude:"anthropic", codex:"openai", gemini:"google" }[profile.provider]);
+      await sendMessage(result.agentId, "user", "Run the selected account");
+      const deadline = Date.now() + 1500;
+      while ((await owner.getState(result.agentId)).activityState !== "idle") {
+        assert.ok(Date.now() < deadline, "isolated ACP prompt must finish");
+        await Bun.sleep(5);
+      }
+      const output = JSON.parse((await owner.getOutput(result.agentId)).find(line => line.type === "text").content);
+      assert.equal(output.accountEnvironment.profile, profile.name);
+      assert.equal(output.accountEnvironment.home, "/private/isolated/" + profile.provider + "/" + profile.name);
+      assert.equal(output.accountEnvironment.ambientCredential, null);
+      if (profile.provider === "codex") assert.equal(output.accountEnvironment.codexHome, output.accountEnvironment.home + "/codex");
+      assert.equal(output.turns, 1, "health and identity verification must not submit a prompt");
+      const publicState = JSON.stringify({ result, state: await owner.getState(result.agentId),
+        stored: sqlite.query("SELECT * FROM agents WHERE id = ?").get(result.agentId) });
+      for (const secret of ["/private/isolated/", "isolated-private-key-", "FLYWHEEL_ROUTING_TEST_SECRET"])
+        assert.equal(publicState.includes(secret), false);
+      assert.deepEqual(caamCalls.filter(args => args.includes(profile.name)).map(args => args.slice(0, 2)), [
+        ["env", profile.provider], ["profile", "verify"], ["env", profile.provider],
+        ["env", profile.provider], ["profile", "verify"], ["env", profile.provider],
+      ]);
+    }
+    assert.equal(owners[0], owners[1], "same-provider sessions share a driver but never their profile environment");
+    assert.equal(new Set(owners).size, 3);
+    assert.equal(driver.spawns.length, 0);
+    assert.equal(driver.healthCalls, 0);
+    assert.equal(db.select().from(costRecords).all().length, 0);
+  `);
+});
+
+test("REST isolated ACP admission rejects non-opted-in, unavailable and metered accounts without fallback", async () => {
+  await runIsolatedAcpRoutingScenario(`
+    await registerConfiguredAcp(["codex", "gemini"], ["codex"]);
+    const codex = await newAccount({ provider: "codex", name: "codex-ready" });
+    const rejected = await newAccount({ provider: "codex", name: "codex-rejected" });
+    const gemini = await newAccount({ provider: "gemini", name: "gemini-ambient" });
+    const ambient = await request(gemini, { driver: "acp" });
+    assert.equal(ambient.status, 409);
+    assert.equal((await ambient.json()).error.code, "PROFILE_NOT_READY");
+    assert.equal(caamCalls.length, 0, "another provider's opt-in cannot authorize this adapter");
+    const accepted = await request(codex);
+    assert.equal(accepted.status, 201, await accepted.clone().text());
+    running.push((await accepted.json()).data.agentId);
+    rejectedProfiles.add(rejected.name);
+    const unavailable = await request(rejected);
+    assert.equal(unavailable.status, 409);
+    const failure = await unavailable.json();
+    assert.equal(failure.error.code, "PROFILE_NOT_READY");
+    assert.equal(JSON.stringify(failure).includes("synthetic-private-caam-error"), false);
+    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM agents").get().count, 1);
+    await price("codex-selected", "openai");
+    policy([{ provider: "openai", model: "codex-selected" }]);
+    cap({ onSoftCap: "notify", onHardCap: "pause" });
+    const metered = await request(codex, { routing: { enabled: true } });
+    assert.equal(metered.status, 409);
+    assert.equal((await metered.json()).error.code, "MODEL_ROUTING_UNAVAILABLE");
+    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM agents").get().count, 1);
+    assert.equal(driver.spawns.length, 0);
+    assert.equal(driver.healthCalls, 0);
+    assert.equal(db.select().from(costRecords).all().length, 0);
   `);
 });
 

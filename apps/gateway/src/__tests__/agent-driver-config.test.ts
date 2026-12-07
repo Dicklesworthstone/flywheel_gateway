@@ -128,6 +128,16 @@ describe("Configured ACP providers", () => {
       JSON.stringify({ codex: { binary: "adapter", env: { TOKEN: 123 } } }),
       JSON.stringify({ codex: { binary: "adapter", rpcTimeoutMs: 0 } }),
       JSON.stringify({
+        codex: { binary: "adapter", accountIsolation: "true" },
+      }),
+      JSON.stringify({
+        codex: {
+          binary: "adapter",
+          accountIsolation: true,
+          authMethodId: "secret-do-not-log",
+        },
+      }),
+      JSON.stringify({
         codex: { binary: "adapter", args: ["secret-do-not-log\0"] },
       }),
       JSON.stringify({
@@ -201,6 +211,53 @@ describe("Configured ACP providers", () => {
       }),
     ).rejects.toThrow("lacks required capabilities");
     expect(registry.getInstances()).toEqual([]);
+  });
+
+  test("applies isolation opt-in only to the selected provider's adapter", async () => {
+    const registry = new DriverRegistry();
+    registerDrivers(registry, {
+      FLYWHEEL_ACP_ADAPTERS: JSON.stringify({
+        codex: { binary: "/isolated-codex-adapter", accountIsolation: true },
+        gemini: { binary: "/ambient-gemini-must-not-be-probed" },
+      }),
+    });
+    expect(registry.getCapabilities("acp")?.accountIsolation).toBe(true);
+    await expect(
+      registry.selectDriver({
+        preferredType: "acp",
+        allowFallback: false,
+        provider: "gemini",
+        account: {
+          provider: "gemini",
+          accountId: "isolated-gemini",
+          workspaceId: "workspace-a",
+        },
+      }),
+    ).rejects.toThrow("cannot isolate the selected account");
+    expect(registry.getInstances().map((driver) => driver.driverId)).toEqual([
+      "acp-gemini-default",
+    ]);
+    const ambient = await registry.getDriver("acp", { provider: "gemini" });
+    expect(ambient.getCapabilities().accountIsolation).toBe(false);
+    const isolated = await registry.getDriver("acp", { provider: "codex" });
+    expect(isolated.getCapabilities()).toMatchObject({
+      accountIsolation: true,
+      usageAccounting: false,
+      checkpoint: false,
+    });
+    await expect(
+      registry.selectDriver({
+        preferredType: "acp",
+        allowFallback: false,
+        provider: "codex",
+        requiredCapabilities: ["usageAccounting"],
+        account: {
+          provider: "codex",
+          accountId: "isolated-codex",
+          workspaceId: "workspace-a",
+        },
+      }),
+    ).rejects.toThrow("lacks required capabilities");
   });
 
   test("runs Claude, Codex and Gemini through distinct configured ACP processes", async () => {

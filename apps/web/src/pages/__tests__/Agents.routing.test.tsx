@@ -54,6 +54,14 @@ function connect(
               name: "Cooling account",
               status: "cooldown",
             },
+            ...(["codex", "gemini"] as const).map((provider) => ({
+              id: `isolated-${provider}`,
+              credentialSource: "isolated",
+              provider,
+              workspaceId: `${provider}-workspace`,
+              name: `${provider} isolated`,
+              status: "verified",
+            })),
           ],
         });
       }
@@ -786,14 +794,14 @@ describe("Agent creation routing opt-in", () => {
     const view = renderAgents();
     await waitFor(() =>
       expect(
-        view.getByText("Work isolated · account-workspace (verified)"),
+        view.getByText("Work isolated · claude · account-workspace (verified)"),
       ).toBeDefined(),
     );
     expect(view.queryByText("Same-name vault")).toBeNull();
     expect(
       (
         view.getByText(
-          "Cooling account · account-workspace (cooldown)",
+          "Cooling account · claude · account-workspace (cooldown)",
         ) as HTMLOptionElement
       ).disabled,
     ).toBe(true);
@@ -806,6 +814,13 @@ describe("Agent creation routing opt-in", () => {
     ).toBe("account-workspace");
     expect(
       (view.getByLabelText("Agent driver") as HTMLSelectElement).disabled,
+    ).toBe(false);
+    expect(
+      (
+        view.getByRole("option", {
+          name: "Tmux Driver (pinned)",
+        }) as HTMLOptionElement
+      ).disabled,
     ).toBe(true);
     expect(
       (view.getByLabelText("Model provider") as HTMLSelectElement).disabled,
@@ -824,6 +839,80 @@ describe("Agent creation routing opt-in", () => {
       accountId: "isolated-work",
       workspaceId: "account-workspace",
       driver: "sdk",
+    });
+  });
+
+  for (const provider of ["codex", "gemini"] as const) {
+    test(`selecting an isolated ${provider} account preserves its provider and ACP driver through routing and presets`, async () => {
+      const creations = connect({ account: true, preset: "success" });
+      const view = renderAgents();
+      await view.findByText(
+        `${provider} isolated · ${provider} · ${provider}-workspace (verified)`,
+      );
+      fireEvent.change(view.getByLabelText("Agent account"), {
+        target: { value: `isolated-${provider}` },
+      });
+      expect(
+        (view.getByLabelText("Agent driver") as HTMLSelectElement).value,
+      ).toBe("acp");
+      expect(
+        (view.getByLabelText("Model provider") as HTMLSelectElement).value,
+      ).toBe(provider);
+      expect(
+        (view.getByLabelText("Model provider") as HTMLSelectElement).disabled,
+      ).toBe(true);
+      expect(
+        (view.getByLabelText("New session workspace ID") as HTMLInputElement)
+          .value,
+      ).toBe(`${provider}-workspace`);
+      expect(
+        (
+          view.getByRole("option", {
+            name: "SDK Driver (pinned)",
+          }) as HTMLOptionElement
+        ).disabled,
+      ).toBe(true);
+      fireEvent.click(view.getByLabelText("Use routing for new sessions"));
+      fireEvent.click(view.getByRole("button", { name: "Spawn Agent" }));
+      await waitFor(() => expect(creations).toHaveLength(1));
+      expect(creations[0]).toEqual({
+        workingDirectory: "/data/projects",
+        workspaceId: `${provider}-workspace`,
+        accountId: `isolated-${provider}`,
+        provider,
+        driver: "acp",
+        routing: { enabled: true },
+      });
+      fireEvent.click(view.getByRole("button", { name: /Coding preset/ }));
+      await waitFor(() => expect(creations).toHaveLength(2));
+      expect(creations[1]).toEqual({
+        workingDirectory: "/data/projects",
+        workspaceId: `${provider}-workspace`,
+        accountId: `isolated-${provider}`,
+        driver: "acp",
+      });
+    });
+  }
+
+  test("a Claude profile can select an isolated ACP adapter without changing its account or workspace", async () => {
+    const creations = connect({ account: true });
+    const view = renderAgents();
+    await view.findByText(
+      "Work isolated · claude · account-workspace (verified)",
+    );
+    fireEvent.change(view.getByLabelText("Agent account"), {
+      target: { value: "isolated-work" },
+    });
+    fireEvent.change(view.getByLabelText("Agent driver"), {
+      target: { value: "acp" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Spawn Agent" }));
+    await waitFor(() => expect(creations).toHaveLength(1));
+    expect(creations[0]).toMatchObject({
+      provider: "claude",
+      driver: "acp",
+      accountId: "isolated-work",
+      workspaceId: "account-workspace",
     });
   });
 

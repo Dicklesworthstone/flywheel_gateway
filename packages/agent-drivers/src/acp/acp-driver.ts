@@ -10,7 +10,12 @@ import {
   logDriver,
 } from "../base-driver";
 import type { DriverOptions } from "../interface";
-import type { Agent, AgentConfig, SendResult } from "../types";
+import type {
+  Agent,
+  AgentAccountBinding,
+  AgentConfig,
+  SendResult,
+} from "../types";
 
 type JsonObject = Record<string, unknown>;
 type RpcId = string | number;
@@ -38,6 +43,14 @@ export interface AcpDriverOptions extends DriverOptions {
   maxFrameBytes?: number;
   /** Explicit advertised authentication method; no login flow is inferred. */
   authMethodId?: string;
+  /**
+   * Trusted host contract: this adapter reads existing credentials exclusively
+   * from the isolated child environment. No protocol login flow is permitted.
+   * The result is private launch data, never agent state or an ACP payload.
+   */
+  resolveAccountEnvironment?: (
+    binding: AgentAccountBinding,
+  ) => Promise<{ set: Record<string, string>; unset: string[] }>;
   authorizeTool?: (
     request: AcpPermissionRequest,
   ) => Promise<{ allowed: boolean; reason?: string }>;
@@ -107,6 +120,21 @@ const MAX_TURN_BYTES = 16 * 1024 * 1024;
 const MAX_TOOLS = 1024;
 const MAX_PERMISSIONS = 32;
 
+// An adapter's configured env must not reintroduce ambient provider credentials
+// or redirect the selected profile to another home/configuration directory.
+const ACCOUNT_ENVIRONMENT_PREFIX =
+  /^(?:ANTHROPIC_|CLAUDE_|CODEX_|OPENAI_|GEMINI_|GOOGLE_|CLOUDSDK_)/;
+const ACCOUNT_HOME_VARIABLES = new Set([
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+]);
+
 /**
  * The adapter owns tools and its transcript. ACP context occupancy is not
  * billable input/output usage, and session/load is not checkpoint rewind.
@@ -121,6 +149,7 @@ export class AcpDriver extends BaseDriver {
   private readonly cancellationTimeoutMs: number;
   private readonly outputDrainTimeoutMs: number;
   private readonly maxFrameBytes: number;
+  private readonly resolveAccountEnvironment: AcpDriverOptions["resolveAccountEnvironment"];
   private readonly sessions = new Map<string, AcpSession>();
 
   constructor(config: BaseDriverConfig, options: AcpDriverOptions = {}) {
@@ -128,14 +157,25 @@ export class AcpDriver extends BaseDriver {
       ...config,
       capabilities: {
         ...config.capabilities,
+        accountIsolation:
+          typeof options.resolveAccountEnvironment === "function",
         checkpoint: false,
         usageAccounting: false,
         diffRendering: false,
       },
     });
-    this.options = options;
+    if (options.resolveAccountEnvironment && options.authMethodId) {
+      throw new Error(
+        "Isolated ACP accounts require existing credentials without an authentication flow",
+      );
+    }
+    this.options = {
+      ...options,
+      ...(options.agentEnv && { agentEnv: { ...options.agentEnv } }),
+    };
+    this.resolveAccountEnvironment = options.resolveAccountEnvironment;
     this.agentBinary = options.agentBinary ?? "claude-agent-acp";
-    this.agentArgs = options.agentArgs ?? [];
+    this.agentArgs = [...(options.agentArgs ?? [])];
     this.provider = options.provider ?? "claude";
     this.rpcTimeoutMs = positive(
       options.rpcTimeoutMs ?? 30_000,
@@ -179,6 +219,117 @@ export class AcpDriver extends BaseDriver {
     }
   }
 
+  /** Probe this account's adapter without using the ambient health cache. */
+  async isAccountHealthy(binding: AgentAccountBinding): Promise<boolean> {
+    let session: AcpSession | undefined;
+    let healthy = false;
+    try {
+      const environment = await this.getAccountEnvironment(binding);
+      session = this.open(
+        {
+          id: generateSecureId("acp_account_probe"),
+          ...binding,
+          model: "probe",
+          workingDirectory: process.cwd(),
+        },
+        environment,
+      );
+      await this.initialize(session);
+      healthy = !session.failure && session.process.exitCode === null;
+    } catch {
+      // Resolver/adapter errors may contain private paths or credentials.
+      healthy = false;
+    } finally {
+      if (session) {
+        try {
+          await this.close(session, true);
+        } catch {
+          healthy = false;
+        }
+      }
+    }
+    return healthy;
+  }
+
+  private async getAccountEnvironment(
+    binding: AgentAccountBinding,
+  ): Promise<Record<string, string | undefined>> {
+    if (
+      typeof this.resolveAccountEnvironment !== "function" ||
+      binding.provider !== this.provider ||
+      typeof binding.accountId !== "string" ||
+      !binding.accountId.trim() ||
+      typeof binding.workspaceId !== "string" ||
+      !binding.workspaceId.trim()
+    ) {
+      throw new Error(
+        "Account-bound ACP execution requires an opted-in adapter and an explicit matching workspace and provider",
+      );
+    }
+    let changes: Awaited<
+      ReturnType<NonNullable<AcpDriverOptions["resolveAccountEnvironment"]>>
+    >;
+    try {
+      changes = await this.resolveAccountEnvironment({ ...binding });
+    } catch {
+      throw new Error(
+        "The selected isolated ACP account could not be verified",
+      );
+    }
+    const validName = (name: unknown): name is string =>
+      typeof name === "string" &&
+      /^[A-Za-z_][A-Za-z0-9_]{0,199}$/.test(name) &&
+      !["__proto__", "constructor", "prototype"].includes(name);
+    const requiredPaths =
+      this.provider === "claude"
+        ? ["HOME", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"]
+        : this.provider === "codex"
+          ? ["HOME", "CODEX_HOME"]
+          : ["HOME"];
+    if (
+      !changes ||
+      typeof changes.set !== "object" ||
+      changes.set === null ||
+      Array.isArray(changes.set) ||
+      Object.keys(changes.set).length > 200 ||
+      !Array.isArray(changes.unset) ||
+      changes.unset.length > 200 ||
+      !changes.unset.every(validName) ||
+      !Object.entries(changes.set).every(
+        ([name, value]) =>
+          validName(name) &&
+          typeof value === "string" &&
+          value.length <= 65536 &&
+          !value.includes("\0"),
+      ) ||
+      !requiredPaths.every((name) => {
+        const value = changes.set[name];
+        return typeof value === "string" && isAbsolute(value);
+      }) ||
+      JSON.stringify(changes).length > 262144
+    ) {
+      throw new Error(
+        "ACP account resolver returned an invalid isolated environment",
+      );
+    }
+    const environment: Record<string, string | undefined> = {
+      ...Bun.env,
+      ...this.options.agentEnv,
+    };
+    for (const name of Object.keys(environment)) {
+      const normalized = name.toUpperCase();
+      if (
+        ACCOUNT_HOME_VARIABLES.has(normalized) ||
+        ACCOUNT_ENVIRONMENT_PREFIX.test(normalized)
+      )
+        delete environment[name];
+    }
+    for (const name of changes.unset) delete environment[name];
+    for (const [name, value] of Object.entries(changes.set))
+      environment[name] = value;
+    return environment;
+  }
+
   protected async doSpawn(config: AgentConfig): Promise<Agent> {
     if (config.provider !== this.provider) {
       throw new Error(`Configured ACP adapter only supports ${this.provider}`);
@@ -198,7 +349,15 @@ export class AcpDriver extends BaseDriver {
     ) {
       throw new Error("ACP cannot import or rewind portable checkpoints");
     }
-    const session = this.open(config);
+    const environment =
+      config.accountId !== undefined
+        ? await this.getAccountEnvironment({
+            accountId: config.accountId,
+            workspaceId: config.workspaceId ?? "",
+            provider: config.provider,
+          })
+        : undefined;
+    const session = this.open(config, environment);
     this.sessions.set(config.id, session);
     try {
       const initialized = await this.initialize(session);
@@ -390,10 +549,13 @@ export class AcpDriver extends BaseDriver {
     return session;
   }
 
-  private open(config: AgentConfig): AcpSession {
+  private open(
+    config: AgentConfig,
+    environment?: Record<string, string | undefined>,
+  ): AcpSession {
     const process = spawn([this.agentBinary, ...this.agentArgs], {
       cwd: config.workingDirectory,
-      env: { ...Bun.env, ...this.options.agentEnv },
+      env: environment ?? { ...Bun.env, ...this.options.agentEnv },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",

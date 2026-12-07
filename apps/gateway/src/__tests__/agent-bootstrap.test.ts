@@ -89,9 +89,13 @@ async function runLiveRecoveryScenario(scenario: string): Promise<void> {
       changeHistoryDuringImport = false;
       interruptGate;
       constructor() {
-        super({ ...createDriverOptions("sdk", { driverId: "recovery-owner" }), stallThresholdMs: 0 });
+        const options = createDriverOptions("sdk", { driverId: "recovery-owner" });
+        super({ ...options, capabilities: { ...options.capabilities, accountIsolation: true }, stallThresholdMs: 0 });
       }
       async doHealthCheck() { return true; }
+      async isAccountHealthy(binding) {
+        return binding.provider === "claude" && binding.workspaceId === "workspace" && binding.accountId === sourceProfile.id;
+      }
       async doSpawn(config) {
         this.calls.push("spawn:" + config.id);
         this.histories.set(config.id, []);
@@ -686,6 +690,38 @@ test("private account selection failure is distinguished from an invoked driver 
     assert.deepEqual(driver.calls, []);
     assert.equal(getAgentState("preflight-refused"), undefined);
     assert.throws(() => getAgentDriver("preflight-refused"), error => error.code === "DRIVER_COMMUNICATION_ERROR");
+  `);
+});
+
+test("a recovery driver without account isolation cannot spawn a bound replacement", async () => {
+  await runLiveRecoveryScenario(`
+    driver.calls.length = 0;
+    const capabilities = driver.getCapabilities();
+    driver.getCapabilities = () => ({ ...capabilities, accountIsolation: false });
+    await assert.rejects(spawnAgent({
+      agentId: "unisolated-replacement", workingDirectory: "/work/repo", workspaceId: "workspace",
+      provider: "claude", accountId: sourceProfile.id, recoveryDriver: driver,
+    }), error => error instanceof AgentSpawnPreflightError && error.code === "PROFILE_NOT_READY");
+    assert.deepEqual(driver.calls, []);
+    assert.equal(getAgentState("unisolated-replacement"), undefined);
+    assert.equal((await driver.getState("source")).config.accountId, sourceProfile.id);
+  `);
+});
+
+test("a replacement that loses its selected account binding is stopped before publication", async () => {
+  await runLiveRecoveryScenario(`
+    driver.calls.length = 0;
+    const spawn = driver.doSpawn.bind(driver);
+    driver.doSpawn = config => spawn({ ...config, accountId: "different-account" });
+    await assert.rejects(spawnAgent({
+      agentId: "misbound-replacement", workingDirectory: "/work/repo", workspaceId: "workspace",
+      provider: "claude", accountId: sourceProfile.id, recoveryDriver: driver,
+    }), error => error instanceof AccountOperationError && error.code === "PROFILE_SCOPE_MISMATCH" &&
+      !(error instanceof AgentSpawnPreflightError));
+    assert.deepEqual(driver.calls, ["spawn:misbound-replacement", "terminate:misbound-replacement"]);
+    assert.equal(getAgentState("misbound-replacement"), undefined);
+    assert.throws(() => getAgentDriver("misbound-replacement"), error => error.code === "DRIVER_COMMUNICATION_ERROR");
+    assert.equal((await driver.getState("source")).config.accountId, sourceProfile.id);
   `);
 });
 

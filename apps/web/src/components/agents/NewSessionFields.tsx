@@ -4,6 +4,12 @@ import { useProfiles } from "../../hooks/useCAAM";
 export type SessionDriver = "sdk" | "acp" | "tmux" | "ntm";
 export type SessionProvider = "claude" | "codex" | "gemini";
 
+const DEFAULT_PROVIDER_MODELS: Record<SessionProvider, string> = {
+  claude: "claude-sonnet-4-20250514",
+  codex: "codex-mini-latest",
+  gemini: "gemini-2.5-pro",
+};
+
 export interface NewSessionOptions {
   driver: SessionDriver | "";
   provider: SessionProvider | "";
@@ -67,10 +73,13 @@ export function buildNewSessionConfig(
   }
   if (
     accountId &&
-    (!workspaceId || value.driver !== "sdk" || value.provider !== "claude")
+    (!workspaceId ||
+      !value.provider ||
+      (value.driver !== "acp" &&
+        !(value.driver === "sdk" && value.provider === "claude")))
   ) {
     throw new Error(
-      "An isolated account requires its workspace ID and the Claude SDK driver.",
+      "An isolated account requires its workspace and provider, with the Claude SDK or an ACP adapter configured for account isolation.",
     );
   }
   return {
@@ -105,7 +114,6 @@ export function NewSessionFields({
   workspacePlaceholder?: string;
 }) {
   const { data: profiles, error: profileError } = useProfiles({
-    provider: "claude",
     credentialSource: "isolated",
   });
   const isolatedProfiles =
@@ -160,7 +168,6 @@ export function NewSessionFields({
         <select
           value={driverSelection}
           aria-label="Agent driver"
-          disabled={Boolean(value.accountId)}
           onChange={(event) =>
             onChange({
               ...value,
@@ -173,16 +180,25 @@ export function NewSessionFields({
           }
         >
           {(value.routingEnabled || allowGatewayDefaults) && (
-            <option value="">
+            <option value="" disabled={Boolean(value.accountId)}>
               {value.routingEnabled
                 ? "Auto via policy — driver"
                 : "Gateway default driver"}
             </option>
           )}
-          <option value="sdk">SDK Driver (pinned)</option>
+          <option
+            value="sdk"
+            disabled={Boolean(value.accountId) && value.provider !== "claude"}
+          >
+            SDK Driver (pinned)
+          </option>
           <option value="acp">ACP Driver (pinned)</option>
-          <option value="tmux">Tmux Driver (pinned)</option>
-          <option value="ntm">NTM Driver (pinned)</option>
+          <option value="tmux" disabled={Boolean(value.accountId)}>
+            Tmux Driver (pinned)
+          </option>
+          <option value="ntm" disabled={Boolean(value.accountId)}>
+            NTM Driver (pinned)
+          </option>
         </select>
         <select
           value={providerSelection}
@@ -268,14 +284,19 @@ export function NewSessionFields({
                     ...value,
                     accountId: profile.id,
                     workspaceId: profile.workspaceId,
-                    provider: "claude",
-                    driver: "sdk",
+                    provider: profile.provider,
+                    driver:
+                      (value.provider === profile.provider &&
+                        value.driver === "acp") ||
+                      profile.provider !== "claude"
+                        ? "acp"
+                        : "sdk",
                     pinProvider: true,
                     pinDriver: true,
                     model:
-                      value.provider === "claude"
+                      value.provider === profile.provider
                         ? value.model
-                        : "claude-sonnet-4-20250514",
+                        : DEFAULT_PROVIDER_MODELS[profile.provider],
                   }
                 : { ...value, accountId: "" },
             );
@@ -296,7 +317,8 @@ export function NewSessionFields({
               value={profile.id}
               disabled={profile.status !== "verified"}
             >
-              {profile.name} · {profile.workspaceId} ({profile.status})
+              {profile.name} · {profile.provider} · {profile.workspaceId} (
+              {profile.status})
             </option>
           ))}
         </select>
@@ -314,9 +336,12 @@ export function NewSessionFields({
         )}
       </div>
       <p className="muted">
-        Register an isolated Claude profile on Accounts to run with that
-        subscription. Selecting it sets the session workspace and SDK driver.
+        Select an isolated profile from Accounts to set its provider and
+        workspace. Claude uses the SDK by default; Codex and Gemini require an
+        ACP adapter configured for account isolation. ACP does not report
+        billable usage, so workspace cost controls can prevent creation.
         {value.accountId &&
+          value.driver === "sdk" &&
           " Repository Claude settings and CLAUDE.md files are not loaded automatically for selected accounts. Supply required instructions through a preset, system prompt, or context pack."}
         {profileError && " Account profiles could not be loaded."}
       </p>

@@ -90,13 +90,28 @@ FLYWHEEL_ACP_ADAPTERS='{
 
 The map replaces the single-adapter setting; only its listed providers are available through ACP. The gateway keeps a separate adapter instance for each provider, so REST agent creation, pipelines, and model routing use the selected provider's process and model. Use `provider: "codex"` or `provider: "gemini"` with `driver: "acp"` and an exact model ID supported by that adapter. Package callers using `getDriver("acp")` without a provider receive the first configured provider in the fixed order Claude, Codex, Gemini; calls with an explicit provider always use that provider.
 
-Each adapter accepts `binary`, optional `args` (a JSON string array), `env` (string environment overrides), `authMethodId` (an explicitly advertised ACP authentication method), and positive integer `rpcTimeoutMs`, `promptTimeoutMs`, and `cancellationTimeoutMs`. Arguments pass literally to the executable; they are not parsed as shell commands. The configuration comes from the gateway's environment, never from an agent creation request. Invalid JSON, unknown providers or fields, and invalid values fail configuration before drivers are registered. Restart the gateway after changing the map so active sessions keep their original backend and credentials. Applications using the driver package directly can configure the same process options through `createAcpDriver`.
+Each adapter accepts `binary`, optional `args` (a JSON string array), `env` (string environment overrides), `authMethodId` (an explicitly advertised ACP authentication method), `accountIsolation` (a boolean, disabled by default), and positive integer `rpcTimeoutMs`, `promptTimeoutMs`, and `cancellationTimeoutMs`. Arguments pass literally to the executable; they are not parsed as shell commands. The configuration comes from the gateway's environment, never from an agent creation request. Invalid JSON, unknown providers or fields, and invalid values fail configuration before drivers are registered. Restart the gateway after changing the map so active sessions keep their original backend and credentials. Applications using the driver package directly can configure the same process options through `createAcpDriver`.
 
 Create agents with an absolute workspace directory and the exact model ID advertised by the adapter's model configuration option. Session creation fails if the model cannot be selected and confirmed. The health probe negotiates the protocol without creating a conversation or sending a paid prompt.
 
 Text, thoughts, tool activity, file-operation metadata, and available active-context measurements stream through the existing agent events. Cancellation uses `session/cancel` and waits for the active prompt to settle. Explicit adapter permission requests enter the gateway's durable approval queue; a decision grants only one execution, and cancellation invalidates pending permission. The adapter owns execution of its tools and decides when to request permission, so its own tool policy must also be configured appropriately. Unsupported client filesystem and terminal RPCs are rejected.
 
-ACP does not provide portable checkpoint rewind or reliable billable input/output token accounting in this implementation. Those capabilities remain disabled, including for budget-based driver selection. A configured `systemPrompt` is sent once as operator-provided user context because ACP has no standard system-message override. Authentication stays with the configured adapter; this path does not activate or rotate CAAM profiles.
+To use a selected CAAM account, explicitly enable `accountIsolation: true` for that provider's adapter. Enable this only for an adapter that uses existing credentials exclusively from its child process environment and respects the isolated home/configuration paths. For example:
+
+```json
+{
+  "codex": {
+    "binary": "/absolute/path/to/your-codex-acp-adapter",
+    "accountIsolation": true
+  }
+}
+```
+
+Register and verify the isolated profile in the gateway's configured local CAAM workspace, then select it in New Session or pass its `accountId`, matching `workspaceId` and `provider`, and an exact adapter-supported `model` when creating an agent. A selected Codex or Gemini account defaults to ACP; a selected Claude account retains the native SDK default and can explicitly use `driver: "acp"`. Each provider needs its own opt-in. Adapters without the opt-in remain available for unbound sessions.
+
+The gateway verifies the exact selected profile for the health probe and again immediately before spawning the session. Each child receives that profile's private environment, with ambient and configured provider credentials and home/configuration overrides removed before CAAM's values are applied. Other launch settings remain available. Resolved credentials stay out of agent configuration, database records, checkpoints, and ACP request payloads. A different account's healthy session cannot authorize the selected account, and a failed account never falls back to ambient credentials or another provider. This path does not globally activate or rotate CAAM profiles. `accountIsolation` cannot be combined with `authMethodId`: isolated adapters must use their existing profile credentials without starting an authentication flow. Direct package callers enable this contract through `resolveAccountEnvironment` and must provide equivalent exact-profile verification.
+
+ACP does not provide portable checkpoint rewind or reliable billable input/output token accounting in this implementation. Those capabilities remain disabled for both bound and unbound sessions, including for budget-based driver selection. A configured `systemPrompt` is sent once as operator-provided user context because ACP has no standard system-message override.
 
 ## Architecture
 
