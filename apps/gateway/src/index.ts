@@ -93,6 +93,7 @@ import {
   startCleanupJob as startReservationCleanupJob,
   stopCleanupJob as stopReservationCleanupJob,
 } from "./services/reservation.service";
+import { stopFleetSweeps } from "./services/ru-sweep.service";
 import { stopFleetSyncs } from "./services/ru-sync.service";
 import {
   startRunbookScheduler,
@@ -407,6 +408,7 @@ export async function startGateway() {
     // Enter drain mode first: closes active WebSockets and returns 503 for mutating routes.
     startDraining({ deadlineSeconds, reason: `shutdown:${signal}` });
     const fleetSyncsStopped = stopFleetSyncs();
+    const fleetSweepsStopped = stopFleetSweeps();
     const runbookStopped = stopRunbookScheduler();
     const contextAutomationStopped = stopContextAutomationScheduler();
     const pipelineSchedulerStopped = stopPipelineScheduler();
@@ -426,6 +428,7 @@ export async function startGateway() {
       eventDeliveryStopped,
       notificationsStopped,
       fleetSyncsStopped,
+      fleetSweepsStopped,
     ]);
 
     let wsActiveConnections = 0;

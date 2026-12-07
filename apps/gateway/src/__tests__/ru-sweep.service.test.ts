@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { eq } from "drizzle-orm";
 
 const scenarios = [
   "review",
@@ -12,6 +13,18 @@ const scenarios = [
   "cancel-analysis",
   "cancel-execution",
   "cancel-force",
+  "cancel-result",
+  "unknown-owner",
+  "cancel-approval-race",
+  "maintenance",
+  "maintenance-dispatch",
+  "shutdown-admission",
+  "shutdown-preparation",
+  "shutdown-parallel",
+  "overlap",
+  "recovery-review",
+  "recovery-cas",
+  "recovery-invalid",
   "deadline",
   "malformed-plan",
   "execution-failure",
@@ -34,10 +47,10 @@ async function exerciseDcgBoundary(): Promise<void> {
       'import assert from "node:assert/strict";',
       "const args = process.argv.slice(2);",
       'assert.deepEqual(args.slice(0, 4), ["test", "--format", "json", "--"]);',
-      'const mode = process.env.FLYWHEEL_DCG_TEST_MODE;',
+      "const mode = process.env.FLYWHEEL_DCG_TEST_MODE;",
       'if (mode === "invalid") { process.stdout.write("{"); process.exit(0); }',
       'const decision = mode === "allow" ? "allow" : "deny";',
-      'console.log(JSON.stringify({ schema_version: 1, command: args[4], decision }));',
+      "console.log(JSON.stringify({ schema_version: 1, command: args[4], decision }));",
       'process.exit(decision === "allow" ? 0 : 1);',
     ].join("\n"),
   );
@@ -47,11 +60,15 @@ async function exerciseDcgBoundary(): Promise<void> {
   for (const mode of ["allow", "deny", "invalid"]) {
     process.env["FLYWHEEL_DCG_TEST_MODE"] = mode;
     const result = await integration.executeActionWithDCG(
-      "session", "plan", 0, { type: "shell", command: "echo guarded" },
+      "session",
+      "plan",
+      0,
+      { type: "shell", command: "echo guarded" },
     );
     assert.equal(result.success, false);
     assert.equal(result.blockedByDCG, mode !== "allow");
-    if (mode === "allow") assert.match(result.error ?? "", /no command was executed/);
+    if (mode === "allow")
+      assert.match(result.error ?? "", /no command was executed/);
   }
 
   const exception = await pending.createPendingException({
@@ -63,7 +80,10 @@ async function exerciseDcgBoundary(): Promise<void> {
   });
   await pending.approvePendingException(exception.shortCode, "reviewer");
   const approvedResult = await integration.executeActionWithDCG(
-    "session", "plan", 1, { type: "shell", command: "echo approved" },
+    "session",
+    "plan",
+    1,
+    { type: "shell", command: "echo approved" },
   );
   assert.equal(approvedResult.success, false);
   assert.equal(approvedResult.blockedByDCG, false);
@@ -73,7 +93,10 @@ async function exerciseDcgBoundary(): Promise<void> {
 
   process.env["PATH"] = mkdtempSync(join(tmpdir(), "flywheel-no-dcg-"));
   const unavailable = await integration.executeActionWithDCG(
-    "session", "plan", 2, { type: "shell", command: "echo unchecked" },
+    "session",
+    "plan",
+    2,
+    { type: "shell", command: "echo unchecked" },
   );
   assert.equal(unavailable.success, false);
   assert.equal(unavailable.blockedByDCG, true);
@@ -83,10 +106,22 @@ async function exerciseDcgBoundary(): Promise<void> {
 async function exerciseSweep(scenario: Scenario): Promise<void> {
   if (scenario === "dcg-boundary") return exerciseDcgBoundary();
 
+  const recoveryDatabase =
+    scenario === "recovery-review"
+      ? join(
+          mkdtempSync(join(tmpdir(), "flywheel-sweep-recovery-")),
+          "gateway.db",
+        )
+      : undefined;
+  if (recoveryDatabase) process.env["DB_FILE_NAME"] = recoveryDatabase;
+
   // Real migrations and service instances run in a separate process, isolated
   // from the module mocks used by the rest of the gateway test suite.
-  const { db, fleetRepos } = await import("../db");
+  const { db, fleetRepos, agentSweepSessions, agentSweepPlans } = await import(
+    "../db"
+  );
   const sweep = await import("../services/ru-sweep.service");
+  const maintenance = await import("../services/maintenance.service");
   const directory = mkdtempSync(join(tmpdir(), "flywheel-ru-test-"));
   const callsFile = join(directory, "calls.jsonl");
   const lateMarker = join(directory, "late-write");
@@ -127,7 +162,7 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
       "record({ mode, repo, args, configDir, stateDir: process.env.RU_STATE_DIR });",
       'if (process.env.RU_TEST_STDERR === "1") await new Promise((resolve, reject) => process.stderr.write("x".repeat(1024 * 1024), (error) => error ? reject(error) : resolve()));',
       "if (mode === process.env.RU_TEST_HANG_MODE) {",
-      '  process.on("SIGTERM", () => { if (process.env.RU_TEST_IGNORE_TERM === "1") return; writeFileSync(process.env.RU_TEST_CLEANUP_MARKER, "cleaned"); process.exit(0); });',
+      '  process.on("SIGTERM", async () => { if (process.env.RU_TEST_IGNORE_TERM === "1") return; record({ term: repo }); if (repo === process.env.RU_TEST_SLOW_TERM_REPO) await Bun.sleep(400); writeFileSync(process.env.RU_TEST_CLEANUP_MARKER, "cleaned"); record({ exited: repo }); process.exit(0); });',
       "  const child = Bun.spawn([process.execPath, \"--eval\", \"if (process.env.RU_TEST_IGNORE_TERM === '1') process.on('SIGTERM', () => {}); await Bun.sleep(process.env.RU_TEST_IGNORE_TERM === '1' ? 4000 : 300); await Bun.write(process.env.RU_TEST_LATE_MARKER, 'late');\"], { env: process.env, stdout: \"inherit\", stderr: \"inherit\" });",
       "  record({ descendant: child.pid });",
       "  await Bun.sleep(10000);",
@@ -165,6 +200,8 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
       mode?: string;
       repo?: string;
       descendant?: number;
+      term?: string;
+      exited?: string;
       args?: string[];
       configDir?: string;
       stateDir?: string;
@@ -220,6 +257,33 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
     const session = await sweep.getSweepSession(id);
     assert.ok(session);
     return session;
+  }
+
+  function pauseConfigurationWrite() {
+    const original = Bun.write;
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolveGate) => {
+      release = resolveGate;
+    });
+    Object.defineProperty(Bun, "write", {
+      value: async (...args: Parameters<typeof Bun.write>) => {
+        if (
+          !entered &&
+          typeof args[0] === "string" &&
+          args[0].endsWith("gateway.txt")
+        ) {
+          entered = true;
+          await gate;
+        }
+        return original(...args);
+      },
+    });
+    return {
+      entered: () => entered,
+      release,
+      restore: () => Object.defineProperty(Bun, "write", { value: original }),
+    };
   }
 
   if (scenario === "review") {
@@ -374,12 +438,20 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
       async () => (await calls()).some((call) => call.descendant !== undefined),
       "RU descendant",
     );
-    await sweep.cancelSweepSession(created.id);
+    await assert.rejects(
+      sweep.cancelSweepSession(created.id),
+      sweep.SweepStopUnconfirmedError,
+    );
     const recorded = await calls();
     await Bun.sleep(scenario === "cancel-force" ? 2_500 : 400);
     const cancelled = await sweep.getSweepSession(created.id);
-    assert.equal(cancelled?.status, "cancelled");
-    assert.ok(cancelled?.completedAt);
+    assert.equal(cancelled?.status, "interrupted");
+    assert.equal(cancelled?.completedAt, null);
+    assert.equal(sweep.getSweepExecutionState(created.id).localOwner, false);
+    assert.equal(
+      sweep.getSweepExecutionState(created.id).cancellationAvailable,
+      false,
+    );
     assert.deepEqual(
       await calls(),
       recorded,
@@ -396,6 +468,587 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
       scenario !== "cancel-force",
       "Give RU's TERM trap a chance to clean up tmux sessions",
     );
+  } else if (scenario === "cancel-result") {
+    const original = Bun.file;
+    let reading = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolveGate) => {
+      release = resolveGate;
+    });
+    Object.defineProperty(Bun, "file", {
+      value: (...args: Parameters<typeof Bun.file>) => {
+        const file = original(...args);
+        if (
+          typeof args[0] !== "string" ||
+          !args[0].endsWith("commit_plan.json")
+        )
+          return file;
+        return new Proxy(file, {
+          get(target, property) {
+            if (property === "json")
+              return async () => {
+                reading = true;
+                await gate;
+                return file.json();
+              };
+            const value = Reflect.get(target, property, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+    });
+    try {
+      const created = await sweep.startAgentSweep("operator", {
+        targetRepos: ["first", "second"],
+        autoApprove: true,
+      });
+      await waitFor(async () => reading, "completed RU result read");
+      const cancellation = assert.rejects(
+        sweep.cancelSweepSession(created.id),
+        sweep.SweepStopUnconfirmedError,
+      );
+      assert.equal(
+        (await sweep.getSweepSession(created.id))?.status,
+        "interrupted",
+      );
+      assert.equal(sweep.getSweepExecutionState(created.id).localOwner, true);
+      release();
+      await cancellation;
+      assert.equal((await calls()).filter((call) => call.mode).length, 1);
+      assert.equal(
+        (await sweep.getSweepSession(created.id))?.completedAt,
+        null,
+      );
+    } finally {
+      release();
+      Object.defineProperty(Bun, "file", { value: original });
+    }
+  } else if (scenario === "unknown-owner") {
+    await db.insert(agentSweepSessions).values({
+      id: "foreign",
+      targetRepos: JSON.stringify(["first"]),
+      repoCount: 1,
+      status: "running",
+      startedAt: new Date(),
+      currentPhase: "phase3_execution",
+      config: { targetRepos: ["first"], autoApprove: true },
+      createdAt: new Date(),
+    });
+    await db.insert(agentSweepPlans).values({
+      id: "foreign-plan",
+      sessionId: "foreign",
+      repoId: "first",
+      repoFullName: "test/first",
+      planJson: "{}",
+      planVersion: 1,
+      approvalStatus: "auto_approved",
+      executionStatus: "running",
+      createdAt: new Date(),
+    });
+    assert.deepEqual(sweep.getSweepExecutionState("foreign"), {
+      localOwner: false,
+      cancellationAvailable: false,
+      interruptionReason: new sweep.SweepOwnershipError().message,
+    });
+    await assert.rejects(
+      sweep.cancelSweepSession("foreign"),
+      sweep.SweepOwnershipError,
+    );
+    assert.equal((await sweep.getSweepSession("foreign"))?.status, "running");
+    assert.equal(
+      (await sweep.getSweepPlan("foreign-plan"))?.executionStatus,
+      "running",
+    );
+    await sweep.stopFleetSweeps();
+    assert.equal((await sweep.getSweepSession("foreign"))?.completedAt, null);
+    assert.deepEqual(await calls(), []);
+  } else if (scenario === "cancel-approval-race") {
+    const created = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+    });
+    const approval = assert.rejects(
+      sweep.approveSweepSession(created.id, "reviewer"),
+      sweep.SweepStateError,
+    );
+    await sweep.cancelSweepSession(created.id);
+    await approval;
+    assert.equal(
+      (await sweep.getSweepSession(created.id))?.status,
+      "cancelled",
+    );
+    assert.deepEqual(await calls(), []);
+  } else if (scenario === "maintenance") {
+    const pending = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+    });
+    maintenance.enterMaintenance();
+    await assert.rejects(
+      sweep.startAgentSweep("operator", {
+        targetRepos: ["second"],
+        autoApprove: true,
+      }),
+      sweep.SweepUnavailableError,
+    );
+    await assert.rejects(
+      sweep.approveSweepSession(pending.id, "reviewer"),
+      sweep.SweepUnavailableError,
+    );
+    assert.equal((await sweep.getSweepSession(pending.id))?.status, "pending");
+    await sweep.cancelSweepSession(pending.id);
+    assert.deepEqual(await calls(), []);
+    maintenance.exitMaintenance();
+    const resumed = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+      autoApprove: true,
+    });
+    await waitForStatus(resumed.id, "completed");
+  } else if (scenario === "shutdown-admission") {
+    const starting = sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+      autoApprove: true,
+    });
+    const rejected = assert.rejects(starting);
+    await sweep.stopFleetSweeps();
+    await rejected;
+    assert.equal(db.select().from(agentSweepSessions).all().length, 0);
+    maintenance.exitMaintenance();
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+      sweep.SweepUnavailableError,
+    );
+    assert.deepEqual(await calls(), []);
+  } else if (
+    scenario === "shutdown-preparation" ||
+    scenario === "maintenance-dispatch"
+  ) {
+    const preparation = pauseConfigurationWrite();
+    try {
+      const created = await sweep.startAgentSweep("operator", {
+        targetRepos: ["first"],
+        autoApprove: true,
+      });
+      await waitFor(
+        async () => preparation.entered(),
+        "repository preparation",
+      );
+      let settled = false;
+      const stopping =
+        scenario === "shutdown-preparation"
+          ? sweep.stopFleetSweeps().then(() => {
+              settled = true;
+            })
+          : Promise.resolve(maintenance.enterMaintenance());
+      await Bun.sleep(20);
+      assert.equal(sweep.getSweepExecutionState(created.id).localOwner, true);
+      if (scenario === "shutdown-preparation")
+        assert.equal(
+          settled,
+          false,
+          "Shutdown must await admitted preparation",
+        );
+      preparation.release();
+      await stopping;
+      await waitForStatus(
+        created.id,
+        scenario === "shutdown-preparation" ? "cancelled" : "failed",
+      );
+      assert.deepEqual(await calls(), []);
+    } finally {
+      preparation.release();
+      preparation.restore();
+    }
+  } else if (scenario === "shutdown-parallel") {
+    process.env["RU_TEST_HANG_MODE"] = "apply";
+    process.env["RU_TEST_SLOW_TERM_REPO"] = "test/second";
+    const created = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first", "second"],
+      autoApprove: true,
+      parallelism: 2,
+    });
+    await waitFor(
+      async () =>
+        (await calls()).filter((call) => call.descendant).length === 2,
+      "both RU workers",
+    );
+    let settled = false;
+    const stopping = assert
+      .rejects(sweep.stopFleetSweeps(), sweep.SweepStopUnconfirmedError)
+      .then(() => {
+        settled = true;
+      });
+    await waitFor(
+      async () => (await calls()).some((call) => call.term === "test/second"),
+      "slow worker stopping",
+    );
+    assert.equal(
+      settled,
+      false,
+      "The first worker exit must not release the second worker",
+    );
+    assert.equal(sweep.getSweepExecutionState(created.id).localOwner, true);
+    assert.equal(
+      (await sweep.getSweepSession(created.id))?.status,
+      "interrupted",
+    );
+    await stopping;
+    assert.equal((await calls()).filter((call) => call.exited).length, 2);
+    assert.equal(sweep.getSweepExecutionState(created.id).localOwner, false);
+    assert.equal((await sweep.getSweepSession(created.id))?.completedAt, null);
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+      sweep.SweepUnavailableError,
+    );
+  } else if (scenario === "overlap") {
+    const aliasPath = join(directory, "checkouts", "alias");
+    symlinkSync(join(directory, "checkouts", "first"), aliasPath, "dir");
+    await db.insert(fleetRepos).values({
+      id: "alias",
+      owner: "test",
+      name: "alias",
+      fullName: "test/alias",
+      url: "https://example.invalid/test/alias",
+      localPath: aliasPath,
+      isCloned: true,
+      addedAt: new Date(),
+    });
+    const suppliedConfig = {
+      targetRepos: ["first"],
+      repositoryPaths: { first: join(directory, "checkouts", "second") },
+      recoveryResolution: {
+        actor: "forged",
+        reviewedAt: new Date().toISOString(),
+        notes: "Not a service review",
+        acknowledgeStopped: true as const,
+        previousStatus: "interrupted" as const,
+      },
+    };
+    const first = await sweep.startAgentSweep("operator", suppliedConfig);
+    assert.equal(sweep.inspectSweepRecovery(first.id).resolution, undefined);
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+      sweep.SweepConflictError,
+    );
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["alias"] }),
+      sweep.SweepConflictError,
+    );
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["first", "alias"] }),
+      sweep.SweepConflictError,
+    );
+    const unrelated = await sweep.startAgentSweep("operator", {
+      targetRepos: ["second"],
+    });
+    await sweep.cancelSweepSession(unrelated.id);
+    await sweep.cancelSweepSession(first.id);
+    const alias = await sweep.startAgentSweep("operator", {
+      targetRepos: ["alias"],
+    });
+    await sweep.cancelSweepSession(alias.id);
+    await db.insert(agentSweepSessions).values({
+      id: "interrupted",
+      targetRepos: JSON.stringify(["first"]),
+      repoCount: 1,
+      status: "interrupted",
+      config: {
+        targetRepos: ["first"],
+        repositoryPaths: { first: join(directory, "checkouts", "first") },
+      },
+      createdAt: new Date(),
+    });
+    await db
+      .update(fleetRepos)
+      .set({ localPath: join(directory, "checkouts", "second") })
+      .where(eq(fleetRepos.id, "first"));
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["alias"] }),
+      sweep.SweepConflictError,
+    );
+    await assert.rejects(
+      sweep.cancelSweepSession("interrupted"),
+      sweep.SweepStopUnconfirmedError,
+    );
+    await db.insert(agentSweepSessions).values({
+      id: "legacy-unknown",
+      targetRepos: JSON.stringify(["removed-repository"]),
+      repoCount: 1,
+      status: "running",
+      createdAt: new Date(),
+    });
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["second"] }),
+      sweep.SweepConflictError,
+    );
+    assert.deepEqual(await calls(), []);
+  } else if (scenario === "recovery-review") {
+    process.env["RU_TEST_HANG_MODE"] = "apply";
+    process.env["RU_TEST_SLOW_TERM_REPO"] = "test/first";
+    const created = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+      autoApprove: true,
+    });
+    await waitFor(
+      async () => (await calls()).some((call) => call.descendant !== undefined),
+      "owned RU worker",
+    );
+    const cancellation = assert.rejects(
+      sweep.cancelSweepSession(created.id),
+      sweep.SweepStopUnconfirmedError,
+    );
+    const blocked = sweep.inspectSweepRecovery(created.id);
+    assert.equal(blocked.state, "blocked");
+    await assert.rejects(
+      sweep.reconcileSweepSession(
+        created.id,
+        {
+          expectedRevision: blocked.expectedRevision,
+          notes: "Worker has not yet exited",
+          acknowledgeStopped: true,
+        },
+        "administrator",
+      ),
+      (error: unknown) =>
+        error instanceof sweep.SweepRecoveryError &&
+        error.code === "RU_SWEEP_RECOVERY_BLOCKED",
+    );
+    await cancellation;
+    const inspection = sweep.inspectSweepRecovery(created.id);
+    assert.equal(inspection.state, "review_required");
+    assert.notEqual(inspection.expectedRevision, blocked.expectedRevision);
+    assert.deepEqual(inspection.repositoryPaths, [
+      join(directory, "checkouts", "first"),
+    ]);
+    await assert.rejects(
+      sweep.startAgentSweep("operator", { targetRepos: ["first"] }),
+      sweep.SweepConflictError,
+    );
+    const recorded = await calls();
+    const resolved = await sweep.reconcileSweepSession(
+      created.id,
+      {
+        expectedRevision: inspection.expectedRevision,
+        notes:
+          "Inspected RU worker exit and repository changes; no detached workers remain.",
+        acknowledgeStopped: true,
+      },
+      "verified-administrator",
+    );
+    assert.equal(resolved.state, "resolved");
+    assert.equal(resolved.resolution?.actor, "verified-administrator");
+    assert.equal(resolved.resolution?.previousStatus, "interrupted");
+    assert.equal(resolved.resolution?.acknowledgeStopped, true);
+    assert.equal((await sweep.getSweepSession(created.id))?.status, "failed");
+    assert.ok((await sweep.getSweepSession(created.id))?.completedAt);
+    assert.ok(
+      (await sweep.getSweepSession(created.id))?.logs.some(
+        (log) =>
+          log.phase === "recovery" &&
+          JSON.stringify(log.data).includes("verified-administrator"),
+      ),
+    );
+    assert.ok(recoveryDatabase);
+    const reader = Bun.spawn(
+      [
+        process.execPath,
+        "--eval",
+        `const service = await import(${JSON.stringify(resolve(import.meta.dir, "../services/ru-sweep.service.ts"))}); process.stdout.write(JSON.stringify(service.inspectSweepRecovery(${JSON.stringify(created.id)})));`,
+      ],
+      {
+        env: {
+          ...process.env,
+          DB_FILE_NAME: recoveryDatabase,
+          LOG_LEVEL: "silent",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [readerExit, persisted, readerError] = await Promise.all([
+      reader.exited,
+      new Response(reader.stdout).text(),
+      new Response(reader.stderr).text(),
+    ]);
+    assert.equal(readerExit, 0, readerError);
+    assert.deepEqual(
+      JSON.parse(persisted),
+      resolved,
+      "A fresh service process must read the durable review receipt",
+    );
+    const next = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+    });
+    await sweep.cancelSweepSession(next.id);
+    assert.deepEqual(
+      await calls(),
+      recorded,
+      "Recovery must not dispatch or replay RU work",
+    );
+  } else if (scenario === "recovery-cas") {
+    await db.insert(agentSweepSessions).values({
+      id: "review-cas",
+      targetRepos: JSON.stringify(["first"]),
+      repoCount: 1,
+      status: "interrupted",
+      reposExecuted: 1,
+      config: {
+        targetRepos: ["first"],
+        repositoryPaths: { first: join(directory, "checkouts", "first") },
+      },
+      createdAt: new Date(),
+    });
+    await db.insert(agentSweepPlans).values({
+      id: "review-plan",
+      sessionId: "review-cas",
+      repoId: "first",
+      repoFullName: "test/first",
+      planJson: "{}",
+      planVersion: 1,
+      approvalStatus: "auto_approved",
+      executionStatus: "running",
+      createdAt: new Date(),
+    });
+    const firstInspection = sweep.inspectSweepRecovery("review-cas");
+    await db
+      .update(agentSweepSessions)
+      .set({ notes: "Additional execution evidence arrived" })
+      .where(eq(agentSweepSessions.id, "review-cas"));
+    await assert.rejects(
+      sweep.reconcileSweepSession(
+        "review-cas",
+        {
+          expectedRevision: firstInspection.expectedRevision,
+          notes: "Reviewed older evidence",
+          acknowledgeStopped: true,
+        },
+        "administrator",
+      ),
+      (error: unknown) =>
+        error instanceof sweep.SweepRecoveryError &&
+        error.code === "RU_SWEEP_RECOVERY_CONFLICT",
+    );
+    assert.equal(
+      (await sweep.getSweepSession("review-cas"))?.status,
+      "interrupted",
+    );
+    const current = sweep.inspectSweepRecovery("review-cas");
+    const input = {
+      expectedRevision: current.expectedRevision,
+      notes: "Confirmed workers stopped and retained partial changes",
+      acknowledgeStopped: true as const,
+    };
+    const results = await Promise.allSettled([
+      sweep.reconcileSweepSession("review-cas", input, "first-reviewer"),
+      sweep.reconcileSweepSession("review-cas", input, "second-reviewer"),
+    ]);
+    assert.equal(
+      results.filter((result) => result.status === "fulfilled").length,
+      1,
+    );
+    const rejected = results.find((result) => result.status === "rejected");
+    assert.ok(
+      rejected?.status === "rejected" &&
+        rejected.reason instanceof sweep.SweepRecoveryError &&
+        rejected.reason.code === "RU_SWEEP_RECOVERY_CONFLICT",
+    );
+    const session = await sweep.getSweepSession("review-cas");
+    assert.equal(session?.status, "failed");
+    assert.equal(session?.reposExecuted, 1);
+    assert.equal(
+      (await sweep.getSweepPlan("review-plan"))?.executionStatus,
+      "running",
+      "A review must not invent a successful or skipped plan result",
+    );
+    assert.equal(
+      session?.logs.filter((log) => log.phase === "recovery").length,
+      1,
+    );
+    assert.equal(
+      sweep.inspectSweepRecovery("review-cas").resolution?.actor,
+      "first-reviewer",
+    );
+    const next = await sweep.startAgentSweep("operator", {
+      targetRepos: ["first"],
+    });
+    await sweep.cancelSweepSession(next.id);
+    assert.deepEqual(await calls(), []);
+  } else if (scenario === "recovery-invalid") {
+    await db.insert(agentSweepSessions).values([
+      {
+        id: "unowned-running",
+        targetRepos: JSON.stringify(["first"]),
+        repoCount: 1,
+        status: "running",
+        createdAt: new Date(),
+      },
+      {
+        id: "unknown-checkout",
+        targetRepos: JSON.stringify(["first"]),
+        repoCount: 1,
+        status: "interrupted",
+        createdAt: new Date(),
+      },
+      {
+        id: "review-invalid",
+        targetRepos: JSON.stringify(["first"]),
+        repoCount: 1,
+        status: "interrupted",
+        createdAt: new Date(),
+        config: {
+          targetRepos: ["first"],
+          repositoryPaths: { first: join(directory, "checkouts", "first") },
+        },
+      },
+    ]);
+    for (const id of ["unowned-running", "unknown-checkout"]) {
+      const inspection = sweep.inspectSweepRecovery(id);
+      assert.equal(inspection.state, "blocked");
+      await assert.rejects(
+        sweep.reconcileSweepSession(
+          id,
+          {
+            expectedRevision: inspection.expectedRevision,
+            notes: "Operator review",
+            acknowledgeStopped: true,
+          },
+          "administrator",
+        ),
+        (error: unknown) =>
+          error instanceof sweep.SweepRecoveryError &&
+          error.code === "RU_SWEEP_RECOVERY_BLOCKED",
+      );
+    }
+    const inspection = sweep.inspectSweepRecovery("review-invalid");
+    const base = {
+      expectedRevision: inspection.expectedRevision,
+      notes: "Reviewed repository and workers",
+      acknowledgeStopped: true as const,
+    };
+    for (const input of [
+      { ...base, expectedRevision: "stale" },
+      { ...base, notes: "   " },
+      { ...base, notes: "x".repeat(2001) },
+      { ...base, acknowledgeStopped: false },
+    ]) {
+      await assert.rejects(
+        sweep.reconcileSweepSession(
+          "review-invalid",
+          input as Parameters<typeof sweep.reconcileSweepSession>[1],
+          "administrator",
+        ),
+        (error: unknown) =>
+          error instanceof sweep.SweepRecoveryError && error.status === 400,
+      );
+    }
+    await assert.rejects(
+      sweep.reconcileSweepSession("review-invalid", base, " "),
+      (error: unknown) =>
+        error instanceof sweep.SweepRecoveryError && error.status === 400,
+    );
+    assert.equal(
+      (await sweep.getSweepSession("review-invalid"))?.status,
+      "interrupted",
+    );
+    assert.deepEqual(await calls(), []);
   } else if (scenario === "deadline") {
     process.env["RU_TEST_HANG_MODE"] = "apply";
     const created = await sweep.startAgentSweep("operator", {
@@ -405,11 +1058,16 @@ async function exerciseSweep(scenario: Scenario): Promise<void> {
       phase2Timeout: 0.05,
       phase3Timeout: 0.05,
     });
-    const failed = await waitForStatus(created.id, "failed");
-    assert.equal(failed.reposFailed, 1);
+    const failed = await waitForStatus(created.id, "interrupted");
     assert.equal(failed.reposPlanned, 0);
     assert.ok(
-      failed.logs.some((log) => JSON.stringify(log.data).includes("timed out")),
+      failed.logs.some((log) =>
+        JSON.stringify(log.data).includes("RU_SWEEP_STOP_UNCONFIRMED"),
+      ),
+    );
+    await assert.rejects(
+      sweep.cancelSweepSession(created.id),
+      sweep.SweepStopUnconfirmedError,
     );
     await Bun.sleep(400);
     assert.equal(await Bun.file(lateMarker).exists(), false);
@@ -576,6 +1234,7 @@ if (import.meta.main && childScenario) {
         RU_TEST_BAD_PLAN: "",
         RU_TEST_FAIL_EXECUTION: "",
         RU_TEST_STDERR: "",
+        RU_TEST_SLOW_TERM_REPO: "",
       },
       stdout: "pipe",
       stderr: "pipe",

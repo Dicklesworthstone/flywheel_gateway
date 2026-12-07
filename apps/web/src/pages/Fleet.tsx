@@ -25,7 +25,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { FleetSyncPanel } from "../components/fleet/FleetSyncPanel";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
@@ -39,11 +39,13 @@ import {
   useFleetGroups,
   useFleetRepos,
   useFleetStats,
+  useReconcileSweep,
   useRejectPlan,
   useRemoveRepo,
   useReposNeedingSync,
   useStartSweep,
   useSweepPlans,
+  useSweepRecovery,
   useSweepSessions,
 } from "../hooks/useFleet";
 
@@ -106,6 +108,7 @@ function getSweepStatusTone(
       return "warning";
     case "failed":
     case "cancelled":
+    case "interrupted":
       return "danger";
     default:
       return "muted";
@@ -398,6 +401,122 @@ function RepoList({ repos, groups, onRemove, isRemoving }: RepoListProps) {
 // Sweeps Tab
 // ============================================================================
 
+function SweepRecoveryPanel({
+  sessionId,
+  onRecorded,
+}: {
+  sessionId: string;
+  onRecorded: () => void;
+}) {
+  const inspection = useSweepRecovery(sessionId, true);
+  const reconcile = useReconcileSweep();
+  const [notes, setNotes] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const evidence = inspection.data;
+  useEffect(() => {
+    if (evidence?.expectedRevision) setConfirmed(false);
+  }, [evidence?.expectedRevision]);
+  const canRecord =
+    evidence?.state === "review_required" &&
+    !inspection.isFetching &&
+    !inspection.error &&
+    !reconcile.isPending &&
+    notes.trim().length >= 8 &&
+    confirmed;
+
+  return (
+    <section aria-label="Interrupted sweep review">
+      <h4>Review interrupted sweep</h4>
+      {inspection.isPending && <p>Loading sweep recovery evidence…</p>}
+      {inspection.error && (
+        <p role="alert">Recovery evidence: {inspection.error.message}</p>
+      )}
+      {evidence && (
+        <>
+          <p>{evidence.reason}</p>
+          <ul aria-label="Interrupted sweep checkouts">
+            {evidence.repositoryPaths.map((path) => (
+              <li key={path}>
+                <code>{path}</code>
+              </li>
+            ))}
+          </ul>
+          <p>
+            Inspect RU’s tmux agents and the listed checkouts on the originating
+            host. Recording this review marks the interrupted sweep failed and
+            releases its repository reservations. It does not stop external
+            processes, undo changes, or execute its plans.
+          </p>
+          <fieldset
+            disabled={
+              evidence.state !== "review_required" ||
+              reconcile.isPending ||
+              inspection.isFetching ||
+              !!inspection.error
+            }
+          >
+            <legend>Stopped work and repository review</legend>
+            <label>
+              Sweep review notes
+              <textarea
+                aria-label="Sweep review notes"
+                rows={3}
+                maxLength={2000}
+                value={notes}
+                onChange={(event) => setNotes(event.target.value)}
+              />
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(event) => setConfirmed(event.target.checked)}
+              />{" "}
+              I confirmed that this sweep’s RU, tmux agents, and child processes
+              have stopped, and reviewed their repository changes.
+            </label>
+          </fieldset>
+          <button
+            type="button"
+            className="btn btn--primary btn--sm"
+            disabled={!canRecord}
+            onClick={() => {
+              if (!canRecord || !evidence) return;
+              void reconcile
+                .mutateAsync({
+                  sessionId,
+                  expectedRevision: evidence.expectedRevision,
+                  notes: notes.trim(),
+                  acknowledgeStopped: true,
+                })
+                .then(onRecorded)
+                .catch(() => {});
+            }}
+          >
+            {reconcile.isPending ? "Recording review…" : "Record sweep review"}
+          </button>
+        </>
+      )}
+      {reconcile.error && (
+        <p role="alert">
+          Sweep review was not recorded: {reconcile.error.message}
+        </p>
+      )}
+      <button
+        type="button"
+        className="btn btn--secondary btn--sm"
+        disabled={inspection.isFetching || reconcile.isPending}
+        onClick={() => {
+          setConfirmed(false);
+          void inspection.refetch();
+        }}
+      >
+        Refresh sweep recovery evidence
+      </button>
+    </section>
+  );
+}
+
 interface SweepsTabProps {
   sessions: SweepSession[];
   onStartSweep: () => void;
@@ -406,6 +525,8 @@ interface SweepsTabProps {
   isStarting: boolean;
   isApproving: boolean;
   isCancelling: boolean;
+  error: Error | null;
+  onRefresh: () => void;
 }
 
 function SweepsTab({
@@ -416,11 +537,17 @@ function SweepsTab({
   isStarting,
   isApproving,
   isCancelling,
+  error,
+  onRefresh,
 }: SweepsTabProps) {
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
 
   const activeSession = sessions.find(
-    (s) => s.status === "running" || s.status === "paused",
+    (s) =>
+      s.status === "running" ||
+      s.status === "paused" ||
+      s.status === "interrupted",
   );
 
   return (
@@ -441,6 +568,9 @@ function SweepsTab({
           Start Sweep
         </button>
       </div>
+
+      {error && <p role="alert">Sweep operation failed: {error.message}</p>}
+      {recoveryNotice && <p aria-live="polite">{recoveryNotice}</p>}
 
       {activeSession && (
         <div
@@ -474,12 +604,38 @@ function SweepsTab({
               type="button"
               className="btn btn--danger btn--sm"
               onClick={() => onCancelSweep(activeSession.id)}
-              disabled={isCancelling}
+              disabled={
+                isCancelling || activeSession.cancellationAvailable !== true
+              }
             >
               <X size={14} />
               Cancel
             </button>
           </div>
+
+          {activeSession.interruptionReason && (
+            <p aria-live="polite">{activeSession.interruptionReason}</p>
+          )}
+          {activeSession.status === "running" && !activeSession.localOwner && (
+            <p aria-live="polite">
+              This gateway does not own the running sweep. Use the gateway that
+              started it to cancel, or inspect its RU and tmux processes before
+              starting more work in these repositories.
+            </p>
+          )}
+
+          {activeSession.status === "interrupted" && (
+            <SweepRecoveryPanel
+              key={activeSession.id}
+              sessionId={activeSession.id}
+              onRecorded={() => {
+                setRecoveryNotice(
+                  "Sweep review recorded. Repository reservations were released; no work was replayed.",
+                );
+                onRefresh();
+              }}
+            />
+          )}
 
           <div
             style={{
@@ -513,7 +669,8 @@ function SweepsTab({
             </div>
           </div>
 
-          {activeSession.slbApprovalRequired &&
+          {activeSession.status !== "interrupted" &&
+            activeSession.slbApprovalRequired &&
             !activeSession.slbApprovedBy && (
               <div
                 style={{
@@ -619,6 +776,9 @@ function SweepsTab({
                   borderRadius: "8px",
                 }}
               >
+                {session.interruptionReason && (
+                  <p aria-live="polite">{session.interruptionReason}</p>
+                )}
                 <div
                   style={{
                     display: "grid",
@@ -1047,10 +1207,21 @@ export function FleetPage() {
   const { data: sessions, refetch: refetchSessions } = useSweepSessions();
 
   // Mutation hooks
-  const { start: startSweep, isLoading: isStarting } = useStartSweep();
-  const { approve: approveSweep, isLoading: isApprovingSweep } =
-    useApproveSweep();
-  const { cancel: cancelSweep, isLoading: isCancelling } = useCancelSweep();
+  const {
+    start: startSweep,
+    isLoading: isStarting,
+    error: startSweepError,
+  } = useStartSweep();
+  const {
+    approve: approveSweep,
+    isLoading: isApprovingSweep,
+    error: approveSweepError,
+  } = useApproveSweep();
+  const {
+    cancel: cancelSweep,
+    isLoading: isCancelling,
+    error: cancelSweepError,
+  } = useCancelSweep();
   const { add: addRepo, isLoading: isAdding, error: addError } = useAddRepo();
   const { remove: removeRepo, isLoading: isRemoving } = useRemoveRepo();
 
@@ -1061,18 +1232,33 @@ export function FleetPage() {
 
   // Handler functions
   const handleStartSweep = async () => {
-    await startSweep({ targetRepos: "*", parallelism: 2 });
-    refetchSessions();
+    try {
+      await startSweep({ targetRepos: "*", parallelism: 2 });
+    } catch {
+      // The hook retains the server's failure for the sweep panel.
+    } finally {
+      refetchSessions();
+    }
   };
 
   const handleApproveSweep = async (id: string) => {
-    await approveSweep(id, "api-user");
-    refetchSessions();
+    try {
+      await approveSweep(id, "api-user");
+    } catch {
+      // Keep ownership and capability failures visible after refreshing status.
+    } finally {
+      refetchSessions();
+    }
   };
 
   const handleCancelSweep = async (id: string) => {
-    await cancelSweep(id);
-    refetchSessions();
+    try {
+      await cancelSweep(id);
+    } catch {
+      // An unconfirmed stop remains interrupted; never render it as cancelled.
+    } finally {
+      refetchSessions();
+    }
   };
 
   const handleAddRepo = async (repo: {
@@ -1246,6 +1432,8 @@ export function FleetPage() {
               isStarting={isStarting}
               isApproving={isApprovingSweep}
               isCancelling={isCancelling}
+              error={cancelSweepError ?? approveSweepError ?? startSweepError}
+              onRefresh={refetchSessions}
             />
             {(() => {
               const pausedSession = sessions.find((s) => s.status === "paused");

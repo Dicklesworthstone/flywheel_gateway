@@ -81,6 +81,7 @@ export type MessageType =
   | "fleet.sweep_completed"
   | "fleet.sweep_failed"
   | "fleet.sweep_cancelled"
+  | "fleet.sweep_interrupted"
   | "fleet.plan_created"
   | "fleet.plan_approved"
   | "fleet.plan_rejected"

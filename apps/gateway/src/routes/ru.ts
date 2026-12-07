@@ -40,18 +40,26 @@ import {
   approveSweepPlan,
   approveSweepSession,
   cancelSweepSession,
+  getSweepExecutionState,
   getSweepLogs,
   getSweepPlan,
   getSweepPlans,
   getSweepSession,
+  inspectSweepRecovery,
   listSweepSessions,
   type PlanApprovalStatus,
   type PlanExecutionStatus,
+  reconcileSweepSession,
   rejectSweepPlan,
   SweepCapabilityError,
   type SweepConfig,
+  SweepConflictError,
+  SweepOwnershipError,
+  SweepRecoveryError,
   SweepStateError,
   type SweepStatus,
+  SweepStopUnconfirmedError,
+  SweepUnavailableError,
   startAgentSweep,
 } from "../services/ru-sweep.service";
 import {
@@ -163,7 +171,15 @@ const StartSweepSchema = z.object({
 
 const ListSweepsQuerySchema = z.object({
   status: z
-    .enum(["pending", "running", "paused", "completed", "failed", "cancelled"])
+    .enum([
+      "pending",
+      "running",
+      "paused",
+      "completed",
+      "failed",
+      "cancelled",
+      "interrupted",
+    ])
     .optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   offset: z.coerce.number().int().min(0).optional(),
@@ -207,6 +223,22 @@ function handleError(error: unknown, c: Context) {
 
   if (error instanceof Error && error.message.includes("not found")) {
     return sendError(c, "NOT_FOUND", error.message, 404);
+  }
+
+  if (
+    error instanceof SweepConflictError ||
+    error instanceof SweepOwnershipError ||
+    error instanceof SweepStopUnconfirmedError
+  ) {
+    return sendConflict(c, error.code, error.message);
+  }
+
+  if (error instanceof SweepRecoveryError) {
+    return sendError(c, error.code, error.message, error.status);
+  }
+
+  if (error instanceof SweepUnavailableError) {
+    return sendError(c, error.code, error.message, 503);
   }
 
   if (error instanceof SweepStateError) {
@@ -549,6 +581,7 @@ ru.get("/sweeps", async (c) => {
       c,
       sessions.map((s) => ({
         id: s.id,
+        ...getSweepExecutionState(s.id),
         repoCount: s.repoCount,
         parallelism: s.parallelism,
         currentPhase: s.currentPhase,
@@ -608,6 +641,7 @@ ru.post("/sweeps", async (c) => {
       "sweep_session",
       {
         id: session.id,
+        ...getSweepExecutionState(session.id),
         repoCount: session.repoCount,
         status: session.status,
         slbApprovalRequired: session.slbApprovalRequired,
@@ -636,6 +670,7 @@ ru.get("/sweeps/:id", async (c) => {
 
     return sendResource(c, "sweep_session", {
       id: session.id,
+      ...getSweepExecutionState(session.id),
       repoCount: session.repoCount,
       parallelism: session.parallelism,
       currentPhase: session.currentPhase,
@@ -702,6 +737,42 @@ ru.post("/sweeps/:id/cancel", async (c) => {
       cancelled: true,
       sessionId: id,
     });
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+ru.get("/sweeps/:id/recovery", (c) => {
+  try {
+    return sendResource(
+      c,
+      "sweep_recovery",
+      inspectSweepRecovery(c.req.param("id")),
+    );
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+ru.post("/sweeps/:id/reconcile", async (c) => {
+  try {
+    const input = z
+      .object({
+        expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+        notes: z.string().trim().min(8).max(2000),
+        acknowledgeStopped: z.literal(true),
+      })
+      .strict()
+      .parse(await c.req.json());
+    return sendResource(
+      c,
+      "sweep_recovery",
+      await reconcileSweepSession(
+        c.req.param("id"),
+        input,
+        resolveSweepActor(c),
+      ),
+    );
   } catch (error) {
     return handleError(error, c);
   }

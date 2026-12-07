@@ -241,3 +241,29 @@ bun run config:validate
 # Run diagnostics
 bun run diagnostics
 ```
+
+## Interrupted fleet sweeps
+
+Fleet sweeps are owned by the gateway that starts their RU processes. Shutdown
+closes admission, interrupts locally owned work, and waits for all parallel
+workers and their direct processes within the overall shutdown deadline. A
+gateway cannot cancel a running sweep owned by another process.
+
+RU can create tmux agents outside its process group. Interrupting its main
+process does not prove those agents stopped, so an interrupted command retains
+the `interrupted` state and reserves its original checkout locations. The Fleet
+page displays the uncertainty and disables ordinary cancellation and approval.
+
+After the local worker settles, open **Sweeps → Review interrupted sweep**.
+Inspect RU, its tmux agents and children on the originating host, and the changes
+in every recorded checkout. Provide review notes and explicitly confirm that
+the work has stopped. Recording the review marks the sweep failed and releases
+its reservations. It preserves plan outcomes and counters; it neither rolls back
+changes nor executes the plans again.
+
+The administrator API exposes `GET /ru/sweeps/:id/recovery` and
+`POST /ru/sweeps/:id/reconcile`. Submit the inspected `expectedRevision`, notes
+between 8 and 2000 characters, and `acknowledgeStopped: true`. Changed evidence,
+an active local owner, or missing original checkout locations prevents release.
+Older running sweeps with no known local owner remain blocked for investigation;
+the gateway does not infer that they stopped after a restart.

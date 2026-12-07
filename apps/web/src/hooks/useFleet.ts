@@ -32,7 +32,8 @@ export type SweepStatus =
   | "paused"
   | "completed"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "interrupted";
 export type PlanApprovalStatus =
   | "pending"
   | "approved"
@@ -92,6 +93,9 @@ export interface SweepSession {
   parallelism: number;
   currentPhase: number;
   status: SweepStatus;
+  localOwner?: boolean;
+  cancellationAvailable?: boolean;
+  interruptionReason?: string;
   reposAnalyzed: number;
   reposPlanned: number;
   reposExecuted: number;
@@ -132,6 +136,21 @@ export interface SweepPlan {
   executedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SweepRecoveryInspection {
+  sessionId: string;
+  expectedRevision: string;
+  state: "blocked" | "review_required" | "resolved";
+  reason: string;
+  repositoryPaths: string[];
+  resolution?: {
+    actor: string;
+    reviewedAt: string;
+    notes: string;
+    acknowledgeStopped: true;
+    previousStatus: "interrupted";
+  };
 }
 
 // ============================================================================
@@ -562,6 +581,45 @@ export function useSweepSession(
 
   const session = mockSweepSessions.find((s) => s.id === sessionId) ?? null;
   return useQuery(`/sweeps/${sessionId}`, session);
+}
+
+export function useSweepRecovery(sessionId: string, enabled: boolean) {
+  const mockMode = useUiStore((state) => state.mockMode);
+  return useServerQuery({
+    queryKey: ["fleet-sweep-recovery", sessionId],
+    queryFn: ({ signal }) =>
+      fetchAPI<SweepRecoveryInspection>(
+        `/sweeps/${encodeURIComponent(sessionId)}/recovery`,
+        { signal },
+      ),
+    enabled: enabled && !mockMode,
+    retry: false,
+  });
+}
+
+export function useReconcileSweep() {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      sessionId: string;
+      expectedRevision: string;
+      notes: string;
+      acknowledgeStopped: true;
+    }) => {
+      if (mockMode)
+        throw new Error("Connect to the live fleet before resolving a sweep");
+      const { sessionId, ...review } = input;
+      return fetchAPI<SweepRecoveryInspection>(
+        `/sweeps/${encodeURIComponent(sessionId)}/reconcile`,
+        { method: "POST", body: JSON.stringify(review) },
+      );
+    },
+    retry: false,
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["fleet-sweep-recovery"] });
+    },
+  });
 }
 
 /**

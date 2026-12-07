@@ -175,6 +175,17 @@ function connect(
       if (url.pathname === "/api/ru/fleet" && !options?.method)
         return resource(repos);
       if (url.pathname === "/api/ru/sweeps") return resource([]);
+      if (
+        url.pathname.startsWith("/api/ru/sweeps/") &&
+        url.pathname.endsWith("/recovery")
+      )
+        return resource({
+          sessionId: url.pathname.split("/")[4],
+          expectedRevision: "a".repeat(64),
+          state: "blocked",
+          reason: "Recovery requires the recorded checkout locations.",
+          repositoryPaths: [],
+        });
       throw new Error(`Unexpected request: ${options?.method ?? "GET"} ${url}`);
     },
   ) as unknown as typeof fetch;
@@ -220,6 +231,201 @@ afterEach(() => {
 });
 
 describe("Fleet sync operator workflow", () => {
+  for (const status of ["running", "interrupted"] as const) {
+    test(`does not offer cancellation of an unowned ${status} sweep`, async () => {
+      const requests = connect(
+        { sessions: [], operations: new Map() },
+        (url) =>
+          url.pathname === "/api/ru/sweeps"
+            ? resource([
+                {
+                  id: "unowned-sweep",
+                  repoCount: 1,
+                  parallelism: 1,
+                  currentPhase: 3,
+                  status,
+                  localOwner: false,
+                  cancellationAvailable: false,
+                  interruptionReason:
+                    status === "interrupted"
+                      ? "RU cleanup is unconfirmed. Inspect external processes."
+                      : undefined,
+                  reposAnalyzed: 1,
+                  reposPlanned: 1,
+                  reposExecuted: 0,
+                  reposFailed: 0,
+                  reposSkipped: 0,
+                  slbApprovalRequired: false,
+                  triggeredBy: "operator",
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+              ])
+            : undefined,
+      );
+      const view = renderPanel({ page: true });
+      await view.findByText("team/alpha");
+      fireEvent.click(view.getByRole("button", { name: /Sweeps/ }));
+      await view.findByText("Active Sweep: unowned-sweep");
+      const cancel = view.getByRole("button", { name: "Cancel" });
+      expect((cancel as HTMLButtonElement).disabled).toBe(true);
+      expect(
+        (view.getByRole("button", { name: "Start Sweep" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+      expect(
+        view.getByText(
+          status === "interrupted"
+            ? /RU cleanup is unconfirmed/
+            : /This gateway does not own the running sweep/,
+        ),
+      ).toBeTruthy();
+      fireEvent.click(cancel);
+      expect(requests.filter((request) => request.method === "POST")).toEqual(
+        [],
+      );
+    });
+  }
+
+  test("shows an unconfirmed sweep stop and refreshes its interrupted state", async () => {
+    let stopped = false;
+    const requests = connect(
+      { sessions: [], operations: new Map() },
+      (url, options) => {
+        if (url.pathname === "/api/ru/sweeps/owned-sweep/cancel") {
+          expect(options?.method).toBe("POST");
+          stopped = true;
+          return failure(
+            "Inspect RU and tmux processes before starting more work",
+          );
+        }
+        if (url.pathname === "/api/ru/sweeps")
+          return resource([
+            {
+              id: "owned-sweep",
+              repoCount: 1,
+              parallelism: 1,
+              currentPhase: 3,
+              status: stopped ? "interrupted" : "running",
+              localOwner: !stopped,
+              cancellationAvailable: !stopped,
+              interruptionReason: stopped ? "Cleanup needs review" : undefined,
+              reposAnalyzed: 1,
+              reposPlanned: 1,
+              reposExecuted: 0,
+              reposFailed: 0,
+              reposSkipped: 0,
+              slbApprovalRequired: false,
+              triggeredBy: "operator",
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            },
+          ]);
+        return undefined;
+      },
+    );
+    const view = renderPanel({ page: true });
+    await view.findByText("team/alpha");
+    fireEvent.click(view.getByRole("button", { name: /Sweeps/ }));
+    await view.findByText("Active Sweep: owned-sweep");
+    fireEvent.click(view.getByRole("button", { name: "Cancel" }));
+    await view.findByRole("alert");
+    await view.findByText("Cleanup needs review");
+    expect(view.getByRole("alert").textContent).toContain(
+      "Inspect RU and tmux processes",
+    );
+    expect(
+      (view.getByRole("button", { name: "Cancel" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+  });
+
+  test("records an interrupted sweep review only after explicit stop and effect confirmation", async () => {
+    let reviewed = false;
+    const requests = connect(
+      { sessions: [], operations: new Map() },
+      (url, options) => {
+        if (url.pathname === "/api/ru/sweeps")
+          return resource([
+            {
+              id: "review-sweep",
+              repoCount: 1,
+              parallelism: 1,
+              currentPhase: 3,
+              status: reviewed ? "failed" : "interrupted",
+              localOwner: false,
+              cancellationAvailable: false,
+              interruptionReason: reviewed
+                ? undefined
+                : "Interrupted RU execution",
+              reposAnalyzed: 1,
+              reposPlanned: 1,
+              reposExecuted: 0,
+              reposFailed: 0,
+              reposSkipped: 0,
+              slbApprovalRequired: false,
+              triggeredBy: "operator",
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            },
+          ]);
+        if (url.pathname === "/api/ru/sweeps/review-sweep/recovery")
+          return resource({
+            sessionId: "review-sweep",
+            expectedRevision: "a".repeat(64),
+            state: reviewed ? "resolved" : "review_required",
+            reason:
+              "Inspect external RU and tmux work before recording this review.",
+            repositoryPaths: ["/repos/original-sweep-checkout"],
+          });
+        if (url.pathname === "/api/ru/sweeps/review-sweep/reconcile") {
+          expect(options?.method).toBe("POST");
+          reviewed = true;
+          return resource({ sessionId: "review-sweep", state: "resolved" });
+        }
+        return undefined;
+      },
+    );
+    const view = renderPanel({ page: true });
+    await view.findByText("team/alpha");
+    fireEvent.click(view.getByRole("button", { name: /Sweeps/ }));
+    const review = await view.findByRole("region", {
+      name: "Interrupted sweep review",
+    });
+    await within(review).findByText("/repos/original-sweep-checkout");
+    fireEvent.change(within(review).getByLabelText("Sweep review notes"), {
+      target: {
+        value:
+          "Confirmed all sweep tmux agents exited and inspected the working tree.",
+      },
+    });
+    const record = within(review).getByRole("button", {
+      name: "Record sweep review",
+    });
+    expect((record as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(
+      within(review).getByLabelText(/I confirmed that this sweep/),
+    );
+    fireEvent.click(record);
+    await view.findByText(
+      /Sweep review recorded. Repository reservations were released/,
+    );
+    expect(
+      requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+    expect(requests.find((request) => request.method === "POST")?.body).toEqual(
+      {
+        expectedRevision: "a".repeat(64),
+        notes:
+          "Confirmed all sweep tmux agents exited and inspected the working tree.",
+        acknowledgeStopped: true,
+      },
+    );
+  });
+
   test("previews selected repositories and tracks the accepted session through completion", async () => {
     const state: Fixture = { sessions: [], operations: new Map() };
     const requests = connect(state, (url, options) => {

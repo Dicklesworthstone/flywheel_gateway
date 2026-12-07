@@ -376,3 +376,17 @@ export function publishSweepCancelled(
     payload,
   );
 }
+
+/** Interruption preserves uncertainty about RU's detached agent processes. */
+export function publishSweepInterrupted(
+  sessionId: string,
+  reason: string,
+): void {
+  const payload = { sessionId, reason };
+  publishEvent(getFleetSweepChannel(), "fleet.sweep_interrupted", payload);
+  publishEvent(
+    getSweepSessionChannel(sessionId),
+    "fleet.sweep_interrupted",
+    payload,
+  );
+}
