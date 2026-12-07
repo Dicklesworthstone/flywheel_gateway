@@ -627,6 +627,13 @@ function AgentAttempts({ step }: { step: PipelineStep }) {
             {attempt.agentId &&
               !attempt.stopped &&
               " · Agent not confirmed stopped"}
+            {typeof attempt.recoveryCheckpointId === "string" && (
+              <>
+                {" "}
+                · Recovery checkpoint{" "}
+                <code>{attempt.recoveryCheckpointId.slice(0, 160)}</code>
+              </>
+            )}
           </li>
         ))}
       </ol>

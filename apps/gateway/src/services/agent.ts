@@ -41,7 +41,11 @@ import {
 import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db, sqlite } from "../db";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
-import { isTerminalState, LifecycleState } from "../models/agent-state";
+import {
+  type AgentFailure,
+  isTerminalState,
+  LifecycleState,
+} from "../models/agent-state";
 import {
   type ContextPackBinding,
   DEFAULT_CONTEXT_BUILDER_CONFIG,
@@ -229,6 +233,109 @@ const historyObservers = new Map<
   { owner: AgentRecord; stop: () => void }
 >();
 
+// The exact managed runtime owns this receipt, even after termination removes
+// its public ID. Never look up another driver or recreate account selection.
+const recoveryCheckpoints = new WeakMap<
+  AgentRecord,
+  Promise<string | undefined>
+>();
+
+function captureRuntimeRecoveryCheckpoint(
+  record: AgentRecord,
+  driver: AgentDriver,
+  code: "AGENT_RUNTIME_ERROR" | "AGENT_ERROR_STATE" | "ACCOUNT_RATE_LIMITED",
+): Promise<string | undefined> {
+  const existing = recoveryCheckpoints.get(record);
+  if (existing) return existing;
+  const agentId = record.agent.id;
+  if (
+    agents.get(agentId) !== record ||
+    agentDrivers.get(agentId) !== driver ||
+    record.agent.driverType !== "sdk" ||
+    driver.driverType !== "sdk" ||
+    !driver.captureCheckpointState
+  ) {
+    return Promise.resolve(undefined);
+  }
+
+  const task = (async () => {
+    try {
+      // The native driver detaches one coherent snapshot synchronously, before
+      // yielding. Its request has already finalized tool outcomes and usage at
+      // the terminal error event. No interrupt or monitor join is required.
+      const snapshot = await captureAgentCheckpointState(agentId, {
+        requireDriverCheckpoint: true,
+      });
+      if (
+        agents.get(agentId) !== record ||
+        agentDrivers.get(agentId) !== driver
+      ) {
+        return undefined;
+      }
+      const checkpoint = await createCheckpoint(agentId, snapshot, {
+        description:
+          "Runtime failure recovery state. Review completed effects before submitting a new instruction.",
+        tags: ["error", "auto", "runtime-recovery", code],
+        compress: true,
+      });
+      return checkpoint.id;
+    } catch (error) {
+      // A capture failure must not hide the original failure or prevent stop.
+      // Driver and storage exceptions may include private launch information.
+      getLogger().warn(
+        {
+          agentId,
+          code:
+            error instanceof CheckpointError
+              ? error.code
+              : "RECOVERY_CHECKPOINT_FAILED",
+        },
+        "Runtime failure checkpoint could not be saved",
+      );
+      return undefined;
+    }
+  })();
+  recoveryCheckpoints.set(record, task);
+  return task;
+}
+
+/**
+ * Join this live runtime's failure checkpoint before its owner releases it.
+ * A saved checkpoint preserves reference state; it never authorizes replay.
+ */
+export async function getAgentRecoveryCheckpoint(
+  agentId: string,
+): Promise<string | undefined> {
+  const record = agents.get(agentId);
+  const driver = agentDrivers.get(agentId);
+  if (!record || !driver) return undefined;
+  const pending = recoveryCheckpoints.get(record);
+  if (pending) return pending;
+  if (
+    record.agent.driverType !== "sdk" ||
+    driver.driverType !== "sdk" ||
+    !driver.captureCheckpointState
+  ) {
+    return undefined;
+  }
+  try {
+    // A pipeline can observe the driver's failure before the queued monitor.
+    // The synchronous event observer normally already owns the capture; this
+    // also covers drivers exposing state without a synchronous error event.
+    const state = await driver.getState(agentId);
+    if (state.activityState === "error") {
+      return captureRuntimeRecoveryCheckpoint(
+        record,
+        driver,
+        "AGENT_ERROR_STATE",
+      );
+    }
+  } catch {
+    // No confirmed failed live state; never fall back to an ambient driver.
+  }
+  return recoveryCheckpoints.get(record);
+}
+
 function getAgentHistoryRecorder(record: AgentRecord): AgentHistoryRecorder {
   let recorder = historyRecorders.get(record);
   if (!recorder) {
@@ -295,10 +402,29 @@ function startHistoryObserver(agentId: string, driver: AgentDriver): void {
     const observer = { owner: record, stop: () => {} };
     observer.stop = driver.onEvent(agentId, (event) => {
       if (
+        event.agentId !== agentId ||
         agents.get(agentId) !== record ||
+        agentDrivers.get(agentId) !== driver ||
         historyObservers.get(agentId) !== observer
       )
         return;
+      if (
+        event.type === "error" ||
+        (event.type === "state_change" && event.newState === "error")
+      ) {
+        // Start before the event iterator or a pipeline can retire the session.
+        // Failed individual tools are not terminal request failures.
+        void captureRuntimeRecoveryCheckpoint(
+          record,
+          driver,
+          event.type === "error"
+            ? event.providerFailure?.code === "rate_limit" &&
+              record.agent.config.accountId !== undefined
+              ? "ACCOUNT_RATE_LIMITED"
+              : "AGENT_RUNTIME_ERROR"
+            : "AGENT_ERROR_STATE",
+        );
+      }
       getAgentHistoryRecorder(record).observe(event);
     });
     historyObservers.set(agentId, observer);
@@ -566,10 +692,37 @@ async function handleAgentEvents(
             log.warn({ err, agentId }, "Failed to mark agent paused");
           }
         } else if (newState === "error") {
+          if (
+            !owner ||
+            agents.get(agentId) !== owner ||
+            event.agentId !== agentId ||
+            agentDrivers.get(agentId) !== drv ||
+            activeMonitors.get(agentId) !== abortController
+          ) {
+            continue;
+          }
+          const recoveryCheckpointId = await captureRuntimeRecoveryCheckpoint(
+            owner,
+            drv,
+            "AGENT_ERROR_STATE",
+          );
+          const currentState = getAgentState(agentId);
+          if (
+            abortController.signal.aborted ||
+            agents.get(agentId) !== owner ||
+            agentDrivers.get(agentId) !== drv ||
+            activeMonitors.get(agentId) !== abortController ||
+            (currentState && isTerminalState(currentState.currentState))
+          ) {
+            continue;
+          }
           try {
             markAgentFailed(agentId, "driver_error", {
               code: "AGENT_ERROR_STATE",
               message: "Agent entered error state",
+              ...(recoveryCheckpointId && {
+                details: { recoveryCheckpointId },
+              }),
             });
           } catch (err) {
             // Ignore invalid transitions (e.g. already failed/terminated)
@@ -670,7 +823,7 @@ async function handleAgentEvents(
           continue;
         }
 
-        let failure = {
+        let failure: AgentFailure = {
           code: "AGENT_RUNTIME_ERROR",
           message:
             event.error instanceof Error
@@ -679,6 +832,14 @@ async function handleAgentEvents(
         };
         const { accountId, workspaceId, workingDirectory, provider } =
           record.agent.config;
+        const recoveryCheckpointId = await captureRuntimeRecoveryCheckpoint(
+          record,
+          drv,
+          accountId !== undefined &&
+            event.providerFailure?.code === "rate_limit"
+            ? "ACCOUNT_RATE_LIMITED"
+            : "AGENT_RUNTIME_ERROR",
+        );
         if (
           accountId !== undefined &&
           event.providerFailure?.code === "rate_limit"
@@ -718,6 +879,9 @@ async function handleAgentEvents(
               );
             }
           }
+        }
+        if (recoveryCheckpointId) {
+          failure.details = { recoveryCheckpointId };
         }
 
         // Account metadata can yield while this exact session is retired or
@@ -3357,6 +3521,8 @@ export async function getAgent(agentId: string): Promise<{
   driver: string;
   createdAt: string;
   lastActivityAt: string;
+  /** Saved reference state, never evidence that the failed prompt is replayable. */
+  recoveryCheckpointId?: string;
   config: {
     workingDirectory: string;
     workspaceId: string;
@@ -3387,6 +3553,16 @@ export async function getAgent(agentId: string): Promise<{
     // Proceed with cached record when driver is unavailable (e.g., mock test record)
   }
   const { agent } = record;
+  const recoveryCheckpointId = await (recoveryCheckpoints.get(record) ??
+    (agent.activityState === "error" && agents.get(agentId) === record
+      ? getAgentRecoveryCheckpoint(agentId)
+      : undefined));
+  if (agents.get(agentId) !== record) {
+    throw new AgentError(
+      "AGENT_NOT_FOUND",
+      "Agent ownership changed while reading its recovery state",
+    );
+  }
 
   return {
     agentId: agent.id,
@@ -3394,6 +3570,7 @@ export async function getAgent(agentId: string): Promise<{
     driver: agent.driverType,
     createdAt: record.createdAt.toISOString(),
     lastActivityAt: agent.lastActivityAt.toISOString(),
+    ...(recoveryCheckpointId && { recoveryCheckpointId }),
     config: {
       workingDirectory: agent.config.workingDirectory,
       workspaceId: agent.config.workspaceId ?? agent.config.workingDirectory,
@@ -3423,13 +3600,15 @@ export async function terminateAgent(
 ): Promise<{
   agentId: string;
   state: "terminating";
+  recoveryCheckpointId?: string;
 }> {
   const log = getLogger();
   const record = agents.get(agentId);
+  const stateOwner = getAgentState(agentId);
 
   if (!record) {
     // Check if agent exists in state machine (e.g. stuck in spawning)
-    const state = getAgentState(agentId);
+    const state = stateOwner;
     if (!state || isTerminalState(state.currentState)) {
       throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
     }
@@ -3440,6 +3619,20 @@ export async function terminateAgent(
   }
 
   const drv = getAgentDriver(agentId);
+  // Join capture before teardown can delete the native conversation/tools.
+  // Capture only reads driver state; it never waits for this termination or
+  // for the monitor, avoiding a request/monitor/termination dependency cycle.
+  const recoveryCheckpointId = await getAgentRecoveryCheckpoint(agentId);
+  if (
+    agents.get(agentId) !== record ||
+    agentDrivers.get(agentId) !== drv ||
+    (!record && getAgentState(agentId) !== stateOwner)
+  ) {
+    throw new AgentError(
+      "AGENT_NOT_FOUND",
+      "Agent ownership changed before termination",
+    );
+  }
 
   // Transition only after resolving the session's owning driver.
   const lifecycle = getAgentState(agentId)?.currentState;
@@ -3471,6 +3664,7 @@ export async function terminateAgent(
     return {
       agentId,
       state: "terminating",
+      ...(recoveryCheckpointId && { recoveryCheckpointId }),
     };
   } catch (error) {
     // If graceful termination failed, attempt force-terminate to avoid orphan
@@ -3495,6 +3689,7 @@ export async function terminateAgent(
         return {
           agentId,
           state: "terminating",
+          ...(recoveryCheckpointId && { recoveryCheckpointId }),
         };
       } catch (forceError) {
         log.error(
@@ -3826,11 +4021,16 @@ async function sendAgentMessage(
     };
   } catch (error) {
     // Create error checkpoint before propagating the error
-    const errorCheckpointState = await captureAgentCheckpointState(agentId);
-    await createErrorCheckpoint(agentId, errorCheckpointState, {
-      errorType: "SEND_FAILED",
-      errorMessage: String(error),
-    });
+    const runtimeCheckpoint = recoveryCheckpoints.get(record);
+    if (runtimeCheckpoint) {
+      await runtimeCheckpoint;
+    } else {
+      const errorCheckpointState = await captureAgentCheckpointState(agentId);
+      await createErrorCheckpoint(agentId, errorCheckpointState, {
+        errorType: "SEND_FAILED",
+        errorMessage: String(error),
+      });
+    }
 
     if (!pausedAgents.has(agentId)) {
       try {

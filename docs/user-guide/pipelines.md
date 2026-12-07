@@ -50,6 +50,14 @@ was stopped, or that no spawn began. Explicitly detached tasks remain running
 after submission, so their `stopped` flag stays false. The trace contains no prompt
 text or credentials and survives a Gateway restart.
 
+When a failed native runtime saves a recovery checkpoint, its attempt also carries
+`recoveryCheckpointId`. The run inspector displays this ID even after the agent
+has been removed. A checkpoint can preserve completed tool results and partial
+context while `stopped` is still false; it does not prove that cleanup succeeded.
+Review the source's effects and cleanup before restoring saved state, then submit
+a new instruction explicitly. The pipeline never replays the failed prompt from
+this receipt.
+
 ### Optional accounts before dispatch
 
 An agent task can use an explicitly ordered list of alternative isolated Claude

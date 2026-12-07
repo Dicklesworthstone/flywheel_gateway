@@ -103,6 +103,13 @@ export type TransitionReason =
   | "driver_error"
   | "resource_limit";
 
+/** Failure details contain durable recovery references, never provider payloads. */
+export interface AgentFailure {
+  code: string;
+  message: string;
+  details?: { recoveryCheckpointId?: string };
+}
+
 /**
  * Record of a state transition.
  */
@@ -118,10 +125,7 @@ export interface StateTransition {
   /** Correlation ID for request tracing */
   correlationId: string;
   /** Error details if transitioning to FAILED */
-  error?: {
-    code: string;
-    message: string;
-  };
+  error?: AgentFailure;
   /** Additional context */
   metadata?: Record<string, unknown>;
 }

@@ -128,6 +128,26 @@ can still be restored.
 
 ### Restoring from Checkpoint
 
+Native SDK failures also create a recovery checkpoint when the owning driver
+can capture its conversation, tool state, and usage. This includes asynchronous
+failures after Send has been acknowledged, even when the ordinary automatic
+checkpoint thresholds have not been reached. The gateway saves that snapshot
+before releasing the failed runtime. Capture failures leave the original error
+and cleanup behavior intact; they do not produce a recovery receipt.
+
+The agent detail response and lifecycle failure details include
+`recoveryCheckpointId` when persistence succeeds. Pipeline task results retain
+the same ID in `error.details.agentAttempts`, including when process cleanup
+could not be confirmed. A saved checkpoint does not prove that the failed task
+made no changes or that its source has stopped. Review completed tool effects
+and any unresolved cleanup before continuing.
+
+The snapshot retains the source workspace, provider, model, and selected account
+binding. Restore imports saved reference state into an idle or paused session;
+it does not resend the failed prompt. Native portable history retains the first
+message and the most recent tail, up to 100 messages, rather than the complete
+provider transcript of an arbitrarily long session.
+
 1. Open session detail
 2. Click **Checkpoints** tab
 3. Select the checkpoint to restore

@@ -22,10 +22,10 @@ async function runRoutingScenario(scenario: string): Promise<void> {
       `
       import assert from "node:assert/strict";
       import { BaseDriver, createDriverOptions, DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
-      const { spawnAgent, sendMessage, getAgent, getManagedAgent, recoverAgent, captureAgentCheckpointState, _clearAgentsForTest, _registerAgentForTest } =
+      const { spawnAgent, sendMessage, getAgent, getManagedAgent, recoverAgent, captureAgentCheckpointState, getAgentRecoveryCheckpoint, terminateAgent, _clearAgentsForTest, _registerAgentForTest } =
         await import(${JSON.stringify(serviceUrl)});
       const { createProfile, getProfile, markVerified, setCooldown } = await import(${JSON.stringify(new URL("../caam/account.service.ts", import.meta.url).href)});
-      const { getAgentState } = await import(${JSON.stringify(new URL("../services/agent-state-machine.ts", import.meta.url).href)});
+      const { getAgentState, onStateChange } = await import(${JSON.stringify(new URL("../services/agent-state-machine.ts", import.meta.url).href)});
       const { createRoutingPolicy, updateRoutingPolicy, listRoutingDecisions } =
         await import(${JSON.stringify(routingUrl)});
       const { upsertRateCard } = await import(${JSON.stringify(costUrl)});
@@ -665,5 +665,279 @@ test("stale monitor errors and mismatched event identities cannot cool or fail a
     assert.equal((await getProfile(profile.id)).status, "verified");
     assert.equal(driver.spawns.length, 1);
     assert.equal(driver.sends.length, 0);
+  `);
+});
+
+async function runNativeRecoveryScenario(scenario: string): Promise<void> {
+  await runRoutingScenario(`
+    const { ClaudeSDKDriver } = await import(${JSON.stringify(new URL("../../../../packages/agent-drivers/src/sdk/claude-driver.ts", import.meta.url).href)});
+    const { getCheckpoint, getAgentCheckpoints, verifyCheckpoint, restoreManagedCheckpoint } =
+      await import(${JSON.stringify(new URL("../services/checkpoint.ts", import.meta.url).href)});
+    const model = "native-recovery-model";
+    const calls = [];
+    const bindings = [];
+    const responses = [];
+    const sdkEvent = (value) => ({ uuid: crypto.randomUUID(), session_id: "11111111-1111-4111-8111-111111111111",
+      parent_tool_use_id: null, ...value });
+    const assistant = (content) => sdkEvent({ type: "assistant", message: {
+      id: "partial-response", model, content, usage: { input_tokens: 12, output_tokens: 8 } } });
+    const toolResult = (failed = false) => sdkEvent({ type: "user", message: { content: [
+      { type: "tool_result", tool_use_id: "write-one", content: "one change completed", is_error: failed } ] } });
+    const success = () => sdkEvent({ type: "result", subtype: "success", is_error: false, result: "Done",
+      usage: { input_tokens: 12, output_tokens: 8 }, modelUsage: { [model]: {
+        inputTokens: 12, outputTokens: 8, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } } });
+    const partial = () => [assistant([
+      { type: "text", text: "Prepared a change." },
+      { type: "tool_use", id: "write-one", name: "Write", input: { file_path: "/tmp/recovery-file", content: "changed" } },
+    ]), toolResult(), new Error("private-provider-failure")];
+    class NativeRecoveryDriver extends ClaudeSDKDriver {
+      captures = [];
+      snapshots = [];
+      stops = [];
+      captureGate;
+      captureEntered;
+      failCapture = false;
+      silentTerminal = false;
+      async doHealthCheck() { return true; }
+      async captureCheckpointState(id) {
+        const snapshot = super.captureCheckpointState(id);
+        this.captures.push(id);
+        this.captureEntered?.();
+        await this.captureGate;
+        if (this.failCapture) throw new Error("private-capture-failure");
+        const value = await snapshot;
+        this.snapshots.push(structuredClone(value));
+        return value;
+      }
+      emitEvent(id, event) {
+        if (this.silentTerminal && (event.type === "error" ||
+          (event.type === "state_change" && event.newState === "error"))) return;
+        super.emitEvent(id, event);
+      }
+      emitFailure(id, eventAgentId = id) {
+        this.emitEvent(id, { type: "error", agentId: eventAgentId, timestamp: new Date(),
+          error: new Error("stale-error"), recoverable: true });
+      }
+      async doTerminate(id) {
+        this.stops.push(id);
+        await super.doTerminate(id);
+      }
+    }
+    const native = new NativeRecoveryDriver({ ...createDriverOptions("sdk", { driverId: "native-recovery" }),
+      stallThresholdMs: 0 }, {
+      apiKey: "ambient-private-key",
+      resolveAccountEnvironment: async (binding) => {
+        bindings.push(structuredClone(binding));
+        return { set: { ANTHROPIC_API_KEY: "isolated-private-key", HOME: "/tmp/isolated-profile",
+          XDG_CONFIG_HOME: "/tmp/isolated-profile/config", CLAUDE_CONFIG_DIR: "/tmp/isolated-profile/claude" }, unset: [] };
+      },
+      query: (args) => {
+        calls.push(args);
+        const messages = responses.shift() ?? partial();
+        return { async *[Symbol.asyncIterator]() {
+          for (const message of messages) {
+            if (message instanceof Error) throw message;
+            yield message;
+          }
+        }, close() {} };
+      },
+    });
+    register(native);
+    await price(model);
+    const waitForState = async (id, expected) => {
+      const until = Date.now() + 1500;
+      while (Date.now() < until) {
+        if ((await native.getState(id)).activityState === expected) return;
+        await Bun.sleep(1);
+      }
+      assert.fail("native runtime did not reach " + expected);
+    };
+    const waitForFailure = async (id) => {
+      const until = Date.now() + 1500;
+      while (Date.now() < until) {
+        if (getAgentState(id)?.currentState === "failed") return;
+        await Bun.sleep(1);
+      }
+      assert.fail("monitor did not publish runtime failure");
+    };
+    ${scenario}
+  `);
+}
+
+test("native runtime recovery is persisted before failure publication and immediate task cleanup", async () => {
+  await runNativeRecoveryScenario(`
+    const selected = await newAccount();
+    await newAccount({ name: "unselected-account" });
+    let releaseCapture;
+    native.captureGate = new Promise(resolve => { releaseCapture = resolve; });
+    const entered = new Promise(resolve => { native.captureEntered = resolve; });
+    const failureEvents = [];
+    const stopEvents = onStateChange(event => {
+      if (event.currentState !== "failed") return;
+      const checkpointId = event.error?.details?.recoveryCheckpointId;
+      assert.ok(checkpointId);
+      assert.ok(sqlite.query("SELECT id FROM checkpoints WHERE id = ?").get(checkpointId),
+        "failure publication must follow durable checkpoint storage");
+      failureEvents.push(event);
+    });
+    const source = await start({ accountId: selected.id, model });
+    const accepted = await sendMessage(source.agentId, "user", "Perform one change");
+    assert.ok(accepted.messageId, "native Send acknowledges before its request fails");
+    await entered;
+    await waitForState(source.agentId, "error");
+    const cleanup = terminateAgent(source.agentId);
+    await Bun.sleep(5);
+    assert.equal(native.stops.length, 0, "cleanup must join the exact in-flight capture");
+    assert.equal(getAgentState(source.agentId).currentState, "executing");
+    releaseCapture();
+    const receipt = await cleanup;
+    stopEvents();
+    assert.ok(receipt.recoveryCheckpointId);
+    assert.equal(failureEvents.length, 1, "error and state-change events share one saved failure");
+    assert.equal(failureEvents[0].error.details.recoveryCheckpointId, receipt.recoveryCheckpointId);
+    assert.equal(native.captures.length, 1);
+    assert.deepEqual(native.stops, [source.agentId]);
+    assert.equal(calls.length, 1, "cleanup never replays the failed prompt");
+    await assert.rejects(native.getState(source.agentId));
+    const saved = await getCheckpoint(receipt.recoveryCheckpointId);
+    assert.equal(saved.agentId, source.agentId);
+    assert.deepEqual(saved.agentConfig, {
+      provider: "claude", model, driver: "sdk", workingDirectory: "/tmp",
+      workspaceId: "routing-workspace", accountId: selected.id,
+    });
+    assert.deepEqual(saved.conversationHistory, JSON.parse(JSON.stringify(native.snapshots[0].conversationHistory)));
+    assert.deepEqual(saved.toolState, native.snapshots[0].toolState);
+    assert.deepEqual(saved.tokenUsage, native.snapshots[0].tokenUsage);
+    assert.equal(saved.toolState.lastTool.output, "one change completed");
+    assert.equal(saved.tokenUsage.totalTokens, 20);
+    assert.ok(saved.tags.includes("runtime-recovery"));
+    for (const secret of ["ambient-private-key", "isolated-private-key", "private-provider-failure", "accountProfileName"])
+      assert.equal(JSON.stringify(saved).includes(secret), false);
+    assert.equal((await verifyCheckpoint(saved.id)).valid, true);
+    assert.equal((await getAgentCheckpoints(source.agentId)).length, 1);
+    const restored = await restoreManagedCheckpoint(source.agentId, saved.id, { createNew: true });
+    assert.equal((await getAgent(restored.sessionId)).config.accountId, selected.id);
+    assert.equal(calls.length, 1, "portable restore imports reference state without executing saved work");
+    assert.ok(bindings.every(binding => binding.accountId === selected.id));
+    await terminateAgent(restored.sessionId);
+  `);
+});
+
+test("native runtime recovery covers driver-error polling before the monitor observes failure", async () => {
+  await runNativeRecoveryScenario(`
+    const selected = await newAccount();
+    native.silentTerminal = true;
+    const source = await start({ accountId: selected.id, model });
+    await sendMessage(source.agentId, "user", "Perform one change");
+    await waitForState(source.agentId, "error");
+    assert.equal(native.captures.length, 0, "fixture withholds terminal events from the monitor");
+    const receipt = await terminateAgent(source.agentId);
+    assert.ok(receipt.recoveryCheckpointId);
+    const saved = await getCheckpoint(receipt.recoveryCheckpointId);
+    assert.equal(saved.agentConfig.accountId, selected.id);
+    assert.equal(saved.toolState.lastTool.output, "one change completed");
+    assert.equal(native.captures.length, 1);
+    assert.equal(calls.length, 1);
+  `);
+});
+
+test("native runtime recovery failures preserve the original failure and still release the session", async () => {
+  for (const failure of ["storage", "capture"]) {
+    await runNativeRecoveryScenario(`
+      const failureMode = ${JSON.stringify(failure)};
+      if (failureMode === "storage") sqlite.exec("CREATE TEMP TRIGGER reject_recovery_checkpoint BEFORE INSERT ON checkpoints " +
+        "BEGIN SELECT RAISE(ABORT, 'private-storage-failure'); END;");
+      else native.failCapture = true;
+      const source = await start({ model });
+      await sendMessage(source.agentId, "user", "Perform one change");
+      await waitForState(source.agentId, "error");
+      await waitForFailure(source.agentId);
+      const failure = getAgentState(source.agentId).history.at(-1).error;
+      assert.equal(failure.code, "AGENT_RUNTIME_ERROR");
+      assert.equal(failure.details?.recoveryCheckpointId, undefined);
+      assert.equal((await getAgent(source.agentId)).recoveryCheckpointId, undefined);
+      assert.equal(await getAgentRecoveryCheckpoint(source.agentId), undefined);
+      const receipt = await terminateAgent(source.agentId);
+      assert.equal(receipt.recoveryCheckpointId, undefined);
+      assert.equal((await getAgentCheckpoints(source.agentId)).length, 0);
+      assert.equal(native.captures.length, 1, "duplicate terminal signals must not repeatedly retry capture");
+      assert.deepEqual(native.stops, [source.agentId]);
+      assert.equal(calls.length, 1);
+    `);
+  }
+});
+
+test("failed native tools followed by successful completion do not create terminal recovery checkpoints", async () => {
+  await runNativeRecoveryScenario(`
+    responses.push([partial()[0], toolResult(true), success()]);
+    const source = await start({ model });
+    await sendMessage(source.agentId, "user", "Inspect and handle a tool failure");
+    await waitForState(source.agentId, "idle");
+    assert.equal(await getAgentRecoveryCheckpoint(source.agentId), undefined);
+    const receipt = await terminateAgent(source.agentId);
+    assert.equal(receipt.recoveryCheckpointId, undefined);
+    assert.equal(native.captures.length, 0);
+    assert.equal((await getAgentCheckpoints(source.agentId)).length, 0);
+    assert.equal(calls.length, 1);
+  `);
+});
+
+test("native runtime recovery never invents an account binding for an unbound session", async () => {
+  await runNativeRecoveryScenario(`
+    await newAccount();
+    const source = await start({ model });
+    await sendMessage(source.agentId, "user", "Perform one change");
+    await waitForState(source.agentId, "error");
+    await waitForFailure(source.agentId);
+    const details = await getAgent(source.agentId);
+    assert.ok(details.recoveryCheckpointId);
+    assert.equal(details.recoveryCheckpointId, await getAgentRecoveryCheckpoint(source.agentId));
+    const receipt = await terminateAgent(source.agentId);
+    const saved = await getCheckpoint(receipt.recoveryCheckpointId);
+    assert.equal(Object.hasOwn(saved.agentConfig, "accountId"), false);
+    assert.equal(bindings.length, 0);
+    assert.equal(JSON.stringify(saved).includes("ambient-private-key"), false);
+    assert.equal(calls.length, 1);
+  `);
+});
+
+test("stale native errors cannot capture a replacement owner or a mismatched event identity", async () => {
+  await runNativeRecoveryScenario(`
+    const source = await start({ model });
+    native.emitFailure(source.agentId, "another-agent");
+    await Bun.sleep(5);
+    assert.equal(native.captures.length, 0);
+    _registerAgentForTest({ id: source.agentId, createdAt: new Date(), driver: native });
+    native.emitFailure(source.agentId);
+    await Bun.sleep(5);
+    assert.equal(native.captures.length, 0);
+    assert.equal((await getAgentCheckpoints(source.agentId)).length, 0);
+    assert.equal(getAgentState(source.agentId).currentState, "ready");
+    assert.equal(calls.length, 0);
+  `);
+});
+
+test("native runtime recovery and termination cannot claim an owner replaced during capture", async () => {
+  await runNativeRecoveryScenario(`
+    let releaseCapture;
+    native.captureGate = new Promise(resolve => { releaseCapture = resolve; });
+    const entered = new Promise(resolve => { native.captureEntered = resolve; });
+    const source = await start({ model });
+    await sendMessage(source.agentId, "user", "Perform one change");
+    await entered;
+    await waitForState(source.agentId, "error");
+    const stopping = terminateAgent(source.agentId);
+    const reading = getAgent(source.agentId);
+    const replacement = new RoutingDriver();
+    await replacement.spawn({ id: source.agentId, provider: "claude", model, workingDirectory: "/tmp" });
+    _registerAgentForTest({ id: source.agentId, createdAt: new Date(), driver: replacement });
+    releaseCapture();
+    await assert.rejects(stopping, error => error.code === "AGENT_NOT_FOUND");
+    await assert.rejects(reading, error => error.code === "AGENT_NOT_FOUND");
+    assert.equal(native.stops.length, 0, "the old termination must not reach either runtime");
+    assert.equal((await replacement.getState(source.agentId)).activityState, "idle");
+    assert.equal((await getAgentCheckpoints(source.agentId)).length, 0);
+    assert.equal((await getAgent(source.agentId)).recoveryCheckpointId, undefined);
+    assert.equal(getAgentState(source.agentId).currentState, "executing");
   `);
 });

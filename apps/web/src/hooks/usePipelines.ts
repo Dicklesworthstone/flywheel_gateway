@@ -86,6 +86,7 @@ export type PipelineStepConfig =
     };
 
 export interface PipelineAgentAttempt {
+  recoveryCheckpointId?: string;
   accountId?: string;
   agentId?: string;
   messageId?: string;

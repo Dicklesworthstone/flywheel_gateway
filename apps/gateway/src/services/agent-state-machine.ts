@@ -7,6 +7,7 @@
 
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import {
+  type AgentFailure,
   getValidTransitions,
   InvalidStateTransitionError,
   isTerminalState,
@@ -39,10 +40,7 @@ export interface StateChangeEvent {
   timestamp: string;
   reason: TransitionReason;
   correlationId: string;
-  error?: {
-    code: string;
-    message: string;
-  };
+  error?: AgentFailure;
 }
 
 /** Maximum history entries to keep per agent */
@@ -170,7 +168,7 @@ export function transitionState(
   agentId: string,
   newState: LifecycleState,
   reason: TransitionReason,
-  error?: { code: string; message: string },
+  error?: AgentFailure,
   metadata?: Record<string, unknown>,
 ): StateTransition {
   const correlationId = getCorrelationId();
@@ -443,7 +441,7 @@ export function markAgentTerminated(agentId: string): StateTransition {
 export function markAgentFailed(
   agentId: string,
   reason: TransitionReason,
-  error: { code: string; message: string },
+  error: AgentFailure,
 ): StateTransition {
   return transitionState(agentId, LifecycleState.FAILED, reason, error);
 }

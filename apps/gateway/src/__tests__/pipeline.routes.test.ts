@@ -3857,6 +3857,101 @@ describe("Pipeline agent tasks", () => {
     expect(subscriptionClosed).toBe(true);
   });
 
+  test("waits for a failure checkpoint before teardown and retains its receipt after reload", async () => {
+    let releaseCapture: ((id: string) => void) | undefined;
+    const capture = spyOn(
+      agentService,
+      "getAgentRecoveryCheckpoint",
+    ).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseCapture = resolve;
+        }),
+    );
+    try {
+      const run = await runPipeline(
+        createTaskPipeline({ accountId: "selected-account" }).id,
+      );
+      await waitUntil(() => send.mock.calls.length === 1);
+      output("A tool changed the checkout before this failure");
+      emit({
+        type: "error",
+        agentId,
+        timestamp: new Date(),
+        error: new Error("Provider failed after tool execution"),
+        recoverable: false,
+      });
+      await waitUntil(() => capture.mock.calls.length === 1);
+      expect(capture).toHaveBeenCalledWith(agentId);
+      expect(terminate).not.toHaveBeenCalled();
+      expect(run.status).toBe("running");
+      releaseCapture?.("chk_durable_failure");
+      await waitUntil(() => run.status !== "running");
+      expect(run.status).toBe("failed");
+      expect(terminate).toHaveBeenCalledWith(agentId, false);
+      expect(storedAttempts(run.id)).toMatchObject([
+        {
+          agentId,
+          accountId: "selected-account",
+          recoveryCheckpointId: "chk_durable_failure",
+          dispatched: true,
+          stopped: true,
+        },
+      ]);
+      _evictPipelineCacheForTesting();
+      expect(
+        getRun(run.id)?.steps[0]?.result?.error?.details?.["agentAttempts"],
+      ).toMatchObject([{ recoveryCheckpointId: "chk_durable_failure" }]);
+      await resumeRun(run.id);
+      expect(getRun(run.id)?.status).toBe("failed");
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseCapture?.("chk_durable_failure");
+      capture.mockRestore();
+    }
+  });
+
+  test("retains a saved checkpoint when failure cleanup cannot confirm termination", async () => {
+    const capture = spyOn(
+      agentService,
+      "getAgentRecoveryCheckpoint",
+    ).mockResolvedValue("chk_cleanup_unconfirmed");
+    terminate.mockRejectedValue(
+      new Error("Cannot confirm process termination"),
+    );
+    try {
+      const run = await runPipeline(createTaskPipeline().id);
+      await waitUntil(() => send.mock.calls.length === 1);
+      emit({
+        type: "error",
+        agentId,
+        timestamp: new Date(),
+        error: new Error("Asynchronous provider failure"),
+        recoverable: false,
+      });
+      await waitUntil(() => run.status !== "running");
+      expect(run.status).toBe("paused");
+      expect(run.error?.code).toBe("RUN_CLEANUP_FAILED");
+      expect(storedAttempts(run.id)).toMatchObject([
+        {
+          recoveryCheckpointId: "chk_cleanup_unconfirmed",
+          status: "cleanup_failed",
+          stopped: false,
+        },
+      ]);
+      _evictPipelineCacheForTesting();
+      expect(
+        getRun(run.id)?.steps[0]?.result?.error?.details?.["agentAttempts"],
+      ).toMatchObject([
+        { recoveryCheckpointId: "chk_cleanup_unconfirmed", stopped: false },
+      ]);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      capture.mockRestore();
+    }
+  });
+
   for (const partial of [false, true]) {
     test(`never retries a dispatched ${partial ? "partial response" : "rate refusal without output"}, even when its code is allowlisted`, async () => {
       const code = partial

@@ -473,6 +473,7 @@ describe("pipeline UI with real gateway routes", () => {
       accountId: `considered-${index}`,
       status: index === 63 ? "failed" : "skipped",
       code: index === 63 ? "ACCOUNT_RATE_LIMITED" : "ACCOUNT_COOLDOWN",
+      ...(index === 63 && { recoveryCheckpointId: "chk_saved_partial_work" }),
     }));
     replaceFetch(async (input, init) => {
       if (String(input).includes(`/${saved.id}/runs`)) {
@@ -543,6 +544,7 @@ describe("pipeline UI with real gateway routes", () => {
     expect(view.getByText("selected-account")).toBeDefined();
     expect(view.getAllByText("ACCOUNT_RATE_LIMITED").length).toBeGreaterThan(0);
     expect(view.getByText("considered-63")).toBeDefined();
+    expect(view.getByText("chk_saved_partial_work")).toBeDefined();
     expect(view.queryByText("considered-64")).toBeNull();
     expect(view.getByText("Showing the first 64 attempts.")).toBeDefined();
     expect(view.getByText(/Review this attempt before retrying/)).toBeDefined();

@@ -59,6 +59,7 @@ import {
   AgentSpawnCleanupError,
   AgentSpawnPreflightError,
   getAgentContextPackBinding,
+  getAgentRecoveryCheckpoint,
   releaseAgentContextRotationBlocker,
   sendMessage,
   spawnAgent,
@@ -156,6 +157,7 @@ interface AgentTaskAttempt {
   accountId?: string;
   agentId?: string;
   messageId?: string;
+  recoveryCheckpointId?: string;
   status: AgentTaskAttemptStatus;
   code?: string;
   /** Set durably before calling Send, whose rejection does not prove no work. */
@@ -1255,6 +1257,9 @@ function copyAgentTaskAttempts(
     ...(attempt.accountId !== undefined && { accountId: attempt.accountId }),
     ...(attempt.agentId !== undefined && { agentId: attempt.agentId }),
     ...(attempt.messageId !== undefined && { messageId: attempt.messageId }),
+    ...(attempt.recoveryCheckpointId !== undefined && {
+      recoveryCheckpointId: attempt.recoveryCheckpointId,
+    }),
     status: attempt.status,
     ...(attempt.code !== undefined && { code: attempt.code }),
     dispatched: attempt.dispatched,
@@ -1296,9 +1301,12 @@ function isAgentTaskJournal(value: unknown): value is AgentTaskJournal {
         AGENT_TASK_ATTEMPT_STATUSES.has(attempt.status) &&
         typeof attempt.dispatched === "boolean" &&
         typeof attempt.stopped === "boolean" &&
-        [attempt.accountId, attempt.agentId, attempt.messageId].every(
-          (id) => id === undefined || typeof id === "string",
-        ) &&
+        [
+          attempt.accountId,
+          attempt.agentId,
+          attempt.messageId,
+          attempt.recoveryCheckpointId,
+        ].every((id) => id === undefined || typeof id === "string") &&
         (attempt.code === undefined ||
           (typeof attempt.code === "string" &&
             /^[A-Z][A-Z0-9_]{0,79}$/.test(attempt.code))),
@@ -2071,9 +2079,26 @@ async function executeAgentTaskAttempt(
   const cleanupAgent = (): Promise<void> => {
     if (!agentId || detached) return Promise.resolve();
     if (!termination) {
-      termination = terminateAgent(agentId, completed)
-        .then(() => {
+      const ownedAgentId = agentId;
+      termination = (async () => {
+        // Join a failing driver's capture before teardown, including errors
+        // observed by this task before the gateway monitor publishes FAILED.
+        try {
+          const checkpointId = await getAgentRecoveryCheckpoint(ownedAgentId);
+          if (checkpointId) attempt.recoveryCheckpointId = checkpointId;
+        } catch (error) {
+          log.warn(
+            { error, agentId: ownedAgentId },
+            "[PIPELINE] Failed to preserve an agent recovery checkpoint",
+          );
+        }
+        return terminateAgent(ownedAgentId, completed);
+      })()
+        .then((receipt) => {
           attempt.stopped = true;
+          if (receipt?.recoveryCheckpointId) {
+            attempt.recoveryCheckpointId = receipt.recoveryCheckpointId;
+          }
         })
         .catch((err: unknown) => {
           log.warn({ err, agentId }, "[PIPELINE] Failed to terminate agent");
