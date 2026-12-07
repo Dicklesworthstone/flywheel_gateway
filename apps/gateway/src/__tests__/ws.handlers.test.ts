@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { eq } from "drizzle-orm";
 import { db, wsEventLog } from "../db";
@@ -129,6 +129,35 @@ function recordingConnection(auth = createInternalAuthContext()) {
 }
 
 describe("durable WebSocket resume", () => {
+  test("continues from a retained cursor with a gap signal when durable replay is unavailable", () => {
+    const hub = new WebSocketHub();
+    setHub(hub);
+    const channel: Channel = { type: "agent:output", agentId: crypto.randomUUID() };
+    const key = channelToString(channel);
+    const anchor = hub.publish(channel, "output.chunk", {});
+    const retained = hub.publish(channel, "output.chunk", {});
+    const known = recordingConnection();
+    const unknown = recordingConnection();
+    const unavailable = spyOn(db, "select").mockImplementation(() => {
+      throw new Error("WebSocket replay storage unavailable");
+    });
+    try {
+      handleWSMessage(known.ws, JSON.stringify({ type: "subscribe", channel: key, cursor: anchor.cursor }));
+      expect(known.frames).toHaveLength(2);
+      expect(known.frames[0]).toMatchObject({ type: "message", message: { id: retained.id } });
+      expect(known.frames[1]).toEqual({ type: "subscribed", channel: key, cursor: retained.cursor, cursorExpired: true });
+
+      handleWSMessage(unknown.ws, JSON.stringify({ type: "subscribe", channel: key, cursor: "unknown" }));
+      expect(unknown.frames).toHaveLength(1);
+      expect(unknown.frames[0]).toMatchObject({ type: "error" });
+      expect(unknown.ws.data.subscriptions.has(key)).toBe(false);
+    } finally {
+      unavailable.mockRestore();
+    }
+    const live = hub.publish(channel, "output.chunk", {});
+    expect(known.frames.at(-1)).toMatchObject({ type: "message", message: { id: live.id } });
+  });
+
   test("pages from durable history into live-only output without skipping a recovered write", () => {
     const channel: Channel = {
       type: "agent:output",

@@ -21,6 +21,7 @@ import {
   getDurableChannelHead,
   persistEvent,
   readEventReplay,
+  type ReplayResult,
 } from "../services/ws-event-log.service";
 import { redactWsPayload } from "../utils/redaction";
 import {
@@ -885,19 +886,30 @@ export class WebSocketHub {
     const memory = this.replay(channel, cursor, limit);
     const channelStr = channelToString(channel);
     const buffer = this.buffers.get(channelStr);
-    if (!memory.expired && durablePageInMemory(channelStr, cursor, memory))
-      return memory;
-
-    const durable = readEventReplay(
-      {
-        connectionId: data.connectionId,
-        ...(data.auth.userId !== undefined && { userId: data.auth.userId }),
-        channel: channelStr,
-        ...(cursor !== "0" && { fromCursor: cursor }),
-      },
-      limit,
-      !memory.expired,
-    );
+    let durable: ReplayResult;
+    try {
+      if (!memory.expired && durablePageInMemory(channelStr, cursor, memory))
+        return memory;
+      durable = readEventReplay(
+        {
+          connectionId: data.connectionId,
+          ...(data.auth.userId !== undefined && { userId: data.auth.userId }),
+          channel: channelStr,
+          ...(cursor !== "0" && { fromCursor: cursor }),
+        },
+        limit,
+        !memory.expired,
+      );
+    } catch (error) {
+      if (memory.expired) throw error;
+      logger.warn(
+        { error, channel: channelStr, connectionId: data.connectionId },
+        "Durable replay unavailable; serving retained events from memory",
+      );
+      // The ring knows this anchor. It cannot confirm whether SQLite has
+      // additional events from another publisher until storage recovers.
+      return { ...memory, expired: true };
+    }
 
     if (durable.retryAfterMs !== undefined) {
       return {
