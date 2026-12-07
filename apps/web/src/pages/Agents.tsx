@@ -107,6 +107,105 @@ interface AgentOutputChunk {
   metadata?: OutputLine["metadata"];
 }
 
+interface RetainedOutputPage {
+  lines: OutputLine[];
+  hasMore: boolean;
+  nextCursor: string;
+}
+
+const INVALID_RETAINED_OUTPUT =
+  "The gateway returned an invalid retained output page. Refresh Output to restart.";
+
+function retainedOutputPosition(cursor: unknown, agentId: string): number {
+  try {
+    if (
+      typeof cursor !== "string" ||
+      cursor.length > 4096 ||
+      !/^retained:[A-Za-z0-9_-]+$/.test(cursor)
+    ) {
+      throw new Error(INVALID_RETAINED_OUTPUT);
+    }
+    const encoded = cursor.slice("retained:".length);
+    const bytes = Uint8Array.from(
+      atob(encoded.replace(/-/g, "+").replace(/_/g, "/")),
+      (character) => character.charCodeAt(0),
+    );
+    const decoded: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded))
+      throw new Error(INVALID_RETAINED_OUTPUT);
+    const payload = decoded as Record<string, unknown>;
+    const position = payload["sortValue"];
+    if (
+      payload["id"] !== agentId ||
+      typeof position !== "number" ||
+      !Number.isSafeInteger(position) ||
+      position < 0 ||
+      typeof payload["createdAt"] !== "number" ||
+      !Number.isFinite(payload["createdAt"])
+    ) {
+      throw new Error(INVALID_RETAINED_OUTPUT);
+    }
+    return position;
+  } catch {
+    throw new Error(INVALID_RETAINED_OUTPUT);
+  }
+}
+
+async function fetchRetainedOutputPage(
+  agentId: string,
+  cursor: string,
+  signal: AbortSignal,
+): Promise<RetainedOutputPage> {
+  const after = cursor ? retainedOutputPosition(cursor, agentId) : 0;
+  const params = new URLSearchParams({ limit: String(MAX_OUTPUT_LINES) });
+  if (cursor) params.set("cursor", cursor);
+  const res = await fetch(
+    `/api/agents/${encodeURIComponent(agentId)}/output?${params}`,
+    { signal },
+  );
+  if (!res.ok)
+    throw new Error(`Failed to load retained output (${res.status}).`);
+  const body: unknown = await res.json();
+  if (!body || typeof body !== "object" || Array.isArray(body))
+    throw new Error(INVALID_RETAINED_OUTPUT);
+  const { data, chunks, hasMore, nextCursor } = body as Record<string, unknown>;
+  const raw = data ?? chunks;
+  if (
+    !Array.isArray(raw) ||
+    raw.length > MAX_OUTPUT_LINES ||
+    typeof hasMore !== "boolean" ||
+    typeof nextCursor !== "string"
+  ) {
+    throw new Error(INVALID_RETAINED_OUTPUT);
+  }
+  const nextPosition = retainedOutputPosition(nextCursor, agentId);
+  let lastPosition = after;
+  const lines = raw.map((value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error(INVALID_RETAINED_OUTPUT);
+    const chunk = value as AgentOutputChunk;
+    const position = retainedOutputPosition(chunk.cursor, agentId);
+    if (
+      position === 0 ||
+      typeof chunk.type !== "string" ||
+      (typeof chunk.content !== "string" &&
+        (!chunk.content ||
+          typeof chunk.content !== "object" ||
+          Array.isArray(chunk.content)))
+    ) {
+      throw new Error(INVALID_RETAINED_OUTPUT);
+    }
+    lastPosition = Math.max(lastPosition, position);
+    // Retained positions survive restarts. Live sequence numbers can repeat,
+    // and a cursor's encoded creation time can change when a page is retried.
+    return { ...toOutputLine(chunk, String(position)), id: String(position) };
+  });
+  if (nextPosition !== lastPosition || (hasMore && nextPosition <= after)) {
+    throw new Error(INVALID_RETAINED_OUTPUT);
+  }
+  return { lines, hasMore, nextCursor };
+}
+
 function toOutputLine(chunk: AgentOutputChunk, fallbackId: string): OutputLine {
   const content = chunk.content ?? chunk.text ?? chunk.data ?? "";
   const timestamp =
@@ -538,8 +637,8 @@ export function AgentsPage() {
 
   const {
     data: agentOutputChunks,
-    error: outputError,
-    refetch: refetchAgentOutput,
+    error: liveOutputError,
+    refetch: refetchLiveAgentOutput,
   } = useQuery({
     queryKey: ["agents", "output", activeAgentId, mockMode],
     queryFn: async ({ signal }): Promise<OutputLine[]> => {
@@ -583,7 +682,7 @@ export function AgentsPage() {
       );
     },
     staleTime: 5_000,
-    enabled: Boolean(activeAgentId),
+    enabled: Boolean(activeAgentId) && (mockMode || runtimeAvailable),
     refetchInterval:
       mockMode || !runtimeAvailable
         ? false
@@ -591,6 +690,76 @@ export function AgentsPage() {
           ? 10_000
           : 2_000,
   });
+
+  const savedOutputAgentId =
+    !mockMode && activeAgent?.runtimeAvailable === false ? activeAgentId : "";
+  const retainedOutputKey = useMemo(
+    () =>
+      ["retained-agent-output", savedOutputAgentId, inventoryFilter] as const,
+    [savedOutputAgentId, inventoryFilter],
+  );
+  const {
+    data: retainedOutput,
+    error: retainedOutputError,
+    hasNextPage: hasMoreRetainedOutput,
+    fetchNextPage: fetchMoreRetainedOutput,
+    refetch: retryRetainedOutput,
+    isFetching: isFetchingRetainedOutput,
+    isLoading: isLoadingRetainedOutput,
+    isFetchNextPageError: retainedPageFailed,
+  } = useInfiniteQuery({
+    queryKey: retainedOutputKey,
+    initialPageParam: "",
+    queryFn: async ({ pageParam, signal }): Promise<RetainedOutputPage> => {
+      const page = await fetchRetainedOutputPage(
+        savedOutputAgentId,
+        pageParam,
+        signal,
+      );
+      if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
+      const previous =
+        queryClient.getQueryData<InfiniteData<RetainedOutputPage, string>>(
+          retainedOutputKey,
+        )?.pages[0];
+      if (
+        pageParam &&
+        previous &&
+        retainedOutputPosition(page.nextCursor, savedOutputAgentId) <
+          retainedOutputPosition(previous.nextCursor, savedOutputAgentId)
+      ) {
+        throw new Error(INVALID_RETAINED_OUTPUT);
+      }
+      return {
+        ...page,
+        lines: mergeOutputLines(
+          pageParam ? (previous?.lines ?? []) : [],
+          page.lines,
+        ),
+      };
+    },
+    getNextPageParam: (page) => (page.hasMore ? page.nextCursor : undefined),
+    // Keep one rolling window, not a growing array of every historical page.
+    // A separate key also excludes saved history from live reconnect refreshes.
+    maxPages: 1,
+    gcTime: 0,
+    staleTime: Number.POSITIVE_INFINITY,
+    enabled: Boolean(savedOutputAgentId),
+    retry: false,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchInterval: false,
+  });
+  const outputError = savedOutputAgentId
+    ? retainedOutputError
+    : liveOutputError;
+  const visibleOutputChunks = savedOutputAgentId
+    ? retainedOutput?.pages[0]?.lines
+    : agentOutputChunks;
+  const refetchAgentOutput = () =>
+    savedOutputAgentId
+      ? queryClient.resetQueries({ queryKey: retainedOutputKey, exact: true })
+      : refetchLiveAgentOutput();
 
   useEffect(() => {
     if (mockMode || !activeAgentId || !runtimeAvailable) return;
@@ -642,8 +811,8 @@ export function AgentsPage() {
   }, [mockMode, activeAgentId, runtimeAvailable, queryClient, subscribe]);
 
   const coalescedOutput = useMemo(
-    () => coalesceOutputLines(agentOutputChunks ?? []),
-    [agentOutputChunks],
+    () => coalesceOutputLines(visibleOutputChunks ?? []),
+    [visibleOutputChunks],
   );
   const [parsedOutput, setParsedOutput] = useState<{
     source: OutputLine[];
@@ -1103,6 +1272,9 @@ export function AgentsPage() {
             {outputError.message}
           </p>
         )}
+        {savedOutputAgentId && isLoadingRetainedOutput && (
+          <output className="muted">Loading retained output…</output>
+        )}
         <div
           style={{
             border: "1px solid var(--border, #2a2f3a)",
@@ -1118,6 +1290,32 @@ export function AgentsPage() {
             autoScroll={true}
           />
         </div>
+        {savedOutputAgentId && (
+          <div style={{ marginBottom: 12 }}>
+            {(hasMoreRetainedOutput || retainedOutputError) && (
+              <button
+                type="button"
+                disabled={isFetchingRetainedOutput}
+                onClick={() =>
+                  void (retainedOutputError && !retainedPageFailed
+                    ? retryRetainedOutput({ cancelRefetch: false })
+                    : fetchMoreRetainedOutput({ cancelRefetch: false }))
+                }
+              >
+                {isFetchingRetainedOutput
+                  ? "Loading retained output…"
+                  : retainedOutputError
+                    ? "Retry retained output"
+                    : "Load more retained output"}
+              </button>
+            )}
+            <p className="muted">
+              The console keeps up to {MAX_OUTPUT_LINES.toLocaleString()}{" "}
+              recently loaded chunks. Refresh Output starts again at the
+              earliest retained output.
+            </p>
+          </div>
+        )}
         {runtimeAvailable && (
           <ContextPackPanel
             key={activeAgentId}

@@ -9,7 +9,7 @@ try {
 } catch {
   // Another web test may already have registered the DOM.
 }
-const { cleanup, fireEvent, render, waitFor } = await import(
+const { act, cleanup, fireEvent, render, waitFor } = await import(
   "@testing-library/react"
 );
 const originalFetch = globalThis.fetch;
@@ -135,11 +135,99 @@ function renderAgents() {
     },
   });
   clients.add(client);
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>
       <AgentsPage />
     </QueryClientProvider>,
   );
+  return { ...view, client };
+}
+
+function retainedCursor(
+  agentId: string,
+  position: number,
+  createdAt = Date.now(),
+) {
+  return (
+    "retained:" +
+    Buffer.from(
+      JSON.stringify({ id: agentId, sortValue: position, createdAt }),
+    ).toString("base64url")
+  );
+}
+
+function retainedChunk(
+  agentId: string,
+  position: number,
+  content: string,
+  sequence = position,
+) {
+  return {
+    cursor: retainedCursor(agentId, position),
+    sequence,
+    timestamp: new Date(Date.UTC(2026, 11, 1) + position).toISOString(),
+    type: "text",
+    content,
+  };
+}
+
+function historyAgent(agentId: string, runtimeAvailable = false) {
+  return {
+    agentId,
+    name: agentId,
+    state: runtimeAvailable ? "idle" : "terminated",
+    driver: runtimeAvailable ? "sdk" : null,
+    runtimeAvailable,
+    metadataSource: runtimeAvailable ? "live" : "saved",
+    createdAt: "2026-12-01T12:00:00.000Z",
+    lastActivityAt: "2026-12-02T12:00:00.000Z",
+  };
+}
+
+interface HistoryRequest {
+  agentId: string;
+  cursor: string | null;
+  signal: AbortSignal | undefined;
+}
+
+function connectHistory(
+  inventory: (url: URL) => ReturnType<typeof historyAgent>[],
+  output: (request: HistoryRequest) => Response | Promise<Response>,
+) {
+  const requests: HistoryRequest[] = [];
+  globalThis.fetch = mock(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input), "http://gateway.test");
+      if (url.pathname === "/api/agents") {
+        return Response.json({ data: inventory(url), hasMore: false });
+      }
+      if (/^\/api\/agents\/[^/]+\/output$/.test(url.pathname)) {
+        expect(url.searchParams.get("limit")).toBe("1000");
+        const request = {
+          agentId: decodeURIComponent(url.pathname.split("/")[3]!),
+          cursor: url.searchParams.get("cursor"),
+          signal: init?.signal ?? undefined,
+        };
+        requests.push(request);
+        return output(request);
+      }
+      if (/^\/api\/agents\/[^/]+$/.test(url.pathname)) {
+        return Response.json({
+          data: {
+            config: { workingDirectory: "/work", workspaceId: "work" },
+            handoffCapabilities: {
+              capture: false,
+              receive: false,
+              ready: false,
+              reason: "Unavailable",
+            },
+          },
+        });
+      }
+      return Response.json({ data: [] });
+    },
+  ) as unknown as typeof fetch;
+  return requests;
 }
 
 beforeEach(() => {
@@ -197,15 +285,13 @@ describe("Agent inventory", () => {
           });
         }
         if (url.pathname.endsWith("/output")) {
+          const agentId = url.pathname.split("/")[3]!;
           return Response.json({
             data: [
-              {
-                id: "retained-output",
-                content: "Retained work from the saved session",
-                timestamp: "2026-12-02T12:00:00.000Z",
-                type: "stdout",
-              },
+              retainedChunk(agentId, 1, "Retained work from the saved session"),
             ],
+            hasMore: false,
+            nextCursor: retainedCursor(agentId, 1),
           });
         }
         if (
@@ -303,6 +389,393 @@ describe("Agent inventory", () => {
     await view.findByText("The gateway returned an invalid agent inventory.");
     expect(
       view.queryByRole("button", { name: "Load older sessions" }),
+    ).toBeNull();
+  });
+});
+
+describe("Saved output pagination", () => {
+  test("keeps retained positions distinct, retries the same page, and restarts history on refresh", async () => {
+    const agentId = "saved-paged";
+    const firstCursor = retainedCursor(agentId, 2);
+    const secondCursor = retainedCursor(agentId, 3);
+    let continuationAttempts = 0;
+    const requests = connectHistory(
+      () => [historyAgent(agentId)],
+      ({ cursor }) => {
+        if (cursor === null) {
+          return Response.json({
+            data: [
+              retainedChunk(agentId, 1, "First retained line", 7),
+              retainedChunk(agentId, 2, "Second retained line", 7),
+            ],
+            hasMore: true,
+            nextCursor: firstCursor,
+          });
+        }
+        if (cursor === firstCursor) {
+          continuationAttempts++;
+          if (continuationAttempts === 1) {
+            return Response.json(
+              { error: { message: "Temporary read failure" } },
+              { status: 503 },
+            );
+          }
+          return Response.json({
+            data: [
+              retainedChunk(agentId, 2, "Second retained line", 7),
+              retainedChunk(agentId, 3, "Third retained line", 7),
+            ],
+            hasMore: true,
+            nextCursor: secondCursor,
+          });
+        }
+        return Response.json({
+          data: [retainedChunk(agentId, 4, "Fourth retained line", 7)],
+          hasMore: false,
+          nextCursor: retainedCursor(agentId, 4),
+        });
+      },
+    );
+    const view = renderAgents();
+    await view.findByText("First retained line");
+    await view.findByText("Second retained line");
+    fireEvent.click(
+      view.getByRole("button", { name: "Load more retained output" }),
+    );
+    await view.findByText("Failed to load retained output (503).");
+    expect(view.getByText("First retained line")).toBeDefined();
+    expect(view.getByText("Second retained line")).toBeDefined();
+    fireEvent.click(
+      view.getByRole("button", { name: "Retry retained output" }),
+    );
+    await view.findByText("Third retained line");
+    expect(view.getAllByText("Second retained line")).toHaveLength(1);
+    expect(requests.map((request) => request.cursor)).toEqual([
+      null,
+      firstCursor,
+      firstCursor,
+    ]);
+    fireEvent.click(
+      view.getByRole("button", { name: "Load more retained output" }),
+    );
+    await view.findByText("Fourth retained line");
+    expect(
+      view.queryByRole("button", { name: "Load more retained output" }),
+    ).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Refresh Output" }));
+    await waitFor(() =>
+      expect(view.getByRole("log").textContent).not.toContain(
+        "Fourth retained line",
+      ),
+    );
+    await view.findByText("First retained line");
+    expect(view.queryByText("Third retained line")).toBeNull();
+    expect(requests.map((request) => request.cursor)).toEqual([
+      null,
+      firstCursor,
+      firstCursor,
+      secondCursor,
+      null,
+    ]);
+  });
+
+  test("rejects foreign, missing, repeated and regressing cursors without losing the accepted window", async () => {
+    const agentId = "saved-invalid-page";
+    const currentCursor = retainedCursor(agentId, 5);
+    const invalidPages = [
+      {
+        data: [retainedChunk(agentId, 6, "Rejected retained fragment")],
+        hasMore: true,
+        nextCursor: retainedCursor("another-agent", 6),
+      },
+      {
+        data: [retainedChunk(agentId, 6, "Rejected retained fragment")],
+        hasMore: true,
+      },
+      {
+        data: [retainedChunk(agentId, 5, "Rejected retained fragment")],
+        hasMore: true,
+        nextCursor: retainedCursor(agentId, 5, Date.now() + 1000),
+      },
+      {
+        data: [retainedChunk(agentId, 4, "Rejected retained fragment")],
+        hasMore: false,
+        nextCursor: retainedCursor(agentId, 4),
+      },
+      {
+        data: [retainedChunk("another-agent", 6, "Rejected retained fragment")],
+        hasMore: false,
+        nextCursor: retainedCursor(agentId, 6),
+      },
+    ];
+    for (const invalidPage of invalidPages) {
+      let repaired = false;
+      const requests = connectHistory(
+        () => [historyAgent(agentId)],
+        ({ cursor }) =>
+          Response.json(
+            cursor === null
+              ? {
+                  data: [retainedChunk(agentId, 5, "Accepted history")],
+                  hasMore: true,
+                  nextCursor: currentCursor,
+                }
+              : repaired
+                ? {
+                    data: [retainedChunk(agentId, 6, "Recovered next page")],
+                    hasMore: false,
+                    nextCursor: retainedCursor(agentId, 6),
+                  }
+                : invalidPage,
+          ),
+      );
+      const view = renderAgents();
+      await view.findByText("Accepted history");
+      fireEvent.click(
+        view.getByRole("button", { name: "Load more retained output" }),
+      );
+      await view.findByText(
+        "The gateway returned an invalid retained output page. Refresh Output to restart.",
+      );
+      expect(view.getByText("Accepted history")).toBeDefined();
+      expect(view.queryByText("Rejected retained fragment")).toBeNull();
+      repaired = true;
+      fireEvent.click(
+        view.getByRole("button", { name: "Retry retained output" }),
+      );
+      await view.findByText("Recovered next page");
+      expect(requests.map((request) => request.cursor)).toEqual([
+        null,
+        currentCursor,
+        currentCursor,
+      ]);
+      cleanup();
+      view.client.clear();
+      clients.delete(view.client);
+    }
+  });
+
+  test("cancels an old session page and starts fresh when selection or inventory filters change", async () => {
+    const firstId = "saved-first";
+    const secondId = "saved-second";
+    const liveId = "live-filtered";
+    const firstCursor = retainedCursor(firstId, 1);
+    let finishOldPage: ((response: Response) => void) | undefined;
+    const requests = connectHistory(
+      (url) => {
+        const filter = url.searchParams.get("runtimeAvailable");
+        if (filter === "true") return [historyAgent(liveId, true)];
+        const saved = [historyAgent(firstId), historyAgent(secondId)];
+        return filter === "false"
+          ? saved
+          : [...saved, historyAgent(liveId, true)];
+      },
+      ({ agentId, cursor }) => {
+        if (agentId === liveId) {
+          return Response.json({
+            data: [
+              { sequence: 1, type: "text", content: "Live console content" },
+            ],
+          });
+        }
+        if (agentId === firstId && cursor !== null) {
+          return new Promise<Response>((resolve) => {
+            finishOldPage = resolve;
+          });
+        }
+        return Response.json({
+          data: [
+            retainedChunk(
+              agentId,
+              1,
+              agentId === firstId
+                ? "First session start"
+                : "Second session start",
+            ),
+          ],
+          hasMore: agentId === firstId,
+          nextCursor:
+            agentId === firstId ? firstCursor : retainedCursor(secondId, 1),
+        });
+      },
+    );
+    const view = renderAgents();
+    await view.findByText("First session start");
+    fireEvent.click(
+      view.getByRole("button", { name: "Load more retained output" }),
+    );
+    await waitFor(() => expect(finishOldPage).toBeDefined());
+    const pending = requests.find((request) => request.cursor === firstCursor)!;
+    fireEvent.click(view.getAllByRole("button", { name: "Inspect" })[1]!);
+    await view.findByText("Second session start");
+    await waitFor(() => expect(pending.signal?.aborted).toBe(true));
+    await act(async () => {
+      finishOldPage?.(
+        Response.json({
+          data: [retainedChunk(firstId, 2, "Late first-session page")],
+          hasMore: false,
+          nextCursor: retainedCursor(firstId, 2),
+        }),
+      );
+    });
+    expect(view.queryByText("Late first-session page")).toBeNull();
+    expect(view.queryByText("First session start")).toBeNull();
+    expect(
+      requests
+        .filter((request) => request.agentId === secondId)
+        .map((request) => request.cursor),
+    ).toEqual([null]);
+    await waitFor(() =>
+      expect(
+        view.client.getQueryCache().find({
+          queryKey: ["retained-agent-output", firstId, "all"],
+          exact: true,
+        }),
+      ).toBeUndefined(),
+    );
+    fireEvent.change(view.getByLabelText("Agent inventory"), {
+      target: { value: "live" },
+    });
+    await view.findByText("Live console content");
+    expect(
+      view.queryByRole("button", { name: "Load more retained output" }),
+    ).toBeNull();
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(false);
+    fireEvent.change(view.getByLabelText("Agent inventory"), {
+      target: { value: "saved" },
+    });
+    await view.findByText("First session start");
+    expect(view.queryByText("Live console content")).toBeNull();
+    expect(view.queryByText("Late first-session page")).toBeNull();
+    expect(
+      requests
+        .filter((request) => request.agentId === firstId)
+        .map((request) => request.cursor),
+    ).toEqual([null, firstCursor, null]);
+  });
+
+  test("isolates pending retained pages when the same agent becomes live and later saved again", async () => {
+    const agentId = "changing-owner";
+    const firstCursor = retainedCursor(agentId, 1);
+    let runtimeAvailable = false;
+    let finishSavedPage: ((response: Response) => void) | undefined;
+    const requests = connectHistory(
+      () => [historyAgent(agentId, runtimeAvailable)],
+      ({ cursor }) => {
+        if (runtimeAvailable) {
+          return Response.json({
+            data: [
+              { sequence: 1, type: "text", content: "Current live output" },
+            ],
+          });
+        }
+        if (cursor !== null) {
+          return new Promise<Response>((resolve) => {
+            finishSavedPage = resolve;
+          });
+        }
+        return Response.json({
+          data: [retainedChunk(agentId, 1, "Retained starting point")],
+          hasMore: true,
+          nextCursor: firstCursor,
+        });
+      },
+    );
+    const view = renderAgents();
+    await view.findByText("Retained starting point");
+    fireEvent.click(
+      view.getByRole("button", { name: "Load more retained output" }),
+    );
+    await waitFor(() => expect(finishSavedPage).toBeDefined());
+    const pending = requests.find((request) => request.cursor === firstCursor)!;
+    runtimeAvailable = true;
+    await act(async () => {
+      await view.client.invalidateQueries({ queryKey: ["agents", "list"] });
+    });
+    await view.findByText("Current live output");
+    expect(view.queryByText("Retained starting point")).toBeNull();
+    await waitFor(() => expect(pending.signal?.aborted).toBe(true));
+    await act(async () => {
+      finishSavedPage?.(
+        Response.json({
+          data: [retainedChunk(agentId, 2, "Late saved output")],
+          hasMore: false,
+          nextCursor: retainedCursor(agentId, 2),
+        }),
+      );
+    });
+    expect(view.queryByText("Late saved output")).toBeNull();
+    expect(
+      view.queryByRole("button", { name: "Load more retained output" }),
+    ).toBeNull();
+    runtimeAvailable = false;
+    await act(async () => {
+      await view.client.invalidateQueries({ queryKey: ["agents", "list"] });
+    });
+    await view.findByText("Retained starting point");
+    expect(view.queryByText("Current live output")).toBeNull();
+    expect(view.queryByText("Late saved output")).toBeNull();
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(requests.map((request) => request.cursor)).toEqual([
+      null,
+      firstCursor,
+      null,
+      null,
+    ]);
+  });
+
+  test("bounds the cached history window while continuing beyond one thousand chunks", async () => {
+    const agentId = "saved-long-history";
+    const firstCursor = retainedCursor(agentId, 700);
+    connectHistory(
+      () => [historyAgent(agentId)],
+      ({ cursor }) =>
+        Response.json({
+          data: Array.from(
+            { length: cursor === null ? 700 : 701 },
+            (_, index) => {
+              const position = cursor === null ? index + 1 : index + 700;
+              return retainedChunk(
+                agentId,
+                position,
+                `Retained chunk ${position}`,
+              );
+            },
+          ),
+          hasMore: cursor === null,
+          nextCursor:
+            cursor === null ? firstCursor : retainedCursor(agentId, 1400),
+        }),
+    );
+    const view = renderAgents();
+    fireEvent.click(
+      await view.findByRole("button", { name: "Load more retained output" }),
+    );
+    type CachedWindow = {
+      pages: Array<{ lines: Array<{ id: string; content: string }> }>;
+      pageParams: string[];
+    };
+    const cached = () =>
+      view.client.getQueryData<CachedWindow>([
+        "retained-agent-output",
+        agentId,
+        "all",
+      ]);
+    await waitFor(() => expect(cached()?.pages[0]?.lines).toHaveLength(1000));
+    expect(cached()?.pages).toHaveLength(1);
+    expect(cached()?.pageParams).toHaveLength(1);
+    const lines = cached()!.pages[0]!.lines;
+    expect(lines[0]?.content).toBe("Retained chunk 401");
+    expect(lines.at(-1)?.content).toBe("Retained chunk 1400");
+    expect(new Set(lines.map((line) => line.id)).size).toBe(1000);
+    expect(
+      view.queryByRole("button", { name: "Load more retained output" }),
     ).toBeNull();
   });
 });

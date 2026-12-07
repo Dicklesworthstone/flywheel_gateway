@@ -82,6 +82,13 @@ history. Selecting a saved session keeps its retained output and checkpoint
 history available. Sending prompts, interrupting, terminating, saving a new live
 checkpoint, and restoring in place require a currently owned runtime.
 
+Use **Load more retained output** to read forward through a saved session's
+available history. The console keeps a rolling window of up to 1,000 loaded
+chunks; **Refresh Output** starts again at the earliest retained output. A failed
+page leaves the current window visible and offers **Retry retained output**.
+Saved output is fetched on demand, and switching sessions or inventory filters
+starts a fresh history view.
+
 The API exposes the same distinction:
 
 | Request or field | Meaning |
