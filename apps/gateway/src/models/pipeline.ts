@@ -76,6 +76,11 @@ export interface AgentTaskConfig {
   workspaceId?: string;
   /** Verified isolated CAAM profile, resolved privately for the task's session */
   accountId?: string;
+  /** Ordered fallback profiles, considered only before the task is dispatched. */
+  accountFailover?: {
+    /** Up to five distinct isolated Claude profiles, excluding accountId. */
+    accountIds: string[];
+  };
   /** Explicit opt-in to model selection when this step creates its session */
   routing?: AgentRoutingOptions;
   /** Provider and model to use for this task */

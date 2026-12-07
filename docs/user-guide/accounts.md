@@ -79,9 +79,10 @@ cannot be selected for this execution path.
    Gateway verifies it again when starting the session.
 
 The selected account does not switch other sessions or the Gateway process's
-credentials. An unavailable selected profile fails the operation; it is not
-replaced by the Gateway's default account. Checkpoints retain the account ID
-and recovery verifies the same binding.
+credentials. An unavailable selected profile fails the operation unless a
+pipeline task explicitly permits fallback accounts as described below. Gateway
+never substitutes its default account. Checkpoints retain the account ID and
+recovery verifies the same binding.
 
 ### Project instructions and settings
 
@@ -139,6 +140,68 @@ Content-Type: application/json
 Pipeline agent-task configuration accepts the same `accountId`. API responses,
 agent configuration, and checkpoints contain the non-sensitive profile ID;
 the resolved credential environment is private to the running driver.
+
+### Optional fallback accounts for pipeline tasks
+
+A pipeline `agent_task` can permit an ordered list of alternate accounts before
+its prompt is sent. Keep the primary in `accountId` and list one to five other
+profile IDs in `accountFailover.accountIds`:
+
+```json
+{
+  "type": "agent_task",
+  "config": {
+    "prompt": "Review the project and report the highest-priority fixes.",
+    "workingDirectory": "/data/projects/example",
+    "workspaceId": "default",
+    "provider": "claude",
+    "driver": "sdk",
+    "accountId": "prof_primary",
+    "accountFailover": {
+      "accountIds": ["prof_secondary", "prof_third"]
+    },
+    "waitForCompletion": true
+  }
+}
+```
+
+Every listed profile must exist, use the isolated source, and belong to the same
+local workspace and Claude provider. IDs must be distinct, and two IDs cannot
+refer to the same isolated CAAM profile name. Gateway checks the whole list
+before starting an agent, even when the primary is available. A missing profile
+or invalid scope fails the task; it is not treated as an unavailable account to
+skip.
+
+Gateway considers the primary first, then the alternatives in their configured
+order, skipping accounts that are unverified, expired, or cooling down. It
+rechecks the selected identity and availability before and after starting each
+session, and the SDK path verifies the selected credential privately. A renamed
+profile fails that identity check even if its replacement has been verified.
+Selection does not activate a vault profile or change another session's login.
+
+A private account-readiness failure can also advance to the next account when
+Gateway has an explicit preflight receipt proving that the driver was never
+asked to start that attempt. A matching error code alone is not enough. Profile
+identity changes, cost-policy failures, and model-routing failures stop the task;
+they are not treated as reasons to switch credentials. With model routing enabled,
+Gateway checks the selected account before evaluating model candidates and reuses
+the verified driver for those checks. Readiness failures do not by themselves
+establish provider throttling or put an account into cooldown.
+
+Each configured account is considered at most once per task invocation. The
+alternatives share the task's timeout, and the general step retry policy cannot
+multiply the account list. The identity pins, attempted-account budget, and
+deadline survive a pause or restart; Resume does not reset them. Run history
+shows the ordered attempts, selected
+account and agent IDs, stable outcome codes, and whether dispatch began and
+cleanup was confirmed.
+
+Fallback applies only before prompt dispatch and requires the task to wait for
+completion; `waitForCompletion: false` is incompatible. Once Gateway starts
+sending the prompt, it does not replay the task on another account, including
+after rate limits, timeouts, or uncertain delivery. Inspect any partial work
+before deciding to start another run. Omitting `accountFailover` preserves the
+single selected account's behavior.
 
 ## Adding a Vault Account
 

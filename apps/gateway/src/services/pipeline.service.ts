@@ -14,6 +14,11 @@ import { hostname } from "node:os";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentEvent, OutputLine } from "@flywheel/agent-drivers";
+import {
+  type IsolatedAccountCandidate,
+  resolveIsolatedAccountCandidates,
+  revalidateIsolatedAccountCandidate,
+} from "../caam/account.service";
 import { sqlite } from "../db";
 import { getLogger } from "../middleware/correlation";
 import {
@@ -52,6 +57,7 @@ import {
 } from "../utils/url-security";
 import {
   AgentSpawnCleanupError,
+  AgentSpawnPreflightError,
   getAgentContextPackBinding,
   releaseAgentContextRotationBlocker,
   sendMessage,
@@ -121,6 +127,8 @@ interface StepExecutionScope {
   loopDepth: number;
   concurrentIterations: boolean;
   path: string[];
+  /** Earliest enclosing control-flow deadline, carried into leaf admission. */
+  deadline?: number;
   checkpoint?: () => void;
 }
 
@@ -159,6 +167,16 @@ interface AgentTaskAttempt {
 interface AgentTaskJournal {
   stepId: string;
   attempts: AgentTaskAttempt[];
+  /** Private admission pins and a deadline survive an explicit Resume. */
+  failover?: {
+    workspaceId: string;
+    provider: "claude";
+    accountIds: string[];
+    deadline: number;
+    candidates?: Array<
+      Pick<IsolatedAccountCandidate, "accountId" | "profileName">
+    >;
+  };
 }
 
 const MAX_AGENT_TASK_ATTEMPTS = 64;
@@ -1268,6 +1286,7 @@ function isAgentTaskJournal(value: unknown): value is AgentTaskJournal {
   const journal = value as Partial<AgentTaskJournal>;
   return (
     typeof journal.stepId === "string" &&
+    (journal.failover === undefined || isAgentTaskFailoverJournal(journal)) &&
     Array.isArray(journal.attempts) &&
     journal.attempts.length <= MAX_AGENT_TASK_ATTEMPTS &&
     journal.attempts.every(
@@ -1289,6 +1308,93 @@ function isAgentTaskJournal(value: unknown): value is AgentTaskJournal {
 
 function agentTaskInvocationKey(scope: StepExecutionScope, stepId: string) {
   return JSON.stringify([...scope.path, stepId]);
+}
+
+function isAgentTaskAccountId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 500 &&
+    value === value.trim()
+  );
+}
+
+function isAgentTaskFailoverJournal(
+  journal: Partial<AgentTaskJournal>,
+): boolean {
+  const policy = journal.failover;
+  if (
+    !policy ||
+    typeof policy !== "object" ||
+    typeof policy.workspaceId !== "string" ||
+    policy.workspaceId.trim().length === 0 ||
+    policy.provider !== "claude" ||
+    !Number.isSafeInteger(policy.deadline) ||
+    policy.deadline <= 0 ||
+    !Array.isArray(policy.accountIds) ||
+    policy.accountIds.length < 2 ||
+    policy.accountIds.length > 6 ||
+    ![...policy.accountIds].every(isAgentTaskAccountId) ||
+    new Set(policy.accountIds).size !== policy.accountIds.length ||
+    !Array.isArray(journal.attempts) ||
+    journal.attempts.length > policy.accountIds.length ||
+    journal.attempts.some(
+      (attempt, index) =>
+        !attempt || attempt.accountId !== policy.accountIds[index],
+    ) ||
+    new Set(journal.attempts.map((attempt) => attempt.accountId)).size !==
+      journal.attempts.length
+  ) {
+    return false;
+  }
+  if (policy.candidates === undefined) return journal.attempts.length === 0;
+  return (
+    Array.isArray(policy.candidates) &&
+    policy.candidates.length === policy.accountIds.length &&
+    policy.candidates.every(
+      (candidate, index) =>
+        candidate &&
+        candidate.accountId === policy.accountIds[index] &&
+        typeof candidate.profileName === "string" &&
+        candidate.profileName.length > 0,
+    ) &&
+    new Set(policy.candidates.map((candidate) => candidate.profileName))
+      .size === policy.candidates.length
+  );
+}
+
+/** Also protect internal callers and saved definitions that bypass API schemas. */
+function validateAgentTaskFailover(config: AgentTaskConfig): void {
+  const policy = config.accountFailover;
+  if (policy === undefined) return;
+  if (
+    !policy ||
+    typeof policy !== "object" ||
+    Array.isArray(policy) ||
+    Object.keys(policy).some((key) => key !== "accountIds") ||
+    !isAgentTaskAccountId(config.accountId) ||
+    !Array.isArray(policy.accountIds) ||
+    policy.accountIds.length < 1 ||
+    policy.accountIds.length > 5 ||
+    ![...policy.accountIds].every(isAgentTaskAccountId) ||
+    new Set([config.accountId, ...policy.accountIds]).size !==
+      policy.accountIds.length + 1 ||
+    (config.provider !== undefined && config.provider !== "claude") ||
+    (config.driver !== undefined && config.driver !== "sdk") ||
+    config.waitForCompletion === false ||
+    (config.workspaceId !== undefined &&
+      (typeof config.workspaceId !== "string" ||
+        config.workspaceId.trim().length === 0)) ||
+    (config.timeout !== undefined &&
+      (!Number.isSafeInteger(config.timeout) ||
+        config.timeout < 1 ||
+        config.timeout > MAX_STEP_TIMEOUT_MS))
+  ) {
+    throw new PipelineExecutionError(
+      "INVALID_PIPELINE",
+      "Account failover requires a primary accountId, one to five distinct fallback IDs, the Claude SDK driver, completion tracking, and a valid task timeout",
+    );
+  }
 }
 
 function getAgentTaskJournal(
@@ -1597,15 +1703,235 @@ async function prepareAgentTaskContext(
   );
 }
 
-/**
- * Execute an agent_task step.
- */
+interface AgentTaskAdmission {
+  journal: AgentTaskJournal;
+  attempt: AgentTaskAttempt;
+  candidate: IsolatedAccountCandidate;
+  workspaceId: string;
+  deadline: number;
+}
+
+/** Consider explicit alternatives only before any prompt is dispatched. */
 async function executeAgentTask(
   config: AgentTaskConfig,
   scope: StepExecutionScope,
   run: PipelineRun,
   stepId: string,
   signal?: AbortSignal,
+  enclosingDeadline?: number,
+): Promise<unknown> {
+  if (config.accountFailover === undefined) {
+    return executeAgentTaskAttempt(config, scope, run, stepId, signal);
+  }
+  validateAgentTaskFailover(config);
+  const journal = getAgentTaskJournal(run, scope, stepId);
+  const accountIds = [
+    config.accountId ?? "",
+    ...config.accountFailover.accountIds,
+  ];
+  const contextWorkspace = scope.context["workspaceId"];
+  const workspaceId =
+    config.workspaceId ??
+    (typeof contextWorkspace === "string" && contextWorkspace.trim()
+      ? contextWorkspace.trim()
+      : undefined) ??
+    config.workingDirectory ??
+    (typeof scope.context["workingDirectory"] === "string"
+      ? scope.context["workingDirectory"]
+      : undefined) ??
+    "/tmp";
+  if (
+    (journal.failover &&
+      (journal.failover.workspaceId !== workspaceId ||
+        !isDeepStrictEqual(journal.failover.accountIds, accountIds))) ||
+    (!journal.failover && journal.attempts.length > 0)
+  ) {
+    throw new AgentTaskExecutionError(
+      new PipelineExecutionError(
+        "RUN_STATE_UNAVAILABLE",
+        "The saved account policy does not match this task; no replacement agent was started",
+      ),
+      journal.attempts,
+      false,
+    );
+  }
+  journal.failover ??= {
+    workspaceId,
+    provider: "claude",
+    accountIds,
+    deadline: Math.min(
+      Date.now() + (config.timeout ?? 3_600_000),
+      enclosingDeadline ?? Infinity,
+    ),
+  };
+  const policy = journal.failover;
+  const controller = new AbortController();
+  const timeoutError = new PipelineExecutionError(
+    "AGENT_TASK_TIMEOUT",
+    "The agent task's shared account admission and execution deadline expired",
+  );
+  let rejectStopped: (error: Error) => void = () => {};
+  const stopped = new Promise<never>((_, reject) => {
+    rejectStopped = reject;
+  });
+  // The task may be awaiting owned-session cleanup when its deadline expires.
+  // Keep that wait settled while observing this admission-only cancellation.
+  void stopped.catch(() => {});
+  const stop = (reason: unknown) => {
+    const error =
+      reason instanceof Error ? reason : new Error("Execution cancelled");
+    controller.abort(error);
+    rejectStopped(error);
+  };
+  const onAbort = () => stop(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  const timeoutId = setTimeout(
+    () => stop(timeoutError),
+    Math.max(0, policy.deadline - Date.now()),
+  );
+  const assertCurrent = () => {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    if (Date.now() >= policy.deadline) {
+      stop(timeoutError);
+      throw timeoutError;
+    }
+  };
+  const read = async <T>(operation: () => Promise<T>): Promise<T> => {
+    assertCurrent();
+    const result = await Promise.race([operation(), stopped]);
+    assertCurrent();
+    return result;
+  };
+  let currentAttempt: AgentTaskAttempt | undefined;
+  try {
+    assertCurrent();
+    // Save the original deadline even if policy resolution is interrupted.
+    persistRunToDb(run);
+    const candidates = await read(() =>
+      resolveIsolatedAccountCandidates(accountIds, workspaceId, "claude"),
+    );
+    const identities = candidates.map(({ accountId, profileName }) => ({
+      accountId,
+      profileName,
+    }));
+    if (
+      policy.candidates !== undefined &&
+      !isDeepStrictEqual(policy.candidates, identities)
+    ) {
+      throw new PipelineExecutionError(
+        "PROFILE_CHANGED",
+        "A configured isolated account identity changed before dispatch",
+      );
+    }
+    policy.candidates = identities;
+    persistRunToDb(run);
+
+    // The prefix already in the durable journal was considered before a pause
+    // or restart. Neither Resume nor a generic retry grants it another turn.
+    for (const candidate of candidates.slice(journal.attempts.length)) {
+      assertCurrent();
+      currentAttempt = {
+        accountId: candidate.accountId,
+        status: "preparing",
+        dispatched: false,
+        stopped: true,
+      };
+      journal.attempts.push(currentAttempt);
+      persistRunToDb(run);
+      const available = await read(() =>
+        revalidateIsolatedAccountCandidate(candidate, workspaceId, "claude"),
+      );
+      if (!available.available) {
+        currentAttempt.status = "skipped";
+        currentAttempt.code =
+          available.unavailableReason === "cooldown"
+            ? "ACCOUNT_COOLDOWN"
+            : available.unavailableReason === "expired"
+              ? "ACCOUNT_EXPIRED"
+              : "PROFILE_NOT_READY";
+        persistRunToDb(run);
+        currentAttempt = undefined;
+        continue;
+      }
+      try {
+        return await executeAgentTaskAttempt(
+          {
+            ...config,
+            workspaceId,
+            accountId: candidate.accountId,
+            provider: "claude",
+            driver: "sdk",
+          },
+          scope,
+          run,
+          stepId,
+          controller.signal,
+          {
+            journal,
+            attempt: currentAttempt,
+            candidate,
+            workspaceId,
+            deadline: policy.deadline,
+          },
+        );
+      } catch (error) {
+        if (
+          !(error instanceof AgentTaskExecutionError) ||
+          !error.retrySafe ||
+          !(error.originalCause instanceof AgentSpawnPreflightError) ||
+          error.originalCause.code !== "PROFILE_NOT_READY"
+        ) {
+          throw error;
+        }
+        // A driver's readiness check can normalize a concurrent rename into
+        // PROFILE_NOT_READY. The explicit clean preflight receipt is necessary
+        // but the admitted identity must still match before advancing.
+        await read(() =>
+          revalidateIsolatedAccountCandidate(candidate, workspaceId, "claude"),
+        );
+        currentAttempt = undefined;
+      }
+    }
+    throw new PipelineExecutionError(
+      "ACCOUNT_CANDIDATES_EXHAUSTED",
+      "None of this task's configured isolated accounts passed admission; no task prompt was dispatched",
+    );
+  } catch (error) {
+    let cause =
+      error instanceof AgentTaskExecutionError ? error.originalCause : error;
+    if (currentAttempt && currentAttempt.status !== "cleanup_failed") {
+      currentAttempt.status = signal?.aborted ? "cancelled" : "failed";
+      currentAttempt.code = agentTaskErrorCode(cause);
+    }
+    try {
+      persistRunToDb(run);
+    } catch {
+      if (agentTaskErrorCode(cause) !== "RUN_CLEANUP_FAILED") {
+        cause = new PipelineExecutionError(
+          "AGENT_TASK_JOURNAL_UNAVAILABLE",
+          "The account attempt outcome could not be saved; inspect the run before starting replacement work",
+        );
+      }
+    }
+    // The policy owns the entire attempt budget. Generic step retries must
+    // never restart its candidate loop, even for pre-dispatch failures.
+    throw new AgentTaskExecutionError(cause, journal.attempts, false);
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onAbort);
+    controller.abort();
+  }
+}
+
+/** Execute one exact account/session, retaining ownership through cleanup. */
+async function executeAgentTaskAttempt(
+  config: AgentTaskConfig,
+  scope: StepExecutionScope,
+  run: PipelineRun,
+  stepId: string,
+  signal?: AbortSignal,
+  admission?: AgentTaskAdmission,
 ): Promise<unknown> {
   const log = getLogger();
   if (signal?.aborted) {
@@ -1613,14 +1939,26 @@ async function executeAgentTask(
   }
 
   const context = scope.context;
-  const journal = getAgentTaskJournal(run, scope, stepId);
-  const attempt: AgentTaskAttempt = {
+  const journal = admission?.journal ?? getAgentTaskJournal(run, scope, stepId);
+  if (!admission && journal.failover !== undefined) {
+    throw new AgentTaskExecutionError(
+      new PipelineExecutionError(
+        "RUN_STATE_UNAVAILABLE",
+        "The saved account policy is missing from this task",
+      ),
+      journal.attempts,
+      false,
+    );
+  }
+  const attempt: AgentTaskAttempt = admission?.attempt ?? {
     ...(config.accountId !== undefined && { accountId: config.accountId }),
     status: "spawning",
     dispatched: false,
     stopped: false,
   };
-  journal.attempts.push(attempt);
+  if (!admission) journal.attempts.push(attempt);
+  attempt.status = "spawning";
+  attempt.stopped = false;
 
   const prompt = substituteVariables(config.prompt, context);
   const workingDirectory =
@@ -1656,11 +1994,17 @@ async function executeAgentTask(
   if (config.model) spawnConfig.model = config.model;
   if (config.driver) spawnConfig.driver = config.driver;
   if (config.systemPrompt) spawnConfig.systemPrompt = config.systemPrompt;
-  if (config.timeout) spawnConfig.timeout = config.timeout;
+  if (admission) {
+    spawnConfig.timeout = Math.max(1, admission.deadline - Date.now());
+  } else if (config.timeout) {
+    spawnConfig.timeout = config.timeout;
+  }
   if (config.maxTokens) spawnConfig.maxTokens = config.maxTokens;
 
   const eventController = new AbortController();
-  const timeoutMs = config.timeout ?? 3_600_000;
+  const timeoutMs = admission
+    ? Math.max(0, admission.deadline - Date.now())
+    : (config.timeout ?? 3_600_000);
   let agentId: string | undefined;
   let spawning: ReturnType<typeof spawnAgent> | undefined;
   let preparing: Promise<SavedContextPack> | undefined;
@@ -1676,19 +2020,53 @@ async function executeAgentTask(
   const stopped = new Promise<never>((_, reject) => {
     rejectStopped = reject;
   });
-  const onAbort = () => {
-    rejectStopped(new Error("Execution cancelled"));
-    eventController.abort();
+  const stop = (error: Error) => {
+    rejectStopped(error);
+    eventController.abort(error);
   };
+  const onAbort = () =>
+    stop(
+      signal?.reason instanceof Error
+        ? signal.reason
+        : new Error("Execution cancelled"),
+    );
   signal?.addEventListener("abort", onAbort, { once: true });
   const timeoutId = setTimeout(() => {
-    rejectStopped(
+    stop(
       Object.assign(new Error(`Agent task timeout after ${timeoutMs}ms`), {
         code: "AGENT_TASK_TIMEOUT",
       }),
     );
-    eventController.abort();
   }, timeoutMs);
+
+  const assertCurrent = () => {
+    if (eventController.signal.aborted) throw eventController.signal.reason;
+    if (admission && Date.now() >= admission.deadline) {
+      throw new PipelineExecutionError(
+        "AGENT_TASK_TIMEOUT",
+        "The agent task's shared deadline expired",
+      );
+    }
+  };
+  const revalidateAdmission = async () => {
+    assertCurrent();
+    if (!admission) return;
+    const candidate = await Promise.race([
+      revalidateIsolatedAccountCandidate(
+        admission.candidate,
+        admission.workspaceId,
+        "claude",
+      ),
+      stopped,
+    ]);
+    assertCurrent();
+    if (!candidate.available) {
+      throw new PipelineExecutionError(
+        "PROFILE_NOT_READY",
+        "The selected isolated account became unavailable before task dispatch",
+      );
+    }
+  };
 
   const cleanupAgent = (): Promise<void> => {
     if (!agentId || detached) return Promise.resolve();
@@ -1709,9 +2087,11 @@ async function executeAgentTask(
   };
 
   try {
+    assertCurrent();
     // Persist ownership uncertainty before starting even an idle session. A
     // rejected spawn is not evidence that its external process was stopped.
     persistRunToDb(run);
+    assertCurrent();
     spawnInvoked = true;
     // Spawning is not cancellable in every driver. Keep execution unsettled
     // until even a late spawn has resolved and its agent has been stopped.
@@ -1729,16 +2109,18 @@ async function executeAgentTask(
         if (error instanceof AgentSpawnCleanupError) {
           agentId = error.agentId;
           attempt.agentId = agentId;
+        } else if (error instanceof AgentSpawnPreflightError) {
+          // This receipt explicitly proves driver.spawn was never invoked.
+          attempt.stopped = true;
         }
         throw error;
       },
     );
     const spawned = await Promise.race([spawning, stopped]);
+    await revalidateAdmission();
 
     if (config.contextPack) {
-      if (eventController.signal.aborted) {
-        throw new Error("Execution cancelled");
-      }
+      assertCurrent();
       preparing = prepareAgentTaskContext(
         spawned.agentId,
         contextPackOwner,
@@ -1749,9 +2131,7 @@ async function executeAgentTask(
       );
       contextPack = await Promise.race([preparing, stopped]);
     }
-    if (eventController.signal.aborted) {
-      throw new Error("Execution cancelled");
-    }
+    assertCurrent();
     const messageOptions = {
       signal: eventController.signal,
       ...(contextPack && {
@@ -1769,13 +2149,14 @@ async function executeAgentTask(
       : {};
 
     const submit = async () => {
-      if (eventController.signal.aborted)
-        throw new Error("Execution cancelled");
+      await revalidateAdmission();
+      assertCurrent();
       // Send may start work before returning, or reject after delivery. This
       // durable marker is the replay boundary, independent of receipts/output.
       attempt.dispatched = true;
       attempt.status = "dispatching";
       persistRunToDb(run);
+      assertCurrent();
       const message = await sendMessage(
         spawned.agentId,
         "user",
@@ -1792,12 +2173,12 @@ async function executeAgentTask(
 
     if (config.waitForCompletion === false) {
       const message = await Promise.race([submit(), stopped]);
-      if (eventController.signal.aborted)
-        throw new Error("Execution cancelled");
+      assertCurrent();
       detached = true;
       releaseAgentContextRotationBlocker(spawned.agentId);
       result = {
         agentId: spawned.agentId,
+        ...(config.accountId !== undefined && { accountId: config.accountId }),
         messageId: message.messageId,
         status: "submitted",
         ...provenance,
@@ -1813,13 +2194,13 @@ async function executeAgentTask(
         Promise.all([submit(), completion]),
         stopped,
       ]);
-      if (eventController.signal.aborted)
-        throw new Error("Execution cancelled");
+      assertCurrent();
       completed = true;
       attempt.status = "completed";
 
       result = {
         agentId: spawned.agentId,
+        ...(config.accountId !== undefined && { accountId: config.accountId }),
         messageId: message.messageId,
         status: "completed",
         ...provenance,
@@ -1837,6 +2218,8 @@ async function executeAgentTask(
       // Only this explicit receipt authorizes stopping a failed spawn's owner.
       agentId = error.agentId;
       attempt.agentId = agentId;
+    } else if (error instanceof AgentSpawnPreflightError) {
+      attempt.stopped = true;
     }
     attempt.status = signal?.aborted ? "cancelled" : "failed";
     attempt.code = agentTaskErrorCode(error);
@@ -4275,6 +4658,10 @@ async function executeStep(
   else signal?.addEventListener("abort", onAbort, { once: true });
   const deadline =
     step.timeout === undefined ? undefined : startTime + step.timeout;
+  const inheritedDeadline = Math.min(
+    deadline ?? Infinity,
+    scope.deadline ?? Infinity,
+  );
   let timeoutError: PipelineExecutionError | undefined;
   const expireDeadline = (): void => {
     if (stepSignal.aborted) return;
@@ -4303,7 +4690,16 @@ async function executeStep(
       if (stepSignal.aborted) {
         throw timeoutError ?? new Error("Execution cancelled");
       }
-      await executeStepsById([id], childSignal ?? stepSignal, childScope);
+      const selectedScope = childScope ?? scope;
+      await executeStepsById([id], childSignal ?? stepSignal, {
+        ...selectedScope,
+        ...(Number.isFinite(inheritedDeadline) && {
+          deadline: Math.min(
+            inheritedDeadline,
+            selectedScope.deadline ?? Infinity,
+          ),
+        }),
+      });
     }
   };
 
@@ -4363,6 +4759,9 @@ async function executeStep(
               run,
               step.id,
               stepSignal,
+              Number.isFinite(inheritedDeadline)
+                ? inheritedDeadline
+                : undefined,
             );
           }
           case "conditional": {
@@ -4582,6 +4981,9 @@ function getRootStepIds(
         "INVALID_PIPELINE",
         `Step ${step.id} has a mismatched configuration type`,
       );
+    }
+    if (step.config.type === "agent_task") {
+      validateAgentTaskFailover(step.config.config);
     }
     const predicates = [step.condition];
     if (step.config.type === "conditional") {
@@ -5189,6 +5591,11 @@ function syncPipelineSchedule(pipeline: Pipeline, now: Date): void {
 export function createPipeline(input: CreatePipelineInput): Pipeline {
   hydratePipelinesAndRunsFromDb();
   validatePipelineTrigger(input.trigger);
+  for (const step of input.steps) {
+    if (step.config.type === "agent_task") {
+      validateAgentTaskFailover(step.config.config);
+    }
+  }
   const log = getLogger();
   const id = generatePipelineId();
 
@@ -5276,6 +5683,11 @@ export function updatePipeline(
           "This pipeline changed since it was loaded. Reload before applying your edit.",
           409,
         );
+      }
+      for (const step of input.steps ?? []) {
+        if (step.config.type === "agent_task") {
+          validateAgentTaskFailover(step.config.config);
+        }
       }
       const previousTrigger = structuredClone(pipeline.trigger);
       const previouslyEnabled = pipeline.enabled;

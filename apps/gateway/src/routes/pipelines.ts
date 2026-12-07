@@ -67,21 +67,71 @@ const pipelines = new Hono<{ Variables: { auth?: AuthContext } }>();
 const StepConfigSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("agent_task"),
-    config: z.object({
-      prompt: z.string().min(1),
-      workingDirectory: z.string().optional(),
-      workspaceId: z.string().trim().min(1).optional(),
-      accountId: z.string().trim().min(1).max(500).optional(),
-      routing: AgentRoutingOptionsSchema.optional(),
-      provider: z.enum(["claude", "codex", "gemini"]).optional(),
-      model: z.string().min(1).optional(),
-      driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),
-      systemPrompt: z.string().optional(),
-      contextPack: ContextPackOptionsSchema.optional(),
-      timeout: z.number().positive().optional(),
-      maxTokens: z.number().positive().optional(),
-      waitForCompletion: z.boolean().optional(),
-    }),
+    config: z
+      .object({
+        prompt: z.string().min(1),
+        workingDirectory: z.string().optional(),
+        workspaceId: z.string().trim().min(1).optional(),
+        accountId: z.string().trim().min(1).max(500).optional(),
+        accountFailover: z
+          .object({
+            accountIds: z
+              .array(z.string().trim().min(1).max(500))
+              .min(1)
+              .max(5),
+          })
+          .strict()
+          .optional(),
+        routing: AgentRoutingOptionsSchema.optional(),
+        provider: z.enum(["claude", "codex", "gemini"]).optional(),
+        model: z.string().min(1).optional(),
+        driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),
+        systemPrompt: z.string().optional(),
+        contextPack: ContextPackOptionsSchema.optional(),
+        timeout: z.number().positive().optional(),
+        maxTokens: z.number().positive().optional(),
+        waitForCompletion: z.boolean().optional(),
+      })
+      .superRefine((config, context) => {
+        const policy = config.accountFailover;
+        if (!policy) return;
+        if (!config.accountId) {
+          context.addIssue({
+            code: "custom",
+            path: ["accountFailover"],
+            message: "Account failover requires a primary accountId",
+          });
+        }
+        if (
+          new Set(policy.accountIds).size !== policy.accountIds.length ||
+          (config.accountId !== undefined &&
+            policy.accountIds.includes(config.accountId))
+        ) {
+          context.addIssue({
+            code: "custom",
+            path: ["accountFailover", "accountIds"],
+            message:
+              "Fallback accounts must be distinct and exclude the primary account",
+          });
+        }
+        if (
+          (config.provider !== undefined && config.provider !== "claude") ||
+          (config.driver !== undefined && config.driver !== "sdk")
+        ) {
+          context.addIssue({
+            code: "custom",
+            path: ["accountFailover"],
+            message: "Account failover requires the Claude SDK driver",
+          });
+        }
+        if (config.waitForCompletion === false) {
+          context.addIssue({
+            code: "custom",
+            path: ["waitForCompletion"],
+            message: "Account failover requires completion tracking",
+          });
+        }
+      }),
   }),
   z.object({
     type: z.literal("conditional"),

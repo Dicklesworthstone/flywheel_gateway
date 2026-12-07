@@ -15,8 +15,10 @@ import {
   runPipeline,
   updatePipeline,
 } from "../../../../gateway/src/services/pipeline.service";
+import { parsePipelineDefinition } from "../../components/pipelines/PipelineEditor";
 import { PipelinesPage } from "../../pages/Pipelines";
 import { useUiStore } from "../../stores/ui";
+import type { AccountProfile } from "../useCAAM";
 import { usePipelineRuns, usePipelines, useRunPipeline } from "../usePipelines";
 
 try {
@@ -85,10 +87,35 @@ function replaceFetch(
   return fetch;
 }
 
-function connectToRoutes() {
-  return replaceFetch(async (input, init) =>
-    app.request(new URL(String(input), "http://gateway.test").toString(), init),
-  );
+function connectToRoutes(profiles?: AccountProfile[]) {
+  return replaceFetch(async (input, init) => {
+    if (profiles && String(input).startsWith("/api/accounts/profiles")) {
+      return Response.json({ data: profiles });
+    }
+    return app.request(
+      new URL(String(input), "http://gateway.test").toString(),
+      init,
+    );
+  });
+}
+
+function profile(
+  id: string,
+  overrides: Partial<AccountProfile> = {},
+): AccountProfile {
+  return {
+    id,
+    name: id,
+    workspaceId: "release",
+    provider: "claude",
+    credentialSource: "isolated",
+    status: "verified",
+    authMode: "oauth_browser",
+    artifacts: { authFilesPresent: true },
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
 }
 
 function definition(steps: CreatePipelineInput["steps"]): CreatePipelineInput {
@@ -201,6 +228,331 @@ describe("pipeline query lifecycle", () => {
 });
 
 describe("pipeline UI with real gateway routes", () => {
+  test("saves explicitly ordered fallback accounts and preserves them through both editors", async () => {
+    const fetch = connectToRoutes([
+      profile("primary"),
+      profile("backup-a"),
+      profile("backup-b", { status: "cooldown" }),
+      profile("foreign", { workspaceId: "other" }),
+      profile("vault", { credentialSource: "vault" }),
+      profile("codex", { provider: "codex" }),
+    ]);
+    const view = render(<PipelinesPage />);
+    await view.findByText("No pipelines yet");
+    fireEvent.click(view.getByRole("button", { name: "New Pipeline" }));
+    fireEvent.change(view.getByLabelText("New pipeline name"), {
+      target: { value: "Account-aware release" },
+    });
+    fireEvent.change(view.getByLabelText("Working directory"), {
+      target: { value: "/projects/release" },
+    });
+    const enable = view.getByLabelText(
+      "Fallback accounts before task starts",
+    ) as HTMLInputElement;
+    expect(enable.checked).toBe(false);
+    expect(enable.disabled).toBe(true);
+    await view.findByText("primary · release (verified)");
+    fireEvent.change(view.getByLabelText("Agent account"), {
+      target: { value: "primary" },
+    });
+    fireEvent.click(enable);
+    const first = view.getByLabelText("Fallback account 1");
+    expect(within(first).queryByText(/foreign/)).toBeNull();
+    expect(within(first).queryByText(/vault/)).toBeNull();
+    expect(within(first).queryByText(/codex/)).toBeNull();
+    expect(
+      (
+        within(first).getByText(
+          "primary · primary (verified)",
+        ) as HTMLOptionElement
+      ).disabled,
+    ).toBe(true);
+    fireEvent.change(first, { target: { value: "backup-a" } });
+    fireEvent.click(view.getByRole("button", { name: "Add fallback account" }));
+    const second = view.getByLabelText("Fallback account 2");
+    expect(
+      (
+        within(second).getByText(
+          "backup-a · backup-a (verified)",
+        ) as HTMLOptionElement
+      ).disabled,
+    ).toBe(true);
+    fireEvent.change(second, { target: { value: "backup-b" } });
+    fireEvent.click(
+      view.getByRole("button", { name: "Move fallback account 2 up" }),
+    );
+    fireEvent.click(
+      view.getByRole("button", { name: "Remove fallback account 2" }),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Add fallback account" }));
+    fireEvent.change(view.getByLabelText("Fallback account 2"), {
+      target: { value: "backup-a" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Definition JSON" }));
+    const textarea = view.getByLabelText(
+      "Pipeline definition JSON",
+    ) as HTMLTextAreaElement;
+    const edited = JSON.parse(textarea.value);
+    expect(edited.steps[0].config.config.accountFailover).toEqual({
+      accountIds: ["backup-b", "backup-a"],
+    });
+    edited.steps[0].config.config.systemPrompt =
+      "Preserve release instructions";
+    fireEvent.change(textarea, { target: { value: JSON.stringify(edited) } });
+    fireEvent.click(view.getByRole("button", { name: "Use form editor" }));
+    expect(
+      (view.getByLabelText("Fallback account 1") as HTMLSelectElement).value,
+    ).toBe("backup-b");
+    fireEvent.click(view.getByRole("button", { name: "Create Pipeline" }));
+    await view.findByText("Account-aware release");
+    const request = fetch.mock.calls.find(
+      ([, init]) => init?.method === "POST",
+    );
+    const sent = JSON.parse(String(request?.[1]?.body));
+    expect(sent.steps[0].config.config).toMatchObject({
+      accountId: "primary",
+      workspaceId: "release",
+      driver: "sdk",
+      provider: "claude",
+      accountFailover: { accountIds: ["backup-b", "backup-a"] },
+      systemPrompt: "Preserve release instructions",
+    });
+    expect(listPipelines().pipelines[0]?.steps[0]?.config).toMatchObject({
+      config: { accountFailover: { accountIds: ["backup-b", "backup-a"] } },
+    });
+  });
+
+  test("retains unavailable fallback IDs when the primary workspace changes and requires an explicit correction", async () => {
+    const saved = createPipeline(
+      definition([
+        {
+          id: "task",
+          name: "Release task",
+          type: "agent_task",
+          config: {
+            type: "agent_task",
+            config: {
+              prompt: "Check release",
+              workspaceId: "release",
+              accountId: "primary",
+              accountFailover: { accountIds: ["missing-account", "backup-a"] },
+            },
+          },
+        },
+      ]),
+    );
+    const fetch = connectToRoutes([
+      profile("primary"),
+      profile("backup-a"),
+      profile("foreign", { workspaceId: "other" }),
+    ]);
+    const view = render(<PipelinesPage />);
+    fireEvent.click(
+      await view.findByRole("button", { name: /Review release/ }),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Edit" }));
+    await view.findByText("foreign · other (verified)");
+    expect(
+      (view.getByLabelText("Fallback account 1") as HTMLSelectElement).value,
+    ).toBe("missing-account");
+    fireEvent.change(view.getByLabelText("Agent account"), {
+      target: { value: "foreign" },
+    });
+    expect(
+      (view.getByLabelText("New session workspace ID") as HTMLInputElement)
+        .value,
+    ).toBe("other");
+    expect(
+      (view.getByLabelText("Fallback account 2") as HTMLSelectElement).value,
+    ).toBe("backup-a");
+    expect(
+      view.getByText("backup-a (unavailable in this workspace)"),
+    ).toBeDefined();
+    fireEvent.click(view.getByRole("button", { name: "Save Pipeline" }));
+    await view.findByText(
+      /Fallback account missing-account is unavailable in this workspace/,
+    );
+    expect(
+      fetch.mock.calls.filter(([, init]) => init?.method === "PUT"),
+    ).toHaveLength(0);
+    fireEvent.click(view.getByRole("button", { name: "Definition JSON" }));
+    const json = view.getByLabelText(
+      "Pipeline definition JSON",
+    ) as HTMLTextAreaElement;
+    expect(
+      JSON.parse(json.value).steps[0].config.config.accountFailover,
+    ).toEqual({
+      accountIds: ["missing-account", "backup-a"],
+    });
+    fireEvent.click(view.getByRole("button", { name: "Use form editor" }));
+    fireEvent.click(
+      view.getByLabelText("Fallback accounts before task starts"),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Save Pipeline" }));
+    await waitFor(() => expect(getPipeline(saved.id)?.version).toBe(2));
+    expect(getPipeline(saved.id)?.steps[0]?.config).toMatchObject({
+      config: { accountId: "foreign", workspaceId: "other" },
+    });
+    expect(
+      (
+        getPipeline(saved.id)?.steps[0]?.config.config as Record<
+          string,
+          unknown
+        >
+      )["accountFailover"],
+    ).toBeUndefined();
+  });
+
+  test("validates fallback JSON without discarding valid policy or other task fields", () => {
+    const config = {
+      prompt: "Review release",
+      accountId: "primary",
+      workspaceId: "release",
+      accountFailover: { accountIds: ["backup-a", "backup-b"] },
+      systemPrompt: "Keep these instructions",
+      routing: { enabled: true, taskType: "review" },
+      model: "claude-sonnet-4-20250514",
+    };
+    const input = (overrides: Record<string, unknown>) => ({
+      ...definition([]),
+      steps: [
+        {
+          id: "task",
+          name: "Task",
+          type: "agent_task",
+          config: { type: "agent_task", config: { ...config, ...overrides } },
+        },
+      ],
+    });
+    expect(
+      parsePipelineDefinition(JSON.stringify(input({}))).steps[0]?.config
+        .config,
+    ).toEqual(config);
+    for (const invalid of [
+      { accountId: "" },
+      { accountFailover: null },
+      { accountFailover: { accountIds: [] } },
+      { accountFailover: { accountIds: [""] } },
+      { accountFailover: { accountIds: ["backup-a", " backup-a "] } },
+      { accountFailover: { accountIds: [" primary "] } },
+      { accountFailover: { accountIds: ["a", "b", "c", "d", "e", "f"] } },
+      { accountFailover: { accountIds: ["a"], replay: true } },
+      { provider: "codex" },
+      { driver: "tmux" },
+      { waitForCompletion: false },
+    ]) {
+      expect(() =>
+        parsePipelineDefinition(JSON.stringify(input(invalid))),
+      ).toThrow();
+    }
+  });
+
+  test("shows bounded operational account attempts from success and failure results without diagnostic payloads", async () => {
+    const saved = createPipeline(
+      definition([gate("review", "Review attempts")]),
+    );
+    const attempt = {
+      accountId: "selected-account",
+      agentId: "selected-agent",
+      status: "completed",
+      dispatched: true,
+      stopped: true,
+      providerError: "private-provider-diagnostic",
+    };
+    const run = {
+      pipelineId: saved.id,
+      pipelineVersion: 1,
+      currentStepIndex: 0,
+      executedStepIds: ["review"],
+      triggeredBy: { type: "user", id: "alice" },
+      startedAt: "2026-01-01T00:00:00.000Z",
+      durationMs: 10,
+    };
+    const failedAttempts = Array.from({ length: 65 }, (_, index) => ({
+      ...attempt,
+      accountId: `considered-${index}`,
+      status: index === 63 ? "failed" : "skipped",
+      code: index === 63 ? "ACCOUNT_RATE_LIMITED" : "ACCOUNT_COOLDOWN",
+    }));
+    replaceFetch(async (input, init) => {
+      if (String(input).includes(`/${saved.id}/runs`)) {
+        return Response.json({
+          data: [
+            {
+              ...run,
+              id: "success-run",
+              status: "completed",
+              steps: [
+                {
+                  ...saved.steps[0],
+                  status: "completed",
+                  result: {
+                    success: true,
+                    durationMs: 10,
+                    output: {
+                      agentAttempts: [attempt],
+                      token: "hidden-output-secret",
+                    },
+                  },
+                },
+              ],
+            },
+            {
+              ...run,
+              id: "failed-run",
+              status: "failed",
+              steps: [
+                {
+                  ...saved.steps[0],
+                  status: "failed",
+                  result: {
+                    success: false,
+                    durationMs: 10,
+                    error: {
+                      code: "ACCOUNT_RATE_LIMITED",
+                      message: "Account is cooling down",
+                      details: {
+                        agentAttempts: failedAttempts,
+                        credential: "hidden-error-secret",
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return app.request(
+        new URL(String(input), "http://gateway.test").toString(),
+        init,
+      );
+    });
+    const view = render(<PipelinesPage />);
+    fireEvent.click(
+      await view.findByRole("button", { name: /Review release/ }),
+    );
+    fireEvent.click(
+      await view.findByRole("button", { name: "View run success-run" }),
+    );
+    fireEvent.click(
+      await view.findByRole("button", { name: "View run failed-run" }),
+    );
+    expect(view.getByText("Account attempts (1)")).toBeDefined();
+    expect(view.getByText("Account attempts (64)")).toBeDefined();
+    expect(view.getByText("selected-account")).toBeDefined();
+    expect(view.getAllByText("ACCOUNT_RATE_LIMITED").length).toBeGreaterThan(0);
+    expect(view.getByText("considered-63")).toBeDefined();
+    expect(view.queryByText("considered-64")).toBeNull();
+    expect(view.getByText("Showing the first 64 attempts.")).toBeDefined();
+    expect(view.getByText(/Review this attempt before retrying/)).toBeDefined();
+    expect(view.container.textContent).not.toContain(
+      "private-provider-diagnostic",
+    );
+    expect(view.container.textContent).not.toContain("hidden-output-secret");
+    expect(view.container.textContent).not.toContain("hidden-error-secret");
+  });
+
   test("round-trips a bead project selector through both editors and can explicitly return to all projects", async () => {
     const input = definition([gate("review", "Review bead work")]);
     input.trigger = {

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentEvent } from "@flywheel/agent-drivers";
 import { Hono } from "hono";
+import * as accountService from "../caam/account.service";
 import { sqlite } from "../db";
 import { authMiddleware } from "../middleware/auth";
 import type {
@@ -130,7 +131,17 @@ async function waitForPipeline(check: () => boolean): Promise<void> {
 function storedTaskState(runId: string): {
   agentTasks?: Record<
     string,
-    { stepId: string; attempts: Array<Record<string, unknown>> }
+    {
+      stepId: string;
+      attempts: Array<Record<string, unknown>>;
+      failover?: {
+        workspaceId: string;
+        provider: string;
+        accountIds: string[];
+        deadline: number;
+        candidates?: Array<{ accountId: string; profileName: string }>;
+      };
+    }
   >;
   executionSettled?: boolean;
 } {
@@ -2826,6 +2837,772 @@ describe("Pipeline agent tasks", () => {
     terminate.mockRestore();
     subscribe.mockRestore();
     releaseRotationBlocker.mockRestore();
+  });
+
+  describe("explicit account fallback", () => {
+    const primary = "account_primary";
+    const secondary = "account_secondary";
+    const third = "account_third";
+    const workspaceId = "configured-workspace";
+    const candidates: accountService.IsolatedAccountCandidate[] = [
+      {
+        accountId: primary,
+        profileName: "private-primary-name",
+        available: true,
+      },
+      {
+        accountId: secondary,
+        profileName: "private-secondary-name",
+        available: true,
+      },
+    ];
+    let resolveCandidates: ReturnType<
+      typeof spyOn<typeof accountService, "resolveIsolatedAccountCandidates">
+    >;
+    let revalidate: ReturnType<
+      typeof spyOn<typeof accountService, "revalidateIsolatedAccountCandidate">
+    >;
+
+    function fallbackPipeline(config: Partial<AgentTaskConfig> = {}) {
+      return createTaskPipeline({
+        workspaceId,
+        accountId: primary,
+        accountFailover: { accountIds: [secondary] },
+        ...config,
+      });
+    }
+
+    function enableBroadRetries(pipelineId: string): void {
+      updatePipeline(pipelineId, {
+        retryPolicy: {
+          maxRetries: 3,
+          initialDelay: 0,
+          maxDelay: 0,
+          retryableErrors: [
+            "PROFILE_NOT_READY",
+            "ACCOUNT_RATE_LIMITED",
+            "AGENT_TASK_TIMEOUT",
+            "ACCOUNT_CANDIDATES_EXHAUSTED",
+            "STEP_FAILED",
+          ],
+        },
+      });
+    }
+
+    beforeEach(() => {
+      spawn.mockResolvedValue({
+        ...spawnResult,
+        provider: "claude",
+        driver: "sdk",
+      });
+      resolveCandidates = spyOn(
+        accountService,
+        "resolveIsolatedAccountCandidates",
+      ).mockResolvedValue(candidates);
+      revalidate = spyOn(
+        accountService,
+        "revalidateIsolatedAccountCandidate",
+      ).mockImplementation(async (candidate) => ({
+        ...candidate,
+        available: true,
+      }));
+    });
+
+    afterEach(() => {
+      resolveCandidates.mockRestore();
+      revalidate.mockRestore();
+    });
+
+    test("validates fallback definitions through both the API and direct service before saving", async () => {
+      const invalid = [
+        { accountId: undefined },
+        { accountFailover: null },
+        { accountFailover: { accountIds: [] } },
+        { accountFailover: { accountIds: [primary] } },
+        { accountFailover: { accountIds: [secondary, secondary] } },
+        { accountFailover: { accountIds: [" "] } },
+        { accountFailover: { accountIds: ["x".repeat(501)] } },
+        { accountFailover: { accountIds: ["a", "b", "c", "d", "e", "f"] } },
+        { accountFailover: { accountIds: [secondary], maxAttempts: 2 } },
+        { provider: "codex" },
+        { driver: "acp" },
+        { waitForCompletion: false },
+      ];
+      const existing = fallbackPipeline();
+      for (const overrides of invalid) {
+        const config = {
+          prompt: "Bound task",
+          accountId: primary,
+          accountFailover: { accountIds: [secondary] },
+          ...overrides,
+        } as AgentTaskConfig;
+        const definition = executionPipeline([
+          {
+            id: "task",
+            name: "Task",
+            type: "agent_task",
+            config: { type: "agent_task", config },
+          },
+        ]);
+        expect(() => createPipeline(definition)).toThrow(
+          "Account failover requires",
+        );
+        expect(() =>
+          updatePipeline(existing.id, { steps: definition.steps }),
+        ).toThrow("Account failover requires");
+        for (const method of ["POST", "PUT"]) {
+          const response = await app.request(
+            method === "POST" ? "/pipelines" : `/pipelines/${existing.id}`,
+            {
+              method,
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(
+                method === "POST" ? definition : { steps: definition.steps },
+              ),
+            },
+          );
+          expect(response.status).toBe(400);
+        }
+      }
+      expect(getPipeline(existing.id)?.version).toBe(1);
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    test("round-trips the ordered policy through create, update, and persisted reads", async () => {
+      const definition = executionPipeline([
+        {
+          id: "task",
+          name: "Task",
+          type: "agent_task",
+          config: {
+            type: "agent_task",
+            config: {
+              prompt: "Bound task",
+              workspaceId,
+              accountId: ` ${primary} `,
+              accountFailover: { accountIds: [` ${secondary} `, third] },
+            },
+          },
+        },
+      ]);
+      const created = await app.request("/pipelines", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(definition),
+      });
+      expect(created.status).toBe(201);
+      const saved = (await created.json()).data;
+      expect(saved.steps[0].config.config).toMatchObject({
+        accountId: primary,
+        accountFailover: { accountIds: [secondary, third] },
+      });
+      saved.steps[0].config.config.accountFailover.accountIds = [
+        third,
+        secondary,
+      ];
+      const updated = await app.request(`/pipelines/${saved.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ steps: saved.steps, version: saved.version }),
+      });
+      expect(updated.status).toBe(200);
+      _evictPipelineCacheForTesting();
+      expect(getPipeline(saved.id)?.steps[0]?.config.config).toMatchObject({
+        accountFailover: { accountIds: [third, secondary] },
+      });
+    });
+
+    test("validates every configured account before spawning even when the primary is available", async () => {
+      resolveCandidates.mockRejectedValue(
+        new accountService.AccountOperationError(
+          "PROFILE_SCOPE_MISMATCH",
+          "A fallback belongs to another workspace",
+          409,
+        ),
+      );
+      const pipeline = fallbackPipeline();
+      enableBroadRetries(pipeline.id);
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => run.status !== "running");
+      expect(run.steps[0]?.result?.error?.code).toBe("PROFILE_SCOPE_MISMATCH");
+      expect(resolveCandidates).toHaveBeenCalledTimes(1);
+      expect(resolveCandidates).toHaveBeenCalledWith(
+        [primary, secondary],
+        workspaceId,
+        "claude",
+      );
+      expect(spawn).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    test("skips cooling accounts and records the exact selected account without exposing private names", async () => {
+      revalidate.mockImplementation(async (candidate) => ({
+        ...candidate,
+        available: candidate.accountId !== primary,
+        ...(candidate.accountId === primary && {
+          unavailableReason: "cooldown" as const,
+        }),
+      }));
+      const run = await runPipeline(fallbackPipeline().id, {
+        params: {
+          accountId: "untrusted-account",
+          workspaceId: "untrusted-workspace",
+        },
+      });
+      await waitUntil(() => send.mock.calls.length === 1);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn.mock.calls[0]?.[0]).toMatchObject({
+        accountId: secondary,
+        workspaceId,
+        provider: "claude",
+        driver: "sdk",
+      });
+      state("idle", "working");
+      output("Fallback response");
+      state("working", "idle");
+      await waitUntil(() => run.status !== "running");
+      expect(run.status).toBe("completed");
+      const result = run.steps[0]?.result?.output;
+      expect(result).toMatchObject({
+        accountId: secondary,
+        agentAttempts: [
+          {
+            accountId: primary,
+            status: "skipped",
+            code: "ACCOUNT_COOLDOWN",
+            dispatched: false,
+            stopped: true,
+          },
+          {
+            accountId: secondary,
+            agentId,
+            status: "completed",
+            dispatched: true,
+            stopped: true,
+          },
+        ],
+      });
+      expect(JSON.stringify(result)).not.toContain("private-primary-name");
+      expect(JSON.stringify(result)).not.toContain("private-secondary-name");
+      expect(
+        storedTaskState(run.id).agentTasks?.[JSON.stringify(["task"])]
+          ?.failover,
+      ).toMatchObject({
+        workspaceId,
+        provider: "claude",
+        accountIds: [primary, secondary],
+      });
+    });
+
+    test("advances only after an exact clean readiness refusal and identity revalidation", async () => {
+      spawn.mockRejectedValueOnce(
+        new agentService.AgentSpawnPreflightError(
+          "PROFILE_NOT_READY",
+          "Verify the selected account",
+          409,
+        ),
+      );
+      const run = await runPipeline(
+        fallbackPipeline({ routing: { enabled: true } }).id,
+      );
+      await waitUntil(() => send.mock.calls.length === 1);
+      expect(spawn.mock.calls.map(([config]) => config.accountId)).toEqual([
+        primary,
+        secondary,
+      ]);
+      expect(
+        revalidate.mock.calls.filter(
+          ([candidate]) => candidate.accountId === primary,
+        ),
+      ).toHaveLength(2);
+      expect(terminate).not.toHaveBeenCalled();
+      state("idle", "working");
+      output("Verified alternative");
+      state("working", "idle");
+      await waitUntil(() => run.status !== "running");
+      expect(run.status).toBe("completed");
+      expect(storedAttempts(run.id)).toMatchObject([
+        {
+          accountId: primary,
+          status: "failed",
+          code: "PROFILE_NOT_READY",
+          dispatched: false,
+          stopped: true,
+        },
+        {
+          accountId: secondary,
+          status: "completed",
+          dispatched: true,
+          stopped: true,
+        },
+      ]);
+    });
+
+    test("does not infer clean startup from an ordinary readiness error or multiply the candidate budget", async () => {
+      spawn.mockRejectedValue(
+        new accountService.AccountOperationError(
+          "PROFILE_NOT_READY",
+          "The SDK refused during startup",
+          409,
+        ),
+      );
+      const pipeline = fallbackPipeline();
+      enableBroadRetries(pipeline.id);
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => run.status !== "running");
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(storedAttempts(run.id)).toMatchObject([
+        {
+          accountId: primary,
+          code: "PROFILE_NOT_READY",
+          dispatched: false,
+          stopped: false,
+        },
+      ]);
+    });
+
+    test("exhausts each configured account once even with an explicit generic retry allowlist", async () => {
+      spawn.mockRejectedValue(
+        new agentService.AgentSpawnPreflightError(
+          "PROFILE_NOT_READY",
+          "Verification failed",
+          409,
+        ),
+      );
+      const pipeline = fallbackPipeline();
+      enableBroadRetries(pipeline.id);
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => run.status !== "running");
+      expect(run.steps[0]?.result?.error?.code).toBe(
+        "ACCOUNT_CANDIDATES_EXHAUSTED",
+      );
+      expect(spawn.mock.calls.map(([config]) => config.accountId)).toEqual([
+        primary,
+        secondary,
+      ]);
+      expect(send).not.toHaveBeenCalled();
+      expect(storedAttempts(run.id)).toHaveLength(2);
+    });
+
+    test("treats a renamed account hidden behind readiness failure as fatal", async () => {
+      spawn.mockRejectedValueOnce(
+        new agentService.AgentSpawnPreflightError(
+          "PROFILE_NOT_READY",
+          "Verification failed",
+          409,
+        ),
+      );
+      revalidate
+        .mockResolvedValueOnce(candidates[0]!)
+        .mockRejectedValueOnce(
+          new accountService.AccountOperationError(
+            "PROFILE_CHANGED",
+            "The profile was renamed",
+            409,
+          ),
+        );
+      const run = await runPipeline(fallbackPipeline().id);
+      await waitUntil(() => run.status !== "running");
+      expect(run.steps[0]?.result?.error?.code).toBe("PROFILE_CHANGED");
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    test("stops the exact idle session when post-spawn identity changes and never selects another account", async () => {
+      revalidate
+        .mockResolvedValueOnce(candidates[0]!)
+        .mockRejectedValueOnce(
+          new accountService.AccountOperationError(
+            "PROFILE_CHANGED",
+            "The profile was renamed",
+            409,
+          ),
+        );
+      const run = await runPipeline(fallbackPipeline().id);
+      await waitUntil(() => run.status !== "running");
+      expect(run.steps[0]?.result?.error?.code).toBe("PROFILE_CHANGED");
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(terminate).toHaveBeenCalledWith(agentId, false);
+      expect(send).not.toHaveBeenCalled();
+      expect(storedAttempts(run.id)).toMatchObject([
+        { accountId: primary, agentId, dispatched: false, stopped: true },
+      ]);
+    });
+
+    test("pauses on unconfirmed idle-session cleanup without advancing the fallback list", async () => {
+      revalidate
+        .mockResolvedValueOnce(candidates[0]!)
+        .mockRejectedValueOnce(
+          new accountService.AccountOperationError(
+            "PROFILE_CHANGED",
+            "The profile was renamed",
+            409,
+          ),
+        );
+      terminate.mockRejectedValue(new Error("Cannot confirm stop"));
+      const run = await runPipeline(fallbackPipeline().id);
+      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+      expect(run.status).toBe("paused");
+      expect(run.error?.code).toBe("RUN_CLEANUP_FAILED");
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(storedAttempts(run.id)).toMatchObject([
+        {
+          accountId: primary,
+          agentId,
+          status: "cleanup_failed",
+          dispatched: false,
+          stopped: false,
+        },
+      ]);
+    });
+
+    test("never switches accounts or replays an empty rate-limit refusal after dispatch", async () => {
+      const pipeline = fallbackPipeline();
+      enableBroadRetries(pipeline.id);
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => send.mock.calls.length === 1);
+      emit({
+        type: "error",
+        agentId,
+        timestamp: new Date(),
+        error: new Error("Claude request was rate limited"),
+        recoverable: false,
+        providerFailure: { code: "rate_limit" },
+      });
+      await waitUntil(() => run.status !== "running");
+      expect(run.steps[0]?.result?.error?.code).toBe("ACCOUNT_RATE_LIMITED");
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(storedAttempts(run.id)).toMatchObject([
+        { accountId: primary, agentId, dispatched: true, stopped: true },
+      ]);
+    });
+
+    for (const code of ["MODEL_ROUTING_UNAVAILABLE", "COST_LIMIT_EXCEEDED"]) {
+      test(`does not interpret ${code} as account readiness`, async () => {
+        spawn.mockRejectedValue(
+          Object.assign(new Error("Admission refused"), { code }),
+        );
+        const run = await runPipeline(
+          fallbackPipeline({ routing: { enabled: true } }).id,
+        );
+        await waitUntil(() => run.status !== "running");
+        expect(run.steps[0]?.result?.error?.code).toBe(code);
+        expect(spawn).toHaveBeenCalledTimes(1);
+        expect(send).not.toHaveBeenCalled();
+      });
+    }
+
+    test("considers the complete bounded list once when every profile is unavailable", async () => {
+      const ids = [primary, secondary, third, "fourth", "fifth", "sixth"];
+      resolveCandidates.mockResolvedValue(
+        ids.map((accountId) => ({
+          accountId,
+          profileName: `profile-${accountId}`,
+          available: false,
+          unavailableReason: "expired" as const,
+        })),
+      );
+      revalidate.mockImplementation(async (candidate) => ({
+        ...candidate,
+        available: false,
+        unavailableReason: "expired",
+      }));
+      const pipeline = fallbackPipeline({
+        accountFailover: { accountIds: ids.slice(1) },
+      });
+      enableBroadRetries(pipeline.id);
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => run.status !== "running");
+      expect(run.steps[0]?.result?.error?.code).toBe(
+        "ACCOUNT_CANDIDATES_EXHAUSTED",
+      );
+      expect(
+        storedAttempts(run.id).map((attempt) => attempt["accountId"]),
+      ).toEqual(ids);
+      expect(
+        storedAttempts(run.id).every(
+          (attempt) => attempt["status"] === "skipped",
+        ),
+      ).toBe(true);
+      expect(resolveCandidates).toHaveBeenCalledTimes(1);
+      expect(revalidate).toHaveBeenCalledTimes(6);
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    test("uses one deadline across account attempts and stops a late idle spawn without dispatch", async () => {
+      resolveCandidates.mockResolvedValue([
+        ...candidates,
+        {
+          accountId: third,
+          profileName: "private-third-name",
+          available: true,
+        },
+      ]);
+      spawn
+        .mockImplementationOnce(async () => {
+          await Bun.sleep(50);
+          throw new agentService.AgentSpawnPreflightError(
+            "PROFILE_NOT_READY",
+            "Verification failed",
+            409,
+          );
+        })
+        .mockImplementationOnce(async () => {
+          await Bun.sleep(80);
+          return { ...spawnResult, provider: "claude", driver: "sdk" };
+        });
+      const pipeline = fallbackPipeline({
+        timeout: 100,
+        accountFailover: { accountIds: [secondary, third] },
+      });
+      enableBroadRetries(pipeline.id);
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+      expect(run.steps[0]?.result?.error?.code).toBe("AGENT_TASK_TIMEOUT");
+      expect(spawn.mock.calls.map(([config]) => config.accountId)).toEqual([
+        primary,
+        secondary,
+      ]);
+      expect(spawn.mock.calls[1]?.[0].timeout).toBeLessThan(100);
+      expect(send).not.toHaveBeenCalled();
+      expect(terminate).toHaveBeenCalledWith(agentId, false);
+      expect(storedAttempts(run.id)).toMatchObject([
+        { accountId: primary, dispatched: false, stopped: true },
+        { accountId: secondary, agentId, dispatched: false, stopped: true },
+      ]);
+    });
+
+    test("Resume retains the candidate budget and late readiness reads cannot rewrite the new owner", async () => {
+      let finishRead:
+        | ((candidate: accountService.IsolatedAccountCandidate) => void)
+        | undefined;
+      revalidate.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRead = resolve;
+          }),
+      );
+      const run = await runPipeline(fallbackPipeline().id);
+      await waitUntil(() => revalidate.mock.calls.length === 1);
+      const originalPolicy = storedTaskState(run.id).agentTasks?.[
+        JSON.stringify(["task"])
+      ]?.failover;
+      pauseRun(run.id);
+      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+      expect(storedAttempts(run.id)).toMatchObject([
+        {
+          accountId: primary,
+          status: "cancelled",
+          dispatched: false,
+          stopped: true,
+        },
+      ]);
+      _evictPipelineCacheForTesting();
+      const resumed = (await resumeRun(run.id))!;
+      await waitUntil(() => send.mock.calls.length === 1);
+      expect(spawn.mock.calls.map(([config]) => config.accountId)).toEqual([
+        secondary,
+      ]);
+      state("idle", "working");
+      output("Resumed on the unused candidate");
+      state("working", "idle");
+      await waitUntil(() => resumed.status !== "running");
+      expect(resumed.status).toBe("completed");
+      const saved = storedTaskState(run.id);
+      finishRead?.(candidates[0]!);
+      await Bun.sleep(1);
+      expect(storedTaskState(run.id)).toEqual(saved);
+      expect(saved.agentTasks?.[JSON.stringify(["task"])]?.failover).toEqual(
+        originalPolicy,
+      );
+      expect(storedAttempts(run.id)).toHaveLength(2);
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    test("Resume cannot respawn the already considered account after confirmed pre-send cleanup", async () => {
+      let finishSpawn:
+        | ((value: Awaited<ReturnType<typeof agentService.spawnAgent>>) => void)
+        | undefined;
+      spawn.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishSpawn = resolve;
+          }),
+      );
+      const run = await runPipeline(fallbackPipeline().id);
+      await waitUntil(() => spawn.mock.calls.length === 1);
+      pauseRun(run.id);
+      finishSpawn?.({ ...spawnResult, provider: "claude", driver: "sdk" });
+      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+      expect(terminate).toHaveBeenCalledWith(agentId, false);
+      await resumeRun(run.id);
+      await waitUntil(() => send.mock.calls.length === 1);
+      expect(spawn.mock.calls.map(([config]) => config.accountId)).toEqual([
+        primary,
+        secondary,
+      ]);
+      state("idle", "working");
+      output("First dispatch after Resume");
+      state("working", "idle");
+      await waitUntil(() => run.status !== "running");
+      expect(run.status).toBe("completed");
+      expect(storedAttempts(run.id)).toMatchObject([
+        {
+          accountId: primary,
+          status: "cancelled",
+          dispatched: false,
+          stopped: true,
+        },
+        {
+          accountId: secondary,
+          status: "completed",
+          dispatched: true,
+          stopped: true,
+        },
+      ]);
+    });
+
+    test("Resume rejects a renamed and reverified saved account before considering an unused fallback", async () => {
+      let finishRead:
+        | ((candidate: accountService.IsolatedAccountCandidate) => void)
+        | undefined;
+      revalidate.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRead = resolve;
+          }),
+      );
+      const run = await runPipeline(fallbackPipeline().id);
+      await waitUntil(() => revalidate.mock.calls.length === 1);
+      pauseRun(run.id);
+      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+      resolveCandidates.mockResolvedValue([
+        { ...candidates[0]!, profileName: "renamed-and-reverified-profile" },
+        candidates[1]!,
+      ]);
+      _evictPipelineCacheForTesting();
+      const resumed = (await resumeRun(run.id))!;
+      await waitUntil(() => resumed.status !== "running");
+      expect(resumed.steps[0]?.result?.error?.code).toBe("PROFILE_CHANGED");
+      expect(spawn).not.toHaveBeenCalled();
+      expect(storedAttempts(run.id)).toHaveLength(1);
+      finishRead?.(candidates[0]!);
+    });
+
+    for (const enclosing of ["task", "step", "parallel"] as const) {
+      test(`Resume preserves the expired ${enclosing} deadline during account preparation`, async () => {
+        let finishRead:
+          | ((candidate: accountService.IsolatedAccountCandidate) => void)
+          | undefined;
+        revalidate.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishRead = resolve;
+            }),
+        );
+        const pipeline = fallbackPipeline({
+          timeout: enclosing === "task" ? 40 : 1000,
+        });
+        if (enclosing === "step") {
+          updatePipeline(pipeline.id, {
+            steps: [{ ...pipeline.steps[0]!, timeout: 40 }, pipeline.steps[1]!],
+          });
+        } else if (enclosing === "parallel") {
+          updatePipeline(pipeline.id, {
+            steps: [
+              {
+                id: "group",
+                name: "Bounded group",
+                type: "parallel",
+                timeout: 40,
+                config: { type: "parallel", config: { steps: ["task"] } },
+              },
+              pipeline.steps[0]!,
+            ],
+          });
+        }
+        const run = await runPipeline(pipeline.id);
+        await waitUntil(() => revalidate.mock.calls.length === 1);
+        const original = storedTaskState(run.id);
+        pauseRun(run.id);
+        await waitUntil(
+          () => storedTaskState(run.id).executionSettled === true,
+        );
+        await Bun.sleep(60);
+        _evictPipelineCacheForTesting();
+        const resumed = (await resumeRun(run.id))!;
+        await waitUntil(() => resumed.status !== "running");
+        expect(resumed.status).toBe("failed");
+        expect(
+          resumed.steps.find((step) => step.id === "task")?.result?.error?.code,
+        ).toBe("AGENT_TASK_TIMEOUT");
+        expect(spawn).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+        expect(resolveCandidates).toHaveBeenCalledTimes(1);
+        const saved = storedTaskState(run.id);
+        expect(
+          Object.values(saved.agentTasks ?? {}).map(
+            (journal) => journal.failover?.deadline,
+          ),
+        ).toEqual(
+          Object.values(original.agentTasks ?? {}).map(
+            (journal) => journal.failover?.deadline,
+          ),
+        );
+        finishRead?.(candidates[0]!);
+      });
+    }
+
+    test("rejects corrupt private policy snapshots instead of resetting identities or attempt budget", async () => {
+      let finishRead:
+        | ((candidate: accountService.IsolatedAccountCandidate) => void)
+        | undefined;
+      revalidate.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRead = resolve;
+          }),
+      );
+      const run = await runPipeline(fallbackPipeline().id);
+      await waitUntil(() => revalidate.mock.calls.length === 1);
+      pauseRun(run.id);
+      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+      const saved = storedTaskState(run.id);
+      const journal = saved.agentTasks?.[JSON.stringify(["task"])];
+      const policy = journal?.failover;
+      expect(policy).toBeDefined();
+      for (const corrupt of [
+        { ...policy, provider: "codex" },
+        { ...policy, workspaceId: "" },
+        { ...policy, accountIds: [secondary, primary] },
+        { ...policy, deadline: null },
+        { ...policy, candidates: undefined },
+        { ...policy, candidates: [candidates[0], candidates[0]] },
+      ]) {
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+          )
+          .run(
+            JSON.stringify({
+              ...saved,
+              agentTasks: {
+                [JSON.stringify(["task"])]: { ...journal, failover: corrupt },
+              },
+            }),
+            run.id,
+          );
+        _evictPipelineCacheForTesting();
+        await expect(resumeRun(run.id)).rejects.toMatchObject({
+          code: "RUN_STATE_UNAVAILABLE",
+        });
+      }
+      expect(spawn).not.toHaveBeenCalled();
+      finishRead?.(candidates[0]!);
+    });
   });
 
   test("waits for real completion and passes all streamed output to later steps", async () => {

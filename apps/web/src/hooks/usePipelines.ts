@@ -57,6 +57,7 @@ export interface AgentTaskConfig {
   workingDirectory?: string;
   workspaceId?: string;
   accountId?: string;
+  accountFailover?: { accountIds: string[] };
   routing?: AgentRoutingOptions;
   provider?: "claude" | "codex" | "gemini";
   driver?: "sdk" | "acp" | "tmux" | "ntm" | "mock";
@@ -84,6 +85,25 @@ export type PipelineStepConfig =
       config: Record<string, unknown>;
     };
 
+export interface PipelineAgentAttempt {
+  accountId?: string;
+  agentId?: string;
+  messageId?: string;
+  status:
+    | "spawning"
+    | "preparing"
+    | "dispatching"
+    | "submitted"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "skipped"
+    | "cleanup_failed";
+  code?: string;
+  dispatched: boolean;
+  stopped: boolean;
+}
+
 export interface PipelineStep {
   id: string;
   name: string;
@@ -108,7 +128,11 @@ export interface PipelineStep {
   result?: {
     success: boolean;
     output?: unknown;
-    error?: { code: string; message: string };
+    error?: {
+      code: string;
+      message: string;
+      details?: Record<string, unknown>;
+    };
     durationMs: number;
   };
 }

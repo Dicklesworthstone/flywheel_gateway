@@ -39,8 +39,10 @@ import { StatusPill } from "../components/ui/StatusPill";
 import {
   type CreatePipelineInput,
   type Pipeline,
+  type PipelineAgentAttempt,
   type PipelineRun,
   type PipelineStatus,
+  type PipelineStep,
   type StepStatus,
   type TriggerType,
   useCancelPipeline,
@@ -558,6 +560,89 @@ interface RunRowProps {
   isLoading: boolean;
 }
 
+const attemptLabels: Record<PipelineAgentAttempt["status"], string> = {
+  spawning: "Starting agent",
+  preparing: "Preparing task",
+  dispatching: "Sending task",
+  submitted: "Task submitted",
+  completed: "Completed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  skipped: "Skipped",
+  cleanup_failed: "Cleanup failed",
+};
+
+function AgentAttempts({ step }: { step: PipelineStep }) {
+  const output = step.result?.output;
+  const trace =
+    step.result?.error?.details?.["agentAttempts"] ??
+    (output && typeof output === "object" && "agentAttempts" in output
+      ? output.agentAttempts
+      : undefined);
+  if (!Array.isArray(trace) || trace.length === 0) return null;
+  const attempts = trace
+    .slice(0, 64)
+    .filter(
+      (entry): entry is PipelineAgentAttempt =>
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof entry.status === "string" &&
+        Object.hasOwn(attemptLabels, entry.status) &&
+        typeof entry.dispatched === "boolean" &&
+        typeof entry.stopped === "boolean",
+    );
+  if (attempts.length === 0) return null;
+  const needsReview =
+    (step.status === "failed" || step.status === "cancelled") &&
+    attempts.some((attempt) => attempt.dispatched);
+  return (
+    <details style={{ marginTop: "0.5rem" }}>
+      <summary>Account attempts ({attempts.length})</summary>
+      <ol aria-label={`Account attempts for ${step.name}`}>
+        {attempts.map((attempt, index) => (
+          <li
+            key={`${index}:${attempt.agentId ?? attempt.accountId ?? "attempt"}`}
+          >
+            <strong>{attemptLabels[attempt.status]}</strong>
+            {typeof attempt.accountId === "string" && (
+              <>
+                {" "}
+                · Account <code>{attempt.accountId.slice(0, 160)}</code>
+              </>
+            )}
+            {typeof attempt.agentId === "string" && (
+              <>
+                {" "}
+                · Agent <code>{attempt.agentId.slice(0, 160)}</code>
+              </>
+            )}
+            {typeof attempt.code === "string" &&
+              /^[A-Z][A-Z0-9_]{0,79}$/.test(attempt.code) && (
+                <>
+                  {" "}
+                  · <code>{attempt.code}</code>
+                </>
+              )}
+            {attempt.dispatched && " · Dispatch started"}
+            {attempt.agentId &&
+              !attempt.stopped &&
+              " · Agent not confirmed stopped"}
+          </li>
+        ))}
+      </ol>
+      {trace.length > 64 && (
+        <p className="muted">Showing the first 64 attempts.</p>
+      )}
+      {needsReview && (
+        <p className="muted">
+          Dispatch started. Review this attempt before retrying; account
+          fallback does not replay a task after dispatch.
+        </p>
+      )}
+    </details>
+  );
+}
+
 function RunRow({
   run,
   onPause,
@@ -653,7 +738,7 @@ function RunRow({
       </div>
       {run.error && (
         <p className="error-text" role="alert">
-          {run.error.message}
+          <code>{run.error.code}</code>: {run.error.message}
         </p>
       )}
       {(expanded || awaitingApproval) && (
@@ -690,8 +775,12 @@ function RunRow({
                   </StatusPill>
                 </div>
                 {step.result?.error && (
-                  <p className="error-text">{step.result.error.message}</p>
+                  <p className="error-text">
+                    <code>{step.result.error.code}</code>:{" "}
+                    {step.result.error.message}
+                  </p>
                 )}
+                <AgentAttempts step={step} />
                 {approval && (
                   <>
                     <p>{approval.message}</p>

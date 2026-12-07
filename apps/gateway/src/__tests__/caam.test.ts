@@ -119,7 +119,9 @@ import {
   listProfiles,
   markVerified,
   recordIsolatedProfileRateLimit,
+  resolveIsolatedAccountCandidates,
   resolveIsolatedProfileEnvironment,
+  revalidateIsolatedAccountCandidate,
   setCooldown,
   updateProfile,
   verifyProfile,
@@ -2322,6 +2324,442 @@ describe("CAAM isolated profile execution", () => {
       resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "claude"),
     ).rejects.toMatchObject({ code: "PROFILE_NOT_READY" });
     expect(calls).toHaveLength(0);
+  });
+
+  describe("isolated account fallback candidates", () => {
+    async function candidateProfile(name: string) {
+      const profile = await createProfile({
+        workspaceId: "isolated-ws",
+        provider: "claude",
+        name,
+        authMode: "oauth_browser",
+        credentialSource: "isolated",
+      });
+      await markVerified(profile.id);
+      return profile;
+    }
+
+    test("preserves explicit order without reading credentials or changing a same-named vault", async () => {
+      const primary = await candidateProfile("primary");
+      const fallback = await candidateProfile("fallback");
+      await candidateProfile("not-configured");
+      const vault = await createProfile({
+        workspaceId: "isolated-ws",
+        provider: "claude",
+        name: "primary",
+        authMode: "oauth_browser",
+      });
+      await markVerified(vault.id);
+      const pool = await getPool("isolated-ws", "claude");
+      if (!pool) throw new Error("Expected the vault's pool");
+      await db
+        .update(accountPools)
+        .set({ activeProfileId: vault.id })
+        .where(eq(accountPools.id, pool.id));
+      const before = db.select().from(accountProfiles).all();
+      const { calls } = installIsolatedRunner({ fail: true });
+
+      const candidates = await resolveIsolatedAccountCandidates(
+        [fallback.id, primary.id],
+        "isolated-ws",
+        "claude",
+      );
+
+      expect(candidates).toEqual([
+        { accountId: fallback.id, profileName: "fallback", available: true },
+        { accountId: primary.id, profileName: "primary", available: true },
+      ]);
+      expect(db.select().from(accountProfiles).all()).toEqual(before);
+      expect((await getPool("isolated-ws", "claude"))?.activeProfileId).toBe(
+        vault.id,
+      );
+      expect(calls).toHaveLength(0);
+    });
+
+    test("rejects malformed, duplicate, empty, and excessive candidate lists", async () => {
+      const { calls } = installIsolatedRunner();
+      const invalid: unknown[] = [
+        null,
+        "not-an-array",
+        [],
+        ["only-one"],
+        ["one", "one"],
+        ["one", ""],
+        ["one", " "],
+        ["one", " padded"],
+        ["one", 42],
+        ["one", "x".repeat(501)],
+        new Array(2),
+        ["1", "2", "3", "4", "5", "6", "7"],
+      ];
+      for (const ids of invalid) {
+        await expect(
+          resolveIsolatedAccountCandidates(
+            ids as readonly string[],
+            "isolated-ws",
+            "claude",
+          ),
+        ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      }
+      expect(calls).toHaveLength(0);
+    });
+
+    test("rejects unsupported providers and nonlocal or empty workspaces", async () => {
+      const { calls } = installIsolatedRunner();
+      for (const provider of ["codex", "gemini"] as const) {
+        await expect(
+          resolveIsolatedAccountCandidates(
+            ["one", "two"],
+            "isolated-ws",
+            provider,
+          ),
+        ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      }
+      await expect(
+        resolveIsolatedAccountCandidates(["one", "two"], " ", "claude"),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      await expect(
+        resolveIsolatedAccountCandidates(["one", "two"], "remote-ws", "claude"),
+      ).rejects.toMatchObject({ code: "PROFILE_SCOPE_MISMATCH" });
+      expect(calls).toHaveLength(0);
+      const remote = installIsolatedRunner({ local: false });
+      await expect(
+        resolveIsolatedAccountCandidates(
+          ["one", "two"],
+          "isolated-ws",
+          "claude",
+        ),
+      ).rejects.toMatchObject({ code: "PROFILE_SCOPE_MISMATCH" });
+      expect(remote.calls).toHaveLength(0);
+    });
+
+    test("a ready primary does not hide a missing fallback", async () => {
+      const primary = await candidateProfile("primary");
+      const { calls } = installIsolatedRunner();
+      await expect(
+        resolveIsolatedAccountCandidates(
+          [primary.id, "missing"],
+          "isolated-ws",
+          "claude",
+        ),
+      ).rejects.toMatchObject({ code: "PROFILE_NOT_FOUND" });
+      expect(calls).toHaveLength(0);
+    });
+
+    for (const [label, changes, code] of [
+      ["workspace", { workspaceId: "another-ws" }, "PROFILE_SCOPE_MISMATCH"],
+      ["provider", { provider: "codex" }, "PROFILE_SCOPE_MISMATCH"],
+      ["source", { credentialSource: "vault" }, "PROFILE_SOURCE_UNSUPPORTED"],
+    ] as const) {
+      test(`an unavailable primary cannot hide a fallback's invalid ${label}`, async () => {
+        const primary = await candidateProfile("primary");
+        const fallback = await candidateProfile("fallback");
+        await db
+          .update(accountProfiles)
+          .set({
+            status: "unlinked",
+            lastVerifiedAt: null,
+            authFilesPresent: false,
+          })
+          .where(eq(accountProfiles.id, primary.id));
+        await db
+          .update(accountProfiles)
+          .set(changes)
+          .where(eq(accountProfiles.id, fallback.id));
+        const { calls } = installIsolatedRunner();
+        await expect(
+          resolveIsolatedAccountCandidates(
+            [primary.id, fallback.id],
+            "isolated-ws",
+            "claude",
+          ),
+        ).rejects.toMatchObject({ code });
+        expect(calls).toHaveLength(0);
+      });
+    }
+
+    test("rejects different IDs that name the same isolated CAAM profile", async () => {
+      const first = await candidateProfile("same-profile");
+      const alias = await candidateProfile("same-profile");
+      const { calls } = installIsolatedRunner();
+      await expect(
+        resolveIsolatedAccountCandidates(
+          [first.id, alias.id],
+          "isolated-ws",
+          "claude",
+        ),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      expect(calls).toHaveLength(0);
+    });
+
+    test("reports readiness for all six candidates from metadata without changing it", async () => {
+      const ready = await candidateProfile("ready");
+      const cooling = await candidateProfile("cooling");
+      const expired = await candidateProfile("expired");
+      const unverified = await candidateProfile("unverified");
+      const legacyExpired = await candidateProfile("legacy-expired");
+      const elapsed = await candidateProfile("elapsed");
+      const past = new Date(Date.now() - 60_000);
+      await db
+        .update(accountProfiles)
+        .set({
+          status: "cooldown",
+          cooldownUntil: new Date(Date.now() + 60_000),
+        })
+        .where(eq(accountProfiles.id, cooling.id));
+      await db
+        .update(accountProfiles)
+        .set({ tokenExpiresAt: past })
+        .where(eq(accountProfiles.id, expired.id));
+      await db
+        .update(accountProfiles)
+        .set({
+          status: "unlinked",
+          authFilesPresent: false,
+          lastVerifiedAt: null,
+        })
+        .where(eq(accountProfiles.id, unverified.id));
+      await db
+        .update(accountProfiles)
+        .set({ expiresAt: past })
+        .where(eq(accountProfiles.id, legacyExpired.id));
+      await db
+        .update(accountProfiles)
+        .set({ status: "cooldown", cooldownUntil: past })
+        .where(eq(accountProfiles.id, elapsed.id));
+      const before = db.select().from(accountProfiles).all();
+      const { calls } = installIsolatedRunner({ fail: true });
+
+      const candidates = await resolveIsolatedAccountCandidates(
+        [
+          ready.id,
+          cooling.id,
+          expired.id,
+          unverified.id,
+          legacyExpired.id,
+          elapsed.id,
+        ],
+        "isolated-ws",
+        "claude",
+      );
+
+      expect(candidates).toEqual([
+        { accountId: ready.id, profileName: "ready", available: true },
+        {
+          accountId: cooling.id,
+          profileName: "cooling",
+          available: false,
+          unavailableReason: "cooldown",
+        },
+        {
+          accountId: expired.id,
+          profileName: "expired",
+          available: false,
+          unavailableReason: "expired",
+        },
+        {
+          accountId: unverified.id,
+          profileName: "unverified",
+          available: false,
+          unavailableReason: "unverified",
+        },
+        {
+          accountId: legacyExpired.id,
+          profileName: "legacy-expired",
+          available: false,
+          unavailableReason: "expired",
+        },
+        { accountId: elapsed.id, profileName: "elapsed", available: true },
+      ]);
+      expect(db.select().from(accountProfiles).all()).toEqual(before);
+      expect(calls).toHaveLength(0);
+    });
+
+    test("elapsed cooldown cannot revive missing authentication evidence or expired credentials", async () => {
+      const missingFiles = await candidateProfile("missing-files");
+      const missingVerification = await candidateProfile(
+        "missing-verification",
+      );
+      const expired = await candidateProfile("expired");
+      const past = new Date(Date.now() - 60_000);
+      for (const profile of [missingFiles, missingVerification, expired]) {
+        await db
+          .update(accountProfiles)
+          .set({ status: "cooldown", cooldownUntil: past })
+          .where(eq(accountProfiles.id, profile.id));
+      }
+      await db
+        .update(accountProfiles)
+        .set({ authFilesPresent: false })
+        .where(eq(accountProfiles.id, missingFiles.id));
+      await db
+        .update(accountProfiles)
+        .set({ lastVerifiedAt: null })
+        .where(eq(accountProfiles.id, missingVerification.id));
+      await db
+        .update(accountProfiles)
+        .set({ tokenExpiresAt: past })
+        .where(eq(accountProfiles.id, expired.id));
+      const { calls } = installIsolatedRunner();
+      const candidates = await resolveIsolatedAccountCandidates(
+        [missingFiles.id, missingVerification.id, expired.id],
+        "isolated-ws",
+        "claude",
+      );
+      expect(
+        candidates.map(({ available, unavailableReason }) => ({
+          available,
+          unavailableReason,
+        })),
+      ).toEqual([
+        { available: false, unavailableReason: "unverified" },
+        { available: false, unavailableReason: "unverified" },
+        { available: false, unavailableReason: "expired" },
+      ]);
+      expect(calls).toHaveLength(0);
+    });
+
+    test("revalidation recomputes readiness instead of trusting the saved availability", async () => {
+      const profile = await candidateProfile("primary");
+      const candidate = {
+        accountId: profile.id,
+        profileName: profile.name,
+        available: true,
+      };
+      const { calls } = installIsolatedRunner();
+      await setCooldown(profile.id, 5);
+      expect(
+        await revalidateIsolatedAccountCandidate(
+          candidate,
+          "isolated-ws",
+          "claude",
+        ),
+      ).toEqual({
+        ...candidate,
+        available: false,
+        unavailableReason: "cooldown",
+      });
+      await db
+        .update(accountProfiles)
+        .set({ tokenExpiresAt: new Date(Date.now() - 60_000) })
+        .where(eq(accountProfiles.id, profile.id));
+      expect(
+        await revalidateIsolatedAccountCandidate(
+          candidate,
+          "isolated-ws",
+          "claude",
+        ),
+      ).toEqual({
+        ...candidate,
+        available: false,
+        unavailableReason: "expired",
+      });
+      await db
+        .update(accountProfiles)
+        .set({
+          status: "unlinked",
+          cooldownUntil: null,
+          tokenExpiresAt: null,
+          lastVerifiedAt: null,
+          authFilesPresent: false,
+        })
+        .where(eq(accountProfiles.id, profile.id));
+      const unavailable = await revalidateIsolatedAccountCandidate(
+        candidate,
+        "isolated-ws",
+        "claude",
+      );
+      expect(unavailable).toEqual({
+        ...candidate,
+        available: false,
+        unavailableReason: "unverified",
+      });
+      await markVerified(profile.id);
+      expect(
+        await revalidateIsolatedAccountCandidate(
+          unavailable,
+          "isolated-ws",
+          "claude",
+        ),
+      ).toEqual(candidate);
+      expect(candidate.available).toBe(true);
+      expect(calls).toHaveLength(0);
+    });
+
+    for (const [label, changes, code] of [
+      ["workspace", { workspaceId: "another-ws" }, "PROFILE_SCOPE_MISMATCH"],
+      ["provider", { provider: "codex" }, "PROFILE_SCOPE_MISMATCH"],
+      ["source", { credentialSource: "vault" }, "PROFILE_SOURCE_UNSUPPORTED"],
+    ] as const) {
+      test(`revalidation hard-fails a changed ${label}`, async () => {
+        const profile = await candidateProfile("primary");
+        const candidate = {
+          accountId: profile.id,
+          profileName: profile.name,
+          available: true,
+        };
+        await db
+          .update(accountProfiles)
+          .set(changes)
+          .where(eq(accountProfiles.id, profile.id));
+        const { calls } = installIsolatedRunner();
+        await expect(
+          revalidateIsolatedAccountCandidate(
+            candidate,
+            "isolated-ws",
+            "claude",
+          ),
+        ).rejects.toMatchObject({ code });
+        expect(calls).toHaveLength(0);
+      });
+    }
+
+    test("revalidation rejects a renamed and reverified identity", async () => {
+      const profile = await candidateProfile("primary");
+      const candidate = {
+        accountId: profile.id,
+        profileName: profile.name,
+        available: true,
+      };
+      await updateProfile(profile.id, { name: "replacement" });
+      await markVerified(profile.id);
+      const { calls } = installIsolatedRunner();
+      await expect(
+        revalidateIsolatedAccountCandidate(candidate, "isolated-ws", "claude"),
+      ).rejects.toMatchObject({ code: "PROFILE_CHANGED" });
+      expect((await getProfile(profile.id))?.name).toBe("replacement");
+      expect((await getProfile(profile.id))?.status).toBe("verified");
+      expect(calls).toHaveLength(0);
+    });
+
+    test("revalidation rejects removed profiles and invalid snapshots without commands", async () => {
+      const profile = await candidateProfile("primary");
+      const candidate = {
+        accountId: profile.id,
+        profileName: profile.name,
+        available: true,
+      };
+      await deleteProfile(profile.id);
+      const { calls } = installIsolatedRunner();
+      await expect(
+        revalidateIsolatedAccountCandidate(candidate, "isolated-ws", "claude"),
+      ).rejects.toMatchObject({ code: "PROFILE_NOT_FOUND" });
+      await expect(
+        revalidateIsolatedAccountCandidate(
+          { ...candidate, profileName: "" },
+          "isolated-ws",
+          "claude",
+        ),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      await expect(
+        revalidateIsolatedAccountCandidate(
+          { ...candidate, accountId: " " },
+          "isolated-ws",
+          "claude",
+        ),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      expect(calls).toHaveLength(0);
+    });
   });
 
   describe("runtime rate-limit cooldown", () => {

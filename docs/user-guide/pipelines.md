@@ -50,6 +50,61 @@ was stopped, or that no spawn began. Explicitly detached tasks remain running
 after submission, so their `stopped` flag stays false. The trace contains no prompt
 text or credentials and survives a Gateway restart.
 
+### Optional accounts before dispatch
+
+An agent task can use an explicitly ordered list of alternative isolated Claude
+accounts. Select its primary **Account**, then enable **Fallback accounts** in the
+pipeline editor. In an API or advanced definition, use:
+
+```json
+{
+  "type": "agent_task",
+  "config": {
+    "prompt": "Review the release changes",
+    "workingDirectory": "/path/to/workspace",
+    "workspaceId": "default",
+    "accountId": "primary-profile-id",
+    "accountFailover": {
+      "accountIds": ["fallback-profile-id", "another-profile-id"]
+    },
+    "provider": "claude",
+    "driver": "sdk",
+    "waitForCompletion": true,
+    "timeout": 300000
+  }
+}
+```
+
+Configure one to five distinct fallback IDs, excluding the primary. Every profile
+must belong to the task's workspace, use isolated Claude credentials, and refer to
+a different CAAM profile name. The Gateway validates the complete list before
+starting an agent. Provider and driver can be omitted; bound execution uses the
+Claude SDK. Use the configured local CAAM workspace ID (`default` unless changed)
+and the project's filesystem path as `workingDirectory`. Detached tasks cannot
+enable fallback accounts.
+
+The Gateway considers each account once, in order. It skips profiles that are
+cooling down, expired, or unverified. An isolated credential verification refusal
+can advance to the next account only when startup explicitly confirms that no
+driver session was started and the original profile identity still matches.
+Routing and cost admission failures, changed identities, unknown startup outcomes,
+and unconfirmed cleanup stop the task. If an account becomes unavailable after
+its idle session has started, the Gateway stops that session and fails the task.
+
+All candidates share one task deadline, limited by any shorter step or enclosing
+control-flow deadline. The Gateway saves that deadline, the admitted profile
+identities, and the consumed account order privately with the run. A safe Resume
+continues with unused accounts and the remaining original time; it cannot reset
+the list or silently accept a renamed profile. Generic step retries cannot restart
+this account policy. When no configured account passes admission, the step fails
+with `ACCOUNT_CANDIDATES_EXHAUSTED` and retains the attempt trace.
+
+Success output identifies the selected `accountId` and `agentId`; `agentAttempts`
+also records skipped or refused candidates. A provider refusal after dispatch,
+including a rate limit with no visible output, ends the task without sending the
+prompt through another account. Review any dispatched work before starting a new
+run.
+
 ## Workflow conditions
 
 Step guards, conditional branches, and `while` or `until` loops use the same

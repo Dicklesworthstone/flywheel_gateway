@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { useProfiles } from "../../hooks/useCAAM";
 import type {
   AgentTaskConfig,
   CreatePipelineInput,
@@ -54,6 +55,43 @@ function checkStringList(value: unknown, label: string): void {
     (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
   ) {
     throw new Error(`${label} must be an array of strings.`);
+  }
+}
+
+function checkAccountFailover(
+  config: Record<string, unknown>,
+  label: string,
+): void {
+  const policy = config["accountFailover"];
+  if (policy === undefined) return;
+  if (
+    !isRecord(policy) ||
+    Object.keys(policy).some((key) => key !== "accountIds") ||
+    !Array.isArray(policy["accountIds"]) ||
+    policy["accountIds"].length < 1 ||
+    policy["accountIds"].length > 5 ||
+    policy["accountIds"].some((id) => typeof id !== "string" || !id.trim())
+  ) {
+    throw new Error(`${label} needs one to five fallback account IDs.`);
+  }
+  requireText(config["accountId"], `${label} primary account`);
+  const ids = (policy["accountIds"] as string[]).map((id) => id.trim());
+  if (
+    new Set(ids).size !== ids.length ||
+    ids.includes(String(config["accountId"]).trim())
+  ) {
+    throw new Error(
+      `${label} fallback accounts must be distinct and exclude the primary account.`,
+    );
+  }
+  if (
+    (config["provider"] !== undefined && config["provider"] !== "claude") ||
+    (config["driver"] !== undefined && config["driver"] !== "sdk") ||
+    config["waitForCompletion"] === false
+  ) {
+    throw new Error(
+      `${label} account fallback requires Claude SDK and waiting for completion.`,
+    );
   }
 }
 
@@ -138,6 +176,7 @@ export function parsePipelineDefinition(text: string): Definition {
       requireText(config["prompt"], `${label} prompt`);
       if (config["model"] !== undefined)
         requireText(config["model"], `${label} model pin`);
+      checkAccountFailover(config, label);
     }
     if (type === "script") requireText(config["script"], `${label} script`);
     if (type === "approval") {
@@ -337,15 +376,20 @@ function AgentTaskFields({
   config,
   onChange,
   first,
+  accountProfiles,
 }: {
   config: AgentTaskConfig;
   onChange: (config: Record<string, unknown>) => void;
   first: boolean;
+  accountProfiles: ReturnType<typeof useProfiles>;
 }) {
   const [session, setSession] = useState<NewSessionOptions>(() => ({
     ...createNewSessionOptions({
-      driver: config.driver === "mock" ? "" : (config.driver ?? ""),
-      provider: config.provider ?? "",
+      driver:
+        config.driver === "mock"
+          ? ""
+          : (config.driver ?? (config.accountId ? "sdk" : "")),
+      provider: config.provider ?? (config.accountId ? "claude" : ""),
       model: config.model ?? "",
       workingDirectory: config.workingDirectory ?? "",
     }),
@@ -357,6 +401,27 @@ function AgentTaskFields({
     pinProvider: Boolean(config.provider),
     pinModel: Boolean(config.model),
   }));
+  const fallbackIds = config.accountFailover?.accountIds ?? [];
+  const candidates =
+    accountProfiles.data?.filter(
+      (profile) =>
+        profile.credentialSource === "isolated" &&
+        profile.provider === "claude" &&
+        profile.workspaceId === config.workspaceId,
+    ) ?? [];
+  const canEnableFallback =
+    Boolean(config.accountId && config.workspaceId) &&
+    (config.provider === undefined || config.provider === "claude") &&
+    (config.driver === undefined || config.driver === "sdk") &&
+    config.waitForCompletion !== false;
+  const setFallbacks = (accountIds: string[]) =>
+    onChange({ ...config, accountFailover: { accountIds } });
+  const moveFallback = (index: number, direction: number) => {
+    const ids = [...fallbackIds];
+    const [id] = ids.splice(index, 1);
+    if (id !== undefined) ids.splice(index + direction, 0, id);
+    setFallbacks(ids);
+  };
   return (
     <>
       <label>
@@ -412,6 +477,155 @@ function AgentTaskFields({
           onChange(updated);
         }}
       />
+      <fieldset style={{ display: "grid", gap: 8 }}>
+        <legend>Account fallback</legend>
+        <label>
+          <input
+            type="checkbox"
+            checked={config.accountFailover !== undefined}
+            disabled={!config.accountFailover && !canEnableFallback}
+            onChange={(event) => {
+              if (event.target.checked) setFallbacks([""]);
+              else {
+                const updated = { ...config };
+                delete updated.accountFailover;
+                onChange(updated);
+              }
+            }}
+          />{" "}
+          Fallback accounts before task starts
+        </label>
+        <p className="muted">
+          Try selected accounts in order only before the task is sent. Once the
+          task is sent, a failure requires review; fallback never replays it.
+          Choose a primary isolated Claude account to enable fallback.
+        </p>
+        {config.accountFailover && (
+          <>
+            <p className="muted">
+              Select up to five isolated Claude accounts in the primary
+              account&apos;s workspace. Availability is checked when the task
+              starts. Changing the primary account keeps this list for you to
+              review; replace or remove any unavailable selection.
+            </p>
+            {!canEnableFallback && (
+              <p className="error-text" role="alert">
+                Select a primary isolated Claude account and use the SDK with
+                completion waiting, or turn off account fallback.
+              </p>
+            )}
+            {accountProfiles.isLoading && (
+              <p className="muted">Loading fallback accounts…</p>
+            )}
+            {accountProfiles.error && (
+              <>
+                <p className="error-text" role="alert">
+                  Account profiles could not be loaded. Your selections are
+                  retained; retry loading before saving fallback accounts.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => void accountProfiles.refetch()}
+                >
+                  Retry loading fallback accounts
+                </button>
+              </>
+            )}
+            {fallbackIds.map((id, index) => {
+              const profile = candidates.find((entry) => entry.id === id);
+              const unavailable =
+                Boolean(id) &&
+                (!profile ||
+                  id === config.accountId ||
+                  fallbackIds.indexOf(id) !== index);
+              return (
+                <div key={`${index}:${id}`} style={{ display: "grid", gap: 6 }}>
+                  <label>
+                    Fallback account {index + 1}
+                    <select
+                      aria-label={`Fallback account ${index + 1}`}
+                      value={id}
+                      onChange={(event) =>
+                        setFallbacks(
+                          fallbackIds.map((value, position) =>
+                            position === index ? event.target.value : value,
+                          ),
+                        )
+                      }
+                    >
+                      <option value="">Choose an isolated account</option>
+                      {id && !profile && (
+                        <option value={id}>
+                          {id} (unavailable in this workspace)
+                        </option>
+                      )}
+                      {candidates.map((candidate) => (
+                        <option
+                          key={candidate.id}
+                          value={candidate.id}
+                          disabled={
+                            candidate.id === config.accountId ||
+                            (candidate.id !== id &&
+                              fallbackIds.includes(candidate.id))
+                          }
+                        >
+                          {candidate.name} · {candidate.id} ({candidate.status})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {unavailable && !accountProfiles.isLoading && (
+                    <p className="error-text" role="alert">
+                      Fallback {id} is unavailable, duplicated, or is the
+                      primary account. Choose a distinct account in this
+                      workspace or remove this selection.
+                    </p>
+                  )}
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      disabled={index === 0}
+                      onClick={() => moveFallback(index, -1)}
+                      aria-label={`Move fallback account ${index + 1} up`}
+                    >
+                      <ArrowUp size={14} /> Up
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      disabled={index === fallbackIds.length - 1}
+                      onClick={() => moveFallback(index, 1)}
+                      aria-label={`Move fallback account ${index + 1} down`}
+                    >
+                      <ArrowDown size={14} /> Down
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      onClick={() =>
+                        setFallbacks(fallbackIds.filter((_, i) => i !== index))
+                      }
+                      aria-label={`Remove fallback account ${index + 1}`}
+                    >
+                      <Trash2 size={14} /> Remove
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              disabled={fallbackIds.length >= 5}
+              onClick={() => setFallbacks([...fallbackIds, ""])}
+            >
+              <Plus size={14} /> Add fallback account
+            </button>
+          </>
+        )}
+      </fieldset>
     </>
   );
 }
@@ -420,10 +634,12 @@ function StepFields({
   step,
   onChange,
   first,
+  accountProfiles,
 }: {
   step: Step;
   onChange: (step: Step) => void;
   first: boolean;
+  accountProfiles: ReturnType<typeof useProfiles>;
 }) {
   const config = step.config.config as unknown as Record<string, unknown>;
   const setConfig = (next: Record<string, unknown>) =>
@@ -493,6 +709,7 @@ function StepFields({
           config={step.config.config}
           onChange={setConfig}
           first={first}
+          accountProfiles={accountProfiles}
         />
       )}
       {step.type === "script" && (
@@ -781,6 +998,10 @@ export function PipelineEditor({
   const [error, setError] = useState<string | null>(null);
   const [newType, setNewType] = useState<StepType>("agent_task");
   const [saving, setSaving] = useState(false);
+  const accountProfiles = useProfiles({
+    provider: "claude",
+    credentialSource: "isolated",
+  });
   const busy = disabled || saving;
   const changeStep = (index: number, step: Step) =>
     setDraft({
@@ -814,6 +1035,33 @@ export function PipelineEditor({
     setError(null);
     try {
       const definition = parsePipelineDefinition(json ?? JSON.stringify(draft));
+      if (json === null) {
+        for (const step of definition.steps) {
+          if (step.config.type !== "agent_task") continue;
+          const config = step.config.config;
+          if (!config.accountFailover) continue;
+          if (accountProfiles.isLoading || accountProfiles.error) {
+            throw new Error(
+              "Load account profiles before saving fallback accounts.",
+            );
+          }
+          for (const id of config.accountFailover.accountIds) {
+            if (
+              !accountProfiles.data?.some(
+                (profile) =>
+                  profile.id === id &&
+                  profile.provider === "claude" &&
+                  profile.credentialSource === "isolated" &&
+                  profile.workspaceId === config.workspaceId,
+              )
+            ) {
+              throw new Error(
+                `Fallback account ${id} is unavailable in this workspace. Replace or remove it before saving.`,
+              );
+            }
+          }
+        }
+      }
       if (pipeline && definition.ownerId !== pipeline.ownerId) {
         throw new Error("Pipeline ownership cannot be changed in this editor.");
       }
@@ -962,6 +1210,7 @@ export function PipelineEditor({
                   <StepFields
                     step={step}
                     first={index === 0}
+                    accountProfiles={accountProfiles}
                     onChange={(updated) => changeStep(index, updated)}
                   />
                   <ListField

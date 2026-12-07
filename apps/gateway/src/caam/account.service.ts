@@ -197,6 +197,205 @@ export function isProfileAvailable(profile: AccountProfile): boolean {
   );
 }
 
+/** Metadata only. The profile name pins the admitted isolated namespace entry. */
+export interface IsolatedAccountCandidate {
+  accountId: string;
+  profileName: string;
+  available: boolean;
+  unavailableReason?: "cooldown" | "expired" | "unverified";
+}
+
+function isValidCandidateId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 500 &&
+    value === value.trim()
+  );
+}
+
+function assertIsolatedCandidateScope(
+  workspaceId: string,
+  provider: ProviderId,
+): void {
+  if (
+    typeof workspaceId !== "string" ||
+    workspaceId.trim().length === 0 ||
+    provider !== "claude"
+  ) {
+    throw new AccountOperationError(
+      "INVALID_REQUEST",
+      "Account fallback requires a workspace and the Claude provider",
+      400,
+    );
+  }
+  if (!getCaamRunner().isLocalWorkspace?.(workspaceId)) {
+    throw new AccountOperationError(
+      "PROFILE_SCOPE_MISMATCH",
+      "Host-native agents can only use the configured local CAAM workspace",
+      409,
+    );
+  }
+}
+
+/** A single read snapshot prevents mixed identities across concurrent edits.
+ * Do not read credentials or mutate vault pools while considering candidates. */
+function readIsolatedAccountCandidates(
+  accountIds: readonly string[],
+  workspaceId: string,
+  provider: ProviderId,
+): IsolatedAccountCandidate[] {
+  return db.transaction((tx) => {
+    const rows = tx
+      .select()
+      .from(accountProfiles)
+      .where(inArray(accountProfiles.id, [...accountIds]))
+      .all();
+    const byId = new Map(rows.map((row) => [row.id, rowToProfile(row)]));
+    const names = new Set<string>();
+    const profiles = accountIds.map((accountId) => {
+      const profile = byId.get(accountId);
+      if (!profile) {
+        throw new AccountOperationError(
+          "PROFILE_NOT_FOUND",
+          "A configured account profile no longer exists",
+          404,
+        );
+      }
+      if (
+        profile.workspaceId !== workspaceId ||
+        profile.provider !== provider
+      ) {
+        throw new AccountOperationError(
+          "PROFILE_SCOPE_MISMATCH",
+          "Every account must belong to the configured workspace and provider",
+          409,
+        );
+      }
+      if (profile.credentialSource !== "isolated") {
+        throw new AccountOperationError(
+          "PROFILE_SOURCE_UNSUPPORTED",
+          "Account fallback requires isolated profiles, not vault snapshots",
+          409,
+        );
+      }
+      if (names.has(profile.name)) {
+        throw new AccountOperationError(
+          "INVALID_REQUEST",
+          "Account fallback cannot repeat the same isolated CAAM profile name",
+          400,
+        );
+      }
+      names.add(profile.name);
+      return profile;
+    });
+
+    // Validate the whole list before considering readiness. An unavailable
+    // primary must not hide a missing or out-of-scope fallback account.
+    const now = Date.now();
+    return profiles.map((profile): IsolatedAccountCandidate => {
+      const identity = { accountId: profile.id, profileName: profile.name };
+      // Match the ordinary profile read's elapsed-cooldown behavior without
+      // writing metadata during policy enumeration.
+      const effectiveProfile =
+        profile.status === "cooldown" &&
+        profile.cooldownUntil &&
+        profile.cooldownUntil.getTime() <= now
+          ? { ...profile, status: "verified" as const }
+          : profile;
+      if (
+        profile.lastVerifiedAt &&
+        Number.isFinite(profile.lastVerifiedAt.getTime()) &&
+        isProfileAvailable(effectiveProfile)
+      ) {
+        return { ...identity, available: true };
+      }
+      const expired =
+        profile.status === "expired" ||
+        (profile.expiresAt && !(profile.expiresAt.getTime() > now)) ||
+        (profile.tokenExpiresAt && !(profile.tokenExpiresAt.getTime() > now));
+      const cooling =
+        (profile.status === "cooldown" && !profile.cooldownUntil) ||
+        (profile.cooldownUntil && !(profile.cooldownUntil.getTime() <= now));
+      return {
+        ...identity,
+        available: false,
+        unavailableReason: expired
+          ? "expired"
+          : cooling
+            ? "cooldown"
+            : "unverified",
+      };
+    });
+  });
+}
+
+/** Validate the explicit primary plus one to five ordered fallback accounts.
+ * Availability is only admission metadata; each spawned session still verifies
+ * its selected credential through the private isolated environment resolver. */
+export async function resolveIsolatedAccountCandidates(
+  accountIds: readonly string[],
+  workspaceId: string,
+  provider: ProviderId,
+): Promise<IsolatedAccountCandidate[]> {
+  if (
+    !Array.isArray(accountIds) ||
+    accountIds.length < 2 ||
+    accountIds.length > 6 ||
+    ![...accountIds].every(isValidCandidateId) ||
+    new Set(accountIds).size !== accountIds.length
+  ) {
+    throw new AccountOperationError(
+      "INVALID_REQUEST",
+      "Account fallback requires two to six distinct, nonempty profile IDs",
+      400,
+    );
+  }
+  const ids = [...accountIds];
+  assertIsolatedCandidateScope(workspaceId, provider);
+  return withAccountPoolMutation(workspaceId, provider, async () =>
+    readIsolatedAccountCandidates(ids, workspaceId, provider),
+  );
+}
+
+/** Recheck a policy's admitted identity before and after spawning, before send.
+ * A rename is a policy error even if the replacement has been verified. */
+export async function revalidateIsolatedAccountCandidate(
+  candidate: IsolatedAccountCandidate,
+  workspaceId: string,
+  provider: ProviderId,
+): Promise<IsolatedAccountCandidate> {
+  if (
+    !candidate ||
+    !isValidCandidateId(candidate.accountId) ||
+    typeof candidate.profileName !== "string" ||
+    candidate.profileName.length === 0
+  ) {
+    throw new AccountOperationError(
+      "INVALID_REQUEST",
+      "A saved isolated account identity is required for revalidation",
+      400,
+    );
+  }
+  const { accountId, profileName } = candidate;
+  assertIsolatedCandidateScope(workspaceId, provider);
+  return withAccountPoolMutation(workspaceId, provider, async () => {
+    const current = readIsolatedAccountCandidates(
+      [accountId],
+      workspaceId,
+      provider,
+    )[0];
+    if (!current || current.profileName !== profileName) {
+      throw new AccountOperationError(
+        "PROFILE_CHANGED",
+        "The configured isolated account identity changed before dispatch",
+        409,
+      );
+    }
+    return current;
+  });
+}
+
 // ============================================================================
 // ID Generation
 // ============================================================================
