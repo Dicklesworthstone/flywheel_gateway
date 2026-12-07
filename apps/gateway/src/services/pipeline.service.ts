@@ -115,6 +115,7 @@ interface RunDefinition {
 /** Runtime-only bindings; concurrent branches never share mutable context. */
 interface StepExecutionScope {
   context: Record<string, unknown>;
+  conditions: Map<string, SafeExprNode>;
   completed: Set<string>;
   loopDepth: number;
   concurrentIterations: boolean;
@@ -1108,86 +1109,13 @@ function substituteVariables(
       if (typeof value !== "object" || value === null) {
         return "";
       }
-      if (UNSAFE_CONTEXT_KEYS.has(part)) {
+      if (UNSAFE_CONTEXT_KEYS.has(part) || !Object.hasOwn(value, part)) {
         return "";
       }
       value = (value as Record<string, unknown>)[part];
     }
     return value !== undefined ? String(value) : "";
   });
-}
-
-/**
- * Evaluate a simple condition expression.
- * Supports: ==, !=, >, <, >=, <=, &&, ||
- */
-function evaluateCondition(
-  condition: string,
-  context: Record<string, unknown>,
-): boolean {
-  // Substitute variables first
-  const substituted = substituteVariables(condition, context);
-
-  // Simple evaluation for common patterns
-  // Note: For production, consider using a proper expression parser
-  try {
-    // Handle boolean literals
-    if (substituted === "true") return true;
-    if (substituted === "false") return false;
-
-    // Handle comparison operators
-    const comparisonMatch = substituted.match(
-      /^(.+?)\s*(===?|!==?|>=?|<=?)\s*(.+)$/,
-    );
-    if (comparisonMatch) {
-      const [, left, op, right] = comparisonMatch;
-      const leftVal = left?.trim();
-      const rightVal = right?.trim();
-
-      // Parse values
-      const parseValue = (v: string | undefined): unknown => {
-        if (v === undefined) return undefined;
-        if (v === "true") return true;
-        if (v === "false") return false;
-        if (v === "null") return null;
-        if (/^-?\d+(\.\d+)?$/.test(v)) return parseFloat(v);
-        // Remove quotes for strings
-        if (
-          (v.startsWith('"') && v.endsWith('"')) ||
-          (v.startsWith("'") && v.endsWith("'"))
-        ) {
-          return v.slice(1, -1);
-        }
-        return v;
-      };
-
-      const l = parseValue(leftVal);
-      const r = parseValue(rightVal);
-
-      switch (op) {
-        case "==":
-        case "===":
-          return l === r;
-        case "!=":
-        case "!==":
-          return l !== r;
-        case ">":
-          return Number(l) > Number(r);
-        case "<":
-          return Number(l) < Number(r);
-        case ">=":
-          return Number(l) >= Number(r);
-        case "<=":
-          return Number(l) <= Number(r);
-      }
-    }
-
-    // Handle truthy/falsy check
-    const val = substituteVariables(`\${context.${condition}}`, context);
-    return !!val && val !== "false" && val !== "0" && val !== "";
-  } catch {
-    return false;
-  }
 }
 
 // ============================================================================
@@ -1675,11 +1603,11 @@ async function collectAgentTaskOutput(
  */
 async function executeConditional(
   config: ConditionalConfig,
-  context: Record<string, unknown>,
+  scope: StepExecutionScope,
   executeSteps: ExecuteSteps,
 ): Promise<{ branch: "then" | "else"; executedSteps: string[] }> {
   const log = getLogger();
-  const result = evaluateCondition(config.condition, context);
+  const result = evaluateCondition(config.condition, scope);
 
   log.info(
     { condition: config.condition, result },
@@ -1800,6 +1728,7 @@ async function executeParallel(
       const savedBranch = frame.branches[branchKey];
       const branch: StepExecutionScope = {
         context: structuredClone(savedBranch?.context ?? baseline),
+        conditions: scope.conditions,
         completed: new Set(savedBranch?.completed ?? completedBefore),
         loopDepth: scope.loopDepth,
         concurrentIterations: scope.concurrentIterations,
@@ -2223,9 +2152,9 @@ async function executeLoop(
 
     switch (config.mode) {
       case "while":
-        return evaluateCondition(config.condition ?? "false", context);
+        return evaluateCondition(config.condition ?? "false", scope);
       case "until":
-        return !evaluateCondition(config.condition ?? "true", context);
+        return !evaluateCondition(config.condition ?? "true", scope);
       default:
         return true;
     }
@@ -2246,6 +2175,7 @@ async function executeLoop(
     setContextKey(iterationContext, config.indexVariable, index);
     await executeSteps(config.steps, iterationSignal, {
       context: iterationContext,
+      conditions: scope.conditions,
       completed: new Set(completedBefore),
       loopDepth: scope.loopDepth + 1,
       concurrentIterations:
@@ -2499,6 +2429,7 @@ const MAX_SAFE_TRANSFORM_EXPRESSION_DEPTH = 32;
 
 type SafeExprNode =
   | { type: "literal"; value: unknown }
+  | { type: "operand"; read: (context: Record<string, unknown>) => unknown }
   | { type: "identifier"; name: string }
   | { type: "member"; object: SafeExprNode; property: string }
   | { type: "unary"; operator: "!" | "+" | "-"; argument: SafeExprNode }
@@ -2510,6 +2441,8 @@ type SafeExprNode =
         | "*"
         | "/"
         | "%"
+        | "=="
+        | "!="
         | "==="
         | "!=="
         | "<"
@@ -2531,6 +2464,7 @@ type SafeExprNode =
   | { type: "object"; properties: Array<{ key: string; value: SafeExprNode }> };
 
 type SafeExprToken =
+  | (Extract<SafeExprNode, { type: "operand" }> & { pos: number })
   | { type: "number"; value: number; pos: number }
   | { type: "string"; value: string; pos: number }
   | { type: "identifier"; value: string; pos: number }
@@ -2857,14 +2791,21 @@ class SafeExpressionParser {
   private parseEquality(): SafeExprNode {
     let node = this.parseComparison();
     while (true) {
-      if (this.matchOperator("===")) {
-        const right = this.parseComparison();
-        node = { type: "binary", operator: "===", left: node, right };
-        continue;
-      }
-      if (this.matchOperator("!==")) {
-        const right = this.parseComparison();
-        node = { type: "binary", operator: "!==", left: node, right };
+      const token = this.peek();
+      if (
+        token.type === "operator" &&
+        (token.value === "===" ||
+          token.value === "!==" ||
+          token.value === "==" ||
+          token.value === "!=")
+      ) {
+        this.consume();
+        node = {
+          type: "binary",
+          operator: token.value,
+          left: node,
+          right: this.parseComparison(),
+        };
         continue;
       }
       break;
@@ -2974,6 +2915,11 @@ class SafeExpressionParser {
   private parsePrimary(): SafeExprNode {
     const tok = this.peek();
 
+    if (tok.type === "operand") {
+      this.consume();
+      return tok;
+    }
+
     if (tok.type === "number") {
       this.consume();
       return { type: "literal", value: tok.value };
@@ -3048,6 +2994,7 @@ function validateIdentifiersInAst(
   allowed: ReadonlySet<string>,
 ): void {
   switch (node.type) {
+    case "operand":
     case "literal":
       return;
     case "identifier":
@@ -3082,7 +3029,18 @@ function compileSafeTransformExpression(
   expression: string,
   allowedIdentifiers: readonly string[],
 ): SafeExprNode {
-  const tokens = tokenizeSafeExpression(expression);
+  const ast = parseSafeExpression(
+    expression,
+    tokenizeSafeExpression(expression),
+  );
+  validateIdentifiersInAst(ast, new Set(allowedIdentifiers));
+  return ast;
+}
+
+function parseSafeExpression(
+  expression: string,
+  tokens: SafeExprToken[],
+): SafeExprNode {
   const parser = new SafeExpressionParser(tokens);
   const ast = parser.parseExpression();
   if (!parser.isAtEnd()) {
@@ -3091,8 +3049,140 @@ function compileSafeTransformExpression(
       formatSafeExpressionError("Unexpected token", expression, tok.pos),
     );
   }
-  validateIdentifiersInAst(ast, new Set(allowedIdentifiers));
   return ast;
+}
+
+// Conditions use the shared expression parser for precedence and short-circuit
+// evaluation. Tokenize the definition before binding any run data. A status
+// string containing quotes or operators must remain a single operand.
+function compilePipelineCondition(expression: string): SafeExprNode {
+  if (expression.length > MAX_SAFE_TRANSFORM_EXPRESSION_LENGTH) {
+    throw new Error("Condition exceeds the 512-character limit");
+  }
+  const lexemes = Array.from(
+    expression.matchAll(
+      /\s+|\$\{context\.[^{}]+\}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|!==?|===?|<=|>=|&&|\|\||[\w.-]+|./gs,
+    ),
+  ).filter(([value]) => value.trim().length > 0);
+  if (lexemes.length > MAX_SAFE_TRANSFORM_EXPRESSION_TOKENS) {
+    throw new Error("Condition has too many tokens");
+  }
+  const comparisons = new Set(["==", "===", "!=", "!==", "<", "<=", ">", ">="]);
+  const tokens = lexemes.map((match): SafeExprToken => {
+    const [value] = match;
+    const pos = match.index!;
+    if (comparisons.has(value) || ["&&", "||", "!"].includes(value)) {
+      return { type: "operator", value, pos };
+    }
+    if (value === "(" || value === ")")
+      return { type: "punctuation", value, pos };
+    if (value === "true" || value === "false" || value === "null")
+      return { type: "identifier", value, pos };
+    if (/^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value))
+      return { type: "number", value: Number(value), pos };
+
+    const ref = /^\$\{context\.([^{}]+)\}$/.exec(value);
+    if (ref) {
+      const path = ref[1]!;
+      if (!isSafePipelineContextPath(path))
+        throw new Error("Invalid condition reference");
+      return {
+        type: "operand",
+        read: (context) => getValueByPath(context, path),
+        pos,
+      };
+    }
+    if (value.startsWith("'") || value.startsWith('"')) {
+      const literal = tokenizeSafeExpression(value)[0];
+      if (literal?.type !== "string")
+        throw new Error("Expected a quoted string");
+      for (const match of literal.value.matchAll(/\$\{context\.([^}]*)\}/g)) {
+        if (!isSafePipelineContextPath(match[1]!))
+          throw new Error("Invalid condition reference");
+      }
+      return {
+        type: "operand",
+        read: (context) => substituteVariables(literal.value, context),
+        pos,
+      };
+    }
+    if (/^[\w.-]+$/.test(value)) return { type: "identifier", value, pos };
+    throw new Error(
+      formatSafeExpressionError("Unexpected condition token", expression, pos),
+    );
+  });
+  tokens.push({ type: "eof", pos: expression.length });
+  return bindConditionOperands(parseSafeExpression(expression, tokens));
+}
+
+function bindConditionOperands(
+  node: SafeExprNode,
+  comparison = false,
+  depth = 0,
+): SafeExprNode {
+  if (depth > MAX_SAFE_TRANSFORM_EXPRESSION_DEPTH)
+    throw new Error("Condition too deep");
+  switch (node.type) {
+    case "binary": {
+      const compare = node.operator !== "&&" && node.operator !== "||";
+      return {
+        ...node,
+        left: bindConditionOperands(node.left, compare, depth + 1),
+        right: bindConditionOperands(node.right, compare, depth + 1),
+      };
+    }
+    case "unary":
+      return {
+        ...node,
+        argument: bindConditionOperands(node.argument, false, depth + 1),
+      };
+    case "identifier": {
+      // Bare words are string literals in comparisons and context paths in guards.
+      const path = node.name;
+      if (comparison) return { type: "literal", value: path };
+      if (!isSafePipelineContextPath(path))
+        throw new Error("Invalid condition reference");
+      return {
+        type: "operand",
+        read: (context) => isConditionTruthy(getValueByPath(context, path)),
+      };
+    }
+    case "operand":
+      return comparison
+        ? node
+        : {
+            type: "operand",
+            read: (context) => isConditionTruthy(node.read(context)),
+          };
+    case "literal":
+      return node;
+    default:
+      throw new Error("Unsupported condition expression");
+  }
+}
+
+function isConditionTruthy(value: unknown): boolean {
+  return Boolean(value) && value !== "false" && value !== "0";
+}
+
+/** Loose condition equality historically received stringified scalar inputs. */
+function conditionScalar(value: unknown): unknown {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  if (value === "null") return null;
+  if (typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value))
+    return Number(value);
+  return value;
+}
+
+function evaluateCondition(
+  expression: string,
+  scope: StepExecutionScope,
+): boolean {
+  // All conditions were compiled before the first step started.
+  return Boolean(
+    evaluateSafeExpression(scope.conditions.get(expression)!, scope.context),
+  );
 }
 
 export function isSafeTransformExpression(
@@ -3117,6 +3207,9 @@ function evaluateSafeExpression(
   }
 
   switch (node.type) {
+    case "operand":
+      return node.read(env);
+
     case "literal":
       return node.value;
 
@@ -3180,6 +3273,10 @@ function evaluateSafeExpression(
           return Number(left) / Number(right);
         case "%":
           return Number(left) % Number(right);
+        case "==":
+          return conditionScalar(left) === conditionScalar(right);
+        case "!=":
+          return conditionScalar(left) !== conditionScalar(right);
         case "===":
           return left === right;
         case "!==":
@@ -3696,7 +3793,8 @@ function getValueByPath(obj: Record<string, unknown>, path: string): unknown {
 
   for (const part of parts) {
     if (current === null || current === undefined) return undefined;
-    if (typeof current !== "object") return undefined;
+    if (typeof current !== "object" || !Object.hasOwn(current, part))
+      return undefined;
     current = (current as Record<string, unknown>)[part];
   }
 
@@ -3793,7 +3891,7 @@ async function executeStep(
 
   // Check condition
   if (step.condition) {
-    const shouldExecute = evaluateCondition(step.condition, scope.context);
+    const shouldExecute = evaluateCondition(step.condition, scope);
     if (!shouldExecute) {
       log.info(
         { stepId: step.id, condition: step.condition },
@@ -3913,11 +4011,7 @@ async function executeStep(
               type: "conditional";
               config: ConditionalConfig;
             };
-            return executeConditional(
-              config.config,
-              scope.context,
-              executeChildren,
-            );
+            return executeConditional(config.config, scope, executeChildren);
           }
           case "parallel": {
             const config = step.config as {
@@ -4097,7 +4191,10 @@ export function validatePipelineSteps(
  * Control-flow children are stored beside their parent in the flat definition.
  * Only roots belong to the outer execution sequence; parents choose their children.
  */
-function getRootStepIds(steps: PipelineStep[]): string[] {
+function getRootStepIds(
+  steps: PipelineStep[],
+  conditions = new Map<string, SafeExprNode>(),
+): string[] {
   const stepMap = new Map<string, PipelineStep>();
   const childrenById = new Map<string, string[]>();
   const childIds = new Set<string>();
@@ -4113,6 +4210,25 @@ function getRootStepIds(steps: PipelineStep[]): string[] {
         "INVALID_PIPELINE",
         `Step ${step.id} has a mismatched configuration type`,
       );
+    }
+    const predicates = [step.condition];
+    if (step.config.type === "conditional") {
+      predicates.push(step.config.config.condition);
+    } else if (step.config.type === "loop") {
+      const config = step.config.config;
+      if (config.mode === "while") predicates.push(config.condition ?? "false");
+      if (config.mode === "until") predicates.push(config.condition ?? "true");
+    }
+    for (const predicate of predicates) {
+      if (predicate === undefined || conditions.has(predicate)) continue;
+      try {
+        conditions.set(predicate, compilePipelineCondition(predicate));
+      } catch (error) {
+        throw new PipelineExecutionError(
+          "INVALID_PIPELINE",
+          `Invalid condition on step ${step.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
     if (
       step.config.type === "agent_task" &&
@@ -4362,6 +4478,7 @@ async function executePipeline(
   const stepMap = new Map(run.steps.map((s) => [s.id, s]));
   const rootScope: StepExecutionScope = {
     context: run.context,
+    conditions: new Map(),
     completed: new Set(run.executedStepIds),
     loopDepth: 0,
     concurrentIterations: false,
@@ -4509,7 +4626,7 @@ async function executePipeline(
 
   try {
     // Execute all steps in order (respecting dependencies)
-    const stepIds = getRootStepIds(run.steps);
+    const stepIds = getRootStepIds(run.steps, rootScope.conditions);
     await executeStepsById(stepIds);
 
     if (signal.aborted) throw new Error("Execution cancelled");

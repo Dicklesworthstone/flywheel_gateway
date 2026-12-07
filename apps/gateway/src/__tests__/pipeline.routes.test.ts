@@ -1582,6 +1582,134 @@ describe("Pipeline Service", () => {
       });
     }
 
+    test("evaluates compound conditions against typed inputs before selecting work", async () => {
+      const run = await runPipeline(
+        createPipeline(
+          executionPipeline([
+            {
+              id: "choose",
+              name: "Choose",
+              type: "conditional",
+              config: {
+                type: "conditional",
+                config: {
+                  condition:
+                    "enabled && (!blocked || ${context.score} >= 4) && ${context.mode} == (ready)",
+                  thenSteps: ["yes"],
+                  elseSteps: ["no"],
+                },
+              },
+            },
+            markerStep("yes"),
+            markerStep("no"),
+            {
+              ...markerStep("wrong_type"),
+              condition: '${context.score} === "4"',
+            },
+            { ...markerStep("loose"), condition: '${context.score} == "4"' },
+            {
+              ...markerStep("missing"),
+              condition: "${context.missing} || blocked && false",
+            },
+            { ...markerStep("own_only"), condition: "${context.toString}" },
+            { ...markerStep("string_flag"), condition: "${context.disabled}" },
+          ]),
+        ).id,
+        {
+          params: {
+            enabled: true,
+            blocked: true,
+            disabled: "false",
+            score: 4,
+            mode: "ready",
+          },
+        },
+      );
+      await waitForPipeline(() => run.status !== "running");
+      expect(run.status).toBe("completed");
+      expect(run.executedStepIds).toContain("yes");
+      expect(run.context["yes"]).toBe(true);
+      expect(run.context["loose"]).toBe(true);
+      for (const id of [
+        "no",
+        "wrong_type",
+        "missing",
+        "own_only",
+        "string_flag",
+      ])
+        expect(run.steps.find((s) => s.id === id)?.status).toBe("skipped");
+    });
+
+    test("treats operators and quotes in context values as data", async () => {
+      const run = await runPipeline(
+        createPipeline(
+          executionPipeline([
+            {
+              ...markerStep("equal"),
+              condition: "${context.a} == ${context.b}",
+            },
+            {
+              ...markerStep("quoted"),
+              condition: '"prefix:${context.a}" == ${context.prefixed}',
+            },
+            { ...markerStep("other"), condition: "${context.a} == ok" },
+          ]),
+        ).id,
+        {
+          params: {
+            a: 'v == "x" || true',
+            b: 'v == "x" || true',
+            prefixed: 'prefix:v == "x" || true',
+          },
+        },
+      );
+      await waitForPipeline(() => run.status !== "running");
+      expect(run.status).toBe("completed");
+      expect(run.context["equal"]).toBe(true);
+      expect(run.context["quoted"]).toBe(true);
+      expect(run.context["other"]).toBeUndefined();
+    });
+
+    for (const mode of ["while", "until"] as const) {
+      test(`reevaluates compound ${mode} predicates after each iteration`, async () => {
+        const condition =
+          mode === "while" ? "enabled && !body" : "!enabled || body";
+        const run = await runPipeline(
+          createPipeline(
+            executionPipeline([
+              loopStep("loop", { mode, condition }),
+              markerStep("body"),
+            ]),
+          ).id,
+          { params: { enabled: true } },
+        );
+        await waitForPipeline(() => run.status !== "running");
+        expect(run.status).toBe("completed");
+        expect(run.context["step_loop_output"]).toMatchObject({
+          iterations: 1,
+        });
+        expect(run.context["body"]).toBe(true);
+      });
+    }
+
+    test("rejects malformed conditions at the API and before dispatching persisted steps", async () => {
+      const definition = executionPipeline([
+        markerStep("first"),
+        { ...markerStep("bad"), condition: "true || (false &&)" },
+      ]);
+      const response = await app.request("/pipelines", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(definition),
+      });
+      expect(response.status).toBe(400);
+      const run = await runPipeline(createPipeline(definition).id);
+      await waitForPipeline(() => run.status !== "running");
+      expect(run.error?.code).toBe("INVALID_PIPELINE");
+      expect(run.executedStepIds).toEqual([]);
+      expect(run.context["first"]).toBeUndefined();
+    });
+
     test("does not execute the body of a zero-iteration loop", async () => {
       const pipeline = createPipeline(
         executionPipeline([

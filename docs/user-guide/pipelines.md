@@ -23,6 +23,24 @@ leaves the newer definition intact. Reload before applying changes to that versi
 Invalid step references, duplicate IDs, control-flow cycles, and impossible dependency
 ordering are rejected before the API saves the definition.
 
+## Workflow conditions
+
+Step guards, conditional branches, and `while` or `until` loops use the same
+predicate syntax. For example, `${context.enabled} && (${context.score} >= 4 || override)`
+checks the current run context each time the step or loop evaluates. Use `!` to
+negate a flag. Parentheses group expressions and `&&` binds more tightly than
+`||`. Missing values, `false`, zero, the empty string, and the string flags
+`"false"` and `"0"` are false in guards.
+
+Use `${context.path}` for typed operands, including nested step outputs.
+Strict equality (`===` and `!==`) preserves the input types. The `==` and `!=`
+forms also recognize the string forms of numbers, booleans, and null.
+Numeric comparisons accept numeric strings. A bare word in a comparison is a string literal, as in
+`${context.status} == ready`. Quote strings that contain spaces or operators.
+Quoted strings can include context references. Values supplied by a run are
+always data. The API checks all conditions before saving a workflow and the
+executor checks saved definitions before starting the first step.
+
 ## Parallel branches and loops
 
 Parallel branches receive independent snapshots of the parent context. Their
