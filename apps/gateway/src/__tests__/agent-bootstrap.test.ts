@@ -61,10 +61,15 @@ async function runRecoveryScenario(scenario: string): Promise<void> {
 
 async function runLiveRecoveryScenario(scenario: string): Promise<void> {
   const agentModuleUrl = new URL("../services/agent.ts", import.meta.url).href;
+  const accountModuleUrl = new URL(
+    "../caam/account.service.ts",
+    import.meta.url,
+  ).href;
   await runRecoveryScenario(`
     const { BaseDriver, createDriverOptions, PartialAgentSpawnError } = await import("@flywheel/agent-drivers");
-    const { recoverAgent, resumeAgent, sendMessage, getAgentDriver, spawnAgent } =
+    const { recoverAgent, resumeAgent, sendMessage, getAgentDriver, spawnAgent, AgentSpawnCleanupError } =
       await import(${JSON.stringify(agentModuleUrl)});
+    const { createProfile, markVerified } = await import(${JSON.stringify(accountModuleUrl)});
     class RecoveryDriver extends BaseDriver {
       calls = [];
       histories = new Map();
@@ -148,10 +153,15 @@ async function runLiveRecoveryScenario(scenario: string): Promise<void> {
       defaultCapabilities: driver.getCapabilities(), factory: async () => driver,
     });
     await registry.getDriver("sdk", { driverId: driver.driverId });
+    const sourceProfile = await createProfile({
+      workspaceId: "workspace", provider: "claude", name: "saved-account",
+      authMode: "oauth_browser", credentialSource: "isolated",
+    });
+    await markVerified(sourceProfile.id);
     const sourceConfig = {
       id: "source", provider: "claude", model: "large-model", workingDirectory: "/work/repo",
       workspaceId: "workspace", systemPrompt: "Preserve project instructions", maxTokens: 64000,
-      temperature: 0.3, accountId: "saved-account",
+      temperature: 0.3, accountId: sourceProfile.id,
     };
     await driver.spawn(sourceConfig);
     driver.histories.set("source", [
@@ -374,7 +384,9 @@ test("partial native spawn failures retain their exact owner when cleanup is unc
     await assert.rejects(spawnAgent({
       agentId: "partial-native", workingDirectory: "/work/repo",
       provider: "claude", model: "large-model", recoveryDriver: driver,
-    }), error => error.code === "SPAWN_FAILED" && error.message.includes("native readiness failed"));
+    }), error => error instanceof AgentSpawnCleanupError &&
+      error.code === "AGENT_SPAWN_CLEANUP_FAILED" && error.agentId === "partial-native" &&
+      !error.message.includes("native readiness failed"));
     assert.equal(getAgentDriver("partial-native"), driver);
     assert.equal((await getAgent("partial-native")).state, "paused");
     assert.equal(getAgentState("partial-native").currentState, "terminating");
@@ -393,11 +405,33 @@ test("ordinary duplicate-ID spawn failures never adopt or stop a preexisting dri
     await assert.rejects(spawnAgent({
       agentId: "unmanaged-existing", workingDirectory: "/work/repo",
       provider: "claude", model: "large-model", recoveryDriver: driver,
-    }), error => error.code === "SPAWN_FAILED");
+    }), error => error.code === "SPAWN_FAILED" && !(error instanceof AgentSpawnCleanupError));
     assert.equal((await driver.getState("unmanaged-existing")).id, "unmanaged-existing");
     assert.equal(driver.calls.includes("terminate:unmanaged-existing"), false);
     assert.throws(() => getAgentDriver("unmanaged-existing"), error => error.code === "DRIVER_COMMUNICATION_ERROR");
     assert.equal(getAgentState("unmanaged-existing"), undefined);
+  `);
+});
+
+test("partial native spawn failures with confirmed cleanup do not retain a live-agent receipt", async () => {
+  await runLiveRecoveryScenario(`
+    const spawn = driver.spawn.bind(driver);
+    driver.spawn = async (config) => {
+      const result = await spawn(config);
+      if (config.id === "stopped-partial") {
+        throw new PartialAgentSpawnError(result.agent, new Error("native readiness failed"));
+      }
+      return result;
+    };
+    await assert.rejects(spawnAgent({
+      agentId: "stopped-partial", workingDirectory: "/work/repo",
+      provider: "claude", model: "large-model", recoveryDriver: driver,
+    }), error => error.code === "SPAWN_FAILED" && !(error instanceof AgentSpawnCleanupError));
+    assert.equal(driver.calls.filter(call => call === "terminate:stopped-partial").length, 1);
+    assert.equal(driver.calls.includes("terminate:source"), false);
+    await assert.rejects(driver.getState("stopped-partial"));
+    assert.throws(() => getAgentDriver("stopped-partial"), error => error.code === "DRIVER_COMMUNICATION_ERROR");
+    assert.equal(getAgentState("stopped-partial"), undefined);
   `);
 });
 

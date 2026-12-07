@@ -3164,6 +3164,7 @@ export async function spawnAgent(config: {
       failure.details = { newAgentId: agentId };
       throw failure;
     }
+    if (retainedSession) throw new AgentSpawnCleanupError(agentId);
     if (error instanceof CheckpointError) throw error;
     if (error instanceof AccountOperationError) throw error;
     if (error instanceof AgentError) throw error;
@@ -4202,6 +4203,17 @@ export class AgentError extends Error {
   ) {
     super(message);
     this.name = "AgentError";
+  }
+}
+
+/** An owned startup session remains live and must be reconciled before retrying. */
+export class AgentSpawnCleanupError extends AgentError {
+  constructor(public readonly agentId: string) {
+    super(
+      "AGENT_SPAWN_CLEANUP_FAILED",
+      "Agent startup failed and cleanup could not be confirmed. Review and stop the retained agent before retrying.",
+    );
+    this.name = "AgentSpawnCleanupError";
   }
 }
 

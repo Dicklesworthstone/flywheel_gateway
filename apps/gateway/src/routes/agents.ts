@@ -15,6 +15,7 @@ import { isAlive } from "../models/agent-state";
 import {
   AgentError,
   AgentRecoveryError,
+  AgentSpawnCleanupError,
   getAgent,
   getAgentHandoffCapabilities,
   getAgentOutput,
@@ -129,6 +130,7 @@ function handleAgentError(error: unknown, c: Context) {
         "AGENT_RECOVERY_CONFLICT",
         "AGENT_RECOVERY_UNSUPPORTED",
         "AGENT_RECOVERY_FAILED",
+        "AGENT_SPAWN_CLEANUP_FAILED",
         "MODEL_ROUTING_UNAVAILABLE",
         "CONTEXT_COMPACTION_BUSY",
         "CONTEXT_MAINTENANCE_CONFLICT",
@@ -143,6 +145,9 @@ function handleAgentError(error: unknown, c: Context) {
     return sendError(c, error.code, error.message, httpStatus, {
       ...(error instanceof AgentRecoveryError && {
         details: { ...error.recoveryResult },
+      }),
+      ...(error instanceof AgentSpawnCleanupError && {
+        details: { agentId: error.agentId },
       }),
     });
   }
