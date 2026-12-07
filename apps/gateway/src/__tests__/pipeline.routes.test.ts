@@ -461,6 +461,44 @@ describe("Durable pipeline recovery", () => {
     };
   }
 
+  function recoverableLoop(
+    config: Partial<LoopConfig> = {},
+  ): CreatePipelineInput["steps"][number] {
+    return {
+      id: "loop",
+      name: "Recoverable loop",
+      type: "loop",
+      config: {
+        type: "loop",
+        config: {
+          mode: "times",
+          count: 2,
+          maxIterations: 3,
+          itemVariable: "item",
+          indexVariable: "index",
+          outputVariable: "results",
+          steps: ["write", "gate"],
+          ...config,
+        },
+      },
+    };
+  }
+
+  function loopWrite(markerPath: string): CreatePipelineInput["steps"][number] {
+    return {
+      id: "write",
+      name: "Record each iteration exactly once",
+      type: "script",
+      config: {
+        type: "script",
+        config: {
+          script: 'printf "%s|" "$PIPELINE_ITEM" >> "$MARKER_PATH"',
+          env: { MARKER_PATH: markerPath },
+        },
+      },
+    };
+  }
+
   test("a second process preserves live ownership and recovers the latest checkpoint only after its owner exits", async () => {
     const directory = mkdtempSync(join(tmpdir(), "flywheel-pipeline-owner-"));
     const databasePath = join(directory, "gateway.db");
@@ -908,7 +946,582 @@ describe("Durable pipeline recovery", () => {
     }
   }, 20000);
 
-  test("rejects unsafe interrupted loop replay with an actionable conflict response", async () => {
+  test("sequential loop Resume skips completed iterations and children while retaining the current quorum", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-loop-pause-"));
+    const markerPath = join(directory, "executions.txt");
+    const gate = approvalStep();
+    if (gate.config.type === "approval") gate.config.config.timeout = 60000;
+    const pipeline = createPipeline(
+      executionPipeline([recoverableLoop(), loopWrite(markerPath), gate]),
+    );
+    const run = await runPipeline(pipeline.id, {
+      params: { item: "outer", index: 42 },
+    });
+    const vote = (userId: string) =>
+      submitApproval(run.id, "gate", {
+        userId,
+        decision: "approved",
+        timestamp: new Date(),
+      });
+    await waitForPipeline(() => run.steps[2]?.approvals !== undefined);
+    expect(vote("alice")).toBe(true);
+    expect(vote("bob")).toBe(true);
+    await waitForPipeline(
+      () => run.context["index"] === 1 && run.steps[2]?.approvals?.length === 0,
+    );
+    expect(vote("alice")).toBe(true);
+    const snapshot = sqlite
+      .query(
+        "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+      )
+      .get(run.id) as { execution_state: string };
+    const deadline = JSON.parse(snapshot.execution_state).approvals.gate
+      .deadline;
+    pauseRun(run.id);
+    await resumeRun(run.id);
+    await waitForPipeline(() => run.steps[2]?.status === "running");
+    expect(readFileSync(markerPath, "utf8")).toBe("0|1|");
+    expect(run.steps[2]?.approvals?.map((approval) => approval.userId)).toEqual(
+      ["alice"],
+    );
+    const resumedSnapshot = sqlite
+      .query(
+        "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+      )
+      .get(run.id) as { execution_state: string };
+    expect(
+      JSON.parse(resumedSnapshot.execution_state).approvals.gate.deadline,
+    ).toBe(deadline);
+    expect(vote("alice")).toBe(false);
+    expect(vote("bob")).toBe(true);
+    await waitForPipeline(() => run.status === "completed");
+    expect(run.context["item"]).toBe("outer");
+    expect(run.context["index"]).toBe(42);
+    expect(run.context["results"]).toHaveLength(2);
+    expect(readFileSync(markerPath, "utf8")).toBe("0|1|");
+  });
+
+  test("loop recovery rejects an unfinished script even after it has produced visible effects", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-loop-uncertain-"));
+    const markerPath = join(directory, "executions.txt");
+    const write = loopWrite(markerPath);
+    if (write.config.type === "script") {
+      write.config.config.script +=
+        '\nwhile [ ! -f "$MARKER_PATH.release" ]; do sleep 0.01; done';
+    }
+    const pipeline = createPipeline(
+      executionPipeline([recoverableLoop({ steps: ["write"] }), write]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitForPipeline(() => existsSync(markerPath));
+    pauseRun(run.id);
+    await expect(resumeRun(run.id)).rejects.toMatchObject({
+      code: "UNSAFE_LOOP_RESUME",
+    });
+    expect(getRun(run.id)?.status).toBe("paused");
+    expect(readFileSync(markerPath, "utf8")).toBe("0|");
+  });
+
+  test("loop recovery rejects missing, corrupt and foreign iteration checkpoints", async () => {
+    const pipeline = createPipeline(
+      executionPipeline([recoverableLoop({ steps: ["gate"] }), approvalStep()]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitForPipeline(() => run.steps[1]?.approvals !== undefined);
+    pauseRun(run.id);
+    await waitForPipeline(
+      () => storedTaskState(run.id).executionSettled === true,
+    );
+    const snapshot = sqlite
+      .query(
+        "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+      )
+      .get(run.id) as { execution_state: string };
+    const saved = JSON.parse(snapshot.execution_state);
+    const key = JSON.stringify(["loop"]);
+    const frame = saved.loopFrames[key];
+    for (const loopFrames of [
+      undefined,
+      [],
+      { [key]: { ...frame, nextIteration: 1 } },
+      { [key]: { ...frame, completedChildren: ["unknown"] } },
+      { [key]: { ...frame, activeStepId: "write" } },
+      { [key]: { ...frame, activeStepId: undefined } },
+      { [key]: { ...frame, activeStepId: null } },
+      { [JSON.stringify(["foreign", "loop"])]: frame },
+    ]) {
+      sqlite
+        .query(
+          "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+        )
+        .run(JSON.stringify({ ...saved, loopFrames }), run.id);
+      _evictPipelineCacheForTesting();
+      await expect(resumeRun(run.id)).rejects.toMatchObject({
+        code: "UNSAFE_LOOP_RESUME",
+      });
+      expect(getRun(run.id)?.status).toBe("paused");
+    }
+  });
+
+  for (const conflicting of [false, true]) {
+    test(`loop recovery ${conflicting ? "still rejects conflicting" : "preserves disjoint"} parallel branch context`, async () => {
+      const directory = mkdtempSync(join(tmpdir(), "pipeline-loop-branch-"));
+      const markerPath = join(directory, "executions.txt");
+      const mutation = (
+        id: string,
+        path: string,
+        value: string,
+      ): CreatePipelineInput["steps"][number] => ({
+        id,
+        name: id,
+        type: "transform",
+        config: {
+          type: "transform",
+          config: { operations: [{ op: "set", path, value }] },
+        },
+      });
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "parallel",
+            name: "Independent branch owners",
+            type: "parallel",
+            condition:
+              "!${context.siblingValue} && ${context.branchValue} == original",
+            config: {
+              type: "parallel",
+              config: { steps: ["loop", "sibling"] },
+            },
+          },
+          recoverableLoop({ steps: ["write", "mutation", "gate"] }),
+          loopWrite(markerPath),
+          mutation("mutation", "branchValue", "loop"),
+          approvalStep(),
+          mutation(
+            "sibling",
+            conflicting ? "branchValue" : "siblingValue",
+            "sibling",
+          ),
+          markerStep("after"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id, {
+        params: { item: "outer", index: 42, branchValue: "original" },
+      });
+      await waitForPipeline(() => run.steps[4]?.approvals !== undefined);
+      expect(
+        submitApproval(run.id, "gate", {
+          userId: "alice",
+          decision: "approved",
+          timestamp: new Date(),
+        }),
+      ).toBe(true);
+      pauseRun(run.id);
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      const snapshot = sqlite
+        .query(
+          "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+        )
+        .get(run.id) as { execution_state: string };
+      const saved = JSON.parse(snapshot.execution_state);
+      sqlite
+        .query(
+          "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+        )
+        .run(JSON.stringify({ ...saved, parallelFrames: {} }), run.id);
+      _evictPipelineCacheForTesting();
+      await expect(resumeRun(run.id)).rejects.toMatchObject({
+        code: "UNSAFE_LOOP_RESUME",
+      });
+      sqlite
+        .query(
+          "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+        )
+        .run(snapshot.execution_state, run.id);
+      _evictPipelineCacheForTesting();
+      const resumed = (await resumeRun(run.id))!;
+      await waitForPipeline(() => resumed.steps[4]?.status === "running");
+      expect(
+        submitApproval(run.id, "gate", {
+          userId: "bob",
+          decision: "approved",
+          timestamp: new Date(),
+        }),
+      ).toBe(true);
+      await waitForPipeline(
+        () =>
+          readFileSync(markerPath, "utf8") === "0|1|" &&
+          resumed.steps[4]?.approvals?.length === 0,
+      );
+      for (const userId of ["alice", "bob"]) {
+        expect(
+          submitApproval(run.id, "gate", {
+            userId,
+            decision: "approved",
+            timestamp: new Date(),
+          }),
+        ).toBe(true);
+      }
+      await waitForPipeline(() => resumed.status !== "running");
+      expect(readFileSync(markerPath, "utf8")).toBe("0|1|");
+      expect(resumed.context["item"]).toBe("outer");
+      expect(resumed.context["index"]).toBe(42);
+      if (conflicting) {
+        expect(resumed.status).toBe("failed");
+        expect(resumed.error?.code).toBe("PARALLEL_CONTEXT_CONFLICT");
+        expect(resumed.context["after"]).toBeUndefined();
+      } else {
+        expect(resumed.status).toBe("completed");
+        expect(resumed.context["branchValue"]).toBe("loop");
+        expect(resumed.context["siblingValue"]).toBe("sibling");
+        expect(resumed.context["after"]).toBe(true);
+      }
+    });
+  }
+
+  for (const conditionalParent of [false, true]) {
+    test(`loop recovery ${conditionalParent ? "rejects an enclosing conditional with an unsaved branch decision" : "preserves an already admitted loop guard"}`, async () => {
+      const loop = {
+        ...recoverableLoop({ count: 1, steps: ["mutate", "gate"] }),
+        condition: "${context.allowed}",
+      };
+      const pipeline = createPipeline(
+        executionPipeline([
+          ...(conditionalParent
+            ? [
+                {
+                  id: "choose",
+                  name: "Choose once",
+                  type: "conditional" as const,
+                  config: {
+                    type: "conditional" as const,
+                    config: {
+                      condition: "${context.allowed}",
+                      thenSteps: ["loop"],
+                    },
+                  },
+                },
+              ]
+            : []),
+          loop,
+          {
+            id: "mutate",
+            name: "Change the admission predicate",
+            type: "transform",
+            config: {
+              type: "transform",
+              config: {
+                operations: [{ op: "set", path: "allowed", value: false }],
+              },
+            },
+          },
+          approvalStep(),
+          markerStep("after"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id, { params: { allowed: true } });
+      await waitForPipeline(
+        () =>
+          run.steps.find((step) => step.id === "gate")?.approvals !== undefined,
+      );
+      pauseRun(run.id);
+      if (conditionalParent) {
+        await expect(resumeRun(run.id)).rejects.toMatchObject({
+          code: "UNSAFE_LOOP_RESUME",
+        });
+        expect(getRun(run.id)?.status).toBe("paused");
+        expect(getRun(run.id)?.context["after"]).toBeUndefined();
+      } else {
+        expect(await resumeRun(run.id)).toBe(run);
+        await waitForPipeline(
+          () =>
+            run.steps.find((step) => step.id === "gate")?.status === "running",
+        );
+        for (const userId of ["alice", "bob"]) {
+          expect(
+            submitApproval(run.id, "gate", {
+              userId,
+              decision: "approved",
+              timestamp: new Date(),
+            }),
+          ).toBe(true);
+        }
+        await waitForPipeline(() => run.status === "completed");
+        expect(run.context["results"]).toHaveLength(1);
+        expect(run.context["after"]).toBe(true);
+      }
+    });
+  }
+
+  test("a killed process resumes the frozen for-each collection without replaying completed side effects", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-loop-restart-"));
+    const databasePath = join(directory, "gateway.db");
+    const markerPath = join(directory, "executions.txt");
+    const readyPath = join(directory, "ready.json");
+    const modulePath = new URL(
+      "../services/pipeline.service.ts",
+      import.meta.url,
+    ).pathname;
+    const prelude = `
+      import * as p from ${JSON.stringify(modulePath)};
+      const waitFor = async (check) => {
+        const deadline = Date.now() + 10000;
+        while (!check()) {
+          if (Date.now() > deadline) throw new Error("Loop recovery timed out");
+          await Bun.sleep(2);
+        }
+      };
+      const vote = (run, userId) => {
+        if (!p.submitApproval(run.id, "gate", {userId, decision:"approved", timestamp:new Date()})) throw new Error("Vote rejected");
+      };
+    `;
+    const definition = executionPipeline([
+      recoverableLoop({
+        mode: "for_each",
+        collection: "items",
+        steps: ["write", "mutate", "gate"],
+      }),
+      loopWrite(markerPath),
+      {
+        id: "mutate",
+        name: "Replace the source collection",
+        type: "transform",
+        config: {
+          type: "transform",
+          config: {
+            operations: [{ op: "set", path: "items", value: ["replacement"] }],
+          },
+        },
+      },
+      approvalStep(),
+    ]);
+    const environment = {
+      ...process.env,
+      DB_FILE_NAME: databasePath,
+      LOG_LEVEL: "silent",
+      NODE_ENV: "test",
+    };
+    const owner = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        prelude +
+          `
+        const pipeline = p.createPipeline(${JSON.stringify(definition)});
+        const run = await p.runPipeline(pipeline.id, {params:{items:["first","second","third"], item:"outer", index:42}});
+        await waitFor(() => run.steps[3].approvals !== undefined);
+        vote(run, "alice"); vote(run, "bob");
+        await waitFor(() => run.context.index === 1 && run.steps[3].approvals.length === 0);
+        vote(run, "alice");
+        await Bun.write(${JSON.stringify(readyPath)}, JSON.stringify({id:run.id}));
+        setInterval(() => {}, 1000);
+        await new Promise(() => {});
+      `,
+      ],
+      { env: environment, stdout: "ignore", stderr: "pipe" },
+    );
+    const ownerErrors = new Response(owner.stderr).text();
+    let recovery: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+    try {
+      const deadline = Date.now() + 10000;
+      while (!existsSync(readyPath)) {
+        if (owner.exitCode !== null) throw new Error(await ownerErrors);
+        if (Date.now() >= deadline)
+          throw new Error("Owner did not checkpoint the second iteration");
+        await Bun.sleep(5);
+      }
+      const { id } = JSON.parse(readFileSync(readyPath, "utf8"));
+      expect(readFileSync(markerPath, "utf8")).toBe("first|second|");
+      owner.kill("SIGKILL");
+      await owner.exited;
+      recovery = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          prelude +
+            `
+          const run = p.getRun(${JSON.stringify(id)});
+          if (run.status !== "paused") throw new Error("Interrupted run was not recovered as paused");
+          await p.resumeRun(run.id);
+          await waitFor(() => run.steps[3].status === "running");
+          if (run.context.index !== 1 || run.steps[3].approvals.length !== 1) throw new Error("Current iteration or partial quorum lost");
+          const duplicate = p.submitApproval(run.id, "gate", {userId:"alice",decision:"approved",timestamp:new Date()});
+          vote(run, "bob");
+          await waitFor(() => run.context.index === 2 && run.steps[3].approvals.length === 0);
+          vote(run, "alice"); vote(run, "bob");
+          await waitFor(() => run.status !== "running");
+          console.log(JSON.stringify({status:run.status,duplicate,items:run.context.items,item:run.context.item,index:run.context.index,iterations:run.context.results.length}));
+          process.exit(0);
+        `,
+        ],
+        { env: environment, stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(recovery.stdout).text(),
+        new Response(recovery.stderr).text(),
+        recovery.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(stderr || stdout);
+      expect(JSON.parse(stdout.trim())).toEqual({
+        status: "completed",
+        duplicate: false,
+        items: ["replacement"],
+        item: "outer",
+        index: 42,
+        iterations: 3,
+      });
+      expect(readFileSync(markerPath, "utf8")).toBe("first|second|third|");
+    } finally {
+      if (owner.exitCode === null) owner.kill("SIGKILL");
+      if (recovery?.exitCode === null) recovery.kill("SIGKILL");
+      await owner.exited;
+      await recovery?.exited;
+      await ownerErrors;
+    }
+  }, 30000);
+
+  test("a stale observer resumes the latest owner's complete loop checkpoint under the admission lock", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-loop-stale-owner-"));
+    const databasePath = join(directory, "gateway.db");
+    const markerPath = join(directory, "executions.txt");
+    const observerReady = join(directory, "observer-ready");
+    const releaseObserver = join(directory, "resume-observer");
+    const modulePath = new URL(
+      "../services/pipeline.service.ts",
+      import.meta.url,
+    ).pathname;
+    const databaseModule = new URL("../db/index.ts", import.meta.url).pathname;
+    const prelude = `
+      import {existsSync} from "node:fs";
+      import * as p from ${JSON.stringify(modulePath)};
+      import {sqlite} from ${JSON.stringify(databaseModule)};
+      const waitFor = async (check) => {
+        const deadline = Date.now() + 12000;
+        while (!check()) {
+          if (Date.now() > deadline) throw new Error("Owner recovery timed out");
+          await Bun.sleep(2);
+        }
+      };
+      const settled = (id) => JSON.parse(sqlite.query("SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?").get(id).execution_state).executionSettled === true;
+      const vote = (run, stepId, userId) => {
+        if (!p.submitApproval(run.id, stepId, {userId, decision:"approved", timestamp:new Date()})) throw new Error("Vote rejected");
+      };
+      const result = (value) => { console.log(JSON.stringify(value)); process.exit(0); };
+    `;
+    const environment = {
+      ...process.env,
+      DB_FILE_NAME: databasePath,
+      LOG_LEVEL: "silent",
+      NODE_ENV: "test",
+    };
+    async function child(source: string): Promise<Record<string, unknown>> {
+      const handle = Bun.spawn([process.execPath, "-e", prelude + source], {
+        env: environment,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(handle.stdout).text(),
+        new Response(handle.stderr).text(),
+        handle.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(stderr || stdout);
+      return JSON.parse(stdout.trim());
+    }
+    const definition = executionPipeline([
+      recoverableLoop(),
+      loopWrite(markerPath),
+      approvalStep(),
+      {
+        id: "tail",
+        name: "Work after the loop",
+        type: "script",
+        config: {
+          type: "script",
+          config: {
+            script: 'printf tail >> "$MARKER_PATH"',
+            env: { MARKER_PATH: markerPath },
+          },
+        },
+      },
+      { ...approvalStep(), id: "finish" },
+    ]);
+    const initial = await child(`
+      const pipeline = p.createPipeline(${JSON.stringify(definition)});
+      const run = await p.runPipeline(pipeline.id);
+      await waitFor(() => run.steps[2].approvals !== undefined);
+      p.pauseRun(run.id);
+      await waitFor(() => settled(run.id));
+      result({id:run.id});
+    `);
+    const observer = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        prelude +
+          `
+        const cached = p.getRun(${JSON.stringify(initial["id"])});
+        const initialLoopStatus = cached.steps[0].status;
+        await Bun.write(${JSON.stringify(observerReady)}, "ready");
+        await waitFor(() => existsSync(${JSON.stringify(releaseObserver)}));
+        const resumed = await p.resumeRun(cached.id);
+        await waitFor(() => resumed.steps[4].status === "running");
+        if (resumed.steps[4].approvals.length !== 1) throw new Error("Latest owner's vote was lost");
+        vote(resumed, "finish", "bob");
+        await waitFor(() => resumed.status === "completed");
+        result({sameObject:resumed === cached,initialLoopStatus,status:resumed.status,iterations:resumed.context.results.length,loopStatus:resumed.steps[0].status,tailStatus:resumed.steps[3].status});
+      `,
+      ],
+      { env: environment, stdout: "pipe", stderr: "pipe" },
+    );
+    const observerOutput = new Response(observer.stdout).text();
+    const observerErrors = new Response(observer.stderr).text();
+    try {
+      const deadline = Date.now() + 10000;
+      while (!existsSync(observerReady)) {
+        if (observer.exitCode !== null) throw new Error(await observerErrors);
+        if (Date.now() >= deadline)
+          throw new Error("Observer did not cache the original pause");
+        await Bun.sleep(5);
+      }
+      const advanced = await child(`
+        const run = await p.resumeRun(${JSON.stringify(initial["id"])});
+        await waitFor(() => run.steps[2].status === "running");
+        vote(run, "gate", "alice"); vote(run, "gate", "bob");
+        await waitFor(() => run.context.index === 1 && run.steps[2].approvals.length === 0);
+        vote(run, "gate", "alice"); vote(run, "gate", "bob");
+        await waitFor(() => run.steps[4].approvals !== undefined);
+        vote(run, "finish", "alice");
+        p.pauseRun(run.id);
+        await waitFor(() => settled(run.id));
+        result({status:run.status,loopStatus:run.steps[0].status});
+      `);
+      expect(advanced).toEqual({ status: "paused", loopStatus: "completed" });
+      writeFileSync(releaseObserver, "resume");
+      const [stdout, stderr, exitCode] = await Promise.all([
+        observerOutput,
+        observerErrors,
+        observer.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(stderr || stdout);
+      expect(JSON.parse(stdout.trim())).toEqual({
+        sameObject: true,
+        initialLoopStatus: "pending",
+        status: "completed",
+        iterations: 2,
+        loopStatus: "completed",
+        tailStatus: "completed",
+      });
+      expect(readFileSync(markerPath, "utf8")).toBe("0|1|tail");
+    } finally {
+      if (observer.exitCode === null) observer.kill("SIGKILL");
+      await Promise.all([observer.exited, observerOutput, observerErrors]);
+    }
+  }, 30000);
+
+  test("rejects unsupported interrupted loop replay with an actionable conflict response", async () => {
     const pipeline = createPipeline(
       executionPipeline([
         {
@@ -918,8 +1531,8 @@ describe("Durable pipeline recovery", () => {
           config: {
             type: "loop",
             config: {
-              mode: "times",
-              count: 2,
+              mode: "while",
+              condition: "true",
               maxIterations: 2,
               itemVariable: "item",
               indexVariable: "index",
@@ -4482,6 +5095,96 @@ describe("Pipeline agent tasks", () => {
       code: "UNSAFE_AGENT_TASK_RESUME",
     });
   });
+
+  for (const dispatched of [false, true]) {
+    test(`sequential loop Resume ${dispatched ? "rejects the dispatched current task" : "retries only a stopped pre-dispatch current task"} after an earlier completed iteration`, async () => {
+      let finishSpawn: ((value: typeof spawnResult) => void) | undefined;
+      if (!dispatched) {
+        spawn.mockResolvedValueOnce(spawnResult).mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishSpawn = resolve;
+            }),
+        );
+      }
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "loop",
+            name: "Sequential tasks",
+            type: "loop",
+            config: {
+              type: "loop",
+              config: {
+                mode: "times",
+                count: 2,
+                maxIterations: 2,
+                itemVariable: "item",
+                indexVariable: "index",
+                outputVariable: "results",
+                steps: ["task"],
+              },
+            },
+          },
+          {
+            id: "task",
+            name: "Current task",
+            type: "agent_task",
+            config: {
+              type: "agent_task",
+              config: { prompt: "Process ${context.index}", timeout: 1000 },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      await waitUntil(() => send.mock.calls.length === 1);
+      state("idle", "thinking");
+      output("First iteration complete");
+      state("working", "idle");
+      await waitUntil(() =>
+        dispatched
+          ? send.mock.calls.length === 2
+          : spawn.mock.calls.length === 2,
+      );
+      expect(run.executedStepIds).toContain("task");
+      pauseRun(run.id);
+      finishSpawn?.(spawnResult);
+      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
+      const key = JSON.stringify(["loop", "1", "task"]);
+      expect(storedTaskState(run.id).agentTasks?.[key]?.attempts).toMatchObject(
+        [{ dispatched, stopped: true }],
+      );
+      if (dispatched) {
+        await expect(resumeRun(run.id)).rejects.toMatchObject({
+          code: "UNSAFE_LOOP_RESUME",
+        });
+        _evictPipelineCacheForTesting();
+        await expect(resumeRun(run.id)).rejects.toMatchObject({
+          code: "UNSAFE_LOOP_RESUME",
+        });
+        expect(spawn).toHaveBeenCalledTimes(2);
+        expect(send).toHaveBeenCalledTimes(2);
+      } else {
+        expect(await resumeRun(run.id)).toBe(run);
+        await waitUntil(() => send.mock.calls.length === 2);
+        state("idle", "thinking");
+        output("Second iteration complete");
+        state("working", "idle");
+        await waitUntil(() => run.status !== "running");
+        expect(run.status).toBe("completed");
+        expect(run.context["results"]).toHaveLength(2);
+        expect(spawn).toHaveBeenCalledTimes(3);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(
+          storedTaskState(run.id).agentTasks?.[key]?.attempts,
+        ).toMatchObject([
+          { dispatched: false, stopped: true },
+          { dispatched: true, stopped: true, status: "completed" },
+        ]);
+      }
+    });
+  }
 
   test("concurrent loop invocations keep separate durable agent attempt traces", async () => {
     let nextAgent = 0;

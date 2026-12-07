@@ -161,7 +161,38 @@ repeat already completed children. Waited sub-pipelines are cancelled and settle
 with their parent. `waitForCompletion: false` explicitly detaches a child after
 successful handoff. Unconfirmed child cleanup pauses both runs for review.
 An interrupted loop cannot be resumed automatically; inspect completed iteration
-effects before starting replacement work.
+effects before starting replacement work when its checkpoint is unavailable or its
+unfinished operation has an uncertain outcome.
+
+### Resume sequential loops
+
+Explicit **Resume** can continue a sequential `times` or `for_each` loop whose body
+contains only agent tasks, scripts, outbound webhooks, transforms, waits, or approval
+gates. This applies to top-level loops and loops inside parallel branches. The Gateway
+saves each completed child with its context and the current iteration cursor. Resume
+skips completed children and iterations, including their external effects. A `for_each`
+collection is frozen before the first iteration, so changing its source variable
+does not change the remaining schedule. Each item is copied into its iteration.
+
+The current approval gate retains its votes and original deadline across a pause or
+Gateway restart; the next iteration receives a fresh quorum. Original item and index
+bindings are restored when a loop stops. Parallel branches continue to own separate
+contexts and reject conflicting writes. Admission conditions on an already started
+loop or parallel container are preserved, rather than checked again against values
+changed by its children.
+
+An unfinished script or outbound webhook may already have applied external changes.
+Resume rejects that invocation with `UNSAFE_LOOP_RESUME`. An unfinished agent task
+can resume only when its exact attempt journal proves no prompt was dispatched and
+all owned agents were stopped. Completed agent tasks are skipped. Incoming-webhook
+waits may restart with a new callback identity, and duration waits start a new wait.
+
+Nested loop bodies, concurrent iterations, `while`/`until` loops, and loops inside
+conditional containers still require review and a new run after interruption. The
+Gateway also rejects missing, inconsistent, or older iteration checkpoints. It never
+starts replacement work merely because an earlier process stopped responding.
+Interrupted sub-pipelines retain their existing review requirement; Resume cannot
+launch another child that may repeat completed work.
 
 ## Schedules
 

@@ -130,7 +130,9 @@ interface StepExecutionScope {
   path: string[];
   /** Earliest enclosing control-flow deadline, carried into leaf admission. */
   deadline?: number;
-  checkpoint?: () => void;
+  /** Completed children belong to this iteration, never a previous iteration. */
+  iterationCompleted?: Set<string>;
+  checkpoint?: (startedStepId?: string) => void;
 }
 
 interface ParallelExecutionFrame {
@@ -140,6 +142,24 @@ interface ParallelExecutionFrame {
     string,
     { context: Record<string, unknown>; completed: string[] }
   >;
+}
+
+interface LoopExecutionFrame {
+  version: 1;
+  stepId: string;
+  mode: "times" | "for_each";
+  total: number;
+  /** Frozen before the first iteration; accumulator mutations cannot change it. */
+  items?: unknown[];
+  nextIteration: number;
+  iterationStarted: boolean;
+  results: unknown[];
+  context: Record<string, unknown>;
+  completedBefore: string[];
+  completedChildren: string[];
+  /** Persisted before dispatch, cleared atomically with child completion. */
+  activeStepId: string | null;
+  bindings: Array<{ key: string; present: boolean; value?: unknown }>;
 }
 
 type AgentTaskAttemptStatus =
@@ -204,6 +224,7 @@ interface RunExecutionState {
   approvals: Record<string, { records: ApprovalRecord[]; deadline?: number }>;
   agentTasks?: Record<string, AgentTaskJournal>;
   parallelFrames?: Record<string, ParallelExecutionFrame>;
+  loopFrames?: Record<string, LoopExecutionFrame>;
   owner?: PipelineRunOwner;
   completionRecorded?: boolean;
   executionSettled?: boolean;
@@ -1516,6 +1537,236 @@ function assertAgentTasksResumable(
   }
 }
 
+function supportsLoopCheckpoint(
+  config: LoopConfig,
+  steps: PipelineStep[],
+): boolean {
+  return (
+    !config.parallel &&
+    (config.mode === "times" || config.mode === "for_each") &&
+    new Set(config.steps).size === config.steps.length &&
+    config.steps.every((id) => {
+      const step = steps.find((candidate) => candidate.id === id);
+      return (
+        step !== undefined &&
+        [
+          "agent_task",
+          "script",
+          "webhook",
+          "transform",
+          "wait",
+          "approval",
+        ].includes(step.type)
+      );
+    })
+  );
+}
+
+function isLoopContext(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).every(isSafePipelineContextKey)
+  );
+}
+
+function isLoopExecutionFrame(
+  value: unknown,
+  stepId: string,
+  config: LoopConfig,
+  stepIds: Set<string>,
+): value is LoopExecutionFrame {
+  if (!value || typeof value !== "object") return false;
+  const frame = value as LoopExecutionFrame;
+  return (
+    frame.version === 1 &&
+    frame.stepId === stepId &&
+    frame.mode === config.mode &&
+    Number.isSafeInteger(frame.total) &&
+    frame.total >= 0 &&
+    frame.total <= config.maxIterations &&
+    (frame.mode === "times"
+      ? frame.total === Math.min(config.count ?? 0, config.maxIterations) &&
+        frame.items === undefined
+      : Array.isArray(frame.items) && frame.items.length === frame.total) &&
+    Number.isSafeInteger(frame.nextIteration) &&
+    frame.nextIteration >= 0 &&
+    frame.nextIteration <= frame.total &&
+    typeof frame.iterationStarted === "boolean" &&
+    (frame.nextIteration < frame.total || !frame.iterationStarted) &&
+    Array.isArray(frame.results) &&
+    frame.results.length === frame.nextIteration &&
+    isLoopContext(frame.context) &&
+    Array.isArray(frame.completedBefore) &&
+    frame.completedBefore.every((id) => stepIds.has(id) && id !== stepId) &&
+    new Set(frame.completedBefore).size === frame.completedBefore.length &&
+    Array.isArray(frame.completedChildren) &&
+    frame.completedChildren.length <= config.steps.length &&
+    frame.completedChildren.every((id, index) => id === config.steps[index]) &&
+    (frame.activeStepId === null ||
+      (typeof frame.activeStepId === "string" &&
+        frame.activeStepId === config.steps[frame.completedChildren.length])) &&
+    (frame.iterationStarted ||
+      (frame.completedChildren.length === 0 && frame.activeStepId === null)) &&
+    Array.isArray(frame.bindings) &&
+    frame.bindings.length === 2 &&
+    frame.bindings.every(
+      (binding, index) =>
+        binding &&
+        binding.key === [config.itemVariable, config.indexVariable][index] &&
+        typeof binding.present === "boolean",
+    )
+  );
+}
+
+/** Resolve the owning branch from the immutable definition, not saved keys. */
+function assertLoopsResumable(
+  run: PipelineRun,
+  state: RunExecutionState | undefined,
+): void {
+  const reject = (stepId: string, reason: string): never => {
+    throw new PipelineResumeError(
+      "UNSAFE_LOOP_RESUME",
+      `Loop ${stepId} cannot resume: ${reason}. Inspect completed iterations and external effects before starting replacement work.`,
+    );
+  };
+  const locations = new Map<
+    string,
+    {
+      stepId: string;
+      config: LoopConfig;
+      path: string[];
+      parents: Array<{ frameKey: string; branchKey: string }>;
+    }
+  >();
+  const steps = new Map(run.steps.map((step) => [step.id, step]));
+  const visit = (
+    ids: string[],
+    path: string[],
+    parents: Array<{ frameKey: string; branchKey: string }>,
+  ): void => {
+    for (const id of ids) {
+      const step = steps.get(id)!;
+      const config = step.config;
+      if (config.type === "loop") {
+        if (supportsLoopCheckpoint(config.config, run.steps)) {
+          locations.set(JSON.stringify([...path, id]), {
+            stepId: id,
+            config: config.config,
+            path,
+            parents,
+          });
+        }
+        // Nested loop invocations have no resumable frame in this version.
+      } else if (config.type === "parallel") {
+        const frameKey = JSON.stringify([...path, id]);
+        for (const childId of config.config.steps) {
+          visit(
+            [childId],
+            [...path, id, childId],
+            [...parents, { frameKey, branchKey: JSON.stringify(childId) }],
+          );
+        }
+      }
+    }
+  };
+  visit(getRootStepIds(run.steps), [], []);
+  const frames = state?.loopFrames;
+  if (frames !== undefined && !isLoopContext(frames)) {
+    reject("unknown", "the iteration checkpoint is invalid");
+  }
+  const checkpointed = new Set<string>();
+  for (const [key, frame] of Object.entries(frames ?? {})) {
+    const location = locations.get(key);
+    if (
+      !location ||
+      !isLoopExecutionFrame(
+        frame,
+        location.stepId,
+        location.config,
+        new Set(steps.keys()),
+      )
+    ) {
+      reject(
+        location?.stepId ?? "unknown",
+        "the iteration checkpoint does not match its definition",
+      );
+    }
+    for (const parent of location.parents) {
+      const parallel = state?.parallelFrames?.[parent.frameKey];
+      const branch = parallel?.branches?.[parent.branchKey];
+      if (
+        !isLoopContext(parallel?.baseline) ||
+        !isLoopContext(branch?.context) ||
+        !Array.isArray(branch?.completed) ||
+        branch.completed.includes(location.stepId)
+      ) {
+        reject(
+          location.stepId,
+          "its owning parallel branch checkpoint is missing or inconsistent",
+        );
+      }
+    }
+    checkpointed.add(location.stepId);
+    if (frame.activeStepId === null) {
+      const next = steps.get(
+        location.config.steps[frame.completedChildren.length] ?? "",
+      );
+      if (
+        frame.iterationStarted &&
+        next?.startedAt &&
+        (next.status === "running" || next.status === "pending")
+      ) {
+        reject(
+          location.stepId,
+          `step ${next.id} started without a matching active iteration marker`,
+        );
+      }
+      continue;
+    }
+    const active = steps.get(frame.activeStepId)!;
+    if (active.type === "script" || active.type === "webhook") {
+      reject(
+        location.stepId,
+        `unfinished ${active.type} step ${active.id} may have executed external work`,
+      );
+    }
+    if (active.type === "agent_task") {
+      const task =
+        state?.agentTasks?.[
+          JSON.stringify([
+            ...location.path,
+            location.stepId,
+            String(frame.nextIteration),
+            active.id,
+          ])
+        ];
+      if (
+        !isAgentTaskJournal(task) ||
+        task.stepId !== active.id ||
+        task.attempts.some((attempt) => attempt.dispatched || !attempt.stopped)
+      ) {
+        reject(
+          location.stepId,
+          `agent task ${active.id} may have executed work or retained an agent`,
+        );
+      }
+    }
+  }
+  for (const step of run.steps) {
+    if (
+      step.type === "loop" &&
+      step.startedAt &&
+      step.status !== "completed" &&
+      step.status !== "skipped" &&
+      !checkpointed.has(step.id)
+    ) {
+      reject(step.id, "no supported iteration checkpoint was saved");
+    }
+  }
+}
+
 const APPROVAL_FAILURE_CODES = new Set([
   "APPROVAL_REJECTED",
   "APPROVAL_TIMEOUT",
@@ -2566,7 +2817,9 @@ async function executeApproval(
   }
   const state = runExecutionStates.get(runId)!;
   const repeatedLoopStep =
-    scope.loopDepth > 0 && run.executedStepIds.includes(stepId);
+    scope.loopDepth > 0 &&
+    !scope.iterationCompleted &&
+    run.executedStepIds.includes(stepId);
   if (!Object.hasOwn(state.approvals, stepId) || repeatedLoopStep) {
     Object.defineProperty(state.approvals, stepId, {
       value: {
@@ -2843,16 +3096,178 @@ async function executeScript(
   }
 }
 
-/**
- * Execute a loop step.
- */
-async function executeLoop(
+/** Fixed sequential leaf loops retain an exact, durable iteration cursor. */
+async function executeCheckpointedLoop(
   config: LoopConfig,
+  run: PipelineRun,
   stepId: string,
   scope: StepExecutionScope,
   executeSteps: ExecuteSteps,
   signal?: AbortSignal,
 ): Promise<{ iterations: number; results: unknown[] }> {
+  const state = runExecutionStates.get(run.id)!;
+  state.loopFrames ??= {};
+  const key = JSON.stringify([...scope.path, stepId]);
+  const context = scope.context;
+  let frame = state.loopFrames[key];
+  if (frame === undefined) {
+    let items: unknown[] | undefined;
+    if (config.mode === "for_each") {
+      const expression = config.collection ?? "";
+      const reference = expression.match(/^\$\{context\.([^}]+)\}$/);
+      const collection = getValueByPath(
+        context,
+        reference?.[1] ?? substituteVariables(expression, context),
+      );
+      if (!Array.isArray(collection)) {
+        throw new Error("Loop mode for_each requires a valid collection");
+      }
+      items = structuredClone(collection.slice(0, config.maxIterations));
+    }
+    frame = {
+      version: 1,
+      stepId,
+      mode: config.mode === "for_each" ? "for_each" : "times",
+      total: items?.length ?? Math.min(config.count ?? 0, config.maxIterations),
+      ...(items && { items }),
+      nextIteration: 0,
+      iterationStarted: false,
+      results: [],
+      context: structuredClone(context),
+      completedBefore: [...scope.completed],
+      completedChildren: [],
+      activeStepId: null,
+      bindings: [config.itemVariable, config.indexVariable].map((name) => ({
+        key: name,
+        present: Object.hasOwn(context, name),
+        value: structuredClone(context[name]),
+      })),
+    };
+    state.loopFrames[key] = frame;
+    scope.checkpoint?.();
+    persistRunToDb(run);
+  } else {
+    if (
+      !isLoopExecutionFrame(
+        frame,
+        stepId,
+        config,
+        new Set(run.steps.map((step) => step.id)),
+      )
+    ) {
+      throw new PipelineExecutionError(
+        "UNSAFE_LOOP_RESUME",
+        `The iteration checkpoint for loop ${stepId} is invalid`,
+      );
+    }
+    // Restore only this scope. A parallel sibling owns a different context object.
+    for (const name of Object.keys(context)) deleteContextKey(context, name);
+    for (const [name, value] of Object.entries(frame.context)) {
+      setContextKey(context, name, structuredClone(value));
+    }
+  }
+  const checkpoint = (): void => {
+    frame.context = structuredClone(context);
+    scope.checkpoint?.();
+  };
+  try {
+    while (frame.nextIteration < frame.total) {
+      if (signal?.aborted) throw new Error("Execution cancelled");
+      const index = frame.nextIteration;
+      if (!frame.iterationStarted) {
+        setContextKey(
+          context,
+          config.itemVariable,
+          frame.items ? structuredClone(frame.items[index]) : index,
+        );
+        setContextKey(context, config.indexVariable, index);
+        frame.iterationStarted = true;
+        checkpoint();
+        persistRunToDb(run);
+      }
+      const completed = new Set(frame.completedChildren);
+      await executeSteps(config.steps, signal, {
+        context,
+        conditions: scope.conditions,
+        completed: new Set([...frame.completedBefore, ...completed]),
+        iterationCompleted: completed,
+        loopDepth: scope.loopDepth + 1,
+        concurrentIterations: false,
+        path: [...scope.path, stepId, String(index)],
+        checkpoint: (startedStepId) => {
+          if (startedStepId !== undefined) {
+            if (
+              frame.activeStepId !== startedStepId &&
+              run.steps.find((step) => step.id === startedStepId)?.type ===
+                "approval"
+            ) {
+              // Reset votes before the new invocation can be persisted or run.
+              // A resumed current gate keeps its existing quorum and deadline.
+              delete state.approvals[startedStepId];
+            }
+            frame.activeStepId = startedStepId;
+          }
+          frame.completedChildren = config.steps.filter((id) =>
+            completed.has(id),
+          );
+          if (frame.activeStepId && completed.has(frame.activeStepId)) {
+            frame.activeStepId = null;
+          }
+          checkpoint();
+        },
+      });
+      const lastStepId = config.steps[config.steps.length - 1];
+      frame.results.push(
+        structuredClone(
+          lastStepId ? context[`step_${lastStepId}_output`] : null,
+        ),
+      );
+      frame.nextIteration++;
+      frame.iterationStarted = false;
+      frame.completedChildren = [];
+      frame.activeStepId = null;
+      checkpoint();
+      persistRunToDb(run);
+    }
+    return { iterations: frame.nextIteration, results: frame.results };
+  } finally {
+    setContextKey(
+      context,
+      config.outputVariable,
+      structuredClone(frame.results),
+    );
+    for (const binding of frame.bindings) {
+      if (binding.present)
+        setContextKey(context, binding.key, structuredClone(binding.value));
+      else deleteContextKey(context, binding.key);
+    }
+    scope.checkpoint?.();
+  }
+}
+
+/** Execute other loop modes with their existing non-resumable semantics. */
+async function executeLoop(
+  config: LoopConfig,
+  run: PipelineRun,
+  stepId: string,
+  scope: StepExecutionScope,
+  executeSteps: ExecuteSteps,
+  signal?: AbortSignal,
+): Promise<{ iterations: number; results: unknown[] }> {
+  if (
+    scope.loopDepth === 0 &&
+    !scope.concurrentIterations &&
+    supportsLoopCheckpoint(config, run.steps)
+  ) {
+    return executeCheckpointedLoop(
+      config,
+      run,
+      stepId,
+      scope,
+      executeSteps,
+      signal,
+    );
+  }
   const log = getLogger();
   const context = scope.context;
   const results: unknown[] = [];
@@ -4650,7 +5065,14 @@ async function executeStep(
   );
 
   // Check condition
-  if (step.condition) {
+  const invocationKey = JSON.stringify([...scope.path, step.id]);
+  const checkpoint = runExecutionStates.get(run.id);
+  const admittedContainer =
+    (step.type === "loop" &&
+      checkpoint?.loopFrames?.[invocationKey] !== undefined) ||
+    (step.type === "parallel" &&
+      checkpoint?.parallelFrames?.[invocationKey] !== undefined);
+  if (step.condition && !admittedContainer) {
     const shouldExecute = evaluateCondition(step.condition, scope);
     if (!shouldExecute) {
       log.info(
@@ -4851,6 +5273,7 @@ async function executeStep(
             const config = step.config as { type: "loop"; config: LoopConfig };
             return executeLoop(
               config.config,
+              run,
               step.id,
               scope,
               executeChildren,
@@ -5307,7 +5730,10 @@ async function executePipeline(
         ? { ...summaryStep, status: "pending" as StepStatus, result: undefined }
         : summaryStep;
 
-      if (scope.loopDepth === 0 && scope.completed.has(stepId)) {
+      if (
+        (scope.loopDepth === 0 && scope.completed.has(stepId)) ||
+        scope.iterationCompleted?.has(stepId)
+      ) {
         continue;
       }
 
@@ -5335,6 +5761,7 @@ async function executePipeline(
         summaryStep.completedAt = undefined;
       }
       run.currentStepIndex = run.steps.indexOf(summaryStep);
+      scope.checkpoint?.(stepId);
       persistRunToDb(run);
 
       // Execute the step
@@ -5424,8 +5851,13 @@ async function executePipeline(
         result.error?.code === "PARALLEL_CONTEXT_CONFLICT";
       if (result.success || (step.continueOnFailure && !requiresStop)) {
         scope.completed.add(stepId);
+        scope.iterationCompleted?.add(stepId);
         if (!run.executedStepIds.includes(stepId))
           run.executedStepIds.push(stepId);
+      }
+      if (step.type === "loop" && result.success) {
+        const frames = runExecutionStates.get(run.id)?.loopFrames;
+        if (frames) delete frames[JSON.stringify([...scope.path, stepId])];
       }
       scope.checkpoint?.();
       persistRunToDb(run);
@@ -6377,68 +6809,82 @@ export async function resumeRun(
 ): Promise<PipelineRun | undefined> {
   hydratePipelinesAndRunsFromDb();
   const log = getLogger();
-  const run = runs.get(runId);
+  const current = getRun(runId);
 
-  if (!run || run.status !== "paused") {
+  if (!current || current.status !== "paused") {
     return undefined;
   }
+  const run = runs.get(runId) ?? current;
 
   // Abort settles asynchronously. Starting a new attempt sooner lets the old
   // attempt mark its replacement cancelled or clear its live waiters.
   await activeRunExecutions.get(runId);
-  if (run.status !== "paused") return undefined;
 
-  const pipeline = pipelines.get(run.pipelineId);
+  const pipeline = pipelines.get(current.pipelineId);
   if (!pipeline) {
     return undefined;
   }
 
-  if (!runDefinitions.has(run.id)) {
-    throw new PipelineResumeError(
-      "RUN_DEFINITION_UNAVAILABLE",
-      "The original pipeline version was not saved and the definition has changed. Review this run and start a new one; it cannot be safely resumed.",
-    );
-  }
-  const interruptedLoop = run.steps.find(
-    (step) =>
-      step.type === "loop" &&
-      step.startedAt &&
-      step.status !== "completed" &&
-      step.status !== "skipped",
-  );
-  if (interruptedLoop) {
-    throw new PipelineResumeError(
-      "UNSAFE_LOOP_RESUME",
-      `Loop ${interruptedLoop.id} was interrupted without an iteration checkpoint. Inspect completed iterations and start a new run to avoid repeating their side effects.`,
-    );
-  }
-  const interruptedChild = run.steps.find(
-    (step) =>
-      step.type === "sub_pipeline" &&
-      step.startedAt &&
-      step.status !== "completed" &&
-      step.status !== "skipped" &&
-      !run.executedStepIds.includes(step.id),
-  );
-  if (interruptedChild) {
-    throw new PipelineResumeError(
-      "UNSAFE_SUB_PIPELINE_RESUME",
-      `Sub-pipeline ${interruptedChild.id} was interrupted. Inspect its child run before starting replacement work; Resume cannot launch another child that may repeat completed agent work.`,
-    );
-  }
-
   const resumed = sqlite
     .transaction(() => {
-      const saved = readPersistedRunState(runId);
-      if (!saved || saved.status !== "paused") return false;
-      assertRunMutationOwnership(saved.executionState?.owner);
-      const previousError = run.error;
+      // Read the entire checkpoint under the same lock that claims it. A
+      // gateway may still cache a previous owner's earlier paused iteration.
+      const row = sqlite
+        .query("SELECT * FROM pipeline_runs WHERE id = ?")
+        .get(runId) as Record<string, unknown> | null;
+      if (!row || row["status"] !== "paused") return false;
+      const stepRows = sqlite
+        .query(
+          "SELECT * FROM pipeline_step_results WHERE run_id = ? ORDER BY rowid",
+        )
+        .all(runId) as Array<Record<string, unknown>>;
+      const snapshot = sqlite
+        .query("SELECT * FROM pipeline_run_snapshots WHERE run_id = ?")
+        .get(runId) as Record<string, unknown> | null;
+      const saved = decodeStoredRun(
+        row,
+        stepRows,
+        snapshot ?? undefined,
+        pipeline,
+      );
+      assertRunMutationOwnership(saved.executionState.owner);
+      if (!saved.definition) {
+        throw new PipelineResumeError(
+          "RUN_DEFINITION_UNAVAILABLE",
+          "The original pipeline version was not saved and the definition has changed. Review this run and start a new one; it cannot be safely resumed.",
+        );
+      }
+      assertLoopsResumable(saved.run, saved.executionState);
+      assertAgentTasksResumable(saved.run, saved.executionState);
+      const interruptedChild = saved.run.steps.find(
+        (step) =>
+          step.type === "sub_pipeline" &&
+          step.startedAt &&
+          step.status !== "completed" &&
+          step.status !== "skipped" &&
+          !saved.run.executedStepIds.includes(step.id),
+      );
+      if (interruptedChild) {
+        throw new PipelineResumeError(
+          "UNSAFE_SUB_PIPELINE_RESUME",
+          `Sub-pipeline ${interruptedChild.id} was interrupted. Inspect its child run before starting replacement work; Resume cannot launch another child that may repeat completed agent work.`,
+        );
+      }
+      const previousRun = { ...run };
+      const previousCached = runs.get(runId);
       const previousState = runExecutionStates.get(runId);
-      assertAgentTasksResumable(run, saved.executionState ?? previousState);
+      const previousDefinition = runDefinitions.get(runId);
+      const replaceRun = (source: PipelineRun): void => {
+        for (const key of Object.keys(run)) Reflect.deleteProperty(run, key);
+        Object.assign(run, source);
+      };
+      replaceRun(saved.run);
+      runs.set(runId, run);
+      runDefinitions.set(runId, saved.definition);
       // Claim the paused row and its execution owner in the same transaction.
       // A competing gateway cannot resume the same snapshot a second time.
       runExecutionStates.set(runId, {
-        ...(saved.executionState ?? previousState ?? { approvals: {} }),
+        ...saved.executionState,
         owner: createPipelineRunOwner(),
         executionSettled: false,
       });
@@ -6448,10 +6894,13 @@ export async function resumeRun(
       try {
         persistRunToDb(run);
       } catch (error) {
-        run.status = "paused";
-        run.error = previousError;
+        replaceRun(previousRun);
+        if (previousCached) runs.set(runId, previousCached);
+        else runs.delete(runId);
         if (previousState) runExecutionStates.set(runId, previousState);
         else runExecutionStates.delete(runId);
+        if (previousDefinition) runDefinitions.set(runId, previousDefinition);
+        else runDefinitions.delete(runId);
         throw error;
       }
       return true;
