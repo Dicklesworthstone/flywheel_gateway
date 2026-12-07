@@ -10,13 +10,14 @@
 import { and, eq, gte, lt, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { z } from "zod";
-import { db } from "../db/connection";
+import { db, sqlite } from "../db/connection";
 import { costRecords } from "../db/schema";
 import { routeAlert } from "./alert-channel.service";
 import {
   kvClearNamespace,
-  kvDelete,
+  kvGet,
   kvGetAll,
+  kvGetEntry,
   kvSet,
 } from "./kv-persistence.service";
 import { ModelProviderSchema } from "./model-router.service";
@@ -123,59 +124,27 @@ export interface WorkspaceCostEvaluation {
 // State Stores
 // ============================================================================
 
-const policiesByWorkspace = new Map<string, CostCapPolicy>();
 interface SpendBucket {
   dayStartMs: number;
   amountUnits: number;
 }
 // Manual/imported expenses supplement the authoritative agent cost records.
 // Daily buckets permit policy changes without losing weekly/monthly totals.
-const spendByWorkspace = new Map<string, SpendBucket[]>();
-const overridesByWorkspace = new Map<string, CostCapOverride>();
-const auditLogByWorkspace = new Map<string, CostEnforcementAuditEntry[]>();
-let costCapsHydrated = false;
-
-function hydrateCostCapsFromDb(): void {
-  if (costCapsHydrated) return;
-  for (const row of kvGetAll<CostCapPolicy>("cost_cap_policies", {
-    required: true,
-  })) {
-    if (!policiesByWorkspace.has(row.key)) {
-      policiesByWorkspace.set(row.key, row.value);
-    }
-  }
-  for (const row of kvGetAll<SpendBucket[] | number>("cost_cap_spend", {
-    required: true,
-  })) {
-    if (!spendByWorkspace.has(row.key)) {
-      // Legacy totals have only a last-updated timestamp. Preserve that known
-      // spend in its last recorded day rather than silently discarding it.
-      spendByWorkspace.set(
-        row.key,
-        typeof row.value === "number"
-          ? [
-              {
-                dayStartMs: getCostCapPeriod("daily", row.updatedAt).start,
-                amountUnits: Math.round(row.value * 100_000),
-              },
-            ]
-          : row.value,
-      );
-    }
-  }
-  for (const row of kvGetAll<CostCapOverride>("cost_cap_overrides", {
-    required: true,
-  })) {
-    if (!overridesByWorkspace.has(row.key)) {
-      overridesByWorkspace.set(row.key, row.value);
-    }
-  }
-  for (const row of kvGetAll<CostEnforcementAuditEntry[]>("cost_cap_audit")) {
-    if (!auditLogByWorkspace.has(row.key)) {
-      auditLogByWorkspace.set(row.key, row.value);
-    }
-  }
-  costCapsHydrated = true;
+function readSpendBuckets(workspaceId: string): SpendBucket[] {
+  const entry = kvGetEntry<SpendBucket[] | number>(
+    "cost_cap_spend",
+    workspaceId,
+    { required: true },
+  );
+  if (!entry) return [];
+  if (typeof entry.value !== "number") return entry.value;
+  // Historic scalar totals belong to the UTC day when they were last written.
+  return [
+    {
+      dayStartMs: getCostCapPeriod("daily", entry.updatedAt).start,
+      amountUnits: Math.round(entry.value * 100_000),
+    },
+  ];
 }
 
 /** Cost-cap periods use UTC calendar boundaries, independent of server TZ. */
@@ -196,13 +165,12 @@ function getCostCapPeriod(
 
 function currentWorkspaceSpend(
   workspaceId: string,
-  nowMs = Date.now(),
+  policy: CostCapPolicy | undefined,
+  nowMs: number,
+  buckets = readSpendBuckets(workspaceId),
 ): number {
-  const period = getCostCapPeriod(
-    policiesByWorkspace.get(workspaceId)?.period ?? "daily",
-    nowMs,
-  );
-  const manualUnits = (spendByWorkspace.get(workspaceId) ?? [])
+  const period = getCostCapPeriod(policy?.period ?? "daily", nowMs);
+  const manualUnits = buckets
     .filter(
       (bucket) =>
         bucket.dayStartMs >= period.start && bucket.dayStartMs < period.end,
@@ -225,11 +193,17 @@ function currentWorkspaceSpend(
 }
 
 function appendAudit(entry: CostEnforcementAuditEntry): void {
-  hydrateCostCapsFromDb();
-  const list = auditLogByWorkspace.get(entry.workspaceId) ?? [];
-  list.push(entry);
-  auditLogByWorkspace.set(entry.workspaceId, list);
-  kvSet("cost_cap_audit", entry.workspaceId, list);
+  // Keep the existing on-disk format. SQLite serializes each append, including
+  // decisions made by another gateway after this worker read its policy.
+  sqlite
+    .query(`
+    INSERT INTO gateway_kv_store (namespace, key, value_json, updated_at)
+    VALUES ('cost_cap_audit', ?, json_array(json(?)), ?)
+    ON CONFLICT(namespace, key) DO UPDATE SET
+      value_json = json_insert(gateway_kv_store.value_json, '$[#]', json_extract(excluded.value_json, '$[0]')),
+      updated_at = excluded.updated_at
+  `)
+    .run(entry.workspaceId, JSON.stringify(entry), Date.now());
 }
 
 // ============================================================================
@@ -239,39 +213,41 @@ function appendAudit(entry: CostEnforcementAuditEntry): void {
 export function upsertCostCapPolicy(
   input: z.input<typeof CostCapPolicySchema>,
 ): CostCapPolicy {
-  hydrateCostCapsFromDb();
   const parsed = CostCapPolicySchema.parse(input);
   const policy: CostCapPolicy = {
     ...parsed,
     updatedAt: new Date().toISOString(),
   };
   kvSet("cost_cap_policies", policy.workspaceId, policy, { required: true });
-  policiesByWorkspace.set(policy.workspaceId, policy);
   return policy;
 }
 
 export function listCostCapPolicies(): Array<
   CostCapPolicy & { currentSpendUsd: number }
 > {
-  hydrateCostCapsFromDb();
-  return Array.from(policiesByWorkspace.values()).map((p) => ({
-    ...p,
-    currentSpendUsd: currentWorkspaceSpend(p.workspaceId),
-  }));
+  const nowMs = Date.now();
+  return sqlite.transaction(() =>
+    kvGetAll<CostCapPolicy>("cost_cap_policies", { required: true }).map(
+      ({ value: p }) => ({
+        ...p,
+        currentSpendUsd: currentWorkspaceSpend(p.workspaceId, p, nowMs),
+      }),
+    ),
+  )();
 }
 
 export function getCostCapPolicy(
   workspaceId: string,
 ): CostCapPolicy | undefined {
-  hydrateCostCapsFromDb();
-  return policiesByWorkspace.get(workspaceId);
+  return kvGet<CostCapPolicy>("cost_cap_policies", workspaceId, {
+    required: true,
+  });
 }
 
 export function createCostCapOverride(
   input: z.input<typeof CostCapOverrideInputSchema>,
   nowMs: number = Date.now(),
 ): CostCapOverride {
-  hydrateCostCapsFromDb();
   const parsed = CostCapOverrideInputSchema.parse(input);
   const expiresAtMs = nowMs + parsed.expiresInMinutes * 60_000;
   const override: CostCapOverride = {
@@ -284,24 +260,32 @@ export function createCostCapOverride(
     actor: parsed.actor,
     createdAt: new Date(nowMs).toISOString(),
   };
-  kvSet("cost_cap_overrides", parsed.workspaceId, override, { required: true });
-  overridesByWorkspace.set(parsed.workspaceId, override);
-
-  const policy = policiesByWorkspace.get(parsed.workspaceId);
-  const currentSpend = currentWorkspaceSpend(parsed.workspaceId, nowMs);
-  appendAudit({
-    id: `cea_${ulid()}`,
-    workspaceId: parsed.workspaceId,
-    status: "overridden",
-    action: "allow",
-    currentSpendUsd: currentSpend,
-    softCapUsd: policy?.softCapUsd ?? 0,
-    effectiveHardCapUsd:
-      (policy?.hardCapUsd ?? 0) + override.additionalBudgetUsd,
-    allowed: true,
-    reason: `Override granted by ${override.actor}: +$${override.additionalBudgetUsd} (${override.reason})`,
-    timestamp: override.createdAt,
-  });
+  sqlite
+    .transaction(() => {
+      kvSet("cost_cap_overrides", parsed.workspaceId, override, {
+        required: true,
+      });
+      const policy = getCostCapPolicy(parsed.workspaceId);
+      const currentSpend = currentWorkspaceSpend(
+        parsed.workspaceId,
+        policy,
+        nowMs,
+      );
+      appendAudit({
+        id: `cea_${ulid()}`,
+        workspaceId: parsed.workspaceId,
+        status: "overridden",
+        action: "allow",
+        currentSpendUsd: currentSpend,
+        softCapUsd: policy?.softCapUsd ?? 0,
+        effectiveHardCapUsd:
+          (policy?.hardCapUsd ?? 0) + override.additionalBudgetUsd,
+        allowed: true,
+        reason: `Override granted by ${override.actor}: +$${override.additionalBudgetUsd} (${override.reason})`,
+        timestamp: override.createdAt,
+      });
+    })
+    .immediate();
 
   return override;
 }
@@ -310,15 +294,10 @@ function getActiveOverride(
   workspaceId: string,
   nowMs: number = Date.now(),
 ): CostCapOverride | undefined {
-  hydrateCostCapsFromDb();
-  const ov = overridesByWorkspace.get(workspaceId);
-  if (!ov) return undefined;
-  if (ov.expiresAtMs <= nowMs) {
-    overridesByWorkspace.delete(workspaceId);
-    kvDelete("cost_cap_overrides", workspaceId);
-    return undefined;
-  }
-  return ov;
+  const ov = kvGet<CostCapOverride>("cost_cap_overrides", workspaceId, {
+    required: true,
+  });
+  return ov && ov.expiresAtMs > nowMs ? ov : undefined;
 }
 
 // ============================================================================
@@ -335,12 +314,11 @@ export async function recordWorkspaceSpend(params: {
   anomalyDetected: boolean;
   anomalySuppressed: boolean;
 }> {
-  hydrateCostCapsFromDb();
   const nowMs = params.nowMs ?? Date.now();
   const amountUnits = Math.round(params.amountUsd * 100_000);
   if (
     !Number.isSafeInteger(amountUnits) ||
-    amountUnits < 0 ||
+    params.amountUsd < 0 ||
     !Number.isFinite(new Date(nowMs).getTime())
   ) {
     throw new Error(
@@ -348,72 +326,77 @@ export async function recordWorkspaceSpend(params: {
     );
   }
   const dayStartMs = getCostCapPeriod("daily", nowMs).start;
-  const buckets = structuredClone(
-    spendByWorkspace.get(params.workspaceId) ?? [],
-  );
-  const bucket = buckets.find((item) => item.dayStartMs === dayStartMs);
-  if (bucket) bucket.amountUnits += amountUnits;
-  else buckets.push({ dayStartMs, amountUnits });
-  if (bucket && !Number.isSafeInteger(bucket.amountUnits))
-    throw new Error("Workspace spend exceeds safe accounting precision");
-  kvSet("cost_cap_spend", params.workspaceId, buckets, { required: true });
-  spendByWorkspace.set(params.workspaceId, buckets);
-  const next = currentWorkspaceSpend(params.workspaceId, nowMs);
-
-  const policy = policiesByWorkspace.get(params.workspaceId);
-  let anomalyDetected = false;
-  let anomalySuppressed = false;
-
-  if (policy && policy.baselineHourlyUsd > 0) {
-    const threshold = policy.baselineHourlyUsd * policy.anomalySpikeMultiplier;
-    if (params.amountUsd >= threshold) {
-      anomalyDetected = true;
-      if (
-        params.eventType &&
-        policy.suppressKnownEventTypes.includes(params.eventType)
-      ) {
-        anomalySuppressed = true;
-        appendAudit({
-          id: `cea_${ulid()}`,
-          workspaceId: params.workspaceId,
-          status: "anomaly_detected",
-          action: "suppress_anomaly",
-          currentSpendUsd: next,
-          softCapUsd: policy.softCapUsd,
-          effectiveHardCapUsd: policy.hardCapUsd,
-          allowed: true,
-          reason: `Spend spike $${params.amountUsd} auto-suppressed for known event '${params.eventType}'`,
-          timestamp: new Date(nowMs).toISOString(),
+  const { totalSpendUsd, anomalyDetected, anomalySuppressed, alertBody } =
+    sqlite
+      .transaction(() => {
+        const buckets = readSpendBuckets(params.workspaceId);
+        const bucket = buckets.find((item) => item.dayStartMs === dayStartMs);
+        if (bucket) bucket.amountUnits += amountUnits;
+        else buckets.push({ dayStartMs, amountUnits });
+        if (bucket && !Number.isSafeInteger(bucket.amountUnits))
+          throw new Error("Workspace spend exceeds safe accounting precision");
+        kvSet("cost_cap_spend", params.workspaceId, buckets, {
+          required: true,
         });
-      } else {
-        appendAudit({
-          id: `cea_${ulid()}`,
-          workspaceId: params.workspaceId,
-          status: "anomaly_detected",
-          action: "notify",
-          currentSpendUsd: next,
-          softCapUsd: policy.softCapUsd,
-          effectiveHardCapUsd: policy.hardCapUsd,
-          allowed: true,
-          reason: `Spend spike anomaly detected ($${params.amountUsd} >= threshold $${threshold})`,
-          timestamp: new Date(nowMs).toISOString(),
-        });
-        await routeAlert({
-          id: `anom_${ulid()}`,
-          type: "budget_anomaly_spike",
-          title: `Workspace Spend Anomaly (${params.workspaceId})`,
-          body: `Single spend event of $${params.amountUsd} exceeded ${policy.anomalySpikeMultiplier}x baseline ($${threshold})`,
-          severity: "warning",
-          category: "cost",
-          source: { type: "workspace", id: params.workspaceId },
-          timestamp: new Date(nowMs).toISOString(),
-        }).catch(() => {});
-      }
-    }
+        const policy = getCostCapPolicy(params.workspaceId);
+        const next = currentWorkspaceSpend(
+          params.workspaceId,
+          policy,
+          nowMs,
+          buckets,
+        );
+        const threshold = policy
+          ? policy.baselineHourlyUsd * policy.anomalySpikeMultiplier
+          : 0;
+        const anomalyDetected = threshold > 0 && params.amountUsd >= threshold;
+        const anomalySuppressed = Boolean(
+          anomalyDetected &&
+            params.eventType &&
+            policy?.suppressKnownEventTypes.includes(params.eventType),
+        );
+        let alertBody: string | undefined;
+        if (policy && anomalyDetected) {
+          appendAudit({
+            id: `cea_${ulid()}`,
+            workspaceId: params.workspaceId,
+            status: "anomaly_detected",
+            action: anomalySuppressed ? "suppress_anomaly" : "notify",
+            currentSpendUsd: next,
+            softCapUsd: policy.softCapUsd,
+            effectiveHardCapUsd: policy.hardCapUsd,
+            allowed: true,
+            reason: anomalySuppressed
+              ? `Spend spike $${params.amountUsd} auto-suppressed for known event '${params.eventType}'`
+              : `Spend spike anomaly detected ($${params.amountUsd} >= threshold $${threshold})`,
+            timestamp: new Date(nowMs).toISOString(),
+          });
+          if (!anomalySuppressed) {
+            alertBody = `Single spend event of $${params.amountUsd} exceeded ${policy.anomalySpikeMultiplier}x baseline ($${threshold})`;
+          }
+        }
+        return {
+          totalSpendUsd: next,
+          anomalyDetected,
+          anomalySuppressed,
+          alertBody,
+        };
+      })
+      .immediate();
+  if (alertBody) {
+    await routeAlert({
+      id: `anom_${ulid()}`,
+      type: "budget_anomaly_spike",
+      title: `Workspace Spend Anomaly (${params.workspaceId})`,
+      body: alertBody,
+      severity: "warning",
+      category: "cost",
+      source: { type: "workspace", id: params.workspaceId },
+      timestamp: new Date(nowMs).toISOString(),
+    }).catch(() => {});
   }
 
   return {
-    totalSpendUsd: next,
+    totalSpendUsd,
     anomalyDetected,
     anomalySuppressed,
   };
@@ -425,10 +408,15 @@ export async function evaluateWorkspaceCostCap(params: {
   activeEssentialAgents?: number | undefined;
   nowMs?: number | undefined;
 }): Promise<WorkspaceCostEvaluation> {
-  hydrateCostCapsFromDb();
   const nowMs = params.nowMs ?? Date.now();
-  const policy = policiesByWorkspace.get(params.workspaceId);
-  const currentSpendUsd = currentWorkspaceSpend(params.workspaceId, nowMs);
+  const { policy, currentSpendUsd, activeOverride } = sqlite.transaction(() => {
+    const policy = getCostCapPolicy(params.workspaceId);
+    return {
+      policy,
+      currentSpendUsd: currentWorkspaceSpend(params.workspaceId, policy, nowMs),
+      activeOverride: getActiveOverride(params.workspaceId, nowMs),
+    };
+  })();
 
   if (!policy) {
     return {
@@ -444,7 +432,6 @@ export async function evaluateWorkspaceCostCap(params: {
     };
   }
 
-  const activeOverride = getActiveOverride(params.workspaceId, nowMs);
   const effectiveHardCapUsd =
     policy.hardCapUsd + (activeOverride?.additionalBudgetUsd ?? 0);
   const defaultDowngrade = policy.downgradeModel ?? {
@@ -570,33 +557,26 @@ export function exportWorkspaceCostCapReport(workspaceId: string): {
   activeOverride: CostCapOverride | null;
   auditTrail: CostEnforcementAuditEntry[];
 } {
-  hydrateCostCapsFromDb();
-  return {
-    workspaceId,
-    generatedAt: new Date().toISOString(),
-    policy: policiesByWorkspace.get(workspaceId) ?? null,
-    currentSpendUsd: currentWorkspaceSpend(workspaceId),
-    activeOverride: getActiveOverride(workspaceId) ?? null,
-    auditTrail: auditLogByWorkspace.get(workspaceId) ?? [],
-  };
+  const nowMs = Date.now();
+  return sqlite.transaction(() => {
+    const policy = getCostCapPolicy(workspaceId);
+    return {
+      workspaceId,
+      generatedAt: new Date(nowMs).toISOString(),
+      policy: policy ?? null,
+      currentSpendUsd: currentWorkspaceSpend(workspaceId, policy, nowMs),
+      activeOverride: getActiveOverride(workspaceId, nowMs) ?? null,
+      auditTrail:
+        kvGet<CostEnforcementAuditEntry[]>("cost_cap_audit", workspaceId, {
+          required: true,
+        }) ?? [],
+    };
+  })();
 }
 
 export function clearCostCapsForTesting(): void {
-  policiesByWorkspace.clear();
-  spendByWorkspace.clear();
-  overridesByWorkspace.clear();
-  auditLogByWorkspace.clear();
   kvClearNamespace("cost_cap_policies");
   kvClearNamespace("cost_cap_spend");
   kvClearNamespace("cost_cap_overrides");
   kvClearNamespace("cost_cap_audit");
-  costCapsHydrated = true;
-}
-
-export function _evictCostCapsCacheForTesting(): void {
-  policiesByWorkspace.clear();
-  spendByWorkspace.clear();
-  overridesByWorkspace.clear();
-  auditLogByWorkspace.clear();
-  costCapsHydrated = false;
 }

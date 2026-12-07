@@ -33,7 +33,6 @@ import {
   getBudgetAlerts,
 } from "../services/budget.service";
 import {
-  _evictCostCapsCacheForTesting,
   clearCostCapsForTesting,
   evaluateWorkspaceCostCap,
   recordWorkspaceSpend,
@@ -470,7 +469,7 @@ describe("Live agent cost controls", () => {
     expect(driver.spawns).toBe(1);
   });
 
-  test("daily, weekly and monthly caps use persisted period spend after cache eviction", async () => {
+  test("daily, weekly and monthly caps use persisted period spend", async () => {
     const at = (value: string) => new Date(value).getTime();
     for (const [period, nextPeriod] of [
       ["daily", "2026-11-01T00:00:00Z"],
@@ -499,7 +498,6 @@ describe("Live agent cost controls", () => {
         completionTokens: 0,
         success: true,
       });
-      _evictCostCapsCacheForTesting();
       const before = await evaluateWorkspaceCostCap({
         workspaceId,
         nowMs: at("2026-10-31T23:59:30Z"),

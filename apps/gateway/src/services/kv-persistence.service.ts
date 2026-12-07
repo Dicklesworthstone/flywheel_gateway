@@ -54,15 +54,26 @@ export function kvGet<T>(
   key: string,
   options: { required?: boolean } = {},
 ): T | undefined {
+  return kvGetEntry<T>(namespace, key, options)?.value;
+}
+
+export function kvGetEntry<T>(
+  namespace: string,
+  key: string,
+  options: { required?: boolean } = {},
+): { value: T; updatedAt: number } | undefined {
   ensureKvTable();
   try {
     const row = sqlite
-      .query(
-        `SELECT value_json FROM gateway_kv_store WHERE namespace = ? AND key = ? LIMIT 1`,
+      .query<{ value_json: string; updated_at: number }, [string, string]>(
+        `SELECT value_json, updated_at FROM gateway_kv_store WHERE namespace = ? AND key = ?`,
       )
-      .get(namespace, key) as { value_json?: string } | null;
-    if (!row || typeof row.value_json !== "string") return undefined;
-    return JSON.parse(row.value_json) as T;
+      .get(namespace, key);
+    if (!row) return undefined;
+    return {
+      value: JSON.parse(row.value_json) as T,
+      updatedAt: row.updated_at,
+    };
   } catch (error) {
     if (options.required) throw error;
     return undefined;

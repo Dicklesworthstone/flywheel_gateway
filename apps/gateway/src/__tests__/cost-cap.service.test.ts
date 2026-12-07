@@ -3,6 +3,9 @@
  */
 
 import { beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import app from "../index";
 import {
   clearCostCapsForTesting,
@@ -12,12 +15,118 @@ import {
   recordWorkspaceSpend,
   upsertCostCapPolicy,
 } from "../services/cost-cap.service";
+import { kvDelete, kvSet } from "../services/kv-persistence.service";
 
 describe("Workspace Cost Caps and Auto-Throttle (bd-1weoa)", () => {
   beforeEach(() => {
     delete process.env["GATEWAY_ADMIN_KEY"];
     clearCostCapsForTesting();
   });
+
+  test("a warm gateway enforces changed policies and revoked overrides against legacy spend", async () => {
+    const workspaceId = "ws-shared";
+    const policy = upsertCostCapPolicy({
+      workspaceId,
+      softCapUsd: 80,
+      hardCapUsd: 100,
+      actions: { onSoftCap: "notify", onHardCap: "pause" },
+    });
+    expect((await evaluateWorkspaceCostCap({ workspaceId })).allowed).toBe(
+      true,
+    );
+    // Simulate writes committed by another gateway, including an old-format
+    // scalar total that has not yet been rewritten into UTC day buckets.
+    kvSet("cost_cap_policies", workspaceId, {
+      ...policy,
+      softCapUsd: 4,
+      hardCapUsd: 5,
+    });
+    kvSet("cost_cap_spend", workspaceId, 5);
+    expect(await evaluateWorkspaceCostCap({ workspaceId })).toMatchObject({
+      allowed: false,
+      currentSpendUsd: 5,
+      hardCapUsd: 5,
+    });
+    expect(
+      (await recordWorkspaceSpend({ workspaceId, amountUsd: 1 })).totalSpendUsd,
+    ).toBe(6);
+    createCostCapOverride({
+      workspaceId,
+      additionalBudgetUsd: 3,
+      reason: "Temporary capacity",
+    });
+    expect((await evaluateWorkspaceCostCap({ workspaceId })).allowed).toBe(
+      true,
+    );
+    kvDelete("cost_cap_overrides", workspaceId);
+    expect((await evaluateWorkspaceCostCap({ workspaceId })).allowed).toBe(
+      false,
+    );
+    expect(
+      exportWorkspaceCostCapReport(workspaceId).auditTrail.map(
+        (entry) => entry.status,
+      ),
+    ).toEqual([
+      "hard_cap_exceeded",
+      "overridden",
+      "overridden",
+      "hard_cap_exceeded",
+    ]);
+  });
+
+  test("independent gateway processes preserve concurrent spend and audit entries", async () => {
+    const database = join(
+      mkdtempSync(join(tmpdir(), "gateway-cost-writers-")),
+      "cost.db",
+    );
+    const service = new URL("../services/cost-cap.service.ts", import.meta.url)
+      .href;
+    async function run(program: string) {
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          `import * as cap from ${JSON.stringify(service)}; const workspaceId = "shared"; ${program}`,
+        ],
+        {
+          env: {
+            ...process.env,
+            DB_FILE_NAME: database,
+            DB_AUTO_MIGRATE: "1",
+            LOG_LEVEL: "silent",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [code, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      if (code !== 0) throw new Error(stderr);
+      return stdout.trim();
+    }
+    await run(
+      `cap.upsertCostCapPolicy({ workspaceId, softCapUsd: 0.5, hardCapUsd: 1, baselineHourlyUsd: 0, actions: { onSoftCap: "notify", onHardCap: "pause" } });`,
+    );
+    const writer = `for (let i = 0; i < 20; i++) {
+      await cap.recordWorkspaceSpend({ workspaceId, amountUsd: 1 });
+      await cap.evaluateWorkspaceCostCap({ workspaceId });
+      await Bun.sleep(1);
+    }`;
+    await Promise.all([run(writer), run(writer)]);
+    const report = JSON.parse(
+      await run(
+        "console.log(JSON.stringify(cap.exportWorkspaceCostCapReport(workspaceId)));",
+      ),
+    );
+    expect(report.currentSpendUsd).toBe(40);
+    expect(report.auditTrail).toHaveLength(40);
+    expect(
+      new Set(report.auditTrail.map((entry: { id: string }) => entry.id)).size,
+    ).toBe(40);
+  }, 30_000);
 
   test("enforces soft cap downgrade and hard cap pause with safety floor for essential operations", async () => {
     upsertCostCapPolicy({

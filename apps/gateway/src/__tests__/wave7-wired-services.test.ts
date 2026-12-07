@@ -268,7 +268,6 @@ describe("Wave 7 Wired Services Integration (bd-7ojci.2, bd-7ojci.3, bd-7ojci.4)
       upsertFeatureFlag,
     } = await import("../services/feature-flag.service");
     const {
-      _evictCostCapsCacheForTesting,
       clearCostCapsForTesting,
       createCostCapOverride,
       exportWorkspaceCostCapReport,
@@ -314,7 +313,7 @@ describe("Wave 7 Wired Services Integration (bd-7ojci.2, bd-7ojci.3, bd-7ojci.4)
     expect(flagMetrics.evaluations).toBe(1);
     expect(flagMetrics.enabledCount).toBe(1);
 
-    // 3. Cost caps + spend + overrides + audit -> evict -> rehydrate
+    // 3. Cost caps, spend, overrides and audit are read directly from SQLite.
     upsertCostCapPolicy({
       workspaceId: "ws-wave7-kv",
       softCapUsd: 50,
@@ -327,7 +326,6 @@ describe("Wave 7 Wired Services Integration (bd-7ojci.2, bd-7ojci.3, bd-7ojci.4)
       additionalBudgetUsd: 25,
       reason: "Release crunch",
     });
-    _evictCostCapsCacheForTesting();
     const report = exportWorkspaceCostCapReport("ws-wave7-kv");
     expect(report.policy?.hardCapUsd).toBe(100);
     expect(report.currentSpendUsd).toBe(65);
