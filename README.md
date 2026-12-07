@@ -69,7 +69,28 @@ AGENT_DRIVER=acp
 FLYWHEEL_ACP_BINARY=claude-agent-acp
 ```
 
-The binary must be an ACP adapter; a normal `claude --print` command is not compatible. `FLYWHEEL_ACP_BINARY` may also be an absolute executable path. The registered adapter supports Claude. Applications using the driver package directly can supply a different adapter, literal arguments, a per-process environment, and its provider through `createAcpDriver`.
+The binary must be an ACP adapter; a normal `claude --print` command is not compatible. `FLYWHEEL_ACP_BINARY` may also be an absolute executable path. This single-adapter setting selects Claude.
+
+To run multiple providers, set `FLYWHEEL_ACP_ADAPTERS` to a JSON object with a trusted adapter configuration for each provider you want to enable. For example, replace these executable paths with installed ACP adapters:
+
+```bash
+FLYWHEEL_ACP_ADAPTERS='{
+  "claude": {"binary": "claude-agent-acp"},
+  "codex": {
+    "binary": "/absolute/path/to/your-codex-acp-adapter",
+    "args": [],
+    "rpcTimeoutMs": 30000
+  },
+  "gemini": {
+    "binary": "/absolute/path/to/your-gemini-acp-adapter",
+    "args": []
+  }
+}'
+```
+
+The map replaces the single-adapter setting; only its listed providers are available through ACP. The gateway keeps a separate adapter instance for each provider, so REST agent creation, pipelines, and model routing use the selected provider's process and model. Use `provider: "codex"` or `provider: "gemini"` with `driver: "acp"` and an exact model ID supported by that adapter. Package callers using `getDriver("acp")` without a provider receive the first configured provider in the fixed order Claude, Codex, Gemini; calls with an explicit provider always use that provider.
+
+Each adapter accepts `binary`, optional `args` (a JSON string array), `env` (string environment overrides), `authMethodId` (an explicitly advertised ACP authentication method), and positive integer `rpcTimeoutMs`, `promptTimeoutMs`, and `cancellationTimeoutMs`. Arguments pass literally to the executable; they are not parsed as shell commands. The configuration comes from the gateway's environment, never from an agent creation request. Invalid JSON, unknown providers or fields, and invalid values fail configuration before drivers are registered. Restart the gateway after changing the map so active sessions keep their original backend and credentials. Applications using the driver package directly can configure the same process options through `createAcpDriver`.
 
 Create agents with an absolute workspace directory and the exact model ID advertised by the adapter's model configuration option. Session creation fails if the model cannot be selected and confirmed. The health probe negotiates the protocol without creating a conversation or sending a paid prompt.
 

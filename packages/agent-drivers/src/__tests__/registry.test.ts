@@ -7,6 +7,7 @@ import type {
   AgentDriver,
   AgentDriverType,
   DriverCapabilities,
+  DriverOptions,
 } from "../interface";
 import { DriverRegistry } from "../registry";
 import type {
@@ -204,6 +205,108 @@ describe("DriverRegistry", () => {
         registry.getDriver("acp", { driverId: "shared" }),
       ).rejects.toThrow("already belongs to sdk");
     });
+
+    it("isolates simultaneous provider-specific adapters and retains their exact owners", async () => {
+      const created: DriverOptions[] = [];
+      registry.register({
+        type: "acp",
+        providerScoped: true,
+        defaultProvider: "claude",
+        supportedProviders: ["claude", "codex", "gemini"],
+        factory: async (options) => {
+          created.push(options!);
+          await Promise.resolve();
+          return {
+            ...createMockDriver("acp"),
+            driverId: options!.driverId!,
+          };
+        },
+        description: "One ACP adapter per provider",
+        defaultCapabilities: createMockDriver("acp").getCapabilities(),
+      });
+      const [codex, sameCodex, gemini, claude] = await Promise.all([
+        registry.getDriver("acp", { provider: "codex" }),
+        registry.getDriver("acp", { provider: "codex" }),
+        registry.getDriver("acp", { provider: "gemini" }),
+        registry.getDriver("acp"),
+      ]);
+      expect(codex).toBe(sameCodex);
+      expect(codex).not.toBe(gemini);
+      expect(gemini).not.toBe(claude);
+      expect(created.map((options) => options.provider).sort()).toEqual([
+        "claude",
+        "codex",
+        "gemini",
+      ]);
+      expect(codex.driverId).toBe("acp-codex-default");
+      expect(gemini.driverId).toBe("acp-gemini-default");
+      expect(claude.driverId).toBe("acp-claude-default");
+      for (const driver of [codex, gemini, claude]) {
+        expect(registry.getInstance(driver.driverId)).toBe(driver);
+        expect(registry.getInstances()).toContain(driver);
+      }
+    });
+
+    it("rejects cross-provider reuse of custom IDs while creating and after caching", async () => {
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      registry.register({
+        type: "acp",
+        providerScoped: true,
+        supportedProviders: ["codex", "gemini"],
+        factory: async () => {
+          await ready;
+          return createMockDriver("acp");
+        },
+        description: "Provider-specific ACP",
+        defaultCapabilities: createMockDriver("acp").getCapabilities(),
+      });
+      const pending = registry.getDriver("acp", {
+        driverId: "selected-adapter",
+        provider: "codex",
+      });
+      try {
+        await expect(
+          registry.getDriver("acp", {
+            driverId: "selected-adapter",
+            provider: "gemini",
+          }),
+        ).rejects.toThrow("already belongs to acp/codex");
+      } finally {
+        release();
+      }
+      await pending;
+      await expect(
+        registry.getDriver("acp", {
+          driverId: "selected-adapter",
+          provider: "gemini",
+        }),
+      ).rejects.toThrow("already belongs to acp/codex");
+    });
+
+    it("rejects missing or unconfigured providers before constructing an adapter", async () => {
+      let calls = 0;
+      registry.register({
+        type: "acp",
+        providerScoped: true,
+        supportedProviders: ["codex"],
+        factory: async () => {
+          calls++;
+          return createMockDriver("acp");
+        },
+        description: "Explicit Codex ACP",
+        defaultCapabilities: createMockDriver("acp").getCapabilities(),
+      });
+      await expect(registry.getDriver("acp")).rejects.toThrow(
+        "requires an explicit provider",
+      );
+      await expect(
+        registry.getDriver("acp", { provider: "claude" }),
+      ).rejects.toThrow("does not support provider claude");
+      expect(calls).toBe(0);
+    });
   });
 
   describe("selectDriver", () => {
@@ -328,6 +431,67 @@ describe("DriverRegistry", () => {
         }),
       ).rejects.toThrow("does not match the requested provider");
       expect(registry.getInstances()).toEqual([]);
+    });
+
+    it("does not let factory options override the requested provider or account", async () => {
+      await expect(
+        registry.selectDriver({ provider: "codex" }, { provider: "gemini" }),
+      ).rejects.toThrow("Driver options do not match the requested provider");
+      await expect(
+        registry.selectDriver(
+          {
+            account: {
+              accountId: "claude-profile",
+              workspaceId: "workspace-a",
+              provider: "claude",
+            },
+          },
+          { provider: "codex" },
+        ),
+      ).rejects.toThrow("does not match the requested provider");
+      expect(registry.getInstances()).toEqual([]);
+    });
+
+    it("passes provider selection to its factory and retries only the unhealthy provider", async () => {
+      let codexHealthy = false;
+      const created: string[] = [];
+      registry.register({
+        type: "acp",
+        providerScoped: true,
+        defaultProvider: "claude",
+        supportedProviders: ["claude", "codex", "gemini"],
+        factory: async (options) => {
+          created.push(options!.provider!);
+          return createMockDriver(
+            "acp",
+            options!.provider !== "codex" || codexHealthy,
+          );
+        },
+        description: "Provider-specific ACP",
+        defaultCapabilities: createMockDriver("acp").getCapabilities(),
+      });
+      const gemini = await registry.selectDriver({
+        preferredType: "acp",
+        allowFallback: false,
+        provider: "gemini",
+      });
+      await expect(
+        registry.selectDriver({
+          preferredType: "acp",
+          allowFallback: false,
+          provider: "codex",
+        }),
+      ).rejects.toThrow("Driver acp is unhealthy");
+      codexHealthy = true;
+      const codex = await registry.selectDriver({
+        preferredType: "acp",
+        allowFallback: false,
+        provider: "codex",
+      });
+      expect(codex.driver).not.toBe(gemini.driver);
+      expect(registry.getInstance("acp-gemini-default")).toBe(gemini.driver);
+      expect(registry.getInstance("acp-codex-default")).toBe(codex.driver);
+      expect(created).toEqual(["gemini", "codex", "codex"]);
     });
 
     it("should skip drivers that don't meet capability requirements", async () => {

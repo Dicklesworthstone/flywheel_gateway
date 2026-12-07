@@ -241,6 +241,8 @@ export interface AgentDriver {
 export interface DriverOptions {
   /** Unique identifier for this driver instance */
   driverId?: string;
+  /** Provider selected by the registry for a provider-specific backend. */
+  provider?: ModelProvider;
   /** Timeout for operations in milliseconds */
   timeoutMs?: number;
   /** Maximum concurrent agents this driver can handle */
@@ -266,6 +268,10 @@ export interface DriverRegistryEntry {
   defaultCapabilities: DriverCapabilities;
   /** Providers this configured backend can actually execute. */
   supportedProviders?: readonly ModelProvider[];
+  /** Instantiate and cache a separate backend for each selected provider. */
+  providerScoped?: boolean;
+  /** Provider used by provider-scoped getDriver calls without an explicit one. */
+  defaultProvider?: ModelProvider;
 }
 
 // Re-export types for convenience

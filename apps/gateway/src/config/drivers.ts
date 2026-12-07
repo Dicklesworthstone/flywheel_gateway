@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import {
+  type AcpDriverOptions,
   type AcpPermissionRequest,
   type ClaudeToolRequest,
   createAcpDriver,
@@ -8,7 +9,9 @@ import {
   createTmuxDriver,
   type DriverRegistryEntry,
   getDriverRegistry,
+  type ModelProvider,
 } from "@flywheel/agent-drivers";
+import { z } from "zod";
 import { resolveIsolatedProfileEnvironment } from "../caam/account.service";
 import {
   cancelApproval,
@@ -23,6 +26,127 @@ import type {
   SafetyOperation,
   SafetyRule,
 } from "../services/safety-rules.engine";
+
+const ACP_PROVIDERS = ["claude", "codex", "gemini"] as const;
+const processString = z.string().refine((value) => !value.includes("\0"), {
+  message: "Process arguments and environment values cannot contain NUL",
+});
+const AcpAdapterSchema = z
+  .object({
+    binary: processString.refine((value) => value.trim().length > 0),
+    args: z.array(processString).optional(),
+    env: z
+      .record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), processString)
+      .optional(),
+    authMethodId: z.string().min(1).optional(),
+    rpcTimeoutMs: z.number().int().positive().optional(),
+    promptTimeoutMs: z.number().int().positive().optional(),
+    cancellationTimeoutMs: z.number().int().positive().optional(),
+  })
+  .strict();
+const AcpAdaptersSchema = z
+  .object({
+    claude: AcpAdapterSchema.optional(),
+    codex: AcpAdapterSchema.optional(),
+    gemini: AcpAdapterSchema.optional(),
+  })
+  .strict()
+  .refine((adapters) => ACP_PROVIDERS.some((provider) => adapters[provider]));
+
+/** Executables and process credentials come only from trusted server config. */
+export function readAcpAdapters(
+  environment: Record<string, string | undefined> = process.env,
+): Partial<Record<ModelProvider, z.infer<typeof AcpAdapterSchema>>> {
+  const configured = environment["FLYWHEEL_ACP_ADAPTERS"];
+  let input: unknown;
+  if (configured !== undefined) {
+    try {
+      input = JSON.parse(configured);
+    } catch {
+      throw new Error("FLYWHEEL_ACP_ADAPTERS must be valid JSON");
+    }
+  } else {
+    input = {
+      claude: {
+        binary: environment["FLYWHEEL_ACP_BINARY"] ?? "claude-agent-acp",
+      },
+    };
+  }
+  const parsed = AcpAdaptersSchema.safeParse(input);
+  if (!parsed.success) {
+    // Do not include JSON, environment values, or argument contents in logs.
+    throw new Error(
+      "Invalid ACP adapter configuration: FLYWHEEL_ACP_ADAPTERS must map one or more of claude, codex, gemini to a non-empty binary, optional string args/env, authMethodId, and positive integer timeouts; unknown fields are not allowed",
+    );
+  }
+  const adapters: Partial<
+    Record<ModelProvider, z.infer<typeof AcpAdapterSchema>>
+  > = {};
+  for (const provider of ACP_PROVIDERS) {
+    const adapter = parsed.data[provider];
+    if (adapter) adapters[provider] = adapter;
+  }
+  return adapters;
+}
+
+function createConfiguredAcpEntry(
+  environment: Record<string, string | undefined>,
+): DriverRegistryEntry {
+  const adapters = readAcpAdapters(environment);
+  const supportedProviders = ACP_PROVIDERS.filter(
+    (provider) => adapters[provider] !== undefined,
+  );
+  // Preserve providerless consumers, with a deterministic default independent
+  // of JSON key order. Explicit selection always uses the requested provider.
+  const defaultProvider = supportedProviders[0]!;
+  return {
+    type: "acp",
+    providerScoped: true,
+    defaultProvider,
+    supportedProviders,
+    factory: (options) => {
+      const provider = options?.provider ?? defaultProvider;
+      const adapter = adapters[provider];
+      if (!adapter) {
+        throw new Error(
+          `No ACP adapter is configured for provider ${provider}`,
+        );
+      }
+      const configured: AcpDriverOptions = {
+        ...options,
+        provider,
+        agentBinary: adapter.binary,
+        ...(adapter.args && { agentArgs: [...adapter.args] }),
+        ...(adapter.env && { agentEnv: { ...adapter.env } }),
+        ...(adapter.authMethodId && { authMethodId: adapter.authMethodId }),
+        ...(adapter.rpcTimeoutMs !== undefined && {
+          rpcTimeoutMs: adapter.rpcTimeoutMs,
+        }),
+        ...(adapter.promptTimeoutMs !== undefined && {
+          promptTimeoutMs: adapter.promptTimeoutMs,
+        }),
+        ...(adapter.cancellationTimeoutMs !== undefined && {
+          cancellationTimeoutMs: adapter.cancellationTimeoutMs,
+        }),
+        authorizeTool: authorizeAcpTool,
+      };
+      return createAcpDriver(configured);
+    },
+    description: "ACP (Agent Client Protocol) Driver",
+    defaultCapabilities: {
+      accountIsolation: false,
+      usageAccounting: false,
+      streaming: true,
+      interrupt: true,
+      checkpoint: false,
+      fileOperations: true,
+      terminalAttach: false,
+      structuredEvents: true,
+      toolCalls: true,
+      diffRendering: false,
+    },
+  };
+}
 
 /** Route ACP's explicit permission requests through the durable approval flow. */
 export async function authorizeAcpTool(request: AcpPermissionRequest): Promise<{
@@ -303,8 +427,15 @@ async function authorizeGatewayTool(
   }
 }
 
-export function registerDrivers() {
-  const registry = getDriverRegistry();
+export function registerDrivers(
+  registry = getDriverRegistry(),
+  environment: Record<string, string | undefined> = process.env,
+) {
+  // Validate before mutating the registry. Keep already registered factories
+  // stable so changing configuration cannot retarget a live provider's owner.
+  const acpDriverEntry = registry.has("acp")
+    ? undefined
+    : createConfiguredAcpEntry(environment);
 
   const sdkDriverEntry: DriverRegistryEntry = {
     type: "sdk",
@@ -327,33 +458,6 @@ export function registerDrivers() {
       streaming: true,
       interrupt: true,
       checkpoint: true,
-      fileOperations: true,
-      terminalAttach: false,
-      structuredEvents: true,
-      toolCalls: true,
-      diffRendering: false,
-    },
-  };
-
-  const acpDriverEntry: DriverRegistryEntry = {
-    type: "acp",
-    factory: (options) =>
-      createAcpDriver({
-        ...options,
-        authorizeTool: authorizeAcpTool,
-        ...(process.env["FLYWHEEL_ACP_BINARY"] && {
-          agentBinary: process.env["FLYWHEEL_ACP_BINARY"],
-        }),
-      }),
-    description: "ACP (Agent Client Protocol) Driver",
-    // The registered ACP factory uses the Claude adapter. Other providers
-    // require their own configured adapter, not just a different model name.
-    supportedProviders: ["claude"],
-    defaultCapabilities: {
-      usageAccounting: false,
-      streaming: true,
-      interrupt: true,
-      checkpoint: false,
       fileOperations: true,
       terminalAttach: false,
       structuredEvents: true,
@@ -398,7 +502,7 @@ export function registerDrivers() {
 
   for (const entry of [
     sdkDriverEntry,
-    acpDriverEntry,
+    ...(acpDriverEntry ? [acpDriverEntry] : []),
     tmuxDriverEntry,
     ntmDriverEntry,
   ]) {

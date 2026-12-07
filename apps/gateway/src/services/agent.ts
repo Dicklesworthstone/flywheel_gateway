@@ -991,11 +991,12 @@ async function getRoutingDriver(
       "The selected account cannot execute a different provider's model",
     );
   }
-  // SDK and the configured ACP adapter execute Claude. NTM verifies the
+  // SDK executes Claude; ACP admits only explicitly configured providers.
+  // The registry verifies each adapter before selection. NTM verifies the
   // requested provider/model in its new-pane receipt, and tmux passes --model
   // to that provider's CLI. Neither terminal backend reports billable usage.
   const supported = new Set<AgentDriverType>(
-    provider === "claude" ? ["sdk", "acp", "ntm", "tmux"] : ["ntm", "tmux"],
+    provider === "claude" ? ["sdk", "acp", "ntm", "tmux"] : ["acp", "ntm", "tmux"],
   );
   if (pinnedDriver && !supported.has(pinnedDriver)) {
     throw new AgentError(

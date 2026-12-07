@@ -15,7 +15,7 @@ import type {
   DriverOptions,
   DriverRegistryEntry,
 } from "./interface";
-import type { AgentAccountBinding } from "./types";
+import type { AgentAccountBinding, ModelProvider } from "./types";
 
 /**
  * Requirements for selecting a driver.
@@ -28,7 +28,7 @@ export interface DriverRequirements {
   /** Required capabilities that the driver must support */
   requiredCapabilities?: (keyof DriverCapabilities)[];
   /** Model provider (may influence driver selection) */
-  provider?: string;
+  provider?: ModelProvider;
   /** Account identity must be verified by a backend supporting isolated auth. */
   account?: AgentAccountBinding;
 }
@@ -70,6 +70,10 @@ export class DriverRegistry {
   private entries = new Map<AgentDriverType, DriverRegistryEntry>();
   private instances = new Map<string, AgentDriver>();
   private pendingInstances = new Map<string, Promise<AgentDriver>>();
+  private instanceScopes = new Map<
+    string,
+    { type: AgentDriverType; provider: ModelProvider | undefined }
+  >();
   private logger: DriverLogger;
 
   constructor(logger: DriverLogger = defaultLogger) {
@@ -137,8 +141,30 @@ export class DriverRegistry {
       throw new Error(`Driver type not registered: ${type}`);
     }
 
-    // Check if we have a cached instance
-    const driverId = options?.driverId ?? `${type}-default`;
+    const provider = options?.provider ?? entry.defaultProvider;
+    if (entry.providerScoped && !provider) {
+      throw new Error(`Driver ${type} requires an explicit provider`);
+    }
+    if (
+      provider &&
+      entry.supportedProviders &&
+      !entry.supportedProviders.includes(provider)
+    ) {
+      throw new Error(`Driver ${type} does not support provider ${provider}`);
+    }
+    const scopeProvider = entry.providerScoped ? provider : undefined;
+    const driverId =
+      options?.driverId ??
+      `${type}${scopeProvider ? `-${scopeProvider}` : ""}-default`;
+    const scope = this.instanceScopes.get(driverId);
+    if (scope && (scope.type !== type || scope.provider !== scopeProvider)) {
+      throw new Error(
+        `Driver ID ${driverId} already belongs to ${scope.type}${scope.provider ? `/${scope.provider}` : ""}`,
+      );
+    }
+
+    // Provider-specific adapters must never share a cached or pending instance,
+    // including when a caller supplies an explicit instance ID.
     const existing = this.instances.get(driverId);
     if (existing) {
       if (existing.driverType !== type) {
@@ -162,11 +188,12 @@ export class DriverRegistry {
     // Create new instance
     this.logger.info(`Creating driver instance: ${driverId}`, {
       type,
-      options,
+      provider,
     });
     const creation = Promise.resolve().then(() =>
-      entry.factory({ ...options, driverId }),
+      entry.factory({ ...options, driverId, ...(provider && { provider }) }),
     );
+    this.instanceScopes.set(driverId, { type, provider: scopeProvider });
     this.pendingInstances.set(driverId, creation);
     try {
       const driver = await creation;
@@ -177,6 +204,7 @@ export class DriverRegistry {
     } finally {
       if (this.pendingInstances.get(driverId) === creation) {
         this.pendingInstances.delete(driverId);
+        if (!this.instances.has(driverId)) this.instanceScopes.delete(driverId);
       }
     }
   }
@@ -203,8 +231,15 @@ export class DriverRegistry {
       preferredType,
       allowFallback = true,
       requiredCapabilities = [],
-      provider,
     } = requirements;
+    if (
+      requirements.provider &&
+      options?.provider &&
+      requirements.provider !== options.provider
+    ) {
+      throw new Error("Driver options do not match the requested provider");
+    }
+    const provider = requirements.provider ?? options?.provider;
     const account = requirements.account
       ? { ...requirements.account }
       : undefined;
@@ -260,7 +295,11 @@ export class DriverRegistry {
       }
 
       try {
-        const driver = await this.getDriver(type, options);
+        const driverOptions = {
+          ...options,
+          ...(selectedProvider && { provider: selectedProvider }),
+        };
+        const driver = await this.getDriver(type, driverOptions);
         if (!meetsCapabilities(driver.getCapabilities())) {
           warnings.push(`Driver ${type} lacks required runtime capabilities`);
           continue;
@@ -295,11 +334,17 @@ export class DriverRegistry {
         }
         // Allow a later spawn to pick up changed credentials/configuration.
         // Existing sessions retain their exact owner in the agent service.
-        const instanceId = options?.driverId ?? `${type}-default`;
+        const instanceProvider = entry.providerScoped
+          ? (selectedProvider ?? entry.defaultProvider)
+          : undefined;
+        const instanceId =
+          options?.driverId ??
+          `${type}${instanceProvider ? `-${instanceProvider}` : ""}-default`;
         // One account's expired credentials do not invalidate other sessions
         // or remove their owning backend from recovery's instance inventory.
         if (!account && this.instances.get(instanceId) === driver) {
           this.instances.delete(instanceId);
+          this.instanceScopes.delete(instanceId);
         }
         warnings.push(`Driver ${type} is unhealthy`);
       } catch (err) {
@@ -348,6 +393,7 @@ export class DriverRegistry {
     this.logger.info("Cleaning up all driver instances");
     this.instances.clear();
     this.pendingInstances.clear();
+    this.instanceScopes.clear();
   }
 }
 
