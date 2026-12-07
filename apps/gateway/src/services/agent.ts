@@ -125,6 +125,7 @@ import {
   getOutput as getOutputFromBuffer,
   pushOutput,
 } from "./output.service";
+import { getAgentRecoveryAdmissionBlocker } from "./runbook.service";
 import { countTokens } from "./tokenizer.service";
 import { channelEventPersistenceEnabled } from "./ws-event-log.service";
 
@@ -308,7 +309,10 @@ function describeLiveAgent(record: AgentRecord): LiveAgentDetail {
   const { agent } = record;
   return {
     agentId: agent.id,
-    state: pausedAgents.has(agent.id) ? "paused" : agent.activityState,
+    state:
+      pausedAgents.has(agent.id) || getAgentRecoveryAdmissionBlocker(agent.id)
+        ? "paused"
+        : agent.activityState,
     driver: agent.driverType,
     createdAt: record.createdAt.toISOString(),
     lastActivityAt: agent.lastActivityAt.toISOString(),
@@ -1749,6 +1753,7 @@ export async function withAgentContextMutation<T>(
   const driver = getAgentDriver(agentId);
   const config = structuredClone(owner.agent.config);
   const assertCurrent = (allowOwnedPause = false) => {
+    assertAgentRecoveryAdmission(agentId);
     assertContextPolicy(options);
     if (!allowOwnedPause) assertContextPause(agentId, options);
     if (
@@ -2055,7 +2060,8 @@ export async function getAgentHandoffCapabilities(agentId: string): Promise<{
       reason = "The managed session is no longer available";
     } else if (
       activeRecoveries.has(agentId) ||
-      activeContextCompactions.has(agentId)
+      activeContextCompactions.has(agentId) ||
+      getAgentRecoveryAdmissionBlocker(agentId)
     ) {
       reason = "Context maintenance or recovery is already in progress";
     } else if (blocker)
@@ -2734,6 +2740,7 @@ export async function rotateAgentContext(
           recoveryDriver: driver,
           recoverySource: source.config,
           startPaused: true,
+          assertRecoveryCurrent: () => assertCurrent(true),
         });
         receipt.replacementAgentId = replacement.agentId;
         guarded.onReplacementCreated?.({
@@ -2784,6 +2791,8 @@ export async function rotateAgentContext(
         }
 
         const assertReplacement = () => {
+          assertAgentRecoveryAdmission(agentId);
+          assertAgentRecoveryAdmission(replacement.agentId);
           assertContextPolicy(guarded);
           if (
             agents.get(replacement.agentId) !== replacementOwner ||
@@ -2823,7 +2832,19 @@ export async function rotateAgentContext(
         assertCurrent(true);
         assertReplacement();
         retirementStarted = true;
-        await terminateAgent(agentId);
+        await terminateAgent(agentId, true, () => {
+          assertAgentRecoveryAdmission(agentId);
+          assertReplacement();
+          if (
+            agents.get(agentId) !== owner ||
+            getAgentDriver(agentId) !== driver
+          ) {
+            throw new AgentError(
+              "CONTEXT_MAINTENANCE_CONFLICT",
+              "Source ownership changed before retirement",
+            );
+          }
+        });
         sourceRetired = true;
         receipt.changed = true;
         await releaseAgentPause(replacement.agentId, assertReplacement);
@@ -2909,7 +2930,18 @@ export async function rotateAgentContext(
               ["idle", "waiting_input"].includes(current.activityState) &&
               isDeepStrictEqual(captured, before)
             ) {
-              await releaseAgentPause(agentId);
+              await releaseAgentPause(agentId, () => {
+                assertAgentRecoveryAdmission(agentId);
+                if (
+                  agents.get(agentId) !== owner ||
+                  getAgentDriver(agentId) !== driver
+                ) {
+                  throw new AgentError(
+                    "CONTEXT_MAINTENANCE_CONFLICT",
+                    "Source ownership changed before pause rollback",
+                  );
+                }
+              });
               ownsPause = false;
             }
           } catch (rollbackError) {
@@ -2996,6 +3028,8 @@ export async function spawnAgent(config: {
   recoverySource?: AgentConfig;
   /** Keep a recovery replacement closed until its source has retired. */
   startPaused?: boolean;
+  /** Internal lifecycle lease, rechecked immediately before spawn and import. */
+  assertRecoveryCurrent?: () => void;
 }): Promise<{
   agentId: string;
   state: "spawning" | "ready";
@@ -3348,6 +3382,7 @@ export async function spawnAgent(config: {
       }
     }
 
+    config.assertRecoveryCurrent?.();
     driverSpawnInvoked = true;
     const result = await drv.spawn(agentConfig);
     spawned = true;
@@ -3365,6 +3400,7 @@ export async function spawnAgent(config: {
       );
     }
     if (config.initialCheckpoint) {
+      config.assertRecoveryCurrent?.();
       await applyVerifiedAgentCheckpoint(agentId, config.initialCheckpoint);
       agent = {
         ...(await drv.getState(agentId)),
@@ -3793,6 +3829,8 @@ export async function getAgent(agentId: string): Promise<AgentDetail> {
 export async function terminateAgent(
   agentId: string,
   graceful = true,
+  /** Internal lifecycle admission fence; explicit user termination stays available. */
+  beforeTerminate?: () => void,
 ): Promise<{
   agentId: string;
   state: "terminating";
@@ -3829,6 +3867,7 @@ export async function terminateAgent(
       "Agent ownership changed before termination",
     );
   }
+  beforeTerminate?.();
 
   // Transition only after resolving the session's owning driver.
   const lifecycle = getAgentState(agentId)?.currentState;
@@ -3866,6 +3905,7 @@ export async function terminateAgent(
     // If graceful termination failed, attempt force-terminate to avoid orphan
     if (graceful) {
       try {
+        beforeTerminate?.();
         await drv.terminate(agentId, false);
         terminated = true;
         await monitorTasks.get(agentId);
@@ -3967,6 +4007,19 @@ export async function terminateAgent(
   }
 }
 
+function assertAgentRecoveryAdmission(
+  agentId: string,
+  admission?: symbol,
+): void {
+  const blocker = getAgentRecoveryAdmissionBlocker(agentId, admission);
+  if (blocker) {
+    throw new AgentError(
+      "AGENT_RECOVERY_BUSY",
+      `Recovery ${blocker.id} holds this agent; review any interrupted recovery before resuming work`,
+    );
+  }
+}
+
 function assertAgentAcceptsMessages(
   agentId: string,
   ownsContextLease = false,
@@ -3983,6 +4036,7 @@ function assertAgentAcceptsMessages(
       `Agent ${agentId} has a recovery operation in progress`,
     );
   }
+  assertAgentRecoveryAdmission(agentId);
   const lifecycle = getAgentState(agentId)?.currentState;
   if (pausedAgents.has(agentId) || lifecycle === LifecycleState.PAUSED) {
     throw new AgentError(
@@ -4398,8 +4452,31 @@ export type AgentRecoveryAction =
 
 export interface AgentRecoveryResult {
   agentId: string;
+  /** Reserved before spawn; consult phase before treating this ID as live. */
   replacementAgentId?: string;
   checkpointId?: string;
+  phase?: AgentRecoveryPhase;
+}
+
+export type AgentRecoveryPhase =
+  | "checkpoint_persisted"
+  | "replacement_reserved"
+  | "replacement_verified"
+  | "source_retired"
+  | "replacement_activated";
+
+export interface AgentRecoveryProgress extends AgentRecoveryResult {
+  phase: AgentRecoveryPhase;
+  checkpointId: string;
+}
+
+export interface AgentRecoveryOptions {
+  targetModel?: string;
+  respectPause?: boolean;
+  /** A durable receipt must settle before the next lifecycle boundary. */
+  onProgress?: (progress: AgentRecoveryProgress) => void | Promise<void>;
+  /** Private exact-attempt capability; never accepted by public endpoints. */
+  recoveryAdmission?: symbol;
 }
 
 async function persistAgentPause(agentId: string): Promise<void> {
@@ -4484,6 +4561,7 @@ export async function resumeAgent(
       `Agent ${agentId} has a recovery operation in progress`,
     );
   }
+  assertAgentRecoveryAdmission(agentId);
   activeRecoveries.add(agentId);
   try {
     const current = await getManagedAgent(agentId);
@@ -4493,7 +4571,9 @@ export async function resumeAgent(
         "The owning driver must be idle before this agent can resume",
       );
     }
-    await releaseAgentPause(agentId);
+    await releaseAgentPause(agentId, () =>
+      assertAgentRecoveryAdmission(agentId),
+    );
     return { agentId, state: "ready" };
   } finally {
     activeRecoveries.delete(agentId);
@@ -4508,7 +4588,7 @@ export async function resumeAgent(
 export async function recoverAgent(
   agentId: string,
   action: AgentRecoveryAction,
-  options: { targetModel?: string; respectPause?: boolean } = {},
+  options: AgentRecoveryOptions = {},
 ): Promise<AgentRecoveryResult> {
   if (activeContextCompactions.has(agentId)) {
     throw new AgentError(
@@ -4522,6 +4602,7 @@ export async function recoverAgent(
       `Agent ${agentId} has a recovery operation in progress`,
     );
   }
+  assertAgentRecoveryAdmission(agentId, options.recoveryAdmission);
   const record = agents.get(agentId);
   if (!record) {
     throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
@@ -4567,12 +4648,48 @@ export async function recoverAgent(
   const wasPaused = pausedAgents.has(agentId);
   activeRecoveries.add(agentId);
   let replacementId: string | undefined;
+  let replacementOwner: AgentRecord | undefined;
+  let sourceRetired = false;
+  const assertOwnership = () => {
+    assertAgentRecoveryAdmission(agentId, options.recoveryAdmission);
+    if (replacementOwner) {
+      assertAgentRecoveryAdmission(
+        replacementOwner.agent.id,
+        options.recoveryAdmission,
+      );
+    }
+    if (
+      (!sourceRetired &&
+        (agents.get(agentId) !== record ||
+          agentDrivers.get(agentId) !== driver)) ||
+      (replacementOwner &&
+        (agents.get(replacementOwner.agent.id) !== replacementOwner ||
+          agentDrivers.get(replacementOwner.agent.id) !== driver))
+    ) {
+      throw new AgentError(
+        "AGENT_RECOVERY_CONFLICT",
+        "Agent ownership changed during recovery; no further lifecycle action was attempted",
+      );
+    }
+  };
+  const reportProgress = async (phase: AgentRecoveryPhase) => {
+    assertOwnership();
+    await options.onProgress?.({
+      ...result,
+      checkpointId: result.checkpointId!,
+      phase,
+    });
+    assertOwnership();
+    result.phase = phase;
+  };
   try {
     await persistAgentPause(agentId);
+    assertOwnership();
     // The driver's interrupt contract must settle active work before returning.
     // In particular the SDK drains cancellation and its final usage receipts.
     await driver.interrupt(agentId);
     const source = await getManagedAgent(agentId);
+    assertOwnership();
     if (!["idle", "waiting_input"].includes(source.activityState)) {
       throw new AgentError(
         "AGENT_RECOVERY_CONFLICT",
@@ -4582,7 +4699,7 @@ export async function recoverAgent(
 
     if (!replacesSession) {
       if (action === "interrupt" && !wasPaused) {
-        await releaseAgentPause(agentId);
+        await releaseAgentPause(agentId, assertOwnership);
       }
       return result;
     }
@@ -4595,10 +4712,13 @@ export async function recoverAgent(
       tags: ["recovery", action],
     });
     result.checkpointId = checkpoint.id;
+    await reportProgress("checkpoint_persisted");
     const restored = await restoreCheckpoint(checkpoint.id, { verify: true });
 
     replacementId = generateAgentId();
+    result.replacementAgentId = replacementId;
     activeRecoveries.add(replacementId);
+    await reportProgress("replacement_reserved");
     const replacement = await spawnAgent({
       agentId: replacementId,
       workingDirectory: source.config.workingDirectory,
@@ -4619,8 +4739,16 @@ export async function recoverAgent(
       recoveryDriver: driver,
       recoverySource: source.config,
       startPaused: true,
+      assertRecoveryCurrent: assertOwnership,
     });
     result.replacementAgentId = replacement.agentId;
+    replacementOwner = agents.get(replacement.agentId);
+    if (!replacementOwner) {
+      throw new AgentError(
+        "AGENT_RECOVERY_CONFLICT",
+        "Replacement ownership was lost after checkpoint import",
+      );
+    }
     const ready = await getManagedAgent(replacement.agentId);
     const expectedModel =
       action === "downgrade_model" ? targetModel : source.config.model;
@@ -4635,6 +4763,7 @@ export async function recoverAgent(
         "Replacement did not restore on the requested backend and model",
       );
     }
+    await reportProgress("replacement_verified");
 
     const current = await getManagedAgent(agentId);
     const finalCapture = await captureAgentCheckpointState(agentId, {
@@ -4652,19 +4781,38 @@ export async function recoverAgent(
         "Source activity changed while preparing recovery; both sessions were preserved",
       );
     }
-    await terminateAgent(agentId);
-    await releaseAgentPause(replacement.agentId);
+    assertOwnership();
+    await terminateAgent(agentId, true, assertOwnership);
+    sourceRetired = true;
+    await reportProgress("source_retired");
+    await releaseAgentPause(replacement.agentId, assertOwnership);
+    // activeRecoveries still closes prompt admission while this final receipt
+    // settles, including after the durable ready status was written.
+    await reportProgress("replacement_activated");
     return result;
   } catch (error) {
-    if (replacementId && agents.has(replacementId)) {
-      result.replacementAgentId = replacementId;
+    if (
+      !replacementOwner &&
+      replacementId &&
+      ((error instanceof CheckpointError &&
+        error.details?.["newAgentId"] === replacementId) ||
+        (error instanceof AgentSpawnCleanupError &&
+          error.agentId === replacementId))
+    ) {
+      // Only a positive startup cleanup receipt proves we own a surviving
+      // partial spawn. A reserved ID or duplicate-ID error is not ownership.
+      replacementOwner = agents.get(replacementId);
     }
-    if (result.replacementAgentId && agents.has(result.replacementAgentId)) {
+    if (
+      replacementOwner &&
+      agents.get(replacementOwner.agent.id) === replacementOwner &&
+      agentDrivers.get(replacementOwner.agent.id) === driver
+    ) {
       try {
-        await persistAgentPause(result.replacementAgentId);
+        await persistAgentPause(replacementOwner.agent.id);
       } catch (pauseError) {
         getLogger().error(
-          { agentId: result.replacementAgentId, error: pauseError },
+          { agentId: replacementOwner.agent.id, error: pauseError },
           "Replacement admission is closed but durable pause could not be saved",
         );
       }
@@ -4906,6 +5054,16 @@ export async function initializeAgentService(): Promise<void> {
       if (state.id !== row.id || state.config.id !== row.id) {
         throw new Error("Backend returned a different session during recovery");
       }
+      const recoveryBlocked = Boolean(getAgentRecoveryAdmissionBlocker(row.id));
+      if (recoveryBlocked) {
+        // A crash after ready was persisted but before the recovery outcome
+        // must not reopen this source or replacement for ordinary work.
+        sqlite
+          .query(
+            "UPDATE agents SET status = 'paused', updated_at = ? WHERE id = ?",
+          )
+          .run(Math.floor(Date.now() / 1000), row.id);
+      }
 
       // Preserve the owner's provider, workspace, instructions, and restored
       // context instead of reconstructing a Claude config from a model label.
@@ -4938,7 +5096,7 @@ export async function initializeAgentService(): Promise<void> {
       saveAgentInventory(record);
       agents.set(row.id, record);
       agentDrivers.set(row.id, drv);
-      if (row.status === "paused") pausedAgents.add(row.id);
+      if (row.status === "paused" || recoveryBlocked) pausedAgents.add(row.id);
 
       // Subscribe BEFORE hydrating state to prevent TOCTOU race.
       // Once hydrated to READY, a concurrent terminateAgent could remove
@@ -4946,7 +5104,7 @@ export async function initializeAgentService(): Promise<void> {
       startAgentMonitor(row.id, drv);
 
       let lifecycleState = LifecycleState.READY;
-      if (row.status === "paused") {
+      if (row.status === "paused" || recoveryBlocked) {
         lifecycleState = LifecycleState.PAUSED;
       } else if (row.status === "terminating") {
         lifecycleState = LifecycleState.TERMINATING;

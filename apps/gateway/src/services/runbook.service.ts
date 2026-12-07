@@ -16,6 +16,11 @@ import { z } from "zod";
 import { sqlite } from "../db";
 import { getCorrelationId } from "../middleware/correlation";
 import { LifecycleState } from "../models/agent-state";
+import type {
+  AgentRecoveryOptions,
+  AgentRecoveryProgress,
+  AgentRecoveryResult,
+} from "./agent";
 import { routeAlert } from "./alert-channel.service";
 import { createApprovalRequest, getApproval } from "./approval.service";
 import { logger } from "./logger";
@@ -169,14 +174,12 @@ export interface RecoveryHistoryEntry {
   completedAt?: string;
   error?: string;
   result?: RecoveryActionResult;
+  progressUpdatedAt?: string;
   resolution?: { resolvedAt: string; resolvedBy: string; reason: string };
   executor?: { id: string; pid: number; hostname: string };
 }
 
-export interface RecoveryActionResult {
-  agentId: string;
-  replacementAgentId?: string;
-  checkpointId?: string;
+export interface RecoveryActionResult extends AgentRecoveryResult {
   deliveryIds?: string[];
 }
 
@@ -187,7 +190,8 @@ export class RunbookRecoveryError extends Error {
       | "RUNBOOK_NOT_APPLICABLE"
       | "APPROVAL_INVALID"
       | "RECOVERY_NOT_FOUND"
-      | "RECOVERY_NOT_INTERRUPTED",
+      | "RECOVERY_NOT_INTERRUPTED"
+      | "RECOVERY_PROGRESS_CONFLICT",
     message: string,
   ) {
     super(message);
@@ -213,6 +217,7 @@ export interface SandboxSimulationResult {
 let tablesInitialized = false;
 const recoveryExecutor = { id: ulid(), pid: process.pid, hostname: hostname() };
 const activeRecoveryIds = new Set<string>();
+const recoveryAdmissions = new Map<symbol, RecoveryHistoryEntry>();
 
 interface RunbookRow {
   id: string;
@@ -382,6 +387,37 @@ function readAdmissionHistory(nowMs: number): RecoveryHistoryEntry[] {
     ORDER BY executed_at_ms DESC, id DESC`)
     .all(nowMs - 86_400_000) as RecoveryHistoryRow[];
   return rows.map(mapRecovery);
+}
+
+/** An unfinished lifecycle attempt holds its entire source/replacement lineage. */
+export function getAgentRecoveryAdmissionBlocker(
+  agentId: string,
+  admission?: symbol,
+): RecoveryHistoryEntry | undefined {
+  ensureRunbookTables();
+  const subjectId = recoverySubject(agentId);
+  const permitted = admission ? recoveryAdmissions.get(admission) : undefined;
+  if (permitted) {
+    if (!activeRecoveryIds.has(permitted.id)) progressConflict();
+    ownedRecoveryAttempt(permitted);
+  }
+  // Unresolved attempts never age out or disappear behind the UI history limit.
+  const rows = sqlite
+    .query(`SELECT * FROM agent_recovery_history
+    WHERE status IN ('running', 'interrupted') AND action != 'notify'
+    ORDER BY executed_at_ms DESC, id DESC`)
+    .all() as RecoveryHistoryRow[];
+  for (const row of rows) {
+    const entry = mapRecovery(row);
+    if (entry.status === "interrupted" && entry.resolution) continue;
+    if ((entry.subjectId ?? recoverySubject(entry.agentId)) !== subjectId)
+      continue;
+    // A private capability admits only this live attempt, never another receipt
+    // on the same lineage. Public APIs cannot manufacture or retain the symbol.
+    if (permitted?.id === entry.id) continue;
+    return entry;
+  }
+  return undefined;
 }
 
 // ============================================================================
@@ -663,7 +699,7 @@ interface RecoveryRuntime {
   recoverAgent: (
     agentId: string,
     action: Exclude<RunbookActionType, "notify">,
-    options: { targetModel?: string; respectPause?: boolean },
+    options: AgentRecoveryOptions,
   ) => Promise<RecoveryActionResult>;
   collectTelemetry: (agentId: string) => Promise<AgentRecoveryTelemetry>;
 }
@@ -889,12 +925,24 @@ async function executeRecovery(
   source: RecoveryOptions["source"],
 ): Promise<RecoveryActionResult> {
   if (runbook.action.type !== "notify") {
-    return recoveryRuntime.recoverAgent(entry.agentId, runbook.action.type, {
-      ...(runbook.action.targetModel !== undefined && {
-        targetModel: runbook.action.targetModel,
-      }),
-      ...(source === "automatic" && { respectPause: true }),
-    });
+    const admission = Symbol("runbook recovery admission");
+    recoveryAdmissions.set(admission, entry);
+    try {
+      return await recoveryRuntime.recoverAgent(
+        entry.agentId,
+        runbook.action.type,
+        {
+          ...(runbook.action.targetModel !== undefined && {
+            targetModel: runbook.action.targetModel,
+          }),
+          ...(source === "automatic" && { respectPause: true }),
+          recoveryAdmission: admission,
+          onProgress: (progress) => persistRecoveryProgress(entry, progress),
+        },
+      );
+    } finally {
+      recoveryAdmissions.delete(admission);
+    }
   }
   const deliveries = await routeAlert({
     id: entry.id,
@@ -1076,16 +1124,24 @@ export async function triggerAgentRecovery(
     activeRecoveryIds.add(entry.id);
     try {
       result = await executeRecovery(entry, runbook, options.source);
+      if (result.phase && result.phase !== "replacement_activated") {
+        throw new RunbookRecoveryError(
+          "RECOVERY_PROGRESS_CONFLICT",
+          "Recovery returned before its replacement activation was confirmed",
+        );
+      }
     } catch (error) {
       entry.status = "failed";
       entry.error = error instanceof Error ? error.message : String(error);
       entry.completedAt = new Date().toISOString();
       if (error && typeof error === "object" && "recoveryResult" in error) {
         entry.result = error.recoveryResult as RecoveryActionResult;
-        // A surviving replacement means the operation has partially applied.
-        // Keep both IDs visible and require reconciliation before another try.
-        if (entry.result?.replacementAgentId) entry.status = "interrupted";
       }
+      // A checkpoint or reserved replacement is a partial recovery receipt,
+      // including when the next progress write failed before spawn. Preserve
+      // it and require review; a fresh attempt must not invent another owner.
+      if (entry.result?.checkpointId || entry.result?.replacementAgentId)
+        entry.status = "interrupted";
       persistOutcome(entry);
       logger.error(
         {
@@ -1126,22 +1182,186 @@ export async function triggerAgentRecovery(
   };
 }
 
-function persistOutcome(entry: RecoveryHistoryEntry): void {
+const recoveryPhases = [
+  "checkpoint_persisted",
+  "replacement_reserved",
+  "replacement_verified",
+  "source_retired",
+  "replacement_activated",
+] as const;
+
+const recoveryResultSchema = z
+  .object({
+    agentId: z.string().min(1).max(500),
+    replacementAgentId: z.string().min(1).max(500).optional(),
+    checkpointId: z.string().min(1).max(500).optional(),
+    phase: z.enum(recoveryPhases).optional(),
+    deliveryIds: z.array(z.string().min(1).max(500)).max(1000).optional(),
+  })
+  .strict();
+
+function progressConflict(): never {
+  throw new RunbookRecoveryError(
+    "RECOVERY_PROGRESS_CONFLICT",
+    "The admitted recovery attempt, progress, or replacement lineage changed; no further lifecycle action is authorized",
+  );
+}
+
+function ownedRecoveryAttempt(
+  entry: RecoveryHistoryEntry,
+): RecoveryHistoryEntry {
+  const current = readRecovery(entry.id);
+  if (
+    !current ||
+    current.status !== "running" ||
+    current.resolution ||
+    current.agentId !== entry.agentId ||
+    current.runbookId !== entry.runbookId ||
+    current.action !== entry.action ||
+    current.workspaceId !== entry.workspaceId ||
+    current.subjectId !== entry.subjectId ||
+    current.executedAtMs !== entry.executedAtMs ||
+    current.runbookFingerprint !== entry.runbookFingerprint ||
+    current.executor?.id !== recoveryExecutor.id ||
+    current.executor.id !== entry.executor?.id ||
+    current.executor.pid !== entry.executor?.pid ||
+    current.executor.hostname !== entry.executor?.hostname ||
+    recoverySubject(entry.agentId) !== (entry.subjectId ?? entry.agentId)
+  )
+    progressConflict();
+  return current;
+}
+
+function checkedRecoveryResult(
+  value: unknown,
+  agentId: string,
+): RecoveryActionResult {
+  const parsed = recoveryResultSchema.safeParse(value);
+  if (
+    !parsed.success ||
+    parsed.data.agentId !== agentId ||
+    parsed.data.replacementAgentId === agentId ||
+    (parsed.data.phase &&
+      (!parsed.data.checkpointId ||
+        (parsed.data.phase !== "checkpoint_persisted" &&
+          !parsed.data.replacementAgentId)))
+  ) {
+    progressConflict();
+  }
+  const result = parsed.data;
+  return {
+    agentId: result.agentId,
+    ...(result.replacementAgentId !== undefined && {
+      replacementAgentId: result.replacementAgentId,
+    }),
+    ...(result.checkpointId !== undefined && {
+      checkpointId: result.checkpointId,
+    }),
+    ...(result.phase !== undefined && { phase: result.phase }),
+    ...(result.deliveryIds !== undefined && {
+      deliveryIds: result.deliveryIds,
+    }),
+  };
+}
+
+function persistRecoveryLineage(entry: RecoveryHistoryEntry): void {
+  const replacementId = entry.result?.replacementAgentId;
+  if (!replacementId) return;
+  const subjectId = entry.subjectId ?? entry.agentId;
+  const existing = sqlite
+    .query("SELECT subject_id FROM agent_recovery_subjects WHERE agent_id = ?")
+    .get(replacementId) as { subject_id: string } | null;
+  if (existing && existing.subject_id !== subjectId) progressConflict();
   sqlite
+    .query(
+      "INSERT INTO agent_recovery_subjects (agent_id, subject_id) VALUES (?, ?) ON CONFLICT(agent_id) DO NOTHING",
+    )
+    .run(replacementId, subjectId);
+}
+
+/** Each receipt and reserved replacement lineage commit before the next effect. */
+function persistRecoveryProgress(
+  entry: RecoveryHistoryEntry,
+  progress: AgentRecoveryProgress,
+): void {
+  if (!activeRecoveryIds.has(entry.id)) progressConflict();
+  const result = checkedRecoveryResult(progress, entry.agentId);
+  const updated = sqlite
     .transaction(() => {
-      persistRecovery(entry);
-      if (entry.result?.replacementAgentId) {
-        sqlite
-          .query(
-            "INSERT OR REPLACE INTO agent_recovery_subjects (agent_id, subject_id) VALUES (?, ?)",
-          )
-          .run(
-            entry.result.replacementAgentId,
-            entry.subjectId ?? entry.agentId,
-          );
+      const current = ownedRecoveryAttempt(entry);
+      const previous = current.result
+        ? checkedRecoveryResult(current.result, entry.agentId)
+        : undefined;
+      const index = result.phase ? recoveryPhases.indexOf(result.phase) : -1;
+      const previousIndex = previous?.phase
+        ? recoveryPhases.indexOf(previous.phase)
+        : -1;
+      if (
+        index !== previousIndex + 1 ||
+        index < 0 ||
+        (index === 0 && result.replacementAgentId !== undefined) ||
+        (previous?.checkpointId &&
+          previous.checkpointId !== result.checkpointId) ||
+        (previous?.replacementAgentId &&
+          previous.replacementAgentId !== result.replacementAgentId)
+      ) {
+        progressConflict();
       }
+      const next = {
+        ...current,
+        result,
+        progressUpdatedAt: new Date().toISOString(),
+      };
+      persistRecovery(next);
+      persistRecoveryLineage(next);
+      return next;
     })
     .immediate();
+  // Do not advance memory if either the receipt or its lineage rolled back.
+  entry.result = updated.result;
+  entry.progressUpdatedAt = updated.progressUpdatedAt;
+}
+
+function persistOutcome(entry: RecoveryHistoryEntry): void {
+  const updated = sqlite
+    .transaction(() => {
+      const current = ownedRecoveryAttempt(entry);
+      const previous = current.result
+        ? checkedRecoveryResult(current.result, entry.agentId)
+        : undefined;
+      const supplied = entry.result
+        ? checkedRecoveryResult(entry.result, entry.agentId)
+        : undefined;
+      if (
+        (previous?.checkpointId &&
+          supplied?.checkpointId &&
+          previous.checkpointId !== supplied.checkpointId) ||
+        (previous?.replacementAgentId &&
+          supplied?.replacementAgentId &&
+          previous.replacementAgentId !== supplied.replacementAgentId)
+      ) {
+        progressConflict();
+      }
+      const result =
+        previous || supplied
+          ? ({ ...previous, ...supplied } as RecoveryActionResult)
+          : undefined;
+      if (
+        result &&
+        previous?.phase &&
+        (!result.phase ||
+          recoveryPhases.indexOf(result.phase) <
+            recoveryPhases.indexOf(previous.phase))
+      ) {
+        result.phase = previous.phase;
+      }
+      const next = { ...current, ...entry, ...(result && { result }) };
+      persistRecovery(next);
+      persistRecoveryLineage(next);
+      return next;
+    })
+    .immediate();
+  if (updated.result) entry.result = updated.result;
 }
 
 export function getAgentRecoveryHistory(

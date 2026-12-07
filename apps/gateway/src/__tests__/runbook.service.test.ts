@@ -20,6 +20,7 @@ import {
   _clearAgentsForTest,
   _registerAgentForTest,
   AgentError,
+  type AgentRecoveryProgress,
   getAgent,
   recoverAgent,
 } from "../services/agent";
@@ -36,9 +37,11 @@ import {
   collectAgentRecoveryTelemetry,
   createRunbook,
   evaluateRunbookCondition,
+  getAgentRecoveryAdmissionBlocker,
   getAgentRecoveryHistory,
   getRunbook,
   listRunbooks,
+  type RecoveryHistoryEntry,
   recoverInterruptedRunbookRecoveries,
   setRunbookRuntimeForTesting,
   simulateRunbookSandbox,
@@ -154,7 +157,16 @@ describe("Agent Auto-Recovery & Runbooks (bd-hrs1t, bd-1f4kb, bd-3gbt7)", () => 
     appliedActions = [];
     setRunbookRuntimeForTesting({
       recoverAgent: async (agentId, action, options) => {
-        appliedActions.push({ agentId, action, ...options });
+        appliedActions.push({
+          agentId,
+          action,
+          ...(options.targetModel !== undefined && {
+            targetModel: options.targetModel,
+          }),
+          ...(options.respectPause !== undefined && {
+            respectPause: options.respectPause,
+          }),
+        });
         return { agentId };
       },
       collectTelemetry: async (agentId) => {
@@ -765,6 +777,441 @@ describe("Agent Auto-Recovery & Runbooks (bd-hrs1t, bd-1f4kb, bd-3gbt7)", () => 
     );
     expect(acknowledged.status).toBe("interrupted");
     expect(acknowledged.resolution?.resolvedBy).toBe("operator");
+  });
+
+  test("runbook recovery commits each milestone and reserved lineage before the next action", async () => {
+    createRunbook({
+      name: "Durable milestones",
+      condition: { maxHealthScore: 40 },
+      action: { type: "restart" },
+      safetyRails: { cooldownSeconds: 5 },
+    });
+    const observed: string[] = [];
+    let executions = 0;
+    setRunbookRuntimeForTesting({
+      recoverAgent: async (agentId, _action, options) => {
+        executions++;
+        let result: AgentRecoveryProgress | undefined;
+        for (const phase of [
+          "checkpoint_persisted",
+          "replacement_reserved",
+          "replacement_verified",
+          "source_retired",
+          "replacement_activated",
+        ] as const) {
+          result = {
+            agentId,
+            checkpointId: "checkpoint-progress",
+            phase,
+            ...(phase !== "checkpoint_persisted" && {
+              replacementAgentId: "replacement-progress",
+            }),
+          };
+          await options.onProgress!(result);
+          const durable = getAgentRecoveryHistory(agentId)[0]!;
+          expect(durable.status).toBe("running");
+          expect(durable.result).toEqual(result);
+          expect(durable.progressUpdatedAt).toBeDefined();
+          observed.push(phase);
+          if (phase === "replacement_reserved") {
+            expect(
+              sqlite
+                .query(
+                  "SELECT subject_id FROM agent_recovery_subjects WHERE agent_id = ?",
+                )
+                .get("replacement-progress"),
+            ).toEqual({ subject_id: agentId });
+            const blocked = await triggerAgentRecovery({
+              agentId: "replacement-progress",
+              healthScore: 20,
+            });
+            expect(blocked.entries[0]?.blockReason).toBe(
+              "recovery_in_progress",
+            );
+            expect(executions).toBe(1);
+          }
+        }
+        return result!;
+      },
+    });
+    const completed = await triggerAgentRecovery({
+      agentId: "progress-source",
+      healthScore: 20,
+    });
+    expect(completed.entries[0]?.status).toBe("executed");
+    expect(completed.entries[0]?.result?.phase).toBe("replacement_activated");
+    expect(observed).toHaveLength(5);
+    expect(executions).toBe(1);
+  });
+
+  for (const failure of ["progress", "lineage"] as const) {
+    test(`${failure} storage failure rolls back replacement reservation and prevents spawn`, async () => {
+      createRunbook({
+        name: "Atomic progress",
+        condition: { maxHealthScore: 40 },
+        action: { type: "restart" },
+      });
+      if (failure === "progress") {
+        sqlite.exec(`CREATE TEMP TRIGGER IF NOT EXISTS test_recovery_progress_failure
+          BEFORE UPDATE OF record_json ON agent_recovery_history
+          WHEN NEW.agent_id = 'progress-failure' AND NEW.status = 'running'
+            AND json_extract(NEW.record_json, '$.result.phase') = 'replacement_reserved'
+          BEGIN SELECT RAISE(FAIL, 'progress receipt unavailable'); END`);
+      } else {
+        sqlite.exec(`CREATE TEMP TRIGGER IF NOT EXISTS test_recovery_lineage_failure
+          BEFORE INSERT ON agent_recovery_subjects WHEN NEW.agent_id = 'lineage-failure-replacement'
+          BEGIN SELECT RAISE(FAIL, 'lineage receipt unavailable'); END`);
+      }
+      let spawns = 0;
+      const source = `${failure}-failure`;
+      const replacement = `${source}-replacement`;
+      setRunbookRuntimeForTesting({
+        recoverAgent: async (agentId, _action, options) => {
+          await options.onProgress!({
+            agentId,
+            checkpointId: "checkpoint-before-failure",
+            phase: "checkpoint_persisted",
+          });
+          await options.onProgress!({
+            agentId,
+            checkpointId: "checkpoint-before-failure",
+            replacementAgentId: replacement,
+            phase: "replacement_reserved",
+          });
+          spawns++;
+          return { agentId };
+        },
+      });
+      const failed = await triggerAgentRecovery({
+        agentId: source,
+        healthScore: 20,
+      });
+      expect(spawns).toBe(0);
+      expect(failed.entries[0]?.status).toBe("interrupted");
+      expect(getAgentRecoveryHistory(source)[0]?.result).toEqual({
+        agentId: source,
+        checkpointId: "checkpoint-before-failure",
+        phase: "checkpoint_persisted",
+      });
+      expect(
+        sqlite
+          .query(
+            "SELECT subject_id FROM agent_recovery_subjects WHERE agent_id = ?",
+          )
+          .get(replacement),
+      ).toBeNull();
+      const retry = await triggerAgentRecovery({
+        agentId: source,
+        healthScore: 20,
+      });
+      expect(retry.entries[0]?.blockReason).toBe("recovery_unresolved");
+      expect(spawns).toBe(0);
+    });
+  }
+
+  test("executor loss retains the reserved replacement and checkpoint without a second recovery", async () => {
+    createRunbook({
+      name: "Crash after reservation",
+      condition: { maxHealthScore: 40 },
+      action: { type: "restart" },
+      safetyRails: { cooldownSeconds: 5 },
+    });
+    let inFlight: RecoveryHistoryEntry | undefined;
+    let executions = 0;
+    setRunbookRuntimeForTesting({
+      recoverAgent: async (agentId, _action, options) => {
+        executions++;
+        await options.onProgress!({
+          agentId,
+          checkpointId: "checkpoint-reload",
+          phase: "checkpoint_persisted",
+        });
+        const reserved: AgentRecoveryProgress = {
+          agentId,
+          checkpointId: "checkpoint-reload",
+          replacementAgentId: "replacement-reload",
+          phase: "replacement_reserved",
+        };
+        await options.onProgress!(reserved);
+        inFlight = structuredClone(getAgentRecoveryHistory(agentId)[0]!);
+        throw Object.assign(new Error("executor stopped after reservation"), {
+          recoveryResult: reserved,
+        });
+      },
+    });
+    await triggerAgentRecovery({ agentId: "reload-source", healthScore: 20 });
+    expect(inFlight?.status).toBe("running");
+    // Restore the actual intermediate durable receipt, as left by process loss
+    // before an outcome write. A fresh executor must only quarantine this row.
+    inFlight!.executor!.id = "executor-before-reload";
+    sqlite
+      .query(
+        "UPDATE agent_recovery_history SET status = 'running', record_json = ? WHERE id = ?",
+      )
+      .run(JSON.stringify(inFlight), inFlight!.id);
+    expect(recoverInterruptedRunbookRecoveries()).toBe(1);
+    const recovered = getAgentRecoveryHistory("reload-source").find(
+      (row) => row.id === inFlight!.id,
+    )!;
+    expect(recovered.status).toBe("interrupted");
+    expect(recovered.result).toEqual({
+      agentId: "reload-source",
+      checkpointId: "checkpoint-reload",
+      replacementAgentId: "replacement-reload",
+      phase: "replacement_reserved",
+    });
+    for (const agentId of ["reload-source", "replacement-reload"]) {
+      const retry = await triggerAgentRecovery({ agentId, healthScore: 20 });
+      expect(retry.entries[0]?.blockReason).toBe("recovery_unresolved");
+    }
+    expect(executions).toBe(1);
+  });
+
+  test("a stale recovery callback and outcome cannot overwrite another executor's admitted attempt", async () => {
+    createRunbook({
+      name: "Exact attempt fencing",
+      condition: { maxHealthScore: 40 },
+      action: { type: "restart" },
+    });
+    let otherOwner: RecoveryHistoryEntry | undefined;
+    let spawns = 0;
+    setRunbookRuntimeForTesting({
+      recoverAgent: async (agentId, _action, options) => {
+        await options.onProgress!({
+          agentId,
+          checkpointId: "checkpoint-owner",
+          phase: "checkpoint_persisted",
+        });
+        otherOwner = getAgentRecoveryHistory(agentId)[0]!;
+        otherOwner.executor!.id = "different-admitted-owner";
+        sqlite
+          .query(
+            "UPDATE agent_recovery_history SET record_json = ? WHERE id = ?",
+          )
+          .run(JSON.stringify(otherOwner), otherOwner.id);
+        await options.onProgress!({
+          agentId,
+          checkpointId: "checkpoint-owner",
+          replacementAgentId: "must-not-spawn",
+          phase: "replacement_reserved",
+        });
+        spawns++;
+        return { agentId };
+      },
+    });
+    await expect(
+      triggerAgentRecovery({
+        agentId: "stale-progress-source",
+        healthScore: 20,
+      }),
+    ).rejects.toThrow(/admitted recovery attempt/);
+    expect(spawns).toBe(0);
+    expect(getAgentRecoveryHistory("stale-progress-source")[0]).toEqual(
+      otherOwner!,
+    );
+    expect(
+      sqlite
+        .query(
+          "SELECT subject_id FROM agent_recovery_subjects WHERE agent_id = ?",
+        )
+        .get("must-not-spawn"),
+    ).toBeNull();
+  });
+
+  test("recovery progress cannot repoint an existing replacement lineage", async () => {
+    createRunbook({
+      name: "Preserve replacement lineage",
+      condition: { maxHealthScore: 40 },
+      action: { type: "restart" },
+    });
+    sqlite
+      .query(
+        "INSERT INTO agent_recovery_subjects (agent_id, subject_id) VALUES (?, ?)",
+      )
+      .run("foreign-replacement", "another-source");
+    let spawns = 0;
+    setRunbookRuntimeForTesting({
+      recoverAgent: async (agentId, _action, options) => {
+        await options.onProgress!({
+          agentId,
+          checkpointId: "checkpoint-lineage",
+          phase: "checkpoint_persisted",
+        });
+        await options.onProgress!({
+          agentId,
+          checkpointId: "checkpoint-lineage",
+          replacementAgentId: "foreign-replacement",
+          phase: "replacement_reserved",
+        });
+        spawns++;
+        return { agentId };
+      },
+    });
+    const failed = await triggerAgentRecovery({
+      agentId: "lineage-source",
+      healthScore: 20,
+    });
+    expect(failed.entries[0]?.status).toBe("interrupted");
+    expect(failed.entries[0]?.result?.phase).toBe("checkpoint_persisted");
+    expect(spawns).toBe(0);
+    expect(
+      sqlite
+        .query(
+          "SELECT subject_id FROM agent_recovery_subjects WHERE agent_id = ?",
+        )
+        .get("foreign-replacement"),
+    ).toEqual({ subject_id: "another-source" });
+  });
+
+  test("an older failure result cannot regress a committed lifecycle milestone", async () => {
+    createRunbook({
+      name: "Monotonic recovery progress",
+      condition: { maxHealthScore: 40 },
+      action: { type: "restart" },
+    });
+    setRunbookRuntimeForTesting({
+      recoverAgent: async (agentId, _action, options) => {
+        await options.onProgress!({
+          agentId,
+          checkpointId: "monotonic-checkpoint",
+          phase: "checkpoint_persisted",
+        });
+        await options.onProgress!({
+          agentId,
+          checkpointId: "monotonic-checkpoint",
+          replacementAgentId: "monotonic-replacement",
+          phase: "replacement_reserved",
+        });
+        throw Object.assign(
+          new Error("ownership changed after durable callback"),
+          {
+            recoveryResult: {
+              agentId,
+              checkpointId: "monotonic-checkpoint",
+              phase: "checkpoint_persisted",
+            },
+          },
+        );
+      },
+    });
+    const failed = await triggerAgentRecovery({
+      agentId: "monotonic-source",
+      healthScore: 20,
+    });
+    expect(failed.entries[0]?.status).toBe("interrupted");
+    expect(failed.entries[0]?.result).toEqual({
+      agentId: "monotonic-source",
+      checkpointId: "monotonic-checkpoint",
+      replacementAgentId: "monotonic-replacement",
+      phase: "replacement_reserved",
+    });
+    expect(getAgentRecoveryAdmissionBlocker("monotonic-replacement")?.id).toBe(
+      failed.entries[0]?.id,
+    );
+  });
+
+  test("durable admission includes old unresolved sources beyond the history limit and excludes notifications", async () => {
+    createRunbook({
+      name: "Old interrupted recovery",
+      condition: { maxHealthScore: 40 },
+      action: { type: "restart" },
+    });
+    const completed = await triggerAgentRecovery({
+      agentId: "old-held-source",
+      healthScore: 20,
+    });
+    const entry = completed.entries[0]!;
+    const interrupted: RecoveryHistoryEntry = {
+      ...entry,
+      status: "interrupted",
+      executedAtMs: 1,
+      executedAt: new Date(1).toISOString(),
+    };
+    delete interrupted.result;
+    sqlite
+      .query(
+        "UPDATE agent_recovery_history SET status = 'interrupted', executed_at_ms = 1, record_json = ? WHERE id = ?",
+      )
+      .run(JSON.stringify(interrupted), entry.id);
+    const insert = sqlite.query(`INSERT INTO agent_recovery_history
+      (id, agent_id, runbook_id, runbook_name, action, status, block_reason, reason, explain_json, executed_at, executed_at_ms, record_json)
+      SELECT ?, agent_id, runbook_id, runbook_name, action, 'blocked_safety_rail', NULL, reason, explain_json, executed_at, ?, record_json
+      FROM agent_recovery_history WHERE id = ?`);
+    sqlite
+      .transaction(() => {
+        for (let i = 0; i < 1_005; i++)
+          insert.run(`rec_newer_${i}`, i + 2, entry.id);
+      })
+      .immediate();
+    expect(
+      getAgentRecoveryHistory(entry.agentId, 1_000).some(
+        (row) => row.id === entry.id,
+      ),
+    ).toBe(false);
+    expect(getAgentRecoveryAdmissionBlocker(entry.agentId)?.id).toBe(entry.id);
+    sqlite
+      .query("UPDATE agent_recovery_history SET action = 'notify' WHERE id = ?")
+      .run(entry.id);
+    expect(getAgentRecoveryAdmissionBlocker(entry.agentId)).toBeUndefined();
+  });
+
+  test("a recovery capability bypasses only its own active attempt and is revoked afterward", async () => {
+    createRunbook({
+      name: "Private recovery admission",
+      condition: { maxHealthScore: 40 },
+      action: { type: "restart" },
+    });
+    let admission: symbol | undefined;
+    setRunbookRuntimeForTesting({
+      recoverAgent: async (agentId, _action, options) => {
+        admission = options.recoveryAdmission;
+        const own = getAgentRecoveryAdmissionBlocker(agentId)!;
+        expect(own.status).toBe("running");
+        expect(
+          getAgentRecoveryAdmissionBlocker(agentId, admission),
+        ).toBeUndefined();
+        expect(
+          getAgentRecoveryAdmissionBlocker(agentId, Symbol("untrusted"))?.id,
+        ).toBe(own.id);
+        const other: RecoveryHistoryEntry = {
+          ...own,
+          id: "rec_other_unresolved",
+          status: "interrupted",
+        };
+        sqlite
+          .query(`INSERT INTO agent_recovery_history
+        (id, agent_id, runbook_id, runbook_name, action, status, block_reason, reason, explain_json, executed_at, executed_at_ms, record_json)
+        SELECT ?, agent_id, runbook_id, runbook_name, action, 'interrupted', NULL, reason, explain_json, executed_at, executed_at_ms, ?
+        FROM agent_recovery_history WHERE id = ?`)
+          .run(other.id, JSON.stringify(other), own.id);
+        expect(getAgentRecoveryAdmissionBlocker(agentId, admission)?.id).toBe(
+          other.id,
+        );
+        acknowledgeInterruptedRecovery(
+          other.id,
+          "operator",
+          "Unrelated old attempt reviewed",
+        );
+        expect(
+          getAgentRecoveryAdmissionBlocker(agentId, admission),
+        ).toBeUndefined();
+        return { agentId };
+      },
+    });
+    const completed = await triggerAgentRecovery({
+      agentId: "capability-source",
+      healthScore: 20,
+    });
+    const entry = completed.entries[0]!;
+    expect(entry.status).toBe("executed");
+    sqlite
+      .query(
+        "UPDATE agent_recovery_history SET status = 'interrupted' WHERE id = ?",
+      )
+      .run(entry.id);
+    expect(getAgentRecoveryAdmissionBlocker(entry.agentId, admission)?.id).toBe(
+      entry.id,
+    );
   });
 
   test("admission storage failure prevents effects and outcome storage failure blocks replay", async () => {

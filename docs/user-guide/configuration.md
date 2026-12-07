@@ -80,6 +80,32 @@ explicitly paused agents. Maintenance and shutdown stop new recovery work;
 an action already admitted can finish within the gateway's shutdown deadline.
 Manual recovery remains available when automatic evaluation is disabled.
 
+Restart and model-downgrade recovery attempts save progress before crossing the
+next lifecycle boundary.
+`GET /runbooks/agents/:agentId/history` exposes the checkpoint ID, reserved
+replacement ID, and last confirmed phase in each entry's `result`:
+
+| Phase | Confirmed progress |
+|-------|--------------------|
+| `checkpoint_persisted` | The source checkpoint has been saved. |
+| `replacement_reserved` | A replacement identity has been recorded before spawning it. |
+| `replacement_verified` | The replacement has imported the checkpoint and remains paused. |
+| `source_retired` | The original managed runtime has been retired. |
+| `replacement_activated` | The replacement's activation has been confirmed. |
+
+A reserved ID does not prove that a replacement was created. A saved phase
+also does not prove that no later effects occurred: the gateway might stop
+between an effect and its next receipt. The history preserves these identifiers
+across restarts and associates the replacement with the original recovery
+subject, so an interrupted attempt cannot silently create another replacement.
+
+Unfinished or unresolved recovery keeps the affected agents from accepting new
+work, including after restart. Review the source and replacement runtimes,
+checkpoint, and any tool effects before acknowledging an interrupted attempt
+with `POST /runbooks/recoveries/:id/acknowledge` and a `reason`. Acknowledgement
+records that review and releases the recovery admission gate; it does not
+spawn a replacement, resume an agent, or replay a prompt.
+
 ### DCG (Destructive Command Guard)
 
 ```bash

@@ -16,9 +16,9 @@ async function runRecoveryScenario(scenario: string): Promise<void> {
         import assert from "node:assert/strict";
         import { DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
         const { initializeAgentService, getAgent, getManagedAgent, listAgents, getAgentOutput,
-          terminateAgent, interruptAgent, captureAgentCheckpointState, _clearAgentsForTest } =
+          terminateAgent, interruptAgent, captureAgentCheckpointState, _clearAgentsForTest, _registerAgentForTest } =
           await import(${JSON.stringify(agentModuleUrl)});
-        const { db, agents, checkpoints } = await import(${JSON.stringify(dbModuleUrl)});
+        const { db, agents, checkpoints, sqlite } = await import(${JSON.stringify(dbModuleUrl)});
         const { getAgentState } = await import(${JSON.stringify(stateModuleUrl)});
         const registry = new DriverRegistry();
         registry.selectDriver = async () => {
@@ -62,14 +62,21 @@ async function runRecoveryScenario(scenario: string): Promise<void> {
 
 async function runLiveRecoveryScenario(scenario: string): Promise<void> {
   const agentModuleUrl = new URL("../services/agent.ts", import.meta.url).href;
+  const runbookModuleUrl = new URL(
+    "../services/runbook.service.ts",
+    import.meta.url,
+  ).href;
   const accountModuleUrl = new URL(
     "../caam/account.service.ts",
     import.meta.url,
   ).href;
   await runRecoveryScenario(`
     const { BaseDriver, createDriverOptions, PartialAgentSpawnError } = await import("@flywheel/agent-drivers");
-    const { recoverAgent, resumeAgent, sendMessage, getAgentDriver, spawnAgent, AgentSpawnCleanupError, AgentSpawnPreflightError } =
+    const { recoverAgent, resumeAgent, sendMessage, getAgentDriver, spawnAgent, withAgentContextMutation, AgentSpawnCleanupError, AgentSpawnPreflightError } =
       await import(${JSON.stringify(agentModuleUrl)});
+    const { createRunbook, triggerAgentRecovery, getAgentRecoveryHistory, recoverInterruptedRunbookRecoveries,
+      acknowledgeInterruptedRecovery, setRunbookRuntimeForTesting, getAgentRecoveryAdmissionBlocker } =
+      await import(${JSON.stringify(runbookModuleUrl)});
     const { createProfile, markVerified, AccountOperationError } = await import(${JSON.stringify(accountModuleUrl)});
     class RecoveryDriver extends BaseDriver {
       calls = [];
@@ -298,12 +305,225 @@ test("failed checkpoint import preserves the source and durable checkpoint", asy
     try { await recoverAgent("source", "restart"); } catch (error) { failure = error; }
     assert.match(failure.message, /snapshot import refused/);
     assert.ok(failure.recoveryResult.checkpointId);
-    assert.equal(failure.recoveryResult.replacementAgentId, undefined);
+    assert.ok(failure.recoveryResult.replacementAgentId, "the reserved ID survives failed import and confirmed cleanup");
+    assert.equal(failure.recoveryResult.phase, "replacement_reserved");
+    await assert.rejects(getManagedAgent(failure.recoveryResult.replacementAgentId), error => error.code === "AGENT_NOT_FOUND");
+    assert.equal((await getAgent(failure.recoveryResult.replacementAgentId)).runtimeAvailable, false);
     assert.equal(driver.calls.includes("terminate:source"), false);
     assert.equal((await getAgent("source")).state, "paused");
     assert.equal((await db.select().from(checkpoints))[0].id, failure.recoveryResult.checkpointId);
     await assert.rejects(sendMessage("source", "user", "unsafe retry"),
       error => error.code === "AGENT_PAUSED");
+  `);
+});
+
+test("recovery progress is awaited before replacement spawn, source retirement, and prompt admission", async () => {
+  await runLiveRecoveryScenario(`
+    const phases = [];
+    const result = await recoverAgent("source", "restart", { onProgress: async progress => {
+      phases.push(structuredClone(progress));
+      assert.ok((await db.select().from(checkpoints)).some(row => row.id === progress.checkpointId));
+      if (progress.phase === "replacement_reserved") {
+        assert.equal(driver.calls.includes("spawn:" + progress.replacementAgentId), false);
+        await assert.rejects(getAgent(progress.replacementAgentId), error => error.code === "AGENT_NOT_FOUND");
+      }
+      if (progress.phase === "replacement_verified") {
+        assert.equal((await getAgent(progress.replacementAgentId)).state, "paused");
+        assert.ok(driver.calls.includes("import:" + progress.replacementAgentId));
+        assert.equal(driver.calls.includes("terminate:source"), false);
+      }
+      if (progress.phase === "source_retired") {
+        await assert.rejects(getManagedAgent("source"), error => error.code === "AGENT_NOT_FOUND");
+        assert.equal((await getAgent("source")).runtimeAvailable, false);
+        assert.equal((await getAgent(progress.replacementAgentId)).state, "paused");
+      }
+      if (progress.phase === "replacement_activated") {
+        await assert.rejects(sendMessage(progress.replacementAgentId, "user", "too early"),
+          error => error.code === "AGENT_RECOVERY_BUSY");
+      }
+      await Bun.sleep(1);
+    } });
+    assert.deepEqual(phases.map(item => item.phase), ["checkpoint_persisted", "replacement_reserved",
+      "replacement_verified", "source_retired", "replacement_activated"]);
+    assert.ok(phases.every(item => item.checkpointId === result.checkpointId));
+    assert.ok(phases.slice(1).every(item => item.replacementAgentId === result.replacementAgentId));
+    assert.equal(result.phase, "replacement_activated");
+    assert.equal((await getAgent(result.replacementAgentId)).state, "idle");
+    assert.equal(driver.calls.some(call => call.startsWith("send:")), false);
+  `);
+});
+
+for (const phase of [
+  "checkpoint_persisted",
+  "replacement_reserved",
+  "replacement_verified",
+  "source_retired",
+  "replacement_activated",
+] as const) {
+  test(`failed ${phase} recovery receipt prevents the next lifecycle boundary`, async () => {
+    await runLiveRecoveryScenario(`
+      const failingPhase = ${JSON.stringify(phase)};
+      const observed = [];
+      let failure;
+      try {
+        await recoverAgent("source", "restart", { onProgress: async progress => {
+          observed.push(progress.phase);
+          if (progress.phase === failingPhase) throw new Error("progress storage unavailable");
+        } });
+      } catch (error) { failure = error; }
+      assert.match(failure.message, /progress storage unavailable/);
+      assert.ok(failure.recoveryResult.checkpointId);
+      assert.equal(observed.at(-1), failingPhase);
+      assert.equal(driver.calls.some(call => call.startsWith("send:")), false);
+      const replacementId = failure.recoveryResult.replacementAgentId;
+      if (["checkpoint_persisted", "replacement_reserved"].includes(failingPhase)) {
+        assert.equal(driver.calls.some(call => call.startsWith("spawn:") && call !== "spawn:source"), false);
+        assert.equal(driver.calls.includes("terminate:source"), false);
+      } else {
+        assert.ok(replacementId);
+        assert.equal((await getAgent(replacementId)).state, "paused");
+        await assert.rejects(sendMessage(replacementId, "user", "unsafe retry"), error => error.code === "AGENT_PAUSED");
+      }
+      if (["source_retired", "replacement_activated"].includes(failingPhase)) {
+        await assert.rejects(getManagedAgent("source"), error => error.code === "AGENT_NOT_FOUND");
+        assert.equal((await getAgent("source")).runtimeAvailable, false);
+      } else {
+        assert.equal((await getAgent("source")).state, "paused");
+        assert.equal(driver.calls.includes("terminate:source"), false);
+      }
+    `);
+  });
+}
+
+test("a reserved replacement ID never grants ownership of a colliding live session", async () => {
+  await runLiveRecoveryScenario(`
+    let collisionId;
+    let failure;
+    try {
+      await recoverAgent("source", "restart", { onProgress: async progress => {
+        if (progress.phase !== "replacement_reserved") return;
+        collisionId = progress.replacementAgentId;
+        const foreign = await driver.spawn({ ...sourceConfig, id: collisionId });
+        _registerAgentForTest({ id: collisionId, driver, createdAt: foreign.agent.startedAt });
+      } });
+    } catch (error) { failure = error; }
+    assert.ok(failure);
+    assert.equal(failure.recoveryResult.replacementAgentId, collisionId);
+    assert.equal(failure.recoveryResult.phase, "replacement_reserved");
+    assert.equal(driver.calls.includes("terminate:" + collisionId), false);
+    assert.equal(driver.calls.includes("terminate:source"), false);
+    assert.equal((await getAgent(collisionId)).state, "idle", "another owner's session must not be paused");
+    assert.equal((await getAgent("source")).state, "paused");
+  `);
+});
+
+test("an admitted runbook activates its exact replacement only after durable success", async () => {
+  await runLiveRecoveryScenario(`
+    createRunbook({ name: "Native durable recovery", condition: { maxHealthScore: 40 }, action: { type: "restart" } });
+    setRunbookRuntimeForTesting({ recoverAgent: (agentId, action, options) => recoverAgent(agentId, action, {
+      ...options, onProgress: async progress => {
+        await options.onProgress(progress);
+        if (progress.phase === "replacement_activated") {
+          assert.equal((await getAgent(progress.replacementAgentId)).state, "paused");
+          const paused = await listAgents({ runtimeAvailable: true, state: ["paused"] });
+          assert.deepEqual(paused.agents.map(agent => agent.agentId), [progress.replacementAgentId]);
+          assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(progress.replacementAgentId).status, "ready");
+          await assert.rejects(sendMessage(progress.replacementAgentId, "user", "before outcome"), error => error.code === "AGENT_RECOVERY_BUSY");
+        }
+      },
+    }) });
+    const completed = await triggerAgentRecovery({ agentId: "source", healthScore: 20 });
+    const entry = completed.entries[0];
+    assert.equal(entry.status, "executed");
+    assert.equal(entry.result.phase, "replacement_activated");
+    assert.equal(getAgentRecoveryAdmissionBlocker(entry.result.replacementAgentId), undefined);
+    assert.equal((await getAgent(entry.result.replacementAgentId)).state, "idle");
+    assert.equal(driver.calls.some(call => call.startsWith("send:")), false);
+    await sendMessage(entry.result.replacementAgentId, "user", "new explicit task");
+    assert.equal(driver.calls.filter(call => call.startsWith("send:")).length, 1);
+  `);
+});
+
+for (const boundary of [
+  "checkpoint_persisted",
+  "before_activation_receipt",
+  "after_activation_receipt",
+] as const) {
+  test(`reload at ${boundary} keeps the owned recovery session paused until acknowledgement and explicit resume`, async () => {
+    await runLiveRecoveryScenario(`
+      const boundary = ${JSON.stringify(boundary)};
+      createRunbook({ name: "Interrupted native recovery", condition: { maxHealthScore: 40 }, action: { type: "restart" } });
+      let crashReceipt;
+      let heldId;
+      setRunbookRuntimeForTesting({ recoverAgent: (agentId, action, options) => recoverAgent(agentId, action, {
+        ...options, onProgress: async progress => {
+          const crashing = boundary === "checkpoint_persisted"
+            ? progress.phase === "checkpoint_persisted" : progress.phase === "replacement_activated";
+          if (!crashing || boundary !== "before_activation_receipt") await options.onProgress(progress);
+          if (crashing) {
+            crashReceipt = structuredClone(getAgentRecoveryHistory(agentId)[0]);
+            heldId = progress.replacementAgentId ?? agentId;
+            if (progress.phase === "replacement_activated") {
+              assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(heldId).status, "ready");
+            }
+            throw new Error("executor lost at lifecycle boundary");
+          }
+        },
+      }) });
+      await triggerAgentRecovery({ agentId: "source", healthScore: 20 });
+      assert.equal(crashReceipt.status, "running");
+      const expectedPhase = boundary === "before_activation_receipt" ? "source_retired"
+        : boundary === "after_activation_receipt" ? "replacement_activated" : "checkpoint_persisted";
+      assert.equal(crashReceipt.result.phase, expectedPhase);
+      // Reconstruct the durable rows at the crash boundary, before catch could
+      // restore pause or record an outcome; the live backend still owns its ID.
+      crashReceipt.executor.id = "executor-before-reload";
+      sqlite.query("UPDATE agent_recovery_history SET status = 'running', record_json = ? WHERE id = ?")
+        .run(JSON.stringify(crashReceipt), crashReceipt.id);
+      sqlite.query("UPDATE agents SET status = 'ready' WHERE id = ?").run(heldId);
+      _clearAgentsForTest();
+      assert.equal(recoverInterruptedRunbookRecoveries(), 1);
+      await initializeAgentService();
+      assert.equal((await getAgent(heldId)).state, "paused");
+      assert.equal(getAgentState(heldId).currentState, "paused");
+      assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(heldId).status, "paused");
+      const preserved = getAgentRecoveryHistory("source").find(row => row.id === crashReceipt.id);
+      assert.deepEqual(preserved.result, crashReceipt.result);
+      const callsBefore = driver.calls.length;
+      await assert.rejects(sendMessage(heldId, "user", "unsafe replay"), error => error.code === "AGENT_RECOVERY_BUSY");
+      await assert.rejects(resumeAgent(heldId), error => error.code === "AGENT_RECOVERY_BUSY");
+      await assert.rejects(recoverAgent(heldId, "restart"), error => error.code === "AGENT_RECOVERY_BUSY");
+      await assert.rejects(withAgentContextMutation(heldId, async () => { throw new Error("must not mutate"); }),
+        error => error.code === "AGENT_RECOVERY_BUSY");
+      assert.equal(driver.calls.length, callsBefore);
+      acknowledgeInterruptedRecovery(crashReceipt.id, "operator", "Inspected the saved checkpoint and surviving session");
+      assert.equal((await getAgent(heldId)).state, "paused", "acknowledgement never resumes a session");
+      await assert.rejects(sendMessage(heldId, "user", "still paused"), error => error.code === "AGENT_PAUSED");
+      assert.equal(driver.calls.length, callsBefore);
+      await resumeAgent(heldId);
+      assert.equal((await getAgent(heldId)).state, "idle");
+      assert.equal(driver.calls.some(call => call.startsWith("send:")), false);
+    `);
+  });
+}
+
+test("a lost recovery executor during spawn preparation cannot create a replacement backend", async () => {
+  await runLiveRecoveryScenario(`
+    createRunbook({ name: "Fence native spawn", condition: { maxHealthScore: 40 }, action: { type: "restart" } });
+    sqlite.exec("CREATE TEMP TRIGGER lose_recovery_before_spawn AFTER INSERT ON agents WHEN NEW.id != 'source' BEGIN " +
+      "UPDATE agent_recovery_history SET record_json = json_set(record_json, '$.executor.id', 'replacement-executor') " +
+      "WHERE agent_id = 'source' AND status = 'running'; END");
+    await assert.rejects(triggerAgentRecovery({ agentId: "source", healthScore: 20 }), /admitted recovery attempt/);
+    const pending = getAgentRecoveryHistory("source")[0];
+    assert.equal(pending.status, "running");
+    assert.equal(pending.result.phase, "replacement_reserved");
+    assert.ok(pending.result.checkpointId);
+    assert.ok(pending.result.replacementAgentId);
+    assert.equal(driver.calls.some(call => call.startsWith("spawn:") && call !== "spawn:source"), false);
+    assert.equal(driver.calls.includes("terminate:source"), false);
+    assert.equal((await getAgent("source")).state, "paused");
+    await assert.rejects(getManagedAgent(pending.result.replacementAgentId), error => error.code === "AGENT_NOT_FOUND");
+    assert.equal((await getAgent(pending.result.replacementAgentId)).runtimeAvailable, false);
   `);
 });
 
