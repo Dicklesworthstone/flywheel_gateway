@@ -276,6 +276,14 @@ The HTTP 201 response includes `data.id`. Poll `GET /jobs/{id}` for progress and
 
 Use `POST /jobs/{id}/cancel` to cancel queued or running work. Checkpoint compaction checks cancellation before its atomic database transaction; cancellation cannot interrupt that transaction or undo maintenance already completed. A job whose handler reports `supportsPause: false` rejects `POST /jobs/{id}/pause` with HTTP 409 and `JOB_PAUSE_UNSUPPORTED`, leaving its state unchanged.
 
+### Shared worker limits and recovery
+
+Workers sharing the same SQLite database enforce the configured overall, job-type, and session concurrency limits together. Use the same `JobQueueConfig.concurrency` settings on each worker. Each admission counts durable execution ownership and claims its job in one database transaction, so starting another worker does not multiply the available capacity. Queued jobs retain priority and FIFO ordering within the groups that have capacity.
+
+Workers check a bounded batch of execution owners on every queue poll, including after startup. If a local worker process disappears, a surviving worker with the relevant handler requeues only replay-safe work, retaining its retry budget, backoff, and checkpoint. Other interrupted work becomes `paused` with `JOB_INTERRUPTED`; review its progress and external effects before using `POST /jobs/{id}/resume` or cancelling it. Workers that do not implement the job type leave this recovery decision to a capable worker.
+
+Paused executions and cancelled or timed-out operations whose cleanup is still running retain their capacity. `JOB_CLEANUP_FAILED` also keeps capacity reserved while that worker process lives: a returned handler does not prove an upstream operation stopped when termination failed. After the local owner process is confirmed gone, recovery releases the retained slot without changing the terminal result, discarding its error/checkpoint evidence, or replaying the operation. Live owners, owners on another host, and malformed ownership records are never reclaimed merely because time passed.
+
 ## Cost Analytics API
 
 Track AI usage costs, manage budgets, and get optimization recommendations.

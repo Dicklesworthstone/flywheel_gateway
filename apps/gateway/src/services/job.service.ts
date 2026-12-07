@@ -16,6 +16,7 @@ import {
   and,
   desc,
   eq,
+  gt,
   inArray,
   isNotNull,
   isNull,
@@ -25,7 +26,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { db } from "../db/connection";
+import { db, sqlite } from "../db/connection";
 import { jobLogs, jobs } from "../db/schema";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import type {
@@ -52,6 +53,7 @@ import { getMaintenanceState } from "./maintenance.service";
 import { withDbSpan, withJobSpan } from "./otel.service";
 
 const JOB_LIST_CURSOR_SHIFT = 10_000_000_000_000;
+const MAX_JOB_RECOVERIES_PER_POLL = 100;
 
 const jobExecutor = {
   processId: crypto.randomUUID(),
@@ -65,6 +67,10 @@ interface JobExecutionOwner {
   hostname: string;
   attemptId: string;
 }
+
+type JobAdmission =
+  | { owner: string; startedAt: Date }
+  | { blocked: "global" | "type" | "session" | "unavailable" };
 
 /** A stale timestamp cannot prove work stopped; only reclaim a dead local owner. */
 function isJobOwnerGone(saved: string | null): boolean {
@@ -422,6 +428,7 @@ export class JobService {
   >();
   private started = false;
   private pollInterval: ReturnType<typeof setInterval> | null = null;
+  private recoveryCursor: string | undefined;
 
   constructor(
     private readonly config: JobQueueConfig = DEFAULT_JOB_QUEUE_CONFIG,
@@ -438,7 +445,9 @@ export class JobService {
     if (this.started) return;
 
     baseLogger.info("Starting job service");
-    // Recovery is synchronous and finishes before the first queue admission.
+    // Inspect a bounded batch before admission, then keep checking while this
+    // worker is alive so a later peer crash does not strand its jobs forever.
+    this.recoveryCursor = undefined;
     this.recoverStaleJobs();
     this.started = true;
 
@@ -446,7 +455,7 @@ export class JobService {
 
     // Start polling for pending jobs
     this.pollInterval = setInterval(() => {
-      this.processQueue().catch((err) => {
+      this.pollQueue().catch((err) => {
         baseLogger.error({ error: err }, "Error processing job queue");
       });
     }, workerConfig.pollIntervalMs);
@@ -1185,6 +1194,12 @@ export class JobService {
   /**
    * Process pending jobs from the queue.
    */
+  private async pollQueue(): Promise<void> {
+    if (!this.started) return;
+    this.recoverStaleJobs();
+    await this.processQueue();
+  }
+
   private async processQueue(): Promise<void> {
     if (
       !this.started ||
@@ -1239,18 +1254,19 @@ export class JobService {
           return;
         if (this.starting.has(row.id) || this.running.has(row.id)) continue;
         const job = this.rowToJob(row);
-        const blocked = this.blockedByConcurrency(job);
-        if (blocked === "type") {
-          blockedTypes.add(job.type);
-          continue;
-        }
-        if (blocked === "session" && job.sessionId) {
-          blockedSessions.add(job.sessionId);
+        const handler = this.handlers.get(job.type);
+        if (!handler) continue;
+        const admission = this.claimJob(job);
+        if ("blocked" in admission) {
+          if (admission.blocked === "global") return;
+          if (admission.blocked === "type") blockedTypes.add(job.type);
+          if (admission.blocked === "session" && job.sessionId)
+            blockedSessions.add(job.sessionId);
           continue;
         }
 
         this.starting.set(job.id, { type: job.type, sessionId: job.sessionId });
-        this.startJob(job)
+        this.startJob(job, handler, admission)
           .catch((err) => {
             baseLogger.error(
               { jobId: job.id, error: err },
@@ -1267,42 +1283,60 @@ export class JobService {
     }
   }
 
-  private blockedByConcurrency(job: Job): "type" | "session" | undefined {
-    const { concurrency } = this.config;
+  /** Count shared ownership and claim under the same SQLite write lock. */
+  private claimJob(job: Job): JobAdmission {
+    return sqlite
+      .transaction((): JobAdmission => {
+        const { concurrency } = this.config;
+        // Paused work and terminal jobs still settling cancellation retain their
+        // capacity. A stale timestamp is never sufficient to free a slot.
+        const counts = db
+          .select({
+            total: sql<number>`count(*)`,
+            type: sql<number>`coalesce(sum(case when ${jobs.type} = ${job.type} then 1 else 0 end), 0)`,
+            session: sql<number>`coalesce(sum(case when ${jobs.sessionId} = ${job.sessionId ?? null} then 1 else 0 end), 0)`,
+          })
+          .from(jobs)
+          .where(or(isNotNull(jobs.executionOwner), eq(jobs.status, "running")))
+          .get();
+        if ((counts?.total ?? 0) >= concurrency.global)
+          return { blocked: "global" };
+        if (
+          (counts?.type ?? 0) >=
+          (concurrency.perType[job.type] ?? concurrency.global)
+        )
+          return { blocked: "type" };
+        if (job.sessionId && (counts?.session ?? 0) >= concurrency.perSession)
+          return { blocked: "session" };
 
-    // Check per-type limit
-    const typeLimit = concurrency.perType[job.type] ?? concurrency.global;
-
-    // Count running jobs of this type
-    let typeCount = 0;
-    for (const execution of this.running.values()) {
-      if (execution.job.type === job.type) typeCount++;
-    }
-    // Count starting jobs of this type
-    for (const startingJob of this.starting.values()) {
-      if (startingJob.type === job.type) typeCount++;
-    }
-
-    if (typeCount >= typeLimit) {
-      return "type";
-    }
-
-    // Check per-session limit
-    if (job.sessionId) {
-      // Count running jobs for this session
-      let sessionCount = Array.from(this.running.values()).filter(
-        (e) => e.job.sessionId === job.sessionId,
-      ).length;
-      // Count starting jobs for this session
-      for (const startingJob of this.starting.values()) {
-        if (startingJob.sessionId === job.sessionId) sessionCount++;
-      }
-      if (sessionCount >= concurrency.perSession) {
-        return "session";
-      }
-    }
-
-    return undefined;
+        const startedAt = new Date();
+        const owner = JSON.stringify({
+          ...jobExecutor,
+          attemptId: crypto.randomUUID(),
+        });
+        const claimed = db
+          .update(jobs)
+          .set({
+            status: "running",
+            startedAt,
+            progressMessage: "Starting",
+            executionOwner: owner,
+          })
+          .where(
+            and(
+              eq(jobs.id, job.id),
+              eq(jobs.status, "pending"),
+              isNull(jobs.executionOwner),
+              or(isNull(jobs.retryNextAt), lte(jobs.retryNextAt, startedAt)),
+            ),
+          )
+          .returning({ id: jobs.id })
+          .all();
+        return claimed.length > 0
+          ? { owner, startedAt }
+          : { blocked: "unavailable" };
+      })
+      .immediate();
   }
 
   /**
@@ -1310,15 +1344,52 @@ export class JobService {
    */
   private recoverStaleJobs(): void {
     const staleJobs = db
-      .select()
+      .select({
+        id: jobs.id,
+        type: jobs.type,
+        status: jobs.status,
+        executionOwner: jobs.executionOwner,
+        retryAttempts: jobs.retryAttempts,
+        retryMaxAttempts: jobs.retryMaxAttempts,
+        retryBackoffMs: jobs.retryBackoffMs,
+      })
       .from(jobs)
-      .where(or(eq(jobs.status, "running"), eq(jobs.status, "paused")))
+      .where(
+        and(
+          or(isNotNull(jobs.executionOwner), eq(jobs.status, "running")),
+          this.recoveryCursor ? gt(jobs.id, this.recoveryCursor) : undefined,
+        ),
+      )
+      .orderBy(jobs.id)
+      .limit(MAX_JOB_RECOVERIES_PER_POLL)
       .all();
-
-    if (staleJobs.length === 0) return;
 
     for (const row of staleJobs) {
       if (!isJobOwnerGone(row.executionOwner)) continue;
+      if (
+        row.executionOwner !== null &&
+        ["completed", "failed", "cancelled", "timeout"].includes(row.status)
+      ) {
+        // A peer can die after recording a terminal state but before its
+        // cancellation cleanup releases ownership. Preserve all result/error
+        // evidence and never replay this operation just to reclaim capacity.
+        db.update(jobs)
+          .set({ executionOwner: null })
+          .where(
+            and(
+              eq(jobs.id, row.id),
+              eq(jobs.status, row.status),
+              eq(jobs.executionOwner, row.executionOwner),
+            ),
+          )
+          .run();
+        continue;
+      }
+      if (row.status !== "running" && row.status !== "paused") continue;
+      // Only a worker with this handler can classify interrupted work as safe
+      // to replay. An incapable observer must not quarantine it ahead of the
+      // capable worker and silently suppress that worker's recovery policy.
+      if (!this.handlers.has(row.type as JobType)) continue;
       // A previously recovered or deliberately paused job remains paused across
       // restarts. An ownerless legacy running row is never automatically replayed.
       if (row.status === "paused" && row.executionOwner === null) continue;
@@ -1378,53 +1449,35 @@ export class JobService {
         ...(nextRetryAt && { nextRetryAt }),
       });
     }
+    // Rotate past live owners too, so a busy first batch cannot hide dead
+    // attempts indefinitely. The next poll wraps after reaching the end.
+    this.recoveryCursor =
+      staleJobs.length === MAX_JOB_RECOVERIES_PER_POLL
+        ? staleJobs[staleJobs.length - 1]!.id
+        : undefined;
   }
 
   /**
    * Start executing a job.
    */
-  private async startJob(job: Job): Promise<void> {
-    if (!this.started || getMaintenanceState().mode !== "running") return;
+  private async startJob(
+    job: Job,
+    handler: JobHandler,
+    admission: { owner: string; startedAt: Date },
+  ): Promise<void> {
     const log = createChildLogger({
       jobId: job.id,
       jobType: job.type,
       correlationId: job.correlationId,
     });
 
-    // Get handler
-    const handler = this.handlers.get(job.type);
-    if (!handler) return;
-
-    // Claim synchronously so cancellation cannot fall between the database
-    // transition and registration of the execution's cancellation handler.
-    const now = new Date();
-    const owner = JSON.stringify({
-      ...jobExecutor,
-      attemptId: crypto.randomUUID(),
-    });
-    const claimed = db
-      .update(jobs)
-      .set({
-        status: "running",
-        startedAt: now,
-        progressMessage: "Starting",
-        executionOwner: owner,
-      })
-      .where(
-        and(
-          eq(jobs.id, job.id),
-          eq(jobs.status, "pending"),
-          isNull(jobs.executionOwner),
-          or(isNull(jobs.retryNextAt), lte(jobs.retryNextAt, now)),
-        ),
-      )
-      .returning({ id: jobs.id })
-      .all();
-    if (claimed.length === 0) return;
+    // claimJob and registration run without an intervening await, so a local
+    // cancellation cannot fall between durable admission and its handler.
+    const { owner, startedAt } = admission;
     this.attemptOwners.set(job, owner);
 
     job.status = "running";
-    job.startedAt = now;
+    job.startedAt = startedAt;
     job.progress.message = "Starting";
 
     log.info("Job started");

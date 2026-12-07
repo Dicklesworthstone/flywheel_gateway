@@ -4,6 +4,7 @@
  * Tests job creation, execution, progress tracking, cancellation, and retry logic.
  */
 
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
@@ -28,6 +29,7 @@ import {
 import type {
   JobContext,
   JobHandler,
+  JobQueueConfig,
   ValidationResult,
 } from "../types/job.types";
 
@@ -184,6 +186,369 @@ describe("JobService", () => {
         attemptId: crypto.randomUUID(),
         ...overrides,
       });
+    }
+
+    function sharedWorkerConfig(): JobQueueConfig {
+      return {
+        concurrency: { global: 1, perType: {}, perSession: 1 },
+        timeouts: { default: 20000, perType: {} },
+        retry: {
+          maxAttempts: 2,
+          backoffMultiplier: 1,
+          initialBackoffMs: 0,
+          maxBackoffMs: 0,
+        },
+        cleanup: { completedRetentionHours: 1, failedRetentionHours: 1 },
+        worker: { pollIntervalMs: 20, shutdownTimeoutMs: 100 },
+      };
+    }
+
+    for (const dimension of ["global", "type", "session"] as const) {
+      test(`shared admission enforces the ${dimension} cap across workers`, async () => {
+        const config = sharedWorkerConfig();
+        if (dimension !== "global") config.concurrency.global = 3;
+        if (dimension === "type") config.concurrency.perType.context_build = 1;
+        if (dimension !== "session") config.concurrency.perSession = 3;
+        const first = new JobService(config);
+        const other = new JobService(config);
+        const release = Promise.withResolvers<void>();
+        const executions: string[] = [];
+        first.registerHandler("context_build", {
+          validate: async () => ({ valid: true, errors: [] }),
+          execute: async (context) => {
+            executions.push(context.job.id);
+            await release.promise;
+            return {};
+          },
+        });
+        const otherType =
+          dimension === "session" ? "codebase_scan" : "context_build";
+        other.registerHandler(otherType, {
+          validate: async () => ({ valid: true, errors: [] }),
+          execute: async (context) => {
+            executions.push(context.job.id);
+            return {};
+          },
+        });
+        const session = dimension === "session" ? { sessionId: "shared" } : {};
+        const active = await first.createJob({
+          type: "context_build",
+          input: {},
+          ...session,
+        });
+        try {
+          first.start();
+          await waitForJobStatus(first, active.id, "running");
+          const waiting = await other.createJob({
+            type: otherType,
+            input: {},
+            ...session,
+          });
+          other.start();
+          await Bun.sleep(100);
+          expect((await other.getJob(waiting.id))?.status).toBe("pending");
+          expect(executions).toEqual([active.id]);
+          release.resolve();
+          await waitForJobStatus(other, waiting.id, "completed");
+          expect(executions).toEqual([active.id, waiting.id]);
+        } finally {
+          release.resolve();
+          await first.stop();
+          await other.stop();
+        }
+      });
+    }
+
+    test("incapable observers leave interrupted work for a worker with its recovery policy", async () => {
+      const other = new JobService(sharedWorkerConfig());
+      other.registerHandler("codebase_scan", new TestHandler());
+      service.registerHandler("context_build", {
+        recovery: "retry",
+        validate: async () => ({ valid: true, errors: [] }),
+        execute: async (context) => ({
+          checkpoint: await context.getCheckpoint(),
+        }),
+      });
+      const job = await service.createJob({ type: "context_build", input: {} });
+      const owner = interruptedOwner();
+      sqlite.run(
+        "UPDATE jobs SET status = 'running', execution_owner = ?, checkpoint_state = ? WHERE id = ?",
+        [owner, JSON.stringify({ cursor: 29 }), job.id],
+      );
+      try {
+        other.start();
+        await Bun.sleep(100);
+        expect((await other.getJob(job.id))?.status).toBe("running");
+        expect(
+          sqlite
+            .query<{ owner: string }, [string]>(
+              "SELECT execution_owner AS owner FROM jobs WHERE id = ?",
+            )
+            .get(job.id)?.owner,
+        ).toBe(owner);
+        service.start();
+        await waitForJobStatus(service, job.id, "completed");
+        expect((await service.getJob(job.id))?.output).toEqual({
+          checkpoint: { cursor: 29 },
+        });
+        expect((await service.getJob(job.id))?.retry.attempts).toBe(1);
+      } finally {
+        await other.stop();
+      }
+    });
+
+    test("polling reaches dead terminal owners beyond a live batch without erasing their evidence", async () => {
+      const other = new JobService(sharedWorkerConfig());
+      other.registerHandler("codebase_scan", new TestHandler());
+      // Keep the first batch occupied by owners whose absence cannot be proven.
+      // Recovery must rotate past them instead of inspecting the same prefix.
+      for (let i = 0; i < 100; i++) {
+        const job = await service.createJob({
+          type: "context_build",
+          input: {},
+        });
+        sqlite.run(
+          "UPDATE jobs SET id = ?, status = 'paused', execution_owner = ? WHERE id = ?",
+          [
+            `a_${String(i).padStart(3, "0")}`,
+            interruptedOwner({ hostname: "remote-host" }),
+            job.id,
+          ],
+        );
+      }
+      const terminals = [];
+      for (const status of ["cancelled", "timeout", "failed"] as const) {
+        const job = await service.createJob({
+          type: "context_build",
+          input: {},
+        });
+        const id = `z_${status}`;
+        sqlite.run(
+          "UPDATE jobs SET id = ?, status = ?, execution_owner = ?, error_code = 'JOB_CLEANUP_FAILED', error_message = 'Review external effects', checkpoint_state = ? WHERE id = ?",
+          [
+            id,
+            status,
+            interruptedOwner(),
+            JSON.stringify({ cursor: 31 }),
+            job.id,
+          ],
+        );
+        terminals.push({ id, status });
+      }
+      try {
+        other.start();
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          const retained = sqlite
+            .query<{ count: number }, []>(
+              "SELECT count(*) AS count FROM jobs WHERE id LIKE 'z_%' AND execution_owner IS NOT NULL",
+            )
+            .get()?.count;
+          if (retained === 0) break;
+          await Bun.sleep(20);
+        }
+        for (const { id, status } of terminals) {
+          const job = await other.getJob(id);
+          expect(job?.status).toBe(status);
+          expect(job?.error).toMatchObject({
+            code: "JOB_CLEANUP_FAILED",
+            message: "Review external effects",
+          });
+          expect(await other.getCheckpoint(id)).toEqual({ cursor: 31 });
+          expect(
+            sqlite
+              .query<{ owner: string | null }, [string]>(
+                "SELECT execution_owner AS owner FROM jobs WHERE id = ?",
+              )
+              .get(id)?.owner,
+          ).toBeNull();
+        }
+        expect(
+          sqlite
+            .query<{ count: number }, []>(
+              "SELECT count(*) AS count FROM jobs WHERE id LIKE 'a_%' AND execution_owner IS NOT NULL",
+            )
+            .get()?.count,
+        ).toBe(100);
+      } finally {
+        await other.stop();
+      }
+    });
+
+    for (const recovery of ["manual", "retry"] as const) {
+      test(`independent workers share admission and a live survivor applies ${recovery} recovery after a peer crash`, async () => {
+        const directory = mkdtempSync(
+          join(tmpdir(), "flywheel-live-job-recovery-"),
+        );
+        const databasePath = join(directory, "jobs.sqlite");
+        const jobsReady = join(directory, "jobs.json");
+        const observerReady = join(directory, "observer.ready");
+        const start = join(directory, "start");
+        const holder = join(directory, "holder.json");
+        const crashed = join(directory, "crashed");
+        const stop = join(directory, "stop");
+        const serviceModule = new URL(
+          "../services/job.service.ts",
+          import.meta.url,
+        ).pathname;
+        const connectionModule = new URL("../db/connection.ts", import.meta.url)
+          .pathname;
+        const prelude = `
+          import { JobService } from ${JSON.stringify(serviceModule)};
+          import { sqlite } from ${JSON.stringify(connectionModule)};
+          const service = new JobService(${JSON.stringify(sharedWorkerConfig())});
+          const waitFile = async path => { while (!(await Bun.file(path).exists())) await Bun.sleep(5); };
+          service.registerHandler('context_build', {
+            recovery: ${JSON.stringify(recovery)},
+            validate: async () => ({valid:true,errors:[]}),
+            execute: async context => {
+              sqlite.run('INSERT INTO job_execution_probe (job_id, pid) VALUES (?, ?)', [context.job.id, process.pid]);
+              if (context.input.hold && !(await Bun.file(${JSON.stringify(crashed)}).exists())) {
+                await context.checkpoint({cursor:17});
+                await Bun.write(${JSON.stringify(holder)}, JSON.stringify({pid:process.pid}));
+                await Bun.sleep(30000);
+              }
+              return {checkpoint:await context.getCheckpoint()};
+            }
+          });
+        `;
+        const run = `
+          await waitFile(${JSON.stringify(start)});
+          service.start();
+          await waitFile(${JSON.stringify(stop)});
+          await service.stop();
+        `;
+        const env = {
+          ...process.env,
+          DB_FILE_NAME: databasePath,
+          NODE_ENV: "test",
+          LOG_LEVEL: "error",
+        };
+        const first = Bun.spawn(
+          [
+            process.execPath,
+            "-e",
+            prelude +
+              `
+          sqlite.exec('CREATE TABLE job_execution_probe (job_id TEXT NOT NULL, pid INTEGER NOT NULL)');
+          const primary = await service.createJob({type:'context_build',input:{hold:true},priority:3});
+          const queued = await service.createJob({type:'context_build',input:{},priority:1});
+          await Bun.write(${JSON.stringify(jobsReady)}, JSON.stringify({primary:primary.id,queued:queued.id}));
+        ` +
+              run,
+          ],
+          { env, stdout: "pipe", stderr: "pipe" },
+        );
+        const firstErrors = new Response(first.stderr).text();
+        let other: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+        let otherErrors: Promise<string> | undefined;
+        let reader: Database | undefined;
+        const waitFile = async (path: string) => {
+          const deadline = Date.now() + 5000;
+          while (!(await Bun.file(path).exists()) && Date.now() < deadline)
+            await Bun.sleep(10);
+          expect(await Bun.file(path).exists()).toBe(true);
+        };
+        try {
+          await waitFile(jobsReady);
+          const ids = (await Bun.file(jobsReady).json()) as {
+            primary: string;
+            queued: string;
+          };
+          other = Bun.spawn(
+            [
+              process.execPath,
+              "-e",
+              prelude +
+                `
+            await Bun.write(${JSON.stringify(observerReady)}, 'ready');
+          ` +
+                run,
+            ],
+            { env, stdout: "pipe", stderr: "pipe" },
+          );
+          otherErrors = new Response(other.stderr).text();
+          await waitFile(observerReady);
+          reader = new Database(databasePath, { readonly: true });
+          await Bun.write(start, "go");
+          await waitFile(holder);
+          await Bun.sleep(120);
+          expect(
+            reader
+              .query<{ count: number }, []>(
+                "SELECT count(*) AS count FROM job_execution_probe",
+              )
+              .get()?.count,
+          ).toBe(1);
+          expect(
+            reader
+              .query<{ status: string }, [string]>(
+                "SELECT status FROM jobs WHERE id = ?",
+              )
+              .get(ids.queued)?.status,
+          ).toBe("pending");
+          const { pid } = (await Bun.file(holder).json()) as { pid: number };
+          const dead = pid === first.pid ? first : other;
+          const survivor = dead === first ? other : first;
+          await Bun.write(crashed, "yes");
+          dead.kill("SIGKILL");
+          await dead.exited;
+          const expected = recovery === "retry" ? "completed" : "paused";
+          const deadline = Date.now() + 6000;
+          while (Date.now() < deadline) {
+            const primary = reader
+              .query<{ status: string }, [string]>(
+                "SELECT status FROM jobs WHERE id = ?",
+              )
+              .get(ids.primary);
+            const queued = reader
+              .query<{ status: string }, [string]>(
+                "SELECT status FROM jobs WHERE id = ?",
+              )
+              .get(ids.queued);
+            if (primary?.status === expected && queued?.status === "completed")
+              break;
+            await Bun.sleep(20);
+          }
+          expect(
+            reader
+              .query<{ status: string }, [string]>(
+                "SELECT status FROM jobs WHERE id = ?",
+              )
+              .get(ids.primary)?.status,
+          ).toBe(expected);
+          expect(
+            reader
+              .query<{ status: string }, [string]>(
+                "SELECT status FROM jobs WHERE id = ?",
+              )
+              .get(ids.queued)?.status,
+          ).toBe("completed");
+          expect(
+            reader
+              .query<{ count: number }, [string]>(
+                "SELECT count(*) AS count FROM job_execution_probe WHERE job_id = ?",
+              )
+              .get(ids.primary)?.count,
+          ).toBe(recovery === "retry" ? 2 : 1);
+          const checkpoint = reader
+            .query<{ state: string }, [string]>(
+              "SELECT CAST(checkpoint_state AS TEXT) AS state FROM jobs WHERE id = ?",
+            )
+            .get(ids.primary)?.state;
+          expect(JSON.parse(checkpoint!)).toEqual({ cursor: 17 });
+          await Bun.write(stop, "stop");
+          expect(await survivor.exited).toBe(0);
+        } finally {
+          if (first.exitCode === null) first.kill("SIGKILL");
+          if (other?.exitCode === null) other.kill("SIGKILL");
+          await first.exited;
+          await other?.exited;
+          reader?.close();
+          expect(await firstErrors).toBe("");
+          if (otherErrors) expect(await otherErrors).toBe("");
+        }
+      }, 15000);
     }
 
     test("starting another worker preserves a live attempt and rejects stealing its pause", async () => {
@@ -1390,7 +1755,7 @@ describe("JobService", () => {
       expect((await service.getJob(job.id))?.retry.attempts).toBe(0);
     });
 
-    test("failed cancellation cleanup retains ownership after the operation ends", async () => {
+    test("failed cancellation cleanup retains ownership and capacity after the operation ends", async () => {
       let finish!: () => void;
       service.registerHandler("context_build", {
         recovery: "retry",
@@ -1418,8 +1783,10 @@ describe("JobService", () => {
       expect((await service.getJob(queued.id))?.status).toBe("pending");
       await expect(service.retryJob(job.id)).rejects.toThrow(JobOwnershipError);
       finish();
-      await waitForJobStatus(service, queued.id, "completed", 2000);
-      expect((await service.getJob(queued.id))?.output).toEqual({ result: 14 });
+      // The handler returned, but upstream termination failed. Admitting more
+      // work here would exceed the cap while that external work may still run.
+      await Bun.sleep(100);
+      expect((await service.getJob(queued.id))?.status).toBe("pending");
       const failed = await service.getJob(job.id);
       expect(failed?.error?.code).toBe("JOB_CLEANUP_FAILED");
       expect(failed?.error?.retryable).toBe(false);
