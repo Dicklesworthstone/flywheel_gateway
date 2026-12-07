@@ -129,6 +129,149 @@ function recordingConnection(auth = createInternalAuthContext()) {
 }
 
 describe("durable WebSocket resume", () => {
+  test("pages from durable history into live-only output without skipping a recovered write", () => {
+    const channel: Channel = {
+      type: "agent:output",
+      agentId: crypto.randomUUID(),
+    };
+    const key = channelToString(channel);
+    const oldHub = new WebSocketHub();
+    const anchor = oldHub.publish(channel, "output.chunk", {});
+    const old = oldHub.publish(channel, "output.chunk", {});
+    const hub = new WebSocketHub();
+    setHub(hub);
+    const memoryOnly = hub.publish(channel, "output.chunk", {});
+    const recovered = hub.publish(channel, "output.chunk", {});
+    const tail = hub.publish(channel, "output.chunk", {});
+    // Model a missing durable write followed by successful persistence.
+    db.delete(wsEventLog).where(eq(wsEventLog.id, memoryOnly.id)).run();
+
+    const { ws, frames } = recordingConnection();
+    function page(fromCursor: string) {
+      handleWSMessage(
+        ws,
+        JSON.stringify({
+          type: "backfill",
+          channel: key,
+          fromCursor,
+          limit: 2,
+        }),
+      );
+      const response = frames.at(-1);
+      if (response?.type !== "backfill_response") throw Error("missing page");
+      return response;
+    }
+    const first = page(anchor.cursor);
+    expect(first.messages.map((event) => event.id)).toEqual([
+      old.id,
+      memoryOnly.id,
+    ]);
+    expect(first.hasMore).toBe(true);
+    expect(first.cursorExpired).not.toBe(true);
+    const second = page(first.lastCursor!);
+    expect(second.messages.map((event) => event.id)).toEqual([
+      recovered.id,
+      tail.id,
+    ]);
+    expect(second.hasMore).toBe(false);
+    expect(second.cursorExpired).not.toBe(true);
+  });
+
+  test("signals an unrecoverable gap even when the requested cursor is still durable", () => {
+    const channel: Channel = {
+      type: "agent:output",
+      agentId: crypto.randomUUID(),
+    };
+    const key = channelToString(channel);
+    const old = new WebSocketHub();
+    const anchor = old.publish(channel, "output.chunk", {});
+    const lost = old.publish(channel, "output.chunk", {});
+    const retained = old.publish(channel, "output.chunk", {});
+    db.delete(wsEventLog).where(eq(wsEventLog.id, lost.id)).run();
+
+    setHub(new WebSocketHub());
+    const { ws, frames } = recordingConnection();
+    handleWSMessage(
+      ws,
+      JSON.stringify({
+        type: "subscribe",
+        channel: key,
+        cursor: anchor.cursor,
+      }),
+    );
+    expect(frames).toHaveLength(2);
+    expect(frames[0]).toMatchObject({
+      type: "message",
+      message: { id: retained.id },
+    });
+    expect(frames[1]).toMatchObject({
+      type: "subscribed",
+      cursor: retained.cursor,
+      cursorExpired: true,
+    });
+  });
+
+  test("interleaves multiple publishers and never rewinds a durable-only cursor", async () => {
+    const local = new WebSocketHub();
+    const other = new WebSocketHub();
+    setHub(local);
+    const channel: Channel = {
+      type: "agent:output",
+      agentId: crypto.randomUUID(),
+    };
+    const key = channelToString(channel);
+    const anchor = other.publish(channel, "output.chunk", {});
+    const first = local.publish(channel, "output.chunk", {});
+    const missing = local.publish(channel, "output.chunk", {});
+    db.delete(wsEventLog).where(eq(wsEventLog.id, missing.id)).run();
+    // Independent writers can reuse sequence numbers. Separate their clocks
+    // to give each event a distinct protocol cursor.
+    await Bun.sleep(2);
+    const remote = other.publish(channel, "output.chunk", {});
+    await Bun.sleep(2);
+    const lastLocal = local.publish(channel, "output.chunk", {});
+    const { ws, frames } = recordingConnection();
+    const read = (cursor: string) => {
+      handleWSMessage(
+        ws,
+        JSON.stringify({
+          type: "backfill",
+          channel: key,
+          fromCursor: cursor,
+          limit: 1,
+        }),
+      );
+      const page = frames.at(-1);
+      if (page?.type !== "backfill_response") throw Error("missing page");
+      return page;
+    };
+    let cursor = anchor.cursor;
+    for (const event of [first, missing, remote, lastLocal]) {
+      const page = read(cursor);
+      expect(page.messages.map((msg) => msg.id)).toEqual([event.id]);
+      expect(page.cursorExpired).not.toBe(true);
+      expect(page.hasMore).toBe(event !== lastLocal);
+      cursor = page.lastCursor!;
+    }
+    await Bun.sleep(2);
+    const latest = other.publish(channel, "output.chunk", {});
+    expect(read(cursor).messages.map((msg) => msg.id)).toEqual([latest.id]);
+    expect(read(latest.cursor).messages).toEqual([]);
+    handleWSMessage(
+      ws,
+      JSON.stringify({
+        type: "subscribe",
+        channel: key,
+        cursor: latest.cursor,
+      }),
+    );
+    expect(frames.at(-1)).toEqual({
+      type: "subscribed",
+      channel: key,
+      cursor: latest.cursor,
+    });
+  });
+
   for (const kind of ["subscribe", "reconnect", "backfill"] as const) {
     test(`${kind} recovers old and new process events in order despite a populated ring`, () => {
       const channel: Channel = {

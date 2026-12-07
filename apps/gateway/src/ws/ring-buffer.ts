@@ -316,15 +316,17 @@ export class RingBuffer<T> {
     const cursorData = decodeCursor(cursor);
     if (!cursorData) return undefined;
 
-    // Binary search would be more efficient, but for typical buffer sizes
-    // (< 10000) linear scan is fast enough
-    for (const entry of this.buffer) {
-      if (
-        entry.sequence === cursorData.sequence &&
-        entry.timestamp === cursorData.timestamp
-      ) {
-        return entry;
+    // Sequence order survives eviction, pruning, and wall-clock adjustments.
+    let low = 0;
+    let high = this.buffer.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      const entry = this.buffer[middle]!;
+      if (entry.sequence === cursorData.sequence) {
+        return entry.timestamp === cursorData.timestamp ? entry : undefined;
       }
+      if (entry.sequence < cursorData.sequence) low = middle + 1;
+      else high = middle;
     }
 
     return undefined;

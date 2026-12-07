@@ -17,6 +17,7 @@ import {
 import { logger } from "../services/logger";
 import {
   clearConnectionRateLimits,
+  durablePageInMemory,
   getDurableChannelHead,
   persistEvent,
   readEventReplay,
@@ -362,11 +363,10 @@ export class WebSocketHub {
     }
     subs.add(connectionId);
 
-    const currentCursor =
-      replay?.lastCursor ??
-      this.buffers.get(channelStr)?.getLatestCursor() ??
-      cursor ??
-      getDurableChannelHead(channelStr);
+    const currentCursor = cursor
+      ? (replay?.lastCursor ?? cursor)
+      : (this.buffers.get(channelStr)?.getLatestCursor() ??
+        getDurableChannelHead(channelStr));
     return {
       ...(currentCursor !== undefined && { cursor: currentCursor }),
       ...(replay && {
@@ -883,16 +883,20 @@ export class WebSocketHub {
   ): ChannelReplay {
     const limit = Math.max(1, Math.min(1000, Math.trunc(requestedLimit)));
     const memory = this.replay(channel, cursor, limit);
-    if (!memory.expired) return memory;
+    const channelStr = channelToString(channel);
+    const buffer = this.buffers.get(channelStr);
+    if (!memory.expired && durablePageInMemory(channelStr, cursor, memory))
+      return memory;
 
     const durable = readEventReplay(
       {
         connectionId: data.connectionId,
         ...(data.auth.userId !== undefined && { userId: data.auth.userId }),
-        channel: channelToString(channel),
+        channel: channelStr,
         ...(cursor !== "0" && { fromCursor: cursor }),
       },
       limit,
+      !memory.expired,
     );
 
     if (durable.retryAfterMs !== undefined) {
@@ -904,30 +908,71 @@ export class WebSocketHub {
       };
     }
 
-    const messages = durable.messages;
-    let hasMore = durable.hasMore;
-    if (!hasMore) {
-      // Persistence can be disabled or fail for the newest publications. Only
-      // append the live suffix beyond the durable boundary, never its overlap.
-      const boundary =
-        durable.lastCursor ??
-        (!durable.cursorExpired && cursor !== "0" ? cursor : undefined);
-      const buffer = this.buffers.get(channelToString(channel));
-      const remaining = limit - messages.length;
-      const tail =
-        boundary && buffer?.isValidCursor(boundary)
-          ? buffer.slice(boundary, remaining + 1)
-          : (buffer?.getAll() ?? []).filter(
-              (msg) => !boundary || compareCursors(msg.cursor, boundary) === 1,
-            );
-      hasMore = tail.length > remaining;
-      messages.push(...tail.slice(0, remaining));
+    // SQLite can miss best-effort writes, and other publishers can have
+    // durable rows absent from this ring. Merge both histories up to one page.
+    let local = memory.messages;
+    let lastLocal = memory.expired ? undefined : decodeCursor(cursor)?.sequence;
+    if (memory.expired && !durable.cursorExpired && cursor !== "0") {
+      local = [];
+      for (const event of buffer?.getAll() ?? []) {
+        if (compareCursors(event.cursor, cursor) === 1) {
+          local.push(event);
+          if (local.length > limit) break;
+        } else {
+          lastLocal = decodeCursor(event.cursor)?.sequence;
+        }
+      }
+    }
+    const messages: HubMessage[] = [];
+    let i = 0;
+    let j = 0;
+    while (
+      messages.length < limit &&
+      (i < local.length || j < durable.messages.length)
+    ) {
+      const cached = local[i];
+      const stored = durable.messages[j];
+      if (
+        cached &&
+        (!stored || compareCursors(cached.cursor, stored.cursor) === -1)
+      ) {
+        messages.push(cached);
+        i++;
+      } else if (stored) {
+        messages.push(stored);
+        j++;
+        if (stored.id === cached?.id) i++;
+      }
+    }
+    const hasMore =
+      i < local.length ||
+      j < durable.messages.length ||
+      durable.hasMore ||
+      (local === memory.messages && memory.hasMore);
+    let expired = durable.cursorExpired;
+    let previous = cursor === "0" ? -1 : decodeCursor(cursor)?.sequence;
+    for (const message of messages) {
+      const sequence = decodeCursor(message.cursor)?.sequence;
+      const fromRing = buffer?.get(message.cursor)?.id === message.id;
+      if (
+        previous !== undefined &&
+        sequence !== undefined &&
+        sequence > previous + 1 &&
+        // An interleaved remote publication has an independent counter.
+        !(fromRing && lastLocal !== undefined && sequence === lastLocal + 1)
+      ) {
+        expired = true;
+        break;
+      }
+      // Older databases may reset sequence to zero at a process boundary.
+      previous = sequence;
+      if (fromRing) lastLocal = sequence;
     }
     const lastCursor = messages.at(-1)?.cursor;
     return {
       messages,
       hasMore,
-      expired: durable.cursorExpired,
+      expired,
       ...(lastCursor !== undefined && { lastCursor }),
     };
   }

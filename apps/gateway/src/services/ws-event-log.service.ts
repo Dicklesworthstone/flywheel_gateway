@@ -10,9 +10,9 @@
  * - Authorization/audit + rate limiting for replay requests
  */
 
-import { and, asc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { db, wsChannelConfig, wsEventLog, wsReplayAuditLog } from "../db";
-import { decodeCursor } from "../ws/cursor";
+import { compareCursors, decodeCursor } from "../ws/cursor";
 import type { HubMessage, MessageMetadata } from "../ws/messages";
 import { BUFFER_CONFIGS } from "../ws/ring-buffer";
 import { prepareGatewayCapture } from "./event-stream.store";
@@ -366,6 +366,34 @@ export function channelEventPersistenceEnabled(channel: string): boolean {
   return isEnabled() && resolveChannelConfig(channel).persistEvents;
 }
 
+/** A local page can bypass durable payload reads only if it covers the durable stream. */
+export function durablePageInMemory(
+  channel: string,
+  cursor: string,
+  page: { messages: HubMessage[]; hasMore: boolean },
+): boolean {
+  if (!channelEventPersistenceEnabled(channel)) return true;
+  const retained = retainedChannelEvents(channel);
+  const rowId = sql<number>`rowid`;
+  const anchor = db
+    .select({ rowId })
+    .from(wsEventLog)
+    .where(and(retained, eq(wsEventLog.cursor, cursor)))
+    .get();
+  if (!anchor) return false;
+  // Fetch only IDs. The extra row checks for a durable-only tail even if the
+  // in-memory page ends exactly at its limit.
+  const ids = db
+    .select({ id: wsEventLog.id })
+    .from(wsEventLog)
+    .where(and(retained, gt(rowId, anchor.rowId)))
+    .orderBy(asc(rowId))
+    .limit(page.messages.length + (page.hasMore ? 0 : 1))
+    .all();
+  const localIds = new Set(page.messages.map((message) => message.id));
+  return ids.every(({ id }) => localIds.has(id));
+}
+
 /** New subscribers start at the durable head even if the process has just restarted. */
 export function getDurableChannelHead(channel: string): string | undefined {
   try {
@@ -399,6 +427,7 @@ export async function replayEvents(
 export function readEventReplay(
   request: ReplayRequest,
   limit = 100,
+  cursorInMemory = false,
 ): ReplayResult {
   const startedAt = Date.now();
   const safeLimit = Math.max(1, Math.min(limit, 1000));
@@ -445,11 +474,29 @@ export function readEventReplay(
         .where(and(baseWhere, eq(wsEventLog.cursor, fromCursor)))
         .get()
     : undefined;
-  const cursorExpired = !!fromCursor && !anchor;
+  let after = anchor ? gt(rowId, anchor.rowId) : undefined;
+  if (!anchor && fromCursor && cursorInMemory) {
+    // A live-only write has no rowid. SQLite stores created_at in seconds,
+    // so resolve its position among just that second's rows at full precision.
+    const timestamp = new Date(decodeCursor(fromCursor)!.timestamp);
+    const sameSecond = db
+      .select({ cursor: wsEventLog.cursor, rowId })
+      .from(wsEventLog)
+      .where(and(baseWhere, eq(wsEventLog.createdAt, timestamp)))
+      .orderBy(sql`rowid DESC`)
+      .all();
+    const previous = sameSecond.find(
+      (row) => compareCursors(row.cursor, fromCursor) === -1,
+    );
+    after = previous
+      ? gt(rowId, previous.rowId)
+      : gte(wsEventLog.createdAt, timestamp);
+  }
+  const cursorExpired = !!fromCursor && !anchor && !cursorInMemory;
   const rows = db
     .select()
     .from(wsEventLog)
-    .where(anchor ? and(baseWhere, gt(rowId, anchor.rowId)) : baseWhere)
+    .where(and(baseWhere, after))
     .orderBy(asc(rowId))
     .limit(safeLimit + 1)
     .all();
