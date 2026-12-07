@@ -1,8 +1,17 @@
 import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  symlinkSync,
+} from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { Subprocess } from "bun";
+import type { FleetSyncExecutionReceipt } from "../db/schema";
 
 const scenarios = [
   "successful-checkout",
@@ -32,6 +41,13 @@ const scenarios = [
   "config-shutdown",
   "session-history",
   "unresolved-path-owner",
+  "recovery-live-owner",
+  "recovery-processes",
+  "recovery-orphaned-group",
+  "recovery-review",
+  "recovery-identities",
+  "recovery-checkout",
+  "recovery-dispatch-journal",
 ] as const;
 type Scenario = (typeof scenarios)[number];
 
@@ -153,7 +169,7 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
       'const record = value => appendFileSync(process.env.RU_SYNC_TEST_CALLS, JSON.stringify(value) + "\\n");',
       "const mode = process.env.RU_SYNC_TEST_MODE;",
       "record({ repo, spec, path, pid: process.pid, args });",
-      'if (["cancel-isolation", "cancel-force", "deadline", "ownership", "shutdown", "maintenance-admission", "shutdown-journal-failure", "cross-worker-alias", "cross-worker-default-alias"].includes(mode)) {',
+      'if (["cancel-isolation", "cancel-force", "deadline", "ownership", "shutdown", "maintenance-admission", "shutdown-journal-failure", "cross-worker-alias", "cross-worker-default-alias", "recovery-live-owner"].includes(mode)) {',
       '  const ignoreTerm = mode === "cancel-force" || (mode === "shutdown-journal-failure" && repo === "test/second");',
       '  process.on("SIGTERM", () => { if (ignoreTerm) return; writeFileSync(join(directory, name + "-cleanup"), "settled"); process.exit(0); });',
       '  const descendant = Bun.spawn([process.execPath, "--eval", ' +
@@ -217,6 +233,66 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
   const first = () =>
     db.select().from(fleetRepos).where(eq(fleetRepos.id, "first")).get()!;
 
+  const recoveryProcesses = new Set<Subprocess>();
+  const recoveryDescendants: Array<{ pid: number; startTicks: string }> = [];
+  const cleanupFailures: unknown[] = [];
+  function startRecoveryProcess() {
+    const child = Bun.spawn(
+      [process.execPath, "--eval", "await Bun.sleep(30000);"],
+      { detached: true, stdout: "ignore", stderr: "ignore" },
+    );
+    recoveryProcesses.add(child);
+    return child;
+  }
+  function processIdentity(pid: number) {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return {
+      pid,
+      bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+      pidNamespace: readlinkSync("/proc/self/ns/pid"),
+      startTicks: stat
+        .slice(stat.lastIndexOf(")") + 1)
+        .trim()
+        .split(/\s+/)[19]!,
+    };
+  }
+  async function interruptedReceipt(): Promise<FleetSyncExecutionReceipt> {
+    const owner = startRecoveryProcess();
+    const identity = processIdentity(owner.pid);
+    owner.kill("SIGKILL");
+    await owner.exited;
+    return {
+      version: 1,
+      checkoutPath: paths.get("first")!,
+      owner: {
+        ...identity,
+        instanceId: "interrupted-owner",
+        hostname: hostname(),
+      },
+      dispatchStarted: false,
+      dispatchPending: false,
+      processes: [],
+    };
+  }
+  function insertInterruptedOperation(
+    id: string,
+    receipt: FleetSyncExecutionReceipt | null,
+  ) {
+    db.insert(fleetSyncOps)
+      .values({
+        id,
+        repoId: "first",
+        repoFullName: "test/first",
+        operation: "pull",
+        status: "running",
+        correlationId: `session-${id}`,
+        executionReceipt: receipt,
+        createdAt: new Date(),
+        startedAt: new Date(),
+      })
+      .run();
+  }
+
   try {
     if (scenario === "successful-checkout" || scenario === "noisy-process") {
       if (scenario === "noisy-process")
@@ -248,6 +324,28 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
       assert.equal(first().currentBranch, "main");
       assert.ok(first().lastSyncAt);
       assert.equal((await calls())[0]?.path, paths.get("first"));
+      const receipt = db
+        .select()
+        .from(fleetSyncOps)
+        .where(eq(fleetSyncOps.id, operation.id))
+        .get()!.executionReceipt!;
+      assert.equal(receipt.checkoutPath, paths.get("first"));
+      assert.equal(receipt.owner?.pid, process.pid);
+      assert.equal(receipt.dispatchStarted, true);
+      assert.equal(receipt.dispatchPending, false);
+      assert.equal(
+        receipt.processes.length,
+        2,
+        "RU and checkout inspection are both journaled",
+      );
+      assert.equal(receipt.processes[0]?.pid, (await calls())[0]?.pid);
+      assert.ok(
+        receipt.processes.every((entry) => entry.processGroupId === entry.pid),
+      );
+      assert.equal(
+        JSON.stringify(receipt).includes("gateway-sync-test-ssh"),
+        false,
+      );
     } else if (scenario === "cancel-isolation") {
       const cancelled = await sync.startFleetSync("operator", {
         parallelism: 1,
@@ -430,6 +528,499 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
       );
       assert.equal(first().lastSyncAt, null);
       assert.equal(first().status, "unknown");
+    } else if (scenario === "recovery-live-owner") {
+      const session = await sync.syncSingleRepo("first", "local-worker");
+      await waitFor(
+        async () => (await calls()).some((call) => call.descendant),
+        "owned sync child",
+      );
+      const [operation] = (
+        await sync.getSyncHistory({ sessionId: session.sessionId })
+      ).operations;
+      assert.ok(operation);
+      const inspection = await sync.inspectSyncOperationRecovery(operation.id);
+      assert.equal(inspection.state, "blocked");
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          operation.id,
+          {
+            expectedRevision: inspection.expectedRevision,
+            outcome: "failed",
+            notes: "Reviewed checkout while the owner is still running",
+            acknowledgeUnverifiedStop: true,
+          },
+          "reviewer",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_BLOCKED",
+      );
+      assert.equal(
+        (await sync.getSyncOperation(operation.id))?.status,
+        "running",
+      );
+      await sync.cancelSync(session.sessionId);
+    } else if (scenario === "recovery-processes") {
+      const receipt = await interruptedReceipt();
+      const child = startRecoveryProcess();
+      receipt.dispatchStarted = true;
+      receipt.processes.push({
+        ...processIdentity(child.pid),
+        processGroupId: child.pid,
+      });
+      insertInterruptedOperation("recorded-process", receipt);
+      const before = first();
+      const running =
+        await sync.inspectSyncOperationRecovery("recorded-process");
+      assert.equal(running.state, "blocked");
+      assert.match(running.reason, /process.*still alive/);
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          "recorded-process",
+          {
+            expectedRevision: running.expectedRevision,
+            outcome: "success",
+            notes: "A live process must never be overridden",
+            acknowledgeUnverifiedStop: true,
+          },
+          "reviewer",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_BLOCKED",
+      );
+      child.kill("SIGKILL");
+      await child.exited;
+      const inspection =
+        await sync.inspectSyncOperationRecovery("recorded-process");
+      assert.equal(inspection.state, "eligible");
+      assert.equal(inspection.verification, "processes_absent");
+      const resolved = await sync.reconcileSyncOperation(
+        "recorded-process",
+        {
+          expectedRevision: inspection.expectedRevision,
+          outcome: "success",
+          notes: "Inspected the actual checkout and confirmed the sync outcome",
+        },
+        "reviewer-one",
+      );
+      assert.equal(resolved.state, "resolved");
+      assert.equal(resolved.resolution?.verification, "processes_absent");
+      assert.equal(resolved.resolution?.reviewedBy, "reviewer-one");
+      const stored = db
+        .select()
+        .from(fleetSyncOps)
+        .where(eq(fleetSyncOps.id, "recorded-process"))
+        .get()!;
+      assert.equal(stored.status, "success");
+      assert.equal(
+        stored.durationMs,
+        null,
+        "Review time is not an execution duration",
+      );
+      assert.equal(stored.toCommit, null);
+      assert.equal(stored.fromCommit, null);
+      assert.deepEqual(stored.executionReceipt?.owner, receipt.owner);
+      assert.deepEqual(stored.executionReceipt?.processes, receipt.processes);
+      assert.deepEqual(
+        first(),
+        before,
+        "Review must not fabricate fresh checkout metadata",
+      );
+      assert.deepEqual(
+        await calls(),
+        [],
+        "Reconciliation must not replay RU or Git commands",
+      );
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          "recorded-process",
+          {
+            expectedRevision: inspection.expectedRevision,
+            outcome: "failed",
+            notes: "A second review cannot replace the first decision",
+          },
+          "reviewer-two",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_CONFLICT",
+      );
+    } else if (scenario === "recovery-orphaned-group") {
+      const receipt = await interruptedReceipt();
+      const pidFile = join(directory, "descendant.pid");
+      const releaseFile = join(directory, "release-leader");
+      const leader = Bun.spawn(
+        [
+          process.execPath,
+          "--eval",
+          [
+            'const child = Bun.spawn([process.execPath, "--eval", "await Bun.sleep(30000);"], { stdout: "ignore", stderr: "ignore" });',
+            `await Bun.write(${JSON.stringify(pidFile)}, String(child.pid));`,
+            `while (!(await Bun.file(${JSON.stringify(releaseFile)}).exists())) await Bun.sleep(10);`,
+            "process.exit(0);",
+          ].join("\n"),
+        ],
+        { detached: true, stdout: "ignore", stderr: "ignore" },
+      );
+      recoveryProcesses.add(leader);
+      await waitFor(
+        () => Bun.file(pidFile).exists(),
+        "detached descendant receipt",
+      );
+      const descendant = processIdentity(
+        Number(await Bun.file(pidFile).text()),
+      );
+      recoveryDescendants.push(descendant);
+      receipt.dispatchStarted = true;
+      receipt.processes.push({
+        ...processIdentity(leader.pid),
+        processGroupId: leader.pid,
+      });
+      insertInterruptedOperation("orphaned-group", receipt);
+      await Bun.write(releaseFile, "release");
+      assert.equal(await leader.exited, 0);
+      const inspection =
+        await sync.inspectSyncOperationRecovery("orphaned-group");
+      assert.equal(
+        inspection.state,
+        "blocked",
+        "An exited leader does not mean its process group stopped",
+      );
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          "orphaned-group",
+          {
+            expectedRevision: inspection.expectedRevision,
+            outcome: "failed",
+            notes: "The surviving descendant prevents release of the checkout",
+            acknowledgeUnverifiedStop: true,
+          },
+          "reviewer",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_BLOCKED",
+      );
+      assert.equal(
+        (await sync.getSyncOperation("orphaned-group"))?.status,
+        "running",
+      );
+    } else if (scenario === "recovery-review") {
+      insertInterruptedOperation("legacy-recovery", null);
+      const legacy = await sync.inspectSyncOperationRecovery("legacy-recovery");
+      assert.equal(legacy.state, "review_required");
+      assert.equal(
+        legacy.checkoutPath,
+        null,
+        "Current registration cannot reconstruct the original target",
+      );
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          "legacy-recovery",
+          {
+            expectedRevision: legacy.expectedRevision,
+            outcome: "failed",
+            notes: "No process stop confirmation has been provided",
+          },
+          "reviewer",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_REVIEW_REQUIRED",
+      );
+      db.update(fleetSyncOps)
+        .set({ errorCode: "ORIGINAL_DIAGNOSTIC" })
+        .where(eq(fleetSyncOps.id, "legacy-recovery"))
+        .run();
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          "legacy-recovery",
+          {
+            expectedRevision: legacy.expectedRevision,
+            outcome: "failed",
+            notes: "This view predates the operation's last change",
+            acknowledgeUnverifiedStop: true,
+          },
+          "reviewer",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_CONFLICT",
+      );
+      const refreshed =
+        await sync.inspectSyncOperationRecovery("legacy-recovery");
+      const resolved = await sync.reconcileSyncOperation(
+        "legacy-recovery",
+        {
+          expectedRevision: refreshed.expectedRevision,
+          outcome: "failed",
+          notes:
+            "Confirmed all untracked work stopped and reviewed repository effects",
+          acknowledgeUnverifiedStop: true,
+        },
+        "operator-reviewer",
+      );
+      assert.equal(resolved.resolution?.verification, "operator_reviewed");
+      assert.equal(resolved.checkoutPath, null);
+      assert.equal(
+        (await sync.getSyncOperation("legacy-recovery"))?.errorCode,
+        "ORIGINAL_DIAGNOSTIC",
+      );
+
+      const gap = await interruptedReceipt();
+      gap.dispatchStarted = true;
+      gap.dispatchPending = true;
+      gap.processes = [
+        {
+          pid: gap.owner!.pid,
+          processGroupId: gap.owner!.pid,
+          bootId: gap.owner!.bootId,
+          startTicks: gap.owner!.startTicks,
+          pidNamespace: gap.owner!.pidNamespace,
+        },
+      ];
+      insertInterruptedOperation("second-command-gap", gap);
+      const pending =
+        await sync.inspectSyncOperationRecovery("second-command-gap");
+      assert.equal(
+        pending.state,
+        "review_required",
+        "Older recorded processes cannot hide a later spawn gap",
+      );
+      assert.match(pending.reason, /process receipt was never completed/);
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          "second-command-gap",
+          {
+            expectedRevision: pending.expectedRevision,
+            outcome: "failed",
+            notes: "Recorded groups are absent but the next command is unknown",
+          },
+          "reviewer",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_REVIEW_REQUIRED",
+      );
+      await sync.reconcileSyncOperation(
+        "second-command-gap",
+        {
+          expectedRevision: pending.expectedRevision,
+          outcome: "failed",
+          notes:
+            "Located the unrecorded command, confirmed it stopped, and reviewed effects",
+          acknowledgeUnverifiedStop: true,
+        },
+        "reviewer",
+      );
+      assert.equal(
+        db
+          .select()
+          .from(fleetSyncOps)
+          .where(eq(fleetSyncOps.id, "second-command-gap"))
+          .get()!.executionReceipt?.dispatchPending,
+        true,
+        "Original ambiguity remains in the audit receipt",
+      );
+      const next = await sync.syncSingleRepo("first", "operator");
+      assert.equal(
+        (await finished(next.sessionId))[0]?.status,
+        "success",
+        "Reviewed outcomes release the stranded checkout",
+      );
+
+      const malformed = {
+        ...gap,
+        version: 2,
+      } as unknown as FleetSyncExecutionReceipt;
+      insertInterruptedOperation("malformed-recovery", malformed);
+      const invalid =
+        await sync.inspectSyncOperationRecovery("malformed-recovery");
+      assert.equal(invalid.state, "blocked");
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          "malformed-recovery",
+          {
+            expectedRevision: invalid.expectedRevision,
+            outcome: "failed",
+            notes: "An acknowledgement cannot erase malformed evidence",
+            acknowledgeUnverifiedStop: true,
+          },
+          "reviewer",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_BLOCKED",
+      );
+      assert.deepEqual(
+        db
+          .select()
+          .from(fleetSyncOps)
+          .where(eq(fleetSyncOps.id, "malformed-recovery"))
+          .get()!.executionReceipt,
+        malformed,
+      );
+    } else if (scenario === "recovery-identities") {
+      const receipt = await interruptedReceipt();
+      const current = processIdentity(process.pid);
+      const alive: FleetSyncExecutionReceipt = {
+        ...receipt,
+        owner: {
+          ...current,
+          hostname: hostname(),
+          instanceId: "other-module-instance",
+        },
+      };
+      insertInterruptedOperation("alive-gateway", alive);
+      const aliveInspection =
+        await sync.inspectSyncOperationRecovery("alive-gateway");
+      assert.equal(aliveInspection.state, "blocked");
+      await assert.rejects(
+        sync.reconcileSyncOperation(
+          "alive-gateway",
+          {
+            expectedRevision: aliveInspection.expectedRevision,
+            outcome: "failed",
+            notes: "A known live gateway cannot be overridden",
+            acknowledgeUnverifiedStop: true,
+          },
+          "reviewer",
+        ),
+        (error: unknown) =>
+          error instanceof sync.SyncRecoveryError &&
+          error.code === "SYNC_RECOVERY_BLOCKED",
+      );
+
+      const reused: FleetSyncExecutionReceipt = {
+        ...alive,
+        owner: {
+          ...alive.owner!,
+          startTicks: String(BigInt(current.startTicks) - 1n),
+        },
+      };
+      insertInterruptedOperation("reused-owner-pid", reused);
+      assert.equal(
+        (await sync.inspectSyncOperationRecovery("reused-owner-pid")).state,
+        "eligible",
+        "PID reuse must not confuse the new process with the old owner",
+      );
+      const foreign: FleetSyncExecutionReceipt = {
+        ...receipt,
+        owner: {
+          ...receipt.owner!,
+          hostname: "other-host",
+          bootId: "foreign-boot",
+        },
+      };
+      insertInterruptedOperation("foreign-gateway", foreign);
+      assert.equal(
+        (await sync.inspectSyncOperationRecovery("foreign-gateway")).state,
+        "review_required",
+      );
+      const namespace: FleetSyncExecutionReceipt = {
+        ...receipt,
+        owner: { ...receipt.owner!, pidNamespace: "pid:[foreign-namespace]" },
+      };
+      insertInterruptedOperation("foreign-namespace", namespace);
+      assert.equal(
+        (await sync.inspectSyncOperationRecovery("foreign-namespace")).state,
+        "review_required",
+      );
+      const unidentified: FleetSyncExecutionReceipt = {
+        ...alive,
+        owner: { ...alive.owner!, startTicks: null },
+      };
+      insertInterruptedOperation("missing-process-identity", unidentified);
+      assert.equal(
+        (await sync.inspectSyncOperationRecovery("missing-process-identity"))
+          .state,
+        "review_required",
+      );
+      assert.deepEqual(await calls(), []);
+    } else if (scenario === "recovery-checkout") {
+      const receipt = await interruptedReceipt();
+      insertInterruptedOperation("immutable-checkout", receipt);
+      db.update(fleetRepos)
+        .set({ localPath: paths.get("second")! })
+        .where(eq(fleetRepos.id, "first"))
+        .run();
+      db.update(fleetRepos)
+        .set({ localPath: paths.get("first")! })
+        .where(eq(fleetRepos.id, "second"))
+        .run();
+      await assert.rejects(
+        sync.syncSingleRepo("second", "operator"),
+        sync.SyncStateError,
+      );
+      assert.deepEqual(
+        await calls(),
+        [],
+        "A registration change cannot bypass the original checkout claim",
+      );
+      const inspection =
+        await sync.inspectSyncOperationRecovery("immutable-checkout");
+      assert.equal(inspection.checkoutPath, paths.get("first"));
+      assert.equal(inspection.state, "eligible");
+      await sync.reconcileSyncOperation(
+        "immutable-checkout",
+        {
+          expectedRevision: inspection.expectedRevision,
+          outcome: "failed",
+          notes: "The dead worker never dispatched this queued operation",
+        },
+        "reviewer",
+      );
+      const next = await sync.syncSingleRepo("second", "operator");
+      assert.equal((await finished(next.sessionId))[0]?.status, "success");
+      assert.equal((await calls())[0]?.path, paths.get("first"));
+      assert.equal(first().localPath, paths.get("second"));
+
+      insertInterruptedOperation("legacy-checkout", null);
+      await assert.rejects(
+        sync.syncSingleRepo("second", "operator"),
+        sync.SyncStateError,
+      );
+      assert.equal(
+        (await calls()).length,
+        1,
+        "A repointed legacy registration cannot authorize work on its unknown original target",
+      );
+      const legacy = await sync.inspectSyncOperationRecovery("legacy-checkout");
+      assert.equal(legacy.checkoutPath, null);
+      await sync.reconcileSyncOperation(
+        "legacy-checkout",
+        {
+          expectedRevision: legacy.expectedRevision,
+          outcome: "failed",
+          notes:
+            "Confirmed the old untracked operation stopped and reviewed both checkouts",
+          acknowledgeUnverifiedStop: true,
+        },
+        "reviewer",
+      );
+      const unblocked = await sync.syncSingleRepo("second", "operator");
+      assert.equal((await finished(unblocked.sessionId))[0]?.status, "success");
+    } else if (scenario === "recovery-dispatch-journal") {
+      sqlite.exec(`CREATE TRIGGER reject_dispatch_receipt
+        BEFORE UPDATE OF execution_receipt ON fleet_sync_ops
+        WHEN json_extract(CAST(NEW.execution_receipt AS TEXT), '$.dispatchPending') = 1
+        BEGIN SELECT RAISE(ABORT, 'dispatch receipt unavailable'); END;`);
+      const session = await sync.syncSingleRepo("first", "operator");
+      const [operation] = await finished(session.sessionId);
+      assert.equal(operation?.status, "failed");
+      assert.deepEqual(
+        await calls(),
+        [],
+        "No process may start without its durable dispatch intent",
+      );
+      const receipt = db
+        .select()
+        .from(fleetSyncOps)
+        .where(eq(fleetSyncOps.id, operation!.id))
+        .get()!.executionReceipt!;
+      assert.equal(receipt.dispatchStarted, false);
+      assert.deepEqual(receipt.processes, []);
     } else if (scenario === "unknown-owner") {
       db.insert(fleetSyncOps)
         .values({
@@ -951,7 +1542,31 @@ async function exerciseSync(scenario: Scenario): Promise<void> {
         .getActiveSyncSessions()
         .map((session) => sync.cancelSync(session.sessionId)),
     );
+    for (const child of recoveryProcesses) {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited;
+    }
+    for (const descendant of recoveryDescendants) {
+      try {
+        if (
+          processIdentity(descendant.pid).startTicks === descendant.startTicks
+        )
+          process.kill(descendant.pid, "SIGKILL");
+      } catch (error) {
+        if (
+          !["ENOENT", "ESRCH"].includes(
+            (error as NodeJS.ErrnoException).code ?? "",
+          )
+        )
+          cleanupFailures.push(error);
+      }
+    }
   }
+  if (cleanupFailures.length)
+    throw new AggregateError(
+      cleanupFailures,
+      "Recovery fixture cleanup failed",
+    );
 }
 
 const childScenario = process.env["FLYWHEEL_RU_SYNC_TEST_SCENARIO"];

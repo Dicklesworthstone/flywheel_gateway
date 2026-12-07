@@ -1019,6 +1019,34 @@ export interface FleetSyncAdmission {
   targets: Array<{ repoId: string; fullName: string; path: string }>;
 }
 
+export interface FleetSyncRecoveryInspection {
+  operationId: string;
+  sessionId: string | null;
+  repoId: string | null;
+  repoFullName: string;
+  operation: FleetSyncOperation["operation"];
+  status: FleetSyncStatus;
+  checkoutPath: string | null;
+  expectedRevision: string;
+  state: "eligible" | "blocked" | "review_required" | "resolved";
+  reason: string;
+  verification: "processes_absent" | "operator_review_required";
+  resolution?: {
+    outcome: "success" | "failed";
+    reviewedBy: string;
+    reviewedAt: string;
+    notes: string;
+    verification: "processes_absent" | "operator_reviewed";
+  };
+}
+
+export interface FleetSyncReconciliation {
+  expectedRevision: string;
+  outcome: "success" | "failed";
+  notes: string;
+  acknowledgeUnverifiedStop?: true;
+}
+
 export interface FleetSyncStartOptions {
   dryRun: boolean;
   parallelism: number;
@@ -1141,6 +1169,43 @@ export function useCancelFleetSync(enabled: boolean) {
       return fetchAPI<{ sessionId: string; cancelled: boolean }>(
         `/sync/${encodeURIComponent(sessionId)}/cancel`,
         { method: "POST" },
+      );
+    },
+    retry: false,
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["fleet-sync"] });
+    },
+  });
+}
+
+export function useFleetSyncRecovery(operationId: string, enabled: boolean) {
+  const mockMode = useUiStore((state) => state.mockMode);
+  return useServerQuery({
+    queryKey: ["fleet-sync", "recovery", operationId],
+    queryFn: ({ signal }) =>
+      fetchAPI<FleetSyncRecoveryInspection>(
+        `/sync/operations/${encodeURIComponent(operationId)}/recovery`,
+        { signal },
+      ),
+    enabled: enabled && !mockMode,
+    retry: false,
+    staleTime: 0,
+  });
+}
+
+export function useReconcileFleetSync(enabled: boolean) {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      operationId,
+      ...input
+    }: FleetSyncReconciliation & { operationId: string }) => {
+      if (!enabled || mockMode)
+        throw new Error("Connect to the live fleet before resolving a sync");
+      return fetchAPI<FleetSyncRecoveryInspection>(
+        `/sync/operations/${encodeURIComponent(operationId)}/reconcile`,
+        { method: "POST", body: JSON.stringify(input) },
       );
     },
     retry: false,

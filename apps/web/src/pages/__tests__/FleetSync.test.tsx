@@ -5,6 +5,7 @@ import { FleetSyncPanel } from "../../components/fleet/FleetSyncPanel";
 import type {
   FleetRepo,
   FleetSyncOperation,
+  FleetSyncRecoveryInspection,
   FleetSyncSession,
 } from "../../hooks/useFleet";
 import { useUiStore } from "../../stores/ui";
@@ -580,6 +581,18 @@ describe("Fleet sync operator workflow", () => {
     );
     expect(within(detail).getByText(/1 running · 1 queued/)).toBeTruthy();
     expect(within(detail).queryByText("cancelled")).toBeNull();
+    expect(
+      (
+        within(detail).getByRole("button", {
+          name: "Cancel session",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    state.sessions[0] = session("owned-session", { localOwner: true });
+    fireEvent.click(view.getByRole("button", { name: "Refresh sync status" }));
+    await act(async () => {
+      await new Promise<void>((done) => setTimeout(done, 0));
+    });
     canCancel = true;
     fireEvent.click(
       within(detail).getByRole("button", { name: "Cancel session" }),
@@ -588,6 +601,213 @@ describe("Fleet sync operator workflow", () => {
     expect(
       within(detail).queryByRole("button", { name: "Cancel session" }),
     ).toBeNull();
+  });
+
+  test("requires an explicit stop confirmation before recording a legacy sync outcome", async () => {
+    const state: Fixture = {
+      sessions: [
+        session("orphaned", { localOwner: false, pending: 0, total: 1 }),
+      ],
+      operations: new Map([["orphaned", [operation("orphaned", 1)]]]),
+    };
+    let evidence: FleetSyncRecoveryInspection = {
+      operationId: "orphaned-op-1",
+      sessionId: "orphaned",
+      repoId: "repo-1",
+      repoFullName: "team/orphaned-repo-1",
+      operation: "pull",
+      status: "running",
+      checkoutPath: null,
+      expectedRevision: "a".repeat(64),
+      state: "review_required",
+      reason: "This older operation has no process receipt.",
+      verification: "operator_review_required",
+    };
+    const requests = connect(state, (url, options) => {
+      if (url.pathname.endsWith("/recovery")) return resource(evidence);
+      if (url.pathname.endsWith("/reconcile")) {
+        const body = JSON.parse(String(options?.body));
+        evidence = {
+          ...evidence,
+          expectedRevision: "b".repeat(64),
+          state: "resolved",
+          status: "failed",
+          reason: "An administrator recorded the reviewed outcome.",
+          resolution: {
+            outcome: "failed",
+            reviewedBy: "operator",
+            reviewedAt: timestamp,
+            notes: body.notes,
+            verification: "operator_reviewed",
+          },
+        };
+        state.sessions[0] = session("orphaned", {
+          localOwner: false,
+          pending: 0,
+          running: 0,
+          failed: 1,
+          total: 1,
+          status: "failed",
+          completedAt: timestamp,
+        });
+        state.operations.set("orphaned", [
+          operation("orphaned", 1, {
+            status: "failed",
+            completedAt: timestamp,
+          }),
+        ]);
+        return resource(evidence);
+      }
+      return undefined;
+    });
+    const view = renderPanel();
+    fireEvent.click(
+      await view.findByRole("button", {
+        name: "Review team/orphaned-repo-1 recovery",
+      }),
+    );
+    const review = await view.findByRole("region", {
+      name: "Sync recovery review",
+    });
+    await within(review).findByText(
+      /This older operation has no process receipt/,
+    );
+    expect(
+      within(review).getByText(/Unavailable for this older operation/),
+    ).toBeTruthy();
+    fireEvent.change(within(review).getByLabelText("Recovery outcome"), {
+      target: { value: "failed" },
+    });
+    fireEvent.change(within(review).getByLabelText("Recovery review notes"), {
+      target: {
+        value:
+          "RU and Git stopped; inspected the original checkout and retained local changes.",
+      },
+    });
+    fireEvent.click(within(review).getByLabelText(/I reviewed this operation/));
+    const record = within(review).getByRole("button", {
+      name: "Record reviewed outcome",
+    });
+    expect((record as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(
+      within(review).getByLabelText(/I verified on the originating host/),
+    );
+    fireEvent.click(record);
+    await within(review).findByText(
+      /An operator confirmed that untracked work had stopped/,
+    );
+    const writes = requests.filter((request) => request.method === "POST");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.url.pathname).toBe(
+      "/api/ru/sync/operations/orphaned-op-1/reconcile",
+    );
+    expect(writes[0]?.body).toEqual({
+      expectedRevision: "a".repeat(64),
+      outcome: "failed",
+      notes:
+        "RU and Git stopped; inspected the original checkout and retained local changes.",
+      acknowledgeUnverifiedStop: true,
+    });
+    await view.findByText(/0 successful · 1 failed/);
+  });
+
+  test("blocks recovery while an owner is live and requires a fresh review after a conflict", async () => {
+    const state: Fixture = {
+      sessions: [session("uncertain", { localOwner: false })],
+      operations: new Map([["uncertain", [operation("uncertain", 1)]]]),
+    };
+    let live = true;
+    let revision = "a".repeat(64);
+    const requests = connect(state, (url) => {
+      if (url.pathname.endsWith("/recovery"))
+        return resource({
+          operationId: "uncertain-op-1",
+          sessionId: "uncertain",
+          repoId: "repo-1",
+          repoFullName: "team/uncertain-repo-1",
+          operation: "pull",
+          status: "running",
+          checkoutPath: "/repos/original-checkout",
+          expectedRevision: revision,
+          state: live ? "blocked" : "eligible",
+          reason: live
+            ? "A recorded process is still alive."
+            : "Recorded process groups are absent.",
+          verification: "processes_absent",
+        });
+      if (url.pathname.endsWith("/reconcile")) {
+        revision = "b".repeat(64);
+        return failure("Recovery evidence changed; inspect it again");
+      }
+      return undefined;
+    });
+    const view = renderPanel();
+    fireEvent.click(
+      await view.findByRole("button", {
+        name: "Review team/uncertain-repo-1 recovery",
+      }),
+    );
+    const review = await view.findByRole("region", {
+      name: "Sync recovery review",
+    });
+    await within(review).findByText("A recorded process is still alive.");
+    expect(
+      (
+        within(review).getByRole("button", {
+          name: "Record reviewed outcome",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(0);
+    live = false;
+    fireEvent.click(
+      within(review).getByRole("button", { name: "Refresh recovery evidence" }),
+    );
+    await within(review).findByText("Recorded process groups are absent.");
+    fireEvent.change(within(review).getByLabelText("Recovery outcome"), {
+      target: { value: "success" },
+    });
+    fireEvent.change(within(review).getByLabelText("Recovery review notes"), {
+      target: {
+        value: "Verified checkout matches the intended upstream commit.",
+      },
+    });
+    fireEvent.click(within(review).getByLabelText(/I reviewed this operation/));
+    fireEvent.click(
+      within(review).getByRole("button", { name: "Record reviewed outcome" }),
+    );
+    await within(review).findByText(
+      /Recovery was not recorded: Recovery evidence changed/,
+    );
+    await act(async () => {
+      await new Promise<void>((done) => setTimeout(done, 0));
+    });
+    expect(
+      (
+        within(review).getByLabelText(
+          /I reviewed this operation/,
+        ) as HTMLInputElement
+      ).checked,
+    ).toBe(false);
+    expect(
+      (
+        within(review).getByRole("button", {
+          name: "Record reviewed outcome",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+    expect(
+      (
+        within(review).getByLabelText(
+          "Recovery review notes",
+        ) as HTMLTextAreaElement
+      ).value,
+    ).toBe("Verified checkout matches the intended upstream commit.");
   });
 
   test("uses full session totals and pages repository results without accepting stale replies from another session", async () => {

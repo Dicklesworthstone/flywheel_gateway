@@ -317,6 +317,35 @@ export const fleetRepos = sqliteTable(
 /**
  * Sync operations - history of clone/pull/fetch/push operations.
  */
+export interface FleetSyncExecutionReceipt {
+  version: 1;
+  checkoutPath: string | null;
+  owner: {
+    instanceId: string;
+    hostname: string;
+    pid: number;
+    bootId: string | null;
+    startTicks: string | null;
+    pidNamespace: string | null;
+  } | null;
+  dispatchStarted: boolean;
+  dispatchPending: boolean;
+  processes: Array<{
+    pid: number;
+    processGroupId: number | null;
+    bootId: string | null;
+    startTicks: string | null;
+    pidNamespace: string | null;
+  }>;
+  resolution?: {
+    outcome: "success" | "failed";
+    reviewedBy: string;
+    reviewedAt: string;
+    notes: string;
+    verification: "processes_absent" | "operator_reviewed";
+  };
+}
+
 export const fleetSyncOps = sqliteTable(
   "fleet_sync_ops",
   {
@@ -351,6 +380,9 @@ export const fleetSyncOps = sqliteTable(
     // Metadata
     triggeredBy: text("triggered_by"),
     correlationId: text("correlation_id"),
+    executionReceipt: blob("execution_receipt", {
+      mode: "json",
+    }).$type<FleetSyncExecutionReceipt>(),
 
     createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   },
@@ -384,7 +416,7 @@ export const agentSweepSessions = sqliteTable(
     phase2CompletedAt: integer("phase2_completed_at", { mode: "timestamp" }),
     phase3CompletedAt: integer("phase3_completed_at", { mode: "timestamp" }),
 
-    // Status: pending | running | paused | completed | failed | cancelled
+    // Status: pending | running | paused | completed | failed | cancelled | interrupted
     status: text("status").notNull(),
 
     // Progress

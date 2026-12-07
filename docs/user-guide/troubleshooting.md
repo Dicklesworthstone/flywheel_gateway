@@ -267,3 +267,41 @@ between 8 and 2000 characters, and `acknowledgeStopped: true`. Changed evidence,
 an active local owner, or missing original checkout locations prevents release.
 Older running sweeps with no known local owner remain blocked for investigation;
 the gateway does not infer that they stopped after a restart.
+
+## Resolve a stranded fleet sync
+
+New sync operations retain their original checkout, process owner, and every
+command's dispatch receipt. A gateway restart does not release an unfinished
+operation's checkout reservation. In **Fleet → Sync**, select the session and
+choose **Review recovery** beside a repository to inspect the saved evidence.
+
+The gateway refuses recovery while a known owner or process group is alive,
+including a surviving child after the group leader exits. It distinguishes
+recorded process absence from work that cannot be verified locally. Legacy
+records, another host or PID namespace, and a crash between dispatch and saving
+the child process identity require the administrator to confirm separately that
+all originating RU, Git, and child processes have stopped.
+
+Inspect the repository changes, choose **Succeeded** or **Failed or incomplete**,
+and explain the reviewed outcome. The API checks the evidence again before
+recording it. Changed evidence requires a fresh review. Known live work and
+malformed saved receipts cannot be overridden. An unresolved operation without
+a trustworthy original checkout conservatively blocks all new sync admission;
+changing its repository registration cannot erase that claim.
+
+For API access, inspect `GET /ru/sync/operations/:opId/recovery`, then send
+`POST /ru/sync/operations/:opId/reconcile` with the returned `expectedRevision`,
+`outcome: "success" | "failed"`, and notes between 8 and 2000 characters. When
+inspection returns `review_required`, include `acknowledgeUnverifiedStop: true`
+only after that external review. These routes require administrator access.
+
+Reconciliation records the operator, time, outcome, notes, and whether process
+absence was verified or operator-attested. It does not execute Git, fabricate a
+new commit ID, mark a checkout cloned, or repeat the sync. The original receipt,
+error evidence, and repository metadata remain available. A later explicit sync
+can refresh the checkout metadata after recovery.
+
+Upgrade the database through the normal migration command before using this
+feature. Migration `0028_fleet_sync_execution_receipts` adds nullable execution
+receipts; existing operation history remains intact and is reviewed as legacy
+work when no original execution evidence exists.

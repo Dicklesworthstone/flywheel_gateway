@@ -7,8 +7,10 @@ import {
   type FleetSyncStatus,
   useCancelFleetSync,
   useFleetSyncHistory,
+  useFleetSyncRecovery,
   useFleetSyncSessions,
   useFleetSyncStats,
+  useReconcileFleetSync,
   useStartFleetSync,
 } from "../../hooks/useFleet";
 import { useUiStore } from "../../stores/ui";
@@ -84,6 +86,214 @@ function Pagination({
   );
 }
 
+function SyncRecoveryPanel({
+  operationId,
+  enabled,
+  onClose,
+}: {
+  operationId: string;
+  enabled: boolean;
+  onClose: () => void;
+}) {
+  const inspection = useFleetSyncRecovery(operationId, enabled);
+  const reconcile = useReconcileFleetSync(enabled);
+  const [outcome, setOutcome] = useState<"" | "success" | "failed">("");
+  const [notes, setNotes] = useState("");
+  const [effectsReviewed, setEffectsReviewed] = useState(false);
+  const [stopConfirmed, setStopConfirmed] = useState(false);
+  const current = inspection.data;
+
+  useEffect(() => {
+    // New evidence requires a fresh acknowledgement. Keep the review notes.
+    if (current?.expectedRevision) {
+      setEffectsReviewed(false);
+      setStopConfirmed(false);
+    }
+  }, [current?.expectedRevision]);
+
+  const canResolve =
+    enabled &&
+    !inspection.isFetching &&
+    !inspection.error &&
+    !reconcile.isPending &&
+    current &&
+    (current.state === "eligible" || current.state === "review_required") &&
+    outcome !== "" &&
+    notes.trim().length >= 8 &&
+    effectsReviewed &&
+    (current.state !== "review_required" || stopConfirmed);
+
+  return (
+    <section
+      className="card"
+      aria-label="Sync recovery review"
+      style={{ marginTop: "16px" }}
+    >
+      <div className="card__header">
+        <h4>Resolve interrupted sync</h4>
+        <button
+          type="button"
+          className="btn btn--sm btn--ghost"
+          onClick={onClose}
+          disabled={reconcile.isPending}
+        >
+          Close recovery review
+        </button>
+      </div>
+      {inspection.isPending && (
+        <p>Inspecting the operation’s recorded owner…</p>
+      )}
+      {inspection.error && (
+        <p role="alert">
+          Could not inspect recovery: {inspection.error.message}
+        </p>
+      )}
+      {current && (
+        <>
+          <p>
+            <strong>{current.repoFullName}</strong> · {current.operation} ·{" "}
+            <code>{current.operationId}</code>
+          </p>
+          <p>
+            Recorded checkout:{" "}
+            {current.checkoutPath ? (
+              <code>{current.checkoutPath}</code>
+            ) : (
+              "Unavailable for this older operation; identify the original checkout before resolving it."
+            )}
+          </p>
+          <p aria-live="polite">{current.reason}</p>
+          {current.resolution ? (
+            <>
+              <p>
+                Recorded {current.resolution.outcome} by{" "}
+                {current.resolution.reviewedBy} at{" "}
+                {formatTime(current.resolution.reviewedAt)}.
+              </p>
+              <p>{current.resolution.notes}</p>
+              <p>
+                {current.resolution.verification === "operator_reviewed"
+                  ? "An operator confirmed that untracked work had stopped. The gateway could not verify it."
+                  : "The gateway verified that the recorded owner and process groups were absent."}
+              </p>
+            </>
+          ) : (
+            current.state !== "resolved" && (
+              <>
+                <p>
+                  Inspect the checkout and Git changes before recording the
+                  outcome. This releases the operation’s repository reservation.
+                  It does not stop a process or rerun a command.
+                </p>
+                <fieldset
+                  disabled={
+                    current.state === "blocked" ||
+                    inspection.isFetching ||
+                    !!inspection.error ||
+                    reconcile.isPending
+                  }
+                  style={{ display: "grid", gap: "12px" }}
+                >
+                  <legend>Reviewed outcome</legend>
+                  <label>
+                    Outcome
+                    <select
+                      aria-label="Recovery outcome"
+                      value={outcome}
+                      onChange={(event) =>
+                        setOutcome(
+                          event.target.value as "" | "success" | "failed",
+                        )
+                      }
+                    >
+                      <option value="">Choose an outcome</option>
+                      <option value="success">Succeeded</option>
+                      <option value="failed">Failed or incomplete</option>
+                    </select>
+                  </label>
+                  <label>
+                    Review notes
+                    <textarea
+                      aria-label="Recovery review notes"
+                      rows={3}
+                      maxLength={2000}
+                      value={notes}
+                      onChange={(event) => setNotes(event.target.value)}
+                      placeholder="Describe the checkout, observed changes, and how stopped work was verified."
+                    />
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={effectsReviewed}
+                      onChange={(event) =>
+                        setEffectsReviewed(event.target.checked)
+                      }
+                    />{" "}
+                    I reviewed this operation’s repository changes and outcome.
+                  </label>
+                  {current.state === "review_required" && (
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={stopConfirmed}
+                        onChange={(event) =>
+                          setStopConfirmed(event.target.checked)
+                        }
+                      />{" "}
+                      I verified on the originating host that all RU, Git, and
+                      child processes for this operation have stopped. The
+                      gateway cannot verify their absence.
+                    </label>
+                  )}
+                </fieldset>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  disabled={!canResolve}
+                  onClick={() => {
+                    if (!canResolve || !current || outcome === "") return;
+                    void reconcile
+                      .mutateAsync({
+                        operationId,
+                        expectedRevision: current.expectedRevision,
+                        outcome,
+                        notes: notes.trim(),
+                        ...(current.state === "review_required" && {
+                          acknowledgeUnverifiedStop: true as const,
+                        }),
+                      })
+                      .catch(() => {});
+                  }}
+                >
+                  {reconcile.isPending
+                    ? "Recording outcome…"
+                    : "Record reviewed outcome"}
+                </button>
+              </>
+            )
+          )}
+        </>
+      )}
+      {reconcile.error && (
+        <p role="alert">Recovery was not recorded: {reconcile.error.message}</p>
+      )}
+      <button
+        type="button"
+        className="btn btn--secondary btn--sm"
+        disabled={inspection.isFetching || reconcile.isPending}
+        onClick={() => {
+          setEffectsReviewed(false);
+          setStopConfirmed(false);
+          void inspection.refetch();
+        }}
+      >
+        Refresh recovery evidence
+      </button>
+    </section>
+  );
+}
+
 export function FleetSyncPanel({
   repos,
   totalRepos,
@@ -100,6 +310,9 @@ export function FleetSyncPanel({
   const [sessionOffset, setSessionOffset] = useState(0);
   const [operationOffset, setOperationOffset] = useState(0);
   const [selectedSession, setSelectedSession] = useState<string | null>(null);
+  const [recoveryOperation, setRecoveryOperation] = useState<string | null>(
+    null,
+  );
   const [admission, setAdmission] = useState<FleetSyncAdmission | null>(null);
   const refreshedSession = useRef<string | null>(null);
   const sessions = useFleetSyncSessions({
@@ -158,6 +371,7 @@ export function FleetSyncPanel({
   const selectSession = (id: string) => {
     setSelectedSession(id);
     setOperationOffset(0);
+    setRecoveryOperation(null);
   };
 
   const startSession = async (dryRun: boolean) => {
@@ -461,7 +675,7 @@ export function FleetSyncPanel({
                   <button
                     type="button"
                     className="btn btn--sm btn--secondary"
-                    disabled={cancel.isPending}
+                    disabled={cancel.isPending || !current.localOwner}
                     onClick={() => {
                       void cancel.mutateAsync(selectedSession).catch(() => {});
                     }}
@@ -517,7 +731,9 @@ export function FleetSyncPanel({
                       This session has no process owner on this gateway. It may
                       still be running on another gateway. Cancellation requires
                       the gateway that owns the process; unresolved work can
-                      block new syncs until its outcome is recorded.
+                      block new syncs until its outcome is recorded. Use the
+                      repository’s recovery review below to inspect its
+                      ownership evidence and record an outcome.
                     </p>
                   )}
                 </>
@@ -590,12 +806,32 @@ export function FleetSyncPanel({
                                 {(operation.durationMs / 1000).toFixed(1)}s
                               </small>
                             )}
+                            {!current?.localOwner && (
+                              <button
+                                type="button"
+                                className="btn btn--sm btn--ghost"
+                                aria-label={`Review ${operation.repoFullName} recovery`}
+                                onClick={() =>
+                                  setRecoveryOperation(operation.id)
+                                }
+                              >
+                                Review recovery
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
+              )}
+              {recoveryOperation && (
+                <SyncRecoveryPanel
+                  key={recoveryOperation}
+                  operationId={recoveryOperation}
+                  enabled={live}
+                  onClose={() => setRecoveryOperation(null)}
+                />
               )}
               {operations.data && (
                 <Pagination

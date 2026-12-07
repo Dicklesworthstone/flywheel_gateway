@@ -5,8 +5,10 @@
  * Spawns RU CLI processes and tracks results in the database.
  */
 
+import { createHash } from "node:crypto";
+import { readFileSync, readlinkSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type Subprocess, spawn } from "bun";
 import {
@@ -18,13 +20,15 @@ import {
   gte,
   inArray,
   isNotNull,
-  isNull,
-  or,
   sql,
 } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db";
-import { fleetRepos, fleetSyncOps } from "../db/schema";
+import {
+  type FleetSyncExecutionReceipt,
+  fleetRepos,
+  fleetSyncOps,
+} from "../db/schema";
 import { getCorrelationId } from "../middleware/correlation";
 import { logger } from "./logger";
 import { getMaintenanceState } from "./maintenance.service";
@@ -127,6 +131,42 @@ export interface SyncAdmission {
   targets: Array<{ repoId: string; fullName: string; path: string }>;
 }
 
+export interface SyncRecoveryInspection {
+  operationId: string;
+  sessionId: string | null;
+  repoId: string | null;
+  repoFullName: string;
+  operation: SyncOperation;
+  status: SyncStatus;
+  checkoutPath: string | null;
+  expectedRevision: string;
+  state: "eligible" | "blocked" | "review_required" | "resolved";
+  reason: string;
+  verification: "processes_absent" | "operator_review_required";
+  resolution?: NonNullable<FleetSyncExecutionReceipt["resolution"]>;
+}
+
+export interface ReconcileSyncOperationInput {
+  expectedRevision: string;
+  outcome: "success" | "failed";
+  notes: string;
+  acknowledgeUnverifiedStop?: boolean;
+}
+
+export class SyncRecoveryError extends Error {
+  constructor(
+    readonly code:
+      | "SYNC_OPERATION_NOT_FOUND"
+      | "SYNC_RECOVERY_CONFLICT"
+      | "SYNC_RECOVERY_BLOCKED"
+      | "SYNC_RECOVERY_REVIEW_REQUIRED"
+      | "INVALID_SYNC_RECOVERY",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 // ============================================================================
 // State
 // ============================================================================
@@ -152,6 +192,198 @@ const activeSessions = new Map<string, ActiveSyncSession>();
 const activePreparations = new Set<ActiveSyncSession>();
 // Reserve pending repositories too, before any worker yields to the event loop.
 const repositoryOwners = new Map<string, string>();
+
+const processScopeSchema = z.object({
+  bootId: z.string().min(1).max(128).nullable(),
+  startTicks: z.string().regex(/^\d+$/).nullable(),
+  pidNamespace: z.string().min(1).max(128).nullable(),
+});
+const executionReceiptSchema = z
+  .object({
+    version: z.literal(1),
+    checkoutPath: z
+      .string()
+      .min(1)
+      .max(4096)
+      .refine((path) => isAbsolute(path) && !path.includes("\0"))
+      .nullable(),
+    owner: processScopeSchema
+      .extend({
+        instanceId: z.string().min(1).max(128),
+        hostname: z.string().min(1).max(255),
+        pid: z.number().int().positive(),
+      })
+      .passthrough()
+      .nullable(),
+    dispatchStarted: z.boolean(),
+    dispatchPending: z.boolean(),
+    processes: z
+      .array(
+        processScopeSchema
+          .extend({
+            pid: z.number().int().positive(),
+            processGroupId: z.number().int().min(2).nullable(),
+          })
+          .passthrough(),
+      )
+      .max(64),
+    resolution: z
+      .object({
+        outcome: z.enum(["success", "failed"]),
+        reviewedBy: z.string().min(1),
+        reviewedAt: z.string().datetime(),
+        notes: z.string().min(1),
+        verification: z.enum(["processes_absent", "operator_reviewed"]),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+function parseExecutionReceipt(
+  value: unknown,
+): FleetSyncExecutionReceipt | null {
+  const parsed = executionReceiptSchema.safeParse(value);
+  return parsed.success ? (parsed.data as FleetSyncExecutionReceipt) : null;
+}
+
+function readProcessScope(): {
+  bootId: string | null;
+  pidNamespace: string | null;
+} {
+  try {
+    return {
+      bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+      pidNamespace: readlinkSync("/proc/self/ns/pid"),
+    };
+  } catch {
+    // A foreign host, PID namespace, or platform cannot be inspected safely.
+    return { bootId: null, pidNamespace: null };
+  }
+}
+
+function readProcessStartTicks(pid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // comm (field 2) can itself contain whitespace and parentheses.
+    const fields = stat
+      .slice(stat.lastIndexOf(")") + 1)
+      .trim()
+      .split(/\s+/);
+    const startTicks = fields[19]; // Field 22, with field 3 at index zero.
+    return startTicks && /^\d+$/.test(startTicks) ? startTicks : null;
+  } catch {
+    return null;
+  }
+}
+
+const syncProcessOwner: NonNullable<FleetSyncExecutionReceipt["owner"]> = {
+  instanceId: crypto.randomUUID(),
+  hostname: hostname(),
+  pid: process.pid,
+  ...readProcessScope(),
+  startTicks: readProcessStartTicks(process.pid),
+};
+
+function createExecutionReceipt(
+  checkoutPath: string,
+): FleetSyncExecutionReceipt {
+  return {
+    version: 1,
+    checkoutPath,
+    owner: { ...syncProcessOwner },
+    dispatchStarted: false,
+    dispatchPending: false,
+    processes: [],
+  };
+}
+
+function hasLocalProcessScope(scope: {
+  bootId: string | null;
+  pidNamespace: string | null;
+}): boolean {
+  const current = readProcessScope();
+  return (
+    scope.bootId !== null &&
+    scope.pidNamespace !== null &&
+    scope.bootId === current.bootId &&
+    scope.pidNamespace === current.pidNamespace
+  );
+}
+
+type ProcessPresence = "alive" | "absent" | "unknown";
+
+function inspectProcess(identity: {
+  pid: number;
+  bootId: string | null;
+  startTicks: string | null;
+  pidNamespace: string | null;
+}): ProcessPresence {
+  if (!hasLocalProcessScope(identity)) return "unknown";
+  try {
+    process.kill(identity.pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH"
+      ? "absent"
+      : "unknown";
+  }
+  const startTicks = readProcessStartTicks(identity.pid);
+  if (startTicks === null || identity.startTicks === null) return "unknown";
+  // A reused PID belongs to a different process; never signal that process.
+  return startTicks === identity.startTicks ? "alive" : "absent";
+}
+
+function inspectProcessGroup(
+  identity: FleetSyncExecutionReceipt["processes"][number],
+): ProcessPresence {
+  if (
+    identity.processGroupId === null ||
+    !hasLocalProcessScope(identity) ||
+    process.platform === "win32"
+  )
+    return "unknown";
+  try {
+    // Probe only. Recovery never sends a termination signal to recorded PIDs.
+    process.kill(-identity.processGroupId, 0);
+    return "alive";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH"
+      ? "absent"
+      : "unknown";
+  }
+}
+
+/** Persist every command's dispatch intent before starting its process. */
+function updateExecutionReceipt(
+  operationId: string,
+  update: (receipt: FleetSyncExecutionReceipt) => FleetSyncExecutionReceipt,
+): void {
+  db.transaction(
+    (tx) => {
+      const row = tx
+        .select()
+        .from(fleetSyncOps)
+        .where(eq(fleetSyncOps.id, operationId))
+        .get();
+      const receipt = parseExecutionReceipt(row?.executionReceipt);
+      if (
+        row?.status !== "running" ||
+        !receipt ||
+        receipt.owner?.instanceId !== syncProcessOwner.instanceId ||
+        receipt.resolution
+      )
+        throw new SyncRecoveryError(
+          "SYNC_RECOVERY_CONFLICT",
+          "Sync execution no longer owns its durable receipt",
+        );
+      tx.update(fleetSyncOps)
+        .set({ executionReceipt: update(receipt) })
+        .where(eq(fleetSyncOps.id, operationId))
+        .run();
+    },
+    { behavior: "immediate" },
+  );
+}
 
 export class SyncStateError extends Error {
   readonly code = "FLEET_SYNC_IN_PROGRESS";
@@ -236,6 +468,7 @@ async function runSyncCommand(
   args: string[],
   env: Record<string, string | undefined>,
   timeoutMs: number,
+  operationId?: string,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const signal = session.controller.signal;
   throwIfCancelled(signal);
@@ -248,6 +481,15 @@ async function runSyncCommand(
       "Fleet sync cancelled before the next command during maintenance or shutdown",
     );
   }
+  if (operationId)
+    updateExecutionReceipt(operationId, (receipt) => {
+      if (receipt.dispatchPending)
+        throw new SyncRecoveryError(
+          "SYNC_RECOVERY_BLOCKED",
+          "The previous sync command has an incomplete process receipt",
+        );
+      return { ...receipt, dispatchStarted: true, dispatchPending: true };
+    });
   const proc = spawn(args, {
     env,
     detached: process.platform !== "win32",
@@ -316,6 +558,20 @@ async function runSyncCommand(
     outputController.signal,
   );
   try {
+    if (operationId)
+      updateExecutionReceipt(operationId, (receipt) => ({
+        ...receipt,
+        dispatchPending: false,
+        processes: [
+          ...receipt.processes,
+          {
+            pid: proc.pid,
+            processGroupId: process.platform === "win32" ? null : proc.pid,
+            ...readProcessScope(),
+            startTicks: readProcessStartTicks(proc.pid),
+          },
+        ],
+      }));
     const [exitCode, output, errors] = await Promise.all([
       proc.exited,
       stdout,
@@ -516,12 +772,14 @@ async function inspectSyncedCheckout(
   session: ActiveSyncSession,
   path: string,
   env: Record<string, string | undefined>,
+  operationId: string,
 ): Promise<Partial<typeof fleetRepos.$inferInsert>> {
   const result = await runSyncCommand(
     session,
     ["git", "-C", path, "status", "--porcelain=v2", "--branch", "-z"],
     { ...env, GIT_OPTIONAL_LOCKS: "0" },
     10_000,
+    operationId,
   );
   if (result.exitCode !== 0)
     throw new SyncExecutionError(
@@ -786,26 +1044,27 @@ export async function startFleetSync(
         }
         const outstanding = tx
           .select({
+            repoId: fleetSyncOps.repoId,
             repoFullName: fleetSyncOps.repoFullName,
             sessionId: fleetSyncOps.correlationId,
             localPath: fleetRepos.localPath,
+            executionReceipt: fleetSyncOps.executionReceipt,
           })
           .from(fleetSyncOps)
           .leftJoin(fleetRepos, eq(fleetSyncOps.repoId, fleetRepos.id))
-          .where(
-            and(
-              or(
-                inArray(fleetSyncOps.repoId, [...conflictRepoIds]),
-                // Historical work and default-path previews have no durable
-                // checkout identity. Today's RU config cannot prove where a
-                // different owner started them, so no new claim may bypass it.
-                isNull(fleetRepos.localPath),
-                eq(fleetRepos.localPath, ""),
-              ),
-              inArray(fleetSyncOps.status, ["pending", "running"]),
-            ),
-          )
-          .get();
+          .where(inArray(fleetSyncOps.status, ["pending", "running"]))
+          .all()
+          .find((operation) => {
+            if (operation.repoId && conflictRepoIds.has(operation.repoId))
+              return true;
+            const receipt = parseExecutionReceipt(operation.executionReceipt);
+            if (receipt?.checkoutPath)
+              return targetPaths.has(receipt.checkoutPath);
+            // A changed registration cannot erase an immutable checkout claim.
+            // Today's registration cannot prove a legacy operation's target.
+            // Unknown checkout claims block the fleet until reviewed explicitly.
+            return true;
+          });
         if (outstanding)
           throw new SyncStateError(
             `${outstanding.repoFullName} has unfinished sync ${outstanding.sessionId}${outstanding.localPath ? "" : " without a recorded checkout path"}; confirm its process outcome before starting another sync`,
@@ -824,7 +1083,7 @@ export async function startFleetSync(
         }
         tx.insert(fleetSyncOps)
           .values(
-            targets.map(({ repo, operationId }) => ({
+            targets.map(({ repo, operationId, path }) => ({
               id: operationId,
               repoId: repo.id,
               repoFullName: repo.fullName,
@@ -836,6 +1095,7 @@ export async function startFleetSync(
               status: "pending" as SyncStatus,
               triggeredBy,
               correlationId: sessionId,
+              executionReceipt: createExecutionReceipt(path),
               retryCount: 0,
               createdAt: now,
             })),
@@ -947,7 +1207,13 @@ async function runSyncProcess(
             ];
             if (options?.dryRun) args.push("--dry-run");
             args.push(spec);
-            const result = await runSyncCommand(session, args, env, timeoutMs);
+            const result = await runSyncCommand(
+              session,
+              args,
+              env,
+              timeoutMs,
+              operationId,
+            );
             throwIfCancelled(signal);
             let report: z.infer<typeof ruSyncReportSchema>;
             try {
@@ -1020,7 +1286,12 @@ async function runSyncProcess(
 
             const checkout = options?.dryRun
               ? undefined
-              : await inspectSyncedCheckout(session, outcome.path, env);
+              : await inspectSyncedCheckout(
+                  session,
+                  outcome.path,
+                  env,
+                  operationId,
+                );
             throwIfCancelled(signal);
             const duration = Date.now() - opStartTime;
             db.transaction((tx) => {
@@ -1176,6 +1447,249 @@ export async function cancelSync(sessionId: string): Promise<void> {
   }
   session.controller.abort();
   await session.completion;
+}
+
+type SyncOperationRow = typeof fleetSyncOps.$inferSelect;
+
+function inspectRecoveryRow(row: SyncOperationRow): SyncRecoveryInspection {
+  const receipt = parseExecutionReceipt(row.executionReceipt);
+  const inspection: SyncRecoveryInspection = {
+    operationId: row.id,
+    sessionId: row.correlationId,
+    repoId: row.repoId,
+    repoFullName: row.repoFullName,
+    operation: row.operation as SyncOperation,
+    status: row.status as SyncStatus,
+    // Today's registration may point somewhere else. Never invent the original
+    // checkout for an operation that did not preserve its immutable target.
+    checkoutPath: receipt?.checkoutPath ?? null,
+    expectedRevision: createHash("sha256")
+      .update(JSON.stringify(row))
+      .digest("hex"),
+    state: "review_required",
+    reason:
+      "This operation has no execution receipt. Its original checkout and process ownership are unknown.",
+    verification: "operator_review_required",
+    ...(receipt?.resolution && { resolution: receipt.resolution }),
+  };
+  const block = (reason: string): SyncRecoveryInspection => ({
+    ...inspection,
+    state: "blocked",
+    reason,
+  });
+  if (
+    row.correlationId &&
+    activeSessions
+      .get(row.correlationId)
+      ?.targets.some((target) => target.operationId === row.id)
+  )
+    return block(
+      "This gateway still owns the sync worker. Cancel it and wait for settlement before recovery.",
+    );
+  if (row.status !== "pending" && row.status !== "running") {
+    return {
+      ...inspection,
+      state: "resolved",
+      reason: receipt?.resolution
+        ? "An operator has recorded the interrupted operation's outcome. This did not replay the sync or refresh checkout metadata."
+        : "This operation already has a terminal outcome and does not need recovery.",
+      verification:
+        receipt?.resolution?.verification === "processes_absent"
+          ? "processes_absent"
+          : "operator_review_required",
+    };
+  }
+  if (!receipt) {
+    return row.executionReceipt === null
+      ? inspection
+      : block(
+          "The saved execution receipt is malformed or unsupported. Preserve it for investigation; recovery cannot overwrite this evidence.",
+        );
+  }
+  if (
+    receipt.resolution ||
+    (!receipt.dispatchStarted &&
+      (receipt.dispatchPending || receipt.processes.length > 0))
+  )
+    return block(
+      "The saved execution receipt conflicts with the unfinished operation. Preserve it for investigation.",
+    );
+
+  const unknown = new Set<string>();
+  if (!receipt.checkoutPath)
+    unknown.add("The original checkout path was not recorded.");
+  if (!receipt.owner) {
+    unknown.add("The gateway process owner was not recorded.");
+  } else if (receipt.owner.instanceId === syncProcessOwner.instanceId) {
+    return block(
+      "The gateway process that admitted this operation is still alive.",
+    );
+  } else if (
+    receipt.owner.hostname !== hostname() &&
+    !hasLocalProcessScope(receipt.owner)
+  ) {
+    unknown.add(
+      "The owning gateway is on another host and cannot be verified here.",
+    );
+  } else {
+    const owner = inspectProcess(receipt.owner);
+    if (owner === "alive")
+      return block(
+        "The gateway process that admitted this operation is still alive.",
+      );
+    if (owner === "unknown")
+      unknown.add(
+        "The gateway owner's process identity cannot be verified here.",
+      );
+  }
+  for (const process of receipt.processes) {
+    const child = inspectProcess(process);
+    const group = inspectProcessGroup(process);
+    if (child === "alive" || group === "alive")
+      return block(
+        "A recorded sync process or process group is still alive. Recovery does not terminate it and cannot release its checkout.",
+      );
+    if (child === "unknown" || group === "unknown")
+      unknown.add(
+        "At least one recorded process or process group cannot be verified here.",
+      );
+  }
+  if (receipt.dispatchPending)
+    unknown.add(
+      "A command was about to start, but its process receipt was never completed; an unrecorded process may exist.",
+    );
+  if (receipt.dispatchStarted && receipt.processes.length === 0)
+    unknown.add("Command dispatch started without a saved process identity.");
+  if (unknown.size > 0)
+    return { ...inspection, reason: [...unknown].join(" ") };
+  return {
+    ...inspection,
+    state: "eligible",
+    verification: "processes_absent",
+    reason: receipt.dispatchStarted
+      ? "The recorded gateway owner and process groups are absent. Review the repository effects before recording an outcome."
+      : "The recorded gateway owner is absent and no command was dispatched. Record an outcome to release the queued operation.",
+  };
+}
+
+/** Inspect saved work without starting commands, signalling processes, or changing it. */
+export async function inspectSyncOperationRecovery(
+  operationId: string,
+): Promise<SyncRecoveryInspection> {
+  const row = db
+    .select()
+    .from(fleetSyncOps)
+    .where(eq(fleetSyncOps.id, operationId))
+    .get();
+  if (!row)
+    throw new SyncRecoveryError(
+      "SYNC_OPERATION_NOT_FOUND",
+      "The sync operation was not found",
+    );
+  return inspectRecoveryRow(row);
+}
+
+/** Record an explicit reviewed outcome. This never replays or kills a process. */
+export async function reconcileSyncOperation(
+  operationId: string,
+  input: ReconcileSyncOperationInput,
+  actor: string,
+): Promise<SyncRecoveryInspection> {
+  const parsed = z
+    .object({
+      expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+      outcome: z.enum(["success", "failed"]),
+      notes: z.string().trim().min(8).max(2000),
+      acknowledgeUnverifiedStop: z.boolean().optional(),
+    })
+    .strict()
+    .safeParse(input);
+  if (!parsed.success || !actor.trim() || actor.length > 200)
+    throw new SyncRecoveryError(
+      "INVALID_SYNC_RECOVERY",
+      "Supply the inspected revision, an outcome, and review notes between 8 and 2000 characters",
+    );
+  const result = db.transaction(
+    (tx) => {
+      const row = tx
+        .select()
+        .from(fleetSyncOps)
+        .where(eq(fleetSyncOps.id, operationId))
+        .get();
+      if (!row)
+        throw new SyncRecoveryError(
+          "SYNC_OPERATION_NOT_FOUND",
+          "The sync operation was not found",
+        );
+      const inspection = inspectRecoveryRow(row);
+      if (
+        inspection.expectedRevision !== parsed.data.expectedRevision ||
+        inspection.state === "resolved"
+      )
+        throw new SyncRecoveryError(
+          "SYNC_RECOVERY_CONFLICT",
+          "The sync operation changed since inspection. Reload its recovery details before deciding again.",
+        );
+      if (inspection.state === "blocked")
+        throw new SyncRecoveryError("SYNC_RECOVERY_BLOCKED", inspection.reason);
+      if (
+        inspection.state === "review_required" &&
+        !parsed.data.acknowledgeUnverifiedStop
+      )
+        throw new SyncRecoveryError(
+          "SYNC_RECOVERY_REVIEW_REQUIRED",
+          "Process termination cannot be verified here. Explicitly confirm that all untracked or foreign processes have stopped and repository effects have been reviewed.",
+        );
+      const now = new Date();
+      const receipt = parseExecutionReceipt(row.executionReceipt) ?? {
+        version: 1 as const,
+        checkoutPath: null,
+        owner: null,
+        // Legacy work has no proof that dispatch did not begin.
+        dispatchStarted: true,
+        dispatchPending: true,
+        processes: [],
+      };
+      const resolution: NonNullable<FleetSyncExecutionReceipt["resolution"]> = {
+        outcome: parsed.data.outcome,
+        reviewedBy: actor.trim(),
+        reviewedAt: now.toISOString(),
+        notes: parsed.data.notes,
+        verification:
+          inspection.verification === "processes_absent"
+            ? "processes_absent"
+            : "operator_reviewed",
+      };
+      // The immediate transaction protects both the inspected revision and its
+      // update. Keep the original receipt and existing checkout/error evidence.
+      tx.update(fleetSyncOps)
+        .set({
+          status: parsed.data.outcome,
+          completedAt: now,
+          executionReceipt: { ...receipt, resolution },
+        })
+        .where(eq(fleetSyncOps.id, operationId))
+        .run();
+      const updated = tx
+        .select()
+        .from(fleetSyncOps)
+        .where(eq(fleetSyncOps.id, operationId))
+        .get()!;
+      return inspectRecoveryRow(updated);
+    },
+    { behavior: "immediate" },
+  );
+  logger.info(
+    {
+      operationId,
+      sessionId: result.sessionId,
+      reviewedBy: result.resolution?.reviewedBy,
+      outcome: result.resolution?.outcome,
+      verification: result.resolution?.verification,
+    },
+    "Interrupted fleet sync outcome recorded without replay",
+  );
+  return result;
 }
 
 /** Fence every session before waiting, so shutdown cannot launch queued work. */

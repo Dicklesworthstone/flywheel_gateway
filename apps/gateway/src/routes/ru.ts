@@ -69,7 +69,10 @@ import {
   getSyncOperation,
   getSyncSessions,
   getSyncStats,
+  inspectSyncOperationRecovery,
+  reconcileSyncOperation,
   type SyncOptions,
+  SyncRecoveryError,
   SyncStateError,
   SyncUnavailableError,
   SyncValidationError,
@@ -219,6 +222,19 @@ function handleError(error: unknown, c: Context) {
 
   if (error instanceof z.ZodError) {
     return sendValidationError(c, transformZodError(error));
+  }
+
+  if (error instanceof SyncRecoveryError) {
+    return sendError(
+      c,
+      error.code,
+      error.message,
+      error.code === "SYNC_OPERATION_NOT_FOUND"
+        ? 404
+        : error.code === "INVALID_SYNC_RECOVERY"
+          ? 400
+          : 409,
+    );
   }
 
   if (error instanceof Error && error.message.includes("not found")) {
@@ -1119,6 +1135,15 @@ const SyncSessionsQuerySchema = SyncHistoryQuerySchema.pick({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
+const ReconcileSyncOperationSchema = z
+  .object({
+    expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+    outcome: z.enum(["success", "failed"]),
+    notes: z.string().trim().min(8).max(2000),
+    acknowledgeUnverifiedStop: z.literal(true).optional(),
+  })
+  .strict();
+
 async function readSyncRequestBody(c: Context): Promise<unknown> {
   const body = await c.req.text();
   if (!body.trim()) return {};
@@ -1304,6 +1329,33 @@ ru.get("/sync/operations/:opId", async (c) => {
       completedAt: op.completedAt?.toISOString?.() ?? op.completedAt,
       createdAt: op.createdAt?.toISOString?.() ?? op.createdAt,
     });
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+/** Inspect ownership evidence before resolving an interrupted sync operation. */
+ru.get("/sync/operations/:opId/recovery", async (c) => {
+  try {
+    const inspection = await inspectSyncOperationRecovery(c.req.param("opId"));
+    return sendResource(c, "fleet_sync_recovery", inspection);
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+/** Record an administrator-reviewed outcome; never dispatch or replay Git work. */
+ru.post("/sync/operations/:opId/reconcile", async (c) => {
+  try {
+    const input = ReconcileSyncOperationSchema.parse(
+      await readSyncRequestBody(c),
+    );
+    const inspection = await reconcileSyncOperation(
+      c.req.param("opId"),
+      input,
+      resolveSweepActor(c),
+    );
+    return sendResource(c, "fleet_sync_recovery", inspection);
   } catch (error) {
     return handleError(error, c);
   }
