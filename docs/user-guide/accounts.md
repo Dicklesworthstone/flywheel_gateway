@@ -216,16 +216,24 @@ Concurrent account mutations are ordered per workspace and provider within the
 Gateway process, so a second rotation selects from the first confirmed result.
 
 Activation changes the credential files used by new CLI sessions. An already
-running agent may retain its existing credentials. Gateway does not currently
-detect a driver's rate-limit response and automatically replay its command with
+running agent may retain its existing credentials. Gateway does not switch a
+running agent's selected account or automatically replay its command with
 another account.
 
 ### Cooldowns and rate-limit recovery
 
 Setting a vault profile's cooldown writes it through CAAM before publishing it
 in Gateway. An isolated profile's cooldown applies to Gateway session admission
-and does not modify a same-named vault account. The duration must be a whole
-number from 1 to 1440 minutes.
+and does not modify a same-named vault account. A manually configured duration
+must be a whole number from 1 to 1440 minutes.
+
+If an account-bound Claude SDK request fails with a structured provider
+rate-limit error, Gateway records the failure and puts that exact isolated
+profile into a 15-minute cooldown. A longer existing cooldown is preserved.
+Warnings, retry notices, and rate-limit text in ordinary output do not trigger
+this change. The failed command is not replayed and credentials are not
+switched; inspect the failed task before deciding how to continue. Expired,
+unverified, removed, or repointed profiles are not made ready by a late event.
 
 The administrative endpoint
 `POST /accounts/pools/{provider}/rate-limit?workspaceId={workspaceId}`

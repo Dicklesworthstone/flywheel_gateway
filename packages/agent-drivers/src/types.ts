@@ -257,6 +257,11 @@ export interface ErrorEvent extends AgentEventBase {
   type: "error";
   error: Error;
   recoverable: boolean;
+  /** Structured provider evidence, never inferred from output or error text. */
+  providerFailure?: {
+    code: "rate_limit";
+    retryAt?: Date;
+  };
 }
 
 export interface InterruptEvent extends AgentEventBase {

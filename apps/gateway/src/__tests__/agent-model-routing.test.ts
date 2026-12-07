@@ -22,9 +22,10 @@ async function runRoutingScenario(scenario: string): Promise<void> {
       `
       import assert from "node:assert/strict";
       import { BaseDriver, createDriverOptions, DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
-      const { spawnAgent, sendMessage, getAgent, getManagedAgent, recoverAgent, captureAgentCheckpointState, _clearAgentsForTest } =
+      const { spawnAgent, sendMessage, getAgent, getManagedAgent, recoverAgent, captureAgentCheckpointState, _clearAgentsForTest, _registerAgentForTest } =
         await import(${JSON.stringify(serviceUrl)});
-      const { createProfile, markVerified, setCooldown } = await import(${JSON.stringify(new URL("../caam/account.service.ts", import.meta.url).href)});
+      const { createProfile, getProfile, markVerified, setCooldown } = await import(${JSON.stringify(new URL("../caam/account.service.ts", import.meta.url).href)});
+      const { getAgentState } = await import(${JSON.stringify(new URL("../services/agent-state-machine.ts", import.meta.url).href)});
       const { createRoutingPolicy, updateRoutingPolicy, listRoutingDecisions } =
         await import(${JSON.stringify(routingUrl)});
       const { upsertRateCard } = await import(${JSON.stringify(costUrl)});
@@ -39,6 +40,7 @@ async function runRoutingScenario(scenario: string): Promise<void> {
         healthCalls = 0;
         accountHealthy = true;
         accountBindings = [];
+        handledEvents = [];
         failSpawn = false;
         wrongModel = false;
         failStop = false;
@@ -80,6 +82,24 @@ async function runRoutingScenario(scenario: string): Promise<void> {
         }
         async doInterrupt() {}
         async doTerminate() { if (this.failStop) throw new Error("fixture process still alive"); }
+        async *subscribe(id, signal) {
+          for await (const event of super.subscribe(id, signal)) {
+            yield event;
+            this.handledEvents.push(event);
+          }
+        }
+        emitRuntimeFailure(id, providerFailure, message = "fixture runtime failure", eventAgentId = id) {
+          const event = { type: "error", agentId: eventAgentId, timestamp: new Date(),
+            error: new Error(message), recoverable: true,
+            ...(providerFailure && { providerFailure }) };
+          this.emitEvent(id, event);
+          return event;
+        }
+        async waitForEvent(event) {
+          const deadline = Date.now() + 1500;
+          while (!this.handledEvents.includes(event) && Date.now() < deadline) await Bun.sleep(1);
+          assert.ok(this.handledEvents.includes(event), "agent monitor must finish handling the event");
+        }
         async createCheckpoint(id) {
           const state = await this.getState(id);
           return { id: "snapshot-" + id, agentId: id, createdAt: new Date(), tokenUsage: state.tokenUsage };
@@ -554,5 +574,96 @@ test("REST account creation preserves the binding and returns actionable scope e
     assert.equal(unavailable.status, 409);
     assert.equal((await unavailable.json()).error.code, "PROFILE_NOT_READY");
     assert.equal(driver.spawns.length, 1);
+  `);
+});
+
+test("runtime rate limits cool only the session's exact isolated account and report its retry time", async () => {
+  await runRoutingScenario(`
+    const selected = await newAccount();
+    const other = await newAccount({ name: "other-isolated" });
+    const vault = await newAccount({ credentialSource: "vault" });
+    const otherWorkspace = await newAccount({ workspaceId: "another-workspace" });
+    const source = await start({ accountId: selected.id });
+    const retryAt = new Date(Math.ceil(Date.now() / 1000) * 1000 + 30 * 60 * 1000);
+    const event = driver.emitRuntimeFailure(source.agentId, { code: "rate_limit", retryAt });
+    await driver.waitForEvent(event);
+    const cooled = await getProfile(selected.id);
+    assert.equal(cooled.status, "cooldown");
+    assert.equal(cooled.cooldownUntil.getTime(), retryAt.getTime());
+    for (const profile of [other, vault, otherWorkspace]) {
+      const unchanged = await getProfile(profile.id);
+      assert.equal(unchanged.status, "verified");
+      assert.equal(unchanged.cooldownUntil, undefined);
+    }
+    const failure = getAgentState(source.agentId);
+    assert.equal(failure.currentState, "failed");
+    assert.equal(failure.history.at(-1).error.code, "ACCOUNT_RATE_LIMITED");
+    assert.ok(failure.history.at(-1).error.message.includes(retryAt.toISOString()));
+    assert.match(failure.history.at(-1).error.message, /another verified account/);
+    await assert.rejects(start({ accountId: selected.id }), error => error.code === "PROFILE_NOT_READY");
+    assert.equal(driver.spawns.length, 1, "rate limits must not rotate accounts or create a replacement");
+    assert.equal(driver.sends.length, 0, "failed work must never replay");
+    const snapshot = await captureAgentCheckpointState(source.agentId, { requireDriverCheckpoint: true });
+    assert.equal("accountProfileName" in snapshot.agentConfig, false, "private identity snapshots must not enter checkpoints");
+  `);
+});
+
+test("generic errors and unbound rate limits do not alter account metadata", async () => {
+  await runRoutingScenario(`
+    const profile = await newAccount();
+    const bound = await start({ accountId: profile.id });
+    const unbound = await start();
+    const generic = driver.emitRuntimeFailure(bound.agentId, undefined, "text containing 429 rate limit is not authoritative");
+    await driver.waitForEvent(generic);
+    const limited = driver.emitRuntimeFailure(unbound.agentId, { code: "rate_limit" });
+    await driver.waitForEvent(limited);
+    const unchanged = await getProfile(profile.id);
+    assert.equal(unchanged.status, "verified");
+    assert.equal(unchanged.cooldownUntil, undefined);
+    for (const source of [bound, unbound]) {
+      const state = getAgentState(source.agentId);
+      assert.equal(state.currentState, "failed");
+      assert.equal(state.history.at(-1).error.code, "AGENT_RUNTIME_ERROR");
+    }
+    assert.equal(getAgentState(bound.agentId).history.at(-1).error.message, generic.error.message);
+    assert.equal(driver.spawns.length, 2);
+    assert.equal(driver.sends.length, 0);
+  `);
+});
+
+test("account cooldown persistence failures never swallow the agent's runtime failure", async () => {
+  await runRoutingScenario(`
+    const profile = await newAccount();
+    const source = await start({ accountId: profile.id });
+    sqlite.exec("CREATE TEMP TRIGGER reject_profile_cooldown BEFORE UPDATE ON account_profiles " +
+      "WHEN NEW.status = 'cooldown' BEGIN SELECT RAISE(ABORT, 'private-metadata-error'); END;");
+    const event = driver.emitRuntimeFailure(source.agentId, { code: "rate_limit" });
+    await driver.waitForEvent(event);
+    assert.equal((await getProfile(profile.id)).status, "verified");
+    const failure = getAgentState(source.agentId);
+    assert.equal(failure.currentState, "failed");
+    assert.equal(failure.history.at(-1).error.code, "ACCOUNT_RATE_LIMITED");
+    assert.match(failure.history.at(-1).error.message, /selected account was rate limited/);
+    assert.equal(failure.history.at(-1).error.message.includes("private-metadata-error"), false);
+    assert.equal(driver.spawns.length, 1);
+    assert.equal(driver.sends.length, 0);
+  `);
+});
+
+test("stale monitor errors and mismatched event identities cannot cool or fail another owner", async () => {
+  await runRoutingScenario(`
+    const profile = await newAccount();
+    const source = await start({ accountId: profile.id });
+    const wrongIdentity = driver.emitRuntimeFailure(source.agentId, { code: "rate_limit" }, "stale failure", "different-agent");
+    await driver.waitForEvent(wrongIdentity);
+    assert.equal(getAgentState(source.agentId).currentState, "ready");
+    assert.equal((await getProfile(profile.id)).status, "verified");
+    _registerAgentForTest({ id: source.agentId, createdAt: new Date(), driver });
+    const stale = driver.emitRuntimeFailure(source.agentId, { code: "rate_limit" });
+    await driver.waitForEvent(stale);
+    assert.equal(getAgentState(source.agentId).currentState, "ready");
+    assert.equal((await getProfile(profile.id)).status, "verified");
+    assert.equal(driver.spawns.length, 1);
+    assert.equal(driver.sends.length, 0);
   `);
 });

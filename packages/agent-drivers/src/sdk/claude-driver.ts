@@ -130,6 +130,13 @@ function usageDifference(
   return result;
 }
 
+class ClaudeRateLimitError extends Error {
+  constructor() {
+    super("Claude request was rate limited");
+    this.name = "ClaudeRateLimitError";
+  }
+}
+
 export class ClaudeSDKDriver extends BaseDriver {
   private readonly apiKey: string;
   private readonly baseUrl: string;
@@ -359,6 +366,9 @@ export class ClaudeSDKDriver extends BaseDriver {
             timestamp: new Date(),
             error,
             recoverable: true,
+            ...(error instanceof ClaudeRateLimitError && {
+              providerFailure: { code: "rate_limit" as const },
+            }),
           });
           this.updateState(agentId, { activityState: "error" });
         }
@@ -714,6 +724,7 @@ export class ClaudeSDKDriver extends BaseDriver {
     let finalUsage: Map<string, TokenUsage> | undefined;
     let completed = false;
     let succeeded = false;
+    let rateLimited = false;
     let closeError: unknown;
     let visibleChars = 0;
     const append = (
@@ -758,6 +769,7 @@ export class ClaudeSDKDriver extends BaseDriver {
           completed = true;
           succeeded =
             event.subtype === "success" && !event.is_error && !signal.aborted;
+          if (succeeded) rateLimited = false;
           if (Object.keys(event.modelUsage ?? {}).length > 0) {
             finalUsage = new Map();
             for (const [model, usage] of Object.entries(event.modelUsage)) {
@@ -776,6 +788,7 @@ export class ClaudeSDKDriver extends BaseDriver {
             }
           }
           if (!succeeded && !signal.aborted) {
+            if (rateLimited) throw new ClaudeRateLimitError();
             throw new Error(
               event.subtype === "success"
                 ? event.result
@@ -820,6 +833,15 @@ export class ClaudeSDKDriver extends BaseDriver {
         }
         if (
           event.type === "stream_event" &&
+          event.parent_tool_use_id === null &&
+          event.event.type === "message_start"
+        ) {
+          // Native retry made progress; an older refusal no longer identifies
+          // the cause if this new response later fails for another reason.
+          rateLimited = false;
+        }
+        if (
+          event.type === "stream_event" &&
           event.event.type === "content_block_delta" &&
           event.event.delta.type === "text_delta"
         ) {
@@ -827,6 +849,16 @@ export class ClaudeSDKDriver extends BaseDriver {
           if (id) streamed.add(id);
           append(event.event.delta.text);
         } else if (event.type === "assistant") {
+          if (event.error === "rate_limit") {
+            // A child failure can be handled by the parent. A root refusal
+            // identifies throttling only if the request actually fails; let
+            // the SDK finish its retry/overage handling and report usage.
+            if (event.parent_tool_use_id === null) rateLimited = true;
+            // Provider diagnostics can contain private authentication data.
+            // Do not retain/render this synthetic message, even on recovery.
+            continue;
+          }
+          if (event.parent_tool_use_id === null) rateLimited = false;
           const text: string[] = [];
           for (const block of event.message.content) {
             if (block.type === "text") {
@@ -930,6 +962,12 @@ export class ClaudeSDKDriver extends BaseDriver {
       }
       if (!completed && !signal.aborted)
         throw new Error("Claude SDK ended without a result");
+    } catch (error) {
+      // A broken stream may end after the authoritative refusal without a
+      // terminal result. Informational rate_limit_event/api_retry frames alone
+      // never set this evidence, and cancellation is not an account failure.
+      if (rateLimited && !signal.aborted) throw new ClaudeRateLimitError();
+      throw error;
     } finally {
       try {
         request.close();

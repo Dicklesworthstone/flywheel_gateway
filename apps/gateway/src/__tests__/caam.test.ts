@@ -118,6 +118,7 @@ import {
   getProfile,
   listProfiles,
   markVerified,
+  recordIsolatedProfileRateLimit,
   resolveIsolatedProfileEnvironment,
   setCooldown,
   updateProfile,
@@ -2321,6 +2322,242 @@ describe("CAAM isolated profile execution", () => {
       resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "claude"),
     ).rejects.toMatchObject({ code: "PROFILE_NOT_READY" });
     expect(calls).toHaveLength(0);
+  });
+
+  describe("runtime rate-limit cooldown", () => {
+    test("cools only the exact isolated account without calling CAAM or changing the active vault", async () => {
+      const isolated = await isolatedProfile();
+      const other = await createProfile({
+        workspaceId: "isolated-ws",
+        provider: "claude",
+        name: "other",
+        authMode: "oauth_browser",
+        credentialSource: "isolated",
+      });
+      const vault = await createProfile({
+        workspaceId: "isolated-ws",
+        provider: "claude",
+        name: "work",
+        authMode: "oauth_browser",
+      });
+      await markVerified(isolated.id);
+      await markVerified(other.id);
+      await markVerified(vault.id);
+      const pool = (await getPool("isolated-ws", "claude"))!;
+      await db
+        .update(accountPools)
+        .set({ activeProfileId: vault.id })
+        .where(eq(accountPools.id, pool.id));
+      const otherBefore = await getProfile(other.id);
+      const vaultBefore = await getProfile(vault.id);
+      const { calls } = installIsolatedRunner({ fail: true });
+      const startedAt = Date.now();
+
+      const cooled = await recordIsolatedProfileRateLimit(
+        isolated.id,
+        "isolated-ws",
+        "claude",
+        undefined,
+        "work",
+      );
+
+      expect(cooled?.status).toBe("cooldown");
+      expect(cooled?.statusMessage).toBe(
+        "Provider reported a rate limit for this isolated account",
+      );
+      expect(cooled?.cooldownUntil?.getTime()).toBeGreaterThanOrEqual(
+        startedAt + 15 * 60 * 1000 - 1000,
+      );
+      expect(cooled?.cooldownUntil?.getTime()).toBeLessThanOrEqual(
+        Date.now() + 15 * 60 * 1000,
+      );
+      expect(await getProfile(other.id)).toEqual(otherBefore);
+      expect(await getProfile(vault.id)).toEqual(vaultBefore);
+      expect((await getPool("isolated-ws", "claude"))?.activeProfileId).toBe(
+        vault.id,
+      );
+      expect(
+        await recordIsolatedProfileRateLimit(
+          vault.id,
+          "isolated-ws",
+          "claude",
+          undefined,
+          "work",
+        ),
+      ).toBeNull();
+      await expect(
+        resolveIsolatedProfileEnvironment(isolated.id, "isolated-ws", "claude"),
+      ).rejects.toMatchObject({ code: "PROFILE_NOT_READY" });
+      expect(calls).toHaveLength(0);
+    });
+
+    test("ignores missing profiles and mismatched workspace, provider, or expected identity", async () => {
+      const profile = await isolatedProfile();
+      await markVerified(profile.id);
+      const before = await getProfile(profile.id);
+      for (const args of [
+        ["missing", "isolated-ws", "claude", undefined, "work"],
+        [profile.id, "other-ws", "claude", undefined, "work"],
+        [profile.id, "isolated-ws", "codex", undefined, "work"],
+        [profile.id, "isolated-ws", "claude", undefined, "another"],
+      ] as const) {
+        expect(await recordIsolatedProfileRateLimit(...args)).toBeNull();
+      }
+      expect(await getProfile(profile.id)).toEqual(before);
+    });
+
+    test("does not revive profiles with unverified credentials or an error state", async () => {
+      for (const change of [
+        { status: "unlinked" },
+        { status: "error" },
+        { authFilesPresent: false },
+        { lastVerifiedAt: null },
+        {
+          status: "cooldown",
+          lastVerifiedAt: null,
+          cooldownUntil: new Date(Date.now() + 60000),
+        },
+      ]) {
+        const profile = await isolatedProfile();
+        await markVerified(profile.id);
+        await db
+          .update(accountProfiles)
+          .set(change)
+          .where(eq(accountProfiles.id, profile.id));
+        const before = await getProfile(profile.id);
+        expect(
+          await recordIsolatedProfileRateLimit(
+            profile.id,
+            "isolated-ws",
+            "claude",
+          ),
+        ).toBeNull();
+        expect(await getProfile(profile.id)).toEqual(before);
+      }
+    });
+
+    for (const field of ["expiresAt", "tokenExpiresAt"] as const) {
+      test(`does not revive a profile with expired ${field}`, async () => {
+        const profile = await isolatedProfile();
+        await markVerified(profile.id);
+        await db
+          .update(accountProfiles)
+          .set({ [field]: new Date(Date.now() - 1000) })
+          .where(eq(accountProfiles.id, profile.id));
+        expect(
+          await recordIsolatedProfileRateLimit(
+            profile.id,
+            "isolated-ws",
+            "claude",
+          ),
+        ).toBeNull();
+        const current = await getProfile(profile.id);
+        expect(current?.status).toBe("expired");
+        expect(current?.cooldownUntil).toBeUndefined();
+      });
+    }
+
+    test("rejects an old session's identity after rename and reverification", async () => {
+      const profile = await isolatedProfile();
+      await markVerified(profile.id);
+      await updateProfile(profile.id, { name: "replacement" });
+      expect(
+        await recordIsolatedProfileRateLimit(
+          profile.id,
+          "isolated-ws",
+          "claude",
+          undefined,
+          "work",
+        ),
+      ).toBeNull();
+      expect((await getProfile(profile.id))?.status).toBe("unlinked");
+      await markVerified(profile.id);
+      expect(
+        await recordIsolatedProfileRateLimit(
+          profile.id,
+          "isolated-ws",
+          "claude",
+          undefined,
+          "work",
+        ),
+      ).toBeNull();
+      const current = await getProfile(profile.id);
+      expect(current?.name).toBe("replacement");
+      expect(current?.status).toBe("verified");
+      expect(current?.cooldownUntil).toBeUndefined();
+    });
+
+    for (const days of [7, 31]) {
+      test(`accepts a trusted absolute retry deadline ${days} days away`, async () => {
+        const profile = await isolatedProfile();
+        const verified = await markVerified(profile.id);
+        const retryAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+        const cooled = await recordIsolatedProfileRateLimit(
+          profile.id,
+          "isolated-ws",
+          "claude",
+          retryAt,
+          "work",
+        );
+        expect(cooled?.status).toBe("cooldown");
+        expect(cooled?.cooldownUntil?.getTime()).toBe(
+          Math.floor(retryAt.getTime() / 1000) * 1000,
+        );
+        expect(cooled?.lastVerifiedAt).toEqual(verified?.lastVerifiedAt);
+      });
+    }
+
+    for (const reset of ["invalid", "past", "beyond31days"] as const) {
+      test(`uses a 15-minute cooldown for a ${reset} retry deadline`, async () => {
+        const profile = await isolatedProfile();
+        await markVerified(profile.id);
+        const startedAt = Date.now();
+        const retryAt = new Date(
+          reset === "invalid"
+            ? NaN
+            : startedAt +
+                (reset === "past" ? -60000 : 32 * 24 * 60 * 60 * 1000),
+        );
+        const cooled = await recordIsolatedProfileRateLimit(
+          profile.id,
+          "isolated-ws",
+          "claude",
+          retryAt,
+        );
+        expect(cooled?.status).toBe("cooldown");
+        expect(cooled?.cooldownUntil?.getTime()).toBeGreaterThanOrEqual(
+          startedAt + 15 * 60 * 1000 - 1000,
+        );
+        expect(cooled?.cooldownUntil?.getTime()).toBeLessThanOrEqual(
+          Date.now() + 15 * 60 * 1000,
+        );
+      });
+    }
+
+    test("preserves a longer existing cooldown for both explicit and default deadlines", async () => {
+      const profile = await isolatedProfile();
+      await markVerified(profile.id);
+      const longer = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+      await db
+        .update(accountProfiles)
+        .set({ status: "cooldown", cooldownUntil: longer })
+        .where(eq(accountProfiles.id, profile.id));
+      const expected = Math.floor(longer.getTime() / 1000) * 1000;
+      const withReset = await recordIsolatedProfileRateLimit(
+        profile.id,
+        "isolated-ws",
+        "claude",
+        new Date(Date.now() + 60000),
+      );
+      const withDefault = await recordIsolatedProfileRateLimit(
+        profile.id,
+        "isolated-ws",
+        "claude",
+      );
+      expect(withReset?.cooldownUntil?.getTime()).toBe(expected);
+      expect(withDefault?.cooldownUntil?.getTime()).toBe(expected);
+      expect(withDefault?.status).toBe("cooldown");
+    });
   });
 
   test("expired profiles cannot release private execution input", async () => {

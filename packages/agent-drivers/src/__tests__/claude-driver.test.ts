@@ -34,6 +34,20 @@ function assistant(
 ): SDKMessage {
   return event({ type: "assistant", message: { id, model, content, usage } });
 }
+const PRIVATE_RATE_LIMIT_DIAGNOSTIC = "private-provider-diagnostic";
+function rateLimitRefusal(parentToolUseId: string | null = null): SDKMessage {
+  return event({
+    type: "assistant",
+    error: "rate_limit",
+    parent_tool_use_id: parentToolUseId,
+    message: {
+      id: "rate-limit-refusal",
+      model,
+      content: [{ type: "text", text: PRIVATE_RATE_LIMIT_DIAGNOSTIC }],
+      usage: { input_tokens: 0, output_tokens: 0 },
+    },
+  });
+}
 function result(
   inputTokens = 12,
   outputTokens = 8,
@@ -735,6 +749,215 @@ describe("ClaudeSDKDriver", () => {
       success: false,
       usage: { totalTokens: 20 },
     });
+    expect(closed).toBe(1);
+  });
+
+  it("classifies a failed root rate limit without exposing diagnostics or losing final usage", async () => {
+    responses[0] = [
+      event({
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          resetsAt: 1_800_000_000,
+          overageStatus: "allowed",
+          overageResetsAt: 1_900_000_000,
+        },
+      }),
+      rateLimitRefusal(),
+      result(12, 8, {
+        subtype: "error_during_execution",
+        is_error: true,
+        errors: [PRIVATE_RATE_LIMIT_DIAGNOSTIC],
+      }),
+    ];
+    await driver.spawn(config);
+    const watched = watch(driver);
+    await driver.send(config.id, "Work");
+    await waitFor(driver, "error");
+    const events = await watched.finish();
+    const failure = events.find((item) => item.type === "error");
+    expect(failure?.providerFailure).toEqual({ code: "rate_limit" });
+    expect(failure?.error.message).toBe("Claude request was rate limited");
+    // The SDK does not document reset-number units or overage semantics.
+    expect(failure?.providerFailure?.retryAt).toBeUndefined();
+    expect(events.find((item) => item.type === "usage")).toMatchObject({
+      success: false,
+      usage: { totalTokens: 20 },
+    });
+    expect(
+      JSON.stringify({
+        events,
+        output: await driver.getOutput(config.id),
+        snapshot: await driver.captureCheckpointState(config.id),
+      }),
+    ).not.toContain(PRIVATE_RATE_LIMIT_DIAGNOSTIC);
+    expect(calls).toHaveLength(1);
+    expect(closed).toBe(1);
+  });
+
+  it("classifies an authoritative refusal when the stream ends without a result", async () => {
+    responses[0] = [rateLimitRefusal()];
+    await driver.spawn(config);
+    const watched = watch(driver);
+    await driver.send(config.id, "Work");
+    await waitFor(driver, "error");
+    expect(
+      (await watched.finish()).find((item) => item.type === "error")
+        ?.providerFailure,
+    ).toEqual({ code: "rate_limit" });
+    expect(calls).toHaveLength(1);
+  });
+
+  const unclassifiedSignals: Record<string, SDKMessage[]> = {
+    "an informational rejection with allowed overage": [
+      event({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rejected", overageStatus: "allowed" },
+      }),
+    ],
+    "a usage warning": [
+      event({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "allowed_warning", utilization: 0.9 },
+      }),
+    ],
+    "an internal SDK retry": [
+      event({
+        type: "system",
+        subtype: "api_retry",
+        error: "rate_limit",
+        error_status: 429,
+        attempt: 1,
+        max_retries: 2,
+        retry_delay_ms: 500,
+      }),
+    ],
+    "a subagent refusal": [rateLimitRefusal("child-tool")],
+    "rate-limit words in ordinary assistant output": [
+      assistant([{ type: "text", text: "Explain the rate_limit 429 error" }]),
+    ],
+    "a refusal superseded by later root progress": [
+      rateLimitRefusal(),
+      assistant([{ type: "text", text: "Recovered and continued work" }]),
+    ],
+  };
+  for (const [scenario, messages] of Object.entries(unclassifiedSignals)) {
+    it(`does not infer account throttling from ${scenario}`, async () => {
+      responses[0] = [
+        ...messages,
+        result(12, 8, {
+          subtype: "error_during_execution",
+          is_error: true,
+          errors: ["Unclassified provider error mentioning rate_limit 429"],
+        }),
+      ];
+      await driver.spawn(config);
+      const watched = watch(driver);
+      await driver.send(config.id, "The user asks about rate_limit errors");
+      await waitFor(driver, "error");
+      const errors = (await watched.finish()).filter(
+        (item) => item.type === "error",
+      );
+      expect(errors).toHaveLength(1);
+      expect(errors[0]?.providerFailure).toBeUndefined();
+      expect(calls).toHaveLength(1);
+    });
+  }
+
+  it("allows native retry recovery without publishing a rate-limit failure or replaying work", async () => {
+    responses[0] = [
+      event({
+        type: "system",
+        subtype: "api_retry",
+        error: "rate_limit",
+        error_status: 429,
+        attempt: 1,
+        max_retries: 2,
+        retry_delay_ms: 500,
+      }),
+      rateLimitRefusal(),
+      result(),
+    ];
+    await driver.spawn(config);
+    const watched = watch(driver);
+    await driver.send(config.id, "Work");
+    await waitFor(driver, "idle");
+    const events = await watched.finish();
+    expect(events.filter((item) => item.type === "error")).toEqual([]);
+    expect(events.find((item) => item.type === "usage")).toMatchObject({
+      success: true,
+      usage: { totalTokens: 20 },
+    });
+    expect(await driver.getOutput(config.id)).toEqual([]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("lets the parent complete after a subagent rate-limit refusal", async () => {
+    responses[0] = [
+      rateLimitRefusal("child-tool"),
+      assistant([{ type: "text", text: "The parent completed the task" }]),
+      result(),
+    ];
+    await driver.spawn(config);
+    const watched = watch(driver);
+    await driver.send(config.id, "Work");
+    await waitFor(driver, "idle");
+    expect(
+      (await watched.finish()).filter((item) => item.type === "error"),
+    ).toEqual([]);
+    expect(
+      (await driver.getOutput(config.id)).map((line) => line.content),
+    ).toEqual(["The parent completed the task"]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("does not classify cancellation after a rate-limit refusal as an account failure", async () => {
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    driver = new ClaudeSDKDriver(
+      { ...createDriverOptions("sdk"), stallThresholdMs: 0 },
+      {
+        query: (args) => {
+          calls.push(args);
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield rateLimitRefusal();
+              started();
+              await new Promise<void>((resolve) =>
+                args.options.abortController!.signal.addEventListener(
+                  "abort",
+                  () => resolve(),
+                  { once: true },
+                ),
+              );
+              yield result(12, 8, {
+                subtype: "error_during_execution",
+                is_error: true,
+                errors: [PRIVATE_RATE_LIMIT_DIAGNOSTIC],
+              });
+            },
+            close() {
+              closed++;
+            },
+          };
+        },
+      },
+    );
+    await driver.spawn(config);
+    const watched = watch(driver);
+    await driver.send(config.id, "Work");
+    await ready;
+    await driver.interrupt(config.id);
+    const events = await watched.finish();
+    expect(events.filter((item) => item.type === "error")).toEqual([]);
+    expect(events.find((item) => item.type === "usage")).toMatchObject({
+      success: false,
+      usage: { totalTokens: 20 },
+    });
+    expect(await driver.getOutput(config.id)).toEqual([]);
+    expect(calls).toHaveLength(1);
     expect(closed).toBe(1);
   });
 

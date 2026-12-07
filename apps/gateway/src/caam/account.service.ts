@@ -468,6 +468,100 @@ async function updateProfileUnlocked(
   return updated;
 }
 
+/** Record a trusted runtime rejection without switching credentials or replaying
+ * work. Stale events cannot make an unverified or repointed profile usable. */
+export function recordIsolatedProfileRateLimit(
+  profileId: string,
+  workspaceId: string,
+  provider: ProviderId,
+  retryAt?: Date,
+  expectedProfileName?: string,
+): Promise<AccountProfile | null> {
+  return withProfileMutation(profileId, async () => {
+    // Re-read and extend the deadline atomically: another Gateway process may
+    // have renamed the profile or applied a longer cooldown while we waited.
+    const updated = db.transaction(
+      (tx) => {
+        const profile = tx
+          .select()
+          .from(accountProfiles)
+          .where(eq(accountProfiles.id, profileId))
+          .get();
+        const now = new Date();
+        const nowMs = now.getTime();
+        if (
+          !profile ||
+          profile.workspaceId !== workspaceId ||
+          profile.provider !== provider ||
+          profile.credentialSource !== "isolated" ||
+          (expectedProfileName !== undefined &&
+            profile.name !== expectedProfileName) ||
+          (profile.status !== "verified" && profile.status !== "cooldown") ||
+          !profile.authFilesPresent ||
+          !profile.lastVerifiedAt ||
+          !Number.isFinite(profile.lastVerifiedAt.getTime()) ||
+          (profile.expiresAt && !(profile.expiresAt.getTime() > nowMs)) ||
+          (profile.tokenExpiresAt &&
+            !(profile.tokenExpiresAt.getTime() > nowMs))
+        ) {
+          return null;
+        }
+
+        const retryMs = retryAt instanceof Date ? retryAt.getTime() : NaN;
+        const deadlineMs =
+          Number.isFinite(retryMs) &&
+          retryMs > nowMs &&
+          retryMs <= nowMs + 31 * 24 * 60 * 60 * 1000
+            ? retryMs
+            : nowMs + 15 * 60 * 1000;
+        const cooldownUntil = new Date(
+          Math.max(deadlineMs, profile.cooldownUntil?.getTime() || 0),
+        );
+        const saved = tx
+          .update(accountProfiles)
+          .set({
+            status: "cooldown",
+            statusMessage:
+              "Provider reported a rate limit for this isolated account",
+            cooldownUntil,
+            updatedAt: now,
+          })
+          .where(eq(accountProfiles.id, profileId))
+          .returning()
+          .get();
+        return saved ? rowToProfile(saved) : null;
+      },
+      { behavior: "immediate" },
+    );
+
+    if (updated) {
+      audit({
+        action: "profile.cooldown",
+        resourceType: "account_profile",
+        resource: profileId,
+        outcome: "success",
+        metadata: {
+          workspaceId,
+          provider,
+          credentialSource: "isolated",
+          reason: "runtime_rate_limit",
+          cooldownUntil: updated.cooldownUntil?.toISOString(),
+        },
+      });
+      getLogger().warn(
+        {
+          profileId,
+          workspaceId,
+          provider,
+          cooldownUntil: updated.cooldownUntil,
+        },
+        "Isolated account entered cooldown after a provider rate limit",
+      );
+    }
+    return updated;
+  });
+}
+
 /**
  * Delete a profile.
  */

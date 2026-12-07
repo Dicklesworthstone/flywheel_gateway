@@ -36,6 +36,7 @@ import {
   AccountOperationError,
   getProfile,
   isProfileAvailable,
+  recordIsolatedProfileRateLimit,
 } from "../caam/account.service";
 import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db, sqlite } from "../db";
@@ -205,6 +206,8 @@ const MAX_PREPARED_CONTEXT_ITEM_BYTES = 2 * 1024 * 1024;
 
 interface AgentRecord {
   agent: Agent;
+  /** Private identity snapshot; a renamed profile must not inherit old failures. */
+  accountProfileName?: string;
   createdAt: Date;
   timeout: number;
   /** Count of messages sent TO the agent (from users) */
@@ -648,6 +651,16 @@ async function handleAgentEvents(
 
       // 5. Handle error events from driver
       else if (event.type === "error") {
+        const record = agents.get(agentId);
+        if (
+          !owner ||
+          record !== owner ||
+          event.agentId !== agentId ||
+          agentDrivers.get(agentId) !== drv ||
+          activeMonitors.get(agentId) !== abortController
+        ) {
+          continue;
+        }
         recordAgentErrorEvent(
           agentId,
           event.recoverable ? "driver_error_recoverable" : "driver_error",
@@ -657,16 +670,71 @@ async function handleAgentEvents(
           continue;
         }
 
-        const errorMessage =
-          event.error instanceof Error
-            ? event.error.message
-            : String(event.error);
+        let failure = {
+          code: "AGENT_RUNTIME_ERROR",
+          message:
+            event.error instanceof Error
+              ? event.error.message
+              : String(event.error),
+        };
+        const { accountId, workspaceId, workingDirectory, provider } =
+          record.agent.config;
+        if (
+          accountId !== undefined &&
+          event.providerFailure?.code === "rate_limit"
+        ) {
+          failure = {
+            code: "ACCOUNT_RATE_LIMITED",
+            message:
+              "The selected account was rate limited. Retry after its cooldown expires, or select another verified account for a new session.",
+          };
+          // Only this session's verified identity may receive the cooldown.
+          // Restored legacy records without a private snapshot remain untouched.
+          if (record.accountProfileName !== undefined) {
+            try {
+              const profile = await recordIsolatedProfileRateLimit(
+                accountId,
+                workspaceId ?? workingDirectory,
+                provider,
+                event.providerFailure.retryAt,
+                record.accountProfileName,
+              );
+              if (profile?.cooldownUntil) {
+                failure.message = `The selected account was rate limited. Retry after ${profile.cooldownUntil.toISOString()}, or select another verified account for a new session.`;
+              }
+            } catch (error) {
+              // Database/CAAM errors can contain paths or credentials. Account
+              // health publication must never hide the agent's runtime failure.
+              log.warn(
+                {
+                  agentId,
+                  accountId,
+                  code:
+                    error instanceof AccountOperationError
+                      ? error.code
+                      : "ACCOUNT_HEALTH_UPDATE_FAILED",
+                },
+                "Failed to record isolated account rate limit",
+              );
+            }
+          }
+        }
+
+        // Account metadata can yield while this exact session is retired or
+        // replaced. Never publish the old request's failure onto a new owner.
+        const currentState = getAgentState(agentId);
+        if (
+          abortController.signal.aborted ||
+          agents.get(agentId) !== record ||
+          agentDrivers.get(agentId) !== drv ||
+          activeMonitors.get(agentId) !== abortController ||
+          (currentState && isTerminalState(currentState.currentState))
+        ) {
+          continue;
+        }
 
         try {
-          markAgentFailed(agentId, "driver_error", {
-            code: "AGENT_RUNTIME_ERROR",
-            message: errorMessage,
-          });
+          markAgentFailed(agentId, "driver_error", failure);
         } catch (err) {
           log.warn({ err, agentId }, "Failed to mark agent failed");
         }
@@ -2601,6 +2669,7 @@ export async function spawnAgent(config: {
   const workspaceId = config.workspaceId ?? config.workingDirectory;
   const accountId = config.accountId ?? config.recoverySource?.accountId;
   let account: AgentAccountBinding | undefined;
+  let accountProfileName: string | undefined;
   if (accountId !== undefined) {
     const profile = await getProfile(accountId);
     if (
@@ -2645,6 +2714,7 @@ export async function spawnAgent(config: {
       );
     }
     account = { accountId, workspaceId, provider: profile.provider };
+    accountProfileName = profile.name;
   }
   const requestedDriver = account ? "sdk" : config.driver;
   const candidateDrivers = new Map<string, Promise<AgentDriver>>();
@@ -2887,6 +2957,7 @@ export async function spawnAgent(config: {
 
     const record: AgentRecord = {
       agent,
+      ...(accountProfileName !== undefined && { accountProfileName }),
       createdAt: new Date(),
       timeout: config.timeout ?? 3600000, // Default 1 hour
       messagesReceived: 0,
@@ -3021,6 +3092,7 @@ export async function spawnAgent(config: {
           }
           agents.set(agentId, {
             agent: survivor,
+            ...(accountProfileName !== undefined && { accountProfileName }),
             createdAt: survivor.startedAt,
             timeout: config.timeout ?? 3600000,
             messagesReceived: 0,
