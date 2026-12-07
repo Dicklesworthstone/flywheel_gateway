@@ -114,6 +114,7 @@ const ImportCheckpointSchema = z.looseObject({
         systemPrompt: z.string().optional(),
         maxTokens: z.number().int().positive().optional(),
         workspaceId: z.string().min(1).optional(),
+        accountId: z.string().trim().min(1).max(500).optional(),
       })
       .strict()
       .optional(),

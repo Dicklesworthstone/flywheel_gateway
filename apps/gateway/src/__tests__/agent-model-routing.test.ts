@@ -22,8 +22,9 @@ async function runRoutingScenario(scenario: string): Promise<void> {
       `
       import assert from "node:assert/strict";
       import { BaseDriver, createDriverOptions, DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
-      const { spawnAgent, sendMessage, getAgent, getManagedAgent, recoverAgent, _clearAgentsForTest } =
+      const { spawnAgent, sendMessage, getAgent, getManagedAgent, recoverAgent, captureAgentCheckpointState, _clearAgentsForTest } =
         await import(${JSON.stringify(serviceUrl)});
+      const { createProfile, markVerified, setCooldown } = await import(${JSON.stringify(new URL("../caam/account.service.ts", import.meta.url).href)});
       const { createRoutingPolicy, updateRoutingPolicy, listRoutingDecisions } =
         await import(${JSON.stringify(routingUrl)});
       const { upsertRateCard } = await import(${JSON.stringify(costUrl)});
@@ -36,6 +37,8 @@ async function runRoutingScenario(scenario: string): Promise<void> {
         metered = true;
         healthy = true;
         healthCalls = 0;
+        accountHealthy = true;
+        accountBindings = [];
         failSpawn = false;
         wrongModel = false;
         failStop = false;
@@ -45,7 +48,11 @@ async function runRoutingScenario(scenario: string): Promise<void> {
           super({ ...createDriverOptions(type, { driverId: "routing-" + type }), stallThresholdMs: 0 });
           this.metered = type === "sdk";
         }
-        getCapabilities() { return { ...super.getCapabilities(), usageAccounting: this.metered }; }
+        getCapabilities() { return { ...super.getCapabilities(), usageAccounting: this.metered, accountIsolation: this.driverType === "sdk" }; }
+        async isAccountHealthy(binding) {
+          this.accountBindings.push(structuredClone(binding));
+          return this.accountHealthy;
+        }
         async doHealthCheck() {
           this.healthCalls++;
           this.healthEntered?.();
@@ -97,6 +104,11 @@ async function runRoutingScenario(scenario: string): Promise<void> {
       const start = (options = {}) => spawnAgent({
         workingDirectory: "/tmp", workspaceId: "routing-workspace", driver: "sdk", ...options,
       });
+      const newAccount = async (options = {}) => {
+        const profile = await createProfile({ workspaceId: "routing-workspace", provider: "claude",
+          name: "isolated-work", authMode: "oauth_browser", credentialSource: "isolated", ...options });
+        return await markVerified(profile.id);
+      };
       const policy = (preferred = [{ provider: "anthropic", model: "selected-model" }], extra = {}) =>
         createRoutingPolicy({ name: "initial-model", route: { preferred }, ...extra });
       const price = async (model, provider = "anthropic") => upsertRateCard({
@@ -452,6 +464,95 @@ test("REST creation forwards workspace/task/tags and returns the durable routing
       body: JSON.stringify({ workingDirectory: "/tmp", routing: { enabled: true, simulatedErrors: [] } }),
     });
     assert.equal(invalid.status, 400);
+    assert.equal(driver.spawns.length, 1);
+  `);
+});
+
+test("isolated account selection uses account readiness and survives checkpoints and recovery", async () => {
+  await runRoutingScenario(`
+    const profile = await newAccount();
+    driver.healthy = false;
+    const source = await start({ accountId: profile.id });
+    assert.equal(source.accountId, profile.id);
+    assert.equal(driver.healthCalls, 0, "ambient API credentials must not gate a bound account");
+    assert.deepEqual(driver.accountBindings, [{ accountId: profile.id, workspaceId: "routing-workspace", provider: "claude" }]);
+    assert.equal((await getAgent(source.agentId)).config.accountId, profile.id);
+    const snapshot = await captureAgentCheckpointState(source.agentId, { requireDriverCheckpoint: true });
+    assert.equal(snapshot.agentConfig.accountId, profile.id);
+    assert.equal(snapshot.agentConfig.workspaceId, "routing-workspace");
+    const recovered = await recoverAgent(source.agentId, "restart");
+    assert.equal((await getManagedAgent(recovered.replacementAgentId)).config.accountId, profile.id);
+    assert.equal(driver.sends.length, 0, "account selection and recovery must not send a prompt");
+  `);
+});
+
+test("account admission rejects wrong namespace, scope, provider, backend and cooldown before spawning", async () => {
+  await runRoutingScenario(`
+    const isolated = await newAccount();
+    const vault = await newAccount({ credentialSource: "vault" });
+    const unverified = await createProfile({ workspaceId: "routing-workspace", provider: "claude",
+      name: "not-verified", authMode: "oauth_browser", credentialSource: "isolated" });
+    for (const options of [
+      { accountId: "missing" },
+      { accountId: isolated.id, workspaceId: "other-workspace" },
+      { accountId: isolated.id, provider: "codex" },
+      { accountId: isolated.id, driver: "tmux" },
+      { accountId: vault.id },
+      { accountId: unverified.id },
+    ]) await assert.rejects(start(options), error => error.code.startsWith("PROFILE_"));
+    await setCooldown(isolated.id, 15);
+    await assert.rejects(start({ accountId: isolated.id }), error => error.code === "PROFILE_NOT_READY");
+    assert.equal(driver.spawns.length, 0);
+    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM agents").get().count, 0);
+  `);
+});
+
+test("routing keeps the selected account's provider and never falls back to ambient credentials", async () => {
+  await runRoutingScenario(`
+    const profile = await newAccount();
+    policy([{ provider: "openai", model: "wrong-provider" }, { provider: "anthropic", model: "selected-model" }]);
+    driver.healthy = false;
+    const routed = await start({ accountId: profile.id, routing: { enabled: true } });
+    assert.equal(routed.provider, "claude");
+    assert.equal(routed.model, "selected-model");
+    assert.equal(routed.accountId, profile.id);
+    driver.healthy = true;
+    driver.accountHealthy = false;
+    const fallback = new RoutingDriver("tmux");
+    register(fallback);
+    await assert.rejects(start({ accountId: profile.id }));
+    assert.equal(driver.spawns.length, 1);
+    assert.equal(fallback.spawns.length, 0);
+    assert.equal(driver.healthCalls, 0);
+  `);
+});
+
+test("REST account creation preserves the binding and returns actionable scope errors", async () => {
+  await runRoutingScenario(`
+    const { Hono } = await import(${JSON.stringify(import.meta.resolve("hono"))});
+    const { agents: routes } = await import(${JSON.stringify(new URL("../routes/agents.ts", import.meta.url).href)});
+    const app = new Hono();
+    app.use("*", async (context, next) => { context.set("auth", { isAdmin: true, userId: "account-test", workspaceIds: [] }); await next(); });
+    app.route("/agents", routes);
+    const profile = await newAccount();
+    const request = (workspaceId) => app.request("/agents", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workingDirectory: "/tmp", workspaceId, accountId: profile.id }),
+    });
+    const rejected = await request("other-workspace");
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json()).error.code, "PROFILE_SCOPE_MISMATCH");
+    driver.healthy = false;
+    const response = await request("routing-workspace");
+    assert.equal(response.status, 201, await response.clone().text());
+    const result = (await response.json()).data;
+    assert.equal(result.accountId, profile.id);
+    assert.equal(result.driver, "sdk");
+    assert.equal((await getManagedAgent(result.agentId)).config.accountId, profile.id);
+    driver.accountHealthy = false;
+    const unavailable = await request("routing-workspace");
+    assert.equal(unavailable.status, 409);
+    assert.equal((await unavailable.json()).error.code, "PROFILE_NOT_READY");
     assert.equal(driver.spawns.length, 1);
   `);
 });

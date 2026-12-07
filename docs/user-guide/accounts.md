@@ -10,9 +10,17 @@ BYOA means you connect your own AI provider accounts. You manage billing and
 usage directly with each provider. Multiple saved accounts let you choose a
 different account when one becomes unavailable.
 
-Gateway verifies the exact named entry in the workspace's CAAM vault before
-marking it ready. A profile name alone, an unrelated active login, or completing
-the wizard without saved credentials does not establish readiness.
+Each Gateway profile identifies a credential source:
+
+| Source | Purpose | Verification |
+|--------|---------|--------------|
+| `vault` | Saved credentials for global CLI activation and account rotation | `caam validate <provider> <name> --json` |
+| `isolated` | Credentials in a profile's own home and configuration directories, selected for an individual Claude SDK agent | `caam profile verify claude <name> --json` |
+
+The default source is `vault`, including existing profiles. Vault and isolated
+profiles with the same name are separate identities. Gateway verifies the exact
+name in the selected source; an unrelated active login does not establish
+readiness.
 
 ## Supported Providers
 
@@ -22,7 +30,117 @@ the wizard without saved credentials does not establish readiness.
 | Codex (OpenAI) | Browser OAuth, device code, API key |
 | Gemini (Google) | Browser OAuth, API key, Vertex ADC |
 
-## Adding an Account
+## Using an Isolated Claude Account
+
+Selecting an account for a managed agent currently supports **Claude through the
+SDK driver on the Gateway host**. The account must belong to the local CAAM
+workspace. Codex, Gemini, terminal drivers, ACP, and Docker credential paths
+cannot be selected for this execution path.
+
+1. Configure the Gateway service for local CAAM execution, then restart it:
+
+   ```dotenv
+   CAAM_EXECUTION_MODE=local
+   CAAM_LOCAL_WORKSPACE_ID=default
+   ```
+
+   Use another workspace ID if needed, but use that same ID when registering the
+   account and creating an agent.
+
+2. In a terminal on the Gateway host, using the same operating-system user as
+   Gateway, create an isolated profile once and start Claude Code inside it:
+
+   ```bash
+   caam profile add claude work --auth-mode oauth
+   caam exec claude work
+   ```
+
+   Inside Claude Code, complete `/login` for the intended account, then `/exit`.
+   An existing isolated profile can be reused without creating it again.
+
+3. Verify that isolated account:
+
+   ```bash
+   caam profile verify claude work --json
+   ```
+
+   This contacts the provider to check the selected credential. Gateway requires
+   a successful result identifying the exact provider and profile with
+   `source: "isolated"`, `method: "active"`, and `outcome: "accepted"`.
+
+4. Open **Accounts**, enter the matching workspace ID, and use **Use an isolated
+   Claude account**. Enter `work`, choose **Claude subscription**, and click
+   **Register and verify**. For an existing isolated API-key profile, choose
+   **Saved API key**. Keys and tokens stay in the profile's workspace files.
+
+5. When creating an agent or configuring a pipeline agent task, choose the
+   profile in **Agent account**. Selection sets its workspace, Claude provider,
+   and SDK driver. The profile must be verified, unexpired, and out of cooldown.
+   Gateway verifies it again when starting the session.
+
+The selected account does not switch other sessions or the Gateway process's
+credentials. An unavailable selected profile fails the operation; it is not
+replaced by the Gateway's default account. Checkpoints retain the account ID
+and recovery verifies the same binding.
+
+### Project instructions and settings
+
+For selected accounts, the SDK uses `settingSources: []` to prevent filesystem
+credential settings from overriding the selected profile. User, project, and
+local settings, automatically loaded `CLAUDE.md` instructions, rules, skills,
+and filesystem hooks are therefore not loaded. Supply the intended project
+instructions through explicit context packs or the agent's `systemPrompt`.
+Gateway's programmatic tool approval still applies. Sessions using Gateway
+credentials retain their existing filesystem settings sources.
+
+### Registering and selecting an account through the API
+
+Use your normal administrative Gateway authentication for these requests.
+Register metadata:
+
+```http
+POST /accounts/profiles
+Content-Type: application/json
+
+{
+  "workspaceId": "default",
+  "provider": "claude",
+  "name": "work",
+  "authMode": "oauth_browser",
+  "credentialSource": "isolated"
+}
+```
+
+Read the created profile ID from `data.id`, then verify it:
+
+```http
+POST /accounts/profiles/{profileId}/verify
+```
+
+The response contains the updated profile in `data.profile`. Registration by
+itself leaves the profile unverified. An active cooldown remains in effect
+after successful verification.
+
+Pass that profile ID as `accountId` when creating the agent:
+
+```http
+POST /agents
+Content-Type: application/json
+
+{
+  "workingDirectory": "/data/projects/example",
+  "workspaceId": "default",
+  "provider": "claude",
+  "driver": "sdk",
+  "accountId": "prof_your_profile_id"
+}
+```
+
+Pipeline agent-task configuration accepts the same `accountId`. API responses,
+agent configuration, and checkpoints contain the non-sensitive profile ID;
+the resolved credential environment is private to the running driver.
+
+## Adding a Vault Account
 
 1. Open **Accounts** and click **Add Account**.
 2. Select the provider, authentication method, and saved profile name.
@@ -49,7 +167,7 @@ so a verified profile is not a guarantee of available quota or network access.
 | Status | Description | Action |
 |--------|-------------|--------|
 | Unlinked / Linked | Saved credentials have not passed verification | Complete login and verification |
-| Verified | Saved credentials passed verification and are available for selection | Activate or rotate to this account |
+| Verified | Saved credentials passed verification and are available for selection | Select an isolated account for a new agent, or activate a vault account |
 | Cooldown | Account is temporarily excluded from selection | Wait for the cooldown to end |
 | Expired | Gateway has a past credential-expiry timestamp | Update the exact saved credential and verify again |
 | Error | Verification or another account operation failed | Check the error and workspace configuration |
@@ -59,7 +177,10 @@ to the available set on the next profile, pool, or readiness read. An elapsed
 timer cannot verify an unlinked account or revive expired credentials.
 Reverification preserves an active cooldown.
 
-## Account Rotation
+## Vault Account Rotation
+
+Only vault profiles participate in activation and rotation pools. Isolated
+profiles are selected when creating agents and do not change the global login.
 
 ### Workspace execution
 
@@ -101,11 +222,13 @@ another account.
 
 ### Cooldowns and rate-limit recovery
 
-Setting a cooldown writes it through CAAM before publishing it in Gateway.
-The duration must be a whole number from 1 to 1440 minutes.
+Setting a vault profile's cooldown writes it through CAAM before publishing it
+in Gateway. An isolated profile's cooldown applies to Gateway session admission
+and does not modify a same-named vault account. The duration must be a whole
+number from 1 to 1440 minutes.
 
 The administrative endpoint
-`POST /api/v1/accounts/pools/{provider}/rate-limit?workspaceId={workspaceId}`
+`POST /accounts/pools/{provider}/rate-limit?workspaceId={workspaceId}`
 puts the current account into its pool's configured cooldown, then attempts
 rotation. It reports an error if cooldown or activation fails, or if no alternate
 account is available. A successfully applied cooldown remains in effect even
@@ -121,37 +244,41 @@ To remove a linked account:
 3. Confirm removal
 
 Removal deletes Gateway's profile metadata and clears the pool's active pointer
-if it referenced that profile. It does not delete CAAM vault credentials or
+if it referenced that profile. It does not delete CAAM credentials or
 revoke access at the provider. Use CAAM and the provider's account controls for
 those operations. Past session data is retained.
 
-Renaming a Gateway profile changes the vault entry it refers to. It clears the
-profile's verification and active pointer; verify the new saved name before
-using it. It does not rename the entry in CAAM.
+Renaming a Gateway profile changes the name it refers to within its credential
+source. It clears the profile's verification and active pointer; verify the new
+saved name before using it. It does not rename the entry in CAAM.
 
 ## Security Considerations
 
 Gateway stores account metadata; credential files remain in the selected
-workspace and CAAM vault. Protect the workspace's filesystem, container access,
-and provider accounts. Use the provider dashboard to monitor usage, revoke
-access, or rotate a compromised key. Deleting Gateway metadata does not perform
-those provider operations.
+workspace's CAAM vault or isolated profile. Protect the workspace's filesystem,
+container access, and provider accounts. Use the provider dashboard to monitor
+usage, revoke access, or rotate a compromised key. Deleting Gateway metadata
+does not perform those provider operations.
 
 ## Troubleshooting
 
 ### Verification fails
 
-Run `caam validate <provider> <profile> --json` in the configured workspace.
-Check that the exact profile exists in the vault and contains the intended
-credential. Update or reauthenticate that saved entry, then complete Gateway's
-verification again. Logging in to a different profile does not verify this one.
+For a vault profile, run `caam validate <provider> <profile> --json` in the
+configured workspace. For an isolated Claude profile, run
+`caam profile verify claude <profile> --json`. Check that the exact name exists
+in that source and contains the intended credential. Update or reauthenticate
+that entry, then verify it in Gateway again. Logging in to a different profile
+does not verify this one.
 
 ### CAAM is unavailable or the workspace is rejected
 
 Check the configured execution mode, the local workspace binding, or the
 workspace container's CAAM installation. Local execution accepts only
 `CAAM_LOCAL_WORKSPACE_ID`; Docker execution requires a working matching
-container. Restart Gateway after changing execution configuration.
+container. Isolated accounts selected for native Claude SDK agents require
+local execution on the Gateway host. Restart Gateway after changing execution
+configuration.
 
 ### Activation or rotation fails
 

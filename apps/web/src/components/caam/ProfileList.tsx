@@ -202,6 +202,9 @@ function ProfileCard({
             </h4>
             <p className="text-xs text-gray-500 dark:text-gray-400">
               {AUTH_MODE_LABELS[profile.authMode]}
+              {profile.credentialSource === "isolated"
+                ? " · Isolated runtime profile"
+                : " · Vault account"}
             </p>
           </div>
         </div>
@@ -237,19 +240,22 @@ function ProfileCard({
                 }}
               />
               <div className="absolute right-0 mt-1 w-36 bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 py-1 z-20">
-                {profile.status === "verified" && !isActive && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMenu(false);
-                      onActivate();
-                    }}
-                    className="w-full text-left px-3 py-2 text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"
-                  >
-                    Set as Active
-                  </button>
-                )}
-                {(profile.status === "unlinked" ||
+                {profile.credentialSource !== "isolated" &&
+                  profile.status === "verified" &&
+                  !isActive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMenu(false);
+                        onActivate();
+                      }}
+                      className="w-full text-left px-3 py-2 text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"
+                    >
+                      Set as Active
+                    </button>
+                  )}
+                {(profile.credentialSource === "isolated" ||
+                  profile.status === "unlinked" ||
                   profile.status === "expired" ||
                   profile.status === "error") && (
                   <button
@@ -260,9 +266,11 @@ function ProfileCard({
                     }}
                     className="w-full text-left px-3 py-2 text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"
                   >
-                    {profile.status === "unlinked"
-                      ? "Link Account"
-                      : "Re-authenticate"}
+                    {profile.credentialSource === "isolated"
+                      ? "Verify profile"
+                      : profile.status === "unlinked"
+                        ? "Link Account"
+                        : "Re-authenticate"}
                   </button>
                 )}
                 <button
@@ -490,8 +498,9 @@ export function ProfileList({
                     key={profile.id}
                     profile={profile}
                     isActive={
-                      activeProfileId === profile.id ||
-                      (!activeProfileId && activeProfile?.id === profile.id)
+                      profile.credentialSource !== "isolated" &&
+                      (activeProfileId === profile.id ||
+                        (!activeProfileId && activeProfile?.id === profile.id))
                     }
                     onActivate={() => handleActivate(profile)}
                     onDelete={() => setDeleteConfirm(profile)}

@@ -1201,6 +1201,79 @@ describe("Claude SDK isolated account execution", () => {
     expect(exposed).not.toContain("ANTHROPIC_API_KEY");
   });
 
+  it("keeps account credentials private while preserving gateway tool approvals", async () => {
+    const calls: Parameters<ClaudeQuery>[0][] = [];
+    const approvals: boolean[] = [];
+    const selected = environment(account.accountId);
+    selected.set["ANTHROPIC_API_KEY"] = "selected-account-secret";
+    driver = new ClaudeSDKDriver(
+      { ...createDriverOptions("sdk"), stallThresholdMs: 0 },
+      {
+        apiKey: "unrelated-host-api-key",
+        resolveAccountEnvironment: async () => selected,
+        query: (args) => {
+          calls.push(args);
+          return stream([result()]);
+        },
+        authorizeTool: async ({ permissionPrompt }) => {
+          approvals.push(permissionPrompt);
+          return { allowed: false, reason: "Gateway policy denied the tool" };
+        },
+      },
+    );
+    await driver.spawn({ ...config, ...account });
+    await driver.send(config.id, "Work with the selected account");
+    await waitFor(driver, "idle");
+    const options = calls[0]!.options;
+    // User/project/local settings can replace authentication in -p mode.
+    // Keep the credential only in the isolated environment, never --settings.
+    expect(options.settingSources).toEqual([]);
+    expect(options.settings).toBeUndefined();
+    expect(options.extraArgs).toBeUndefined();
+    expect(options.env).toMatchObject(selected.set);
+    expect(options.env!["ANTHROPIC_AUTH_TOKEN"]).toBeUndefined();
+    expect(options.env!["CLAUDE_CODE_OAUTH_TOKEN"]).toBeUndefined();
+    expect(options.permissionMode).toBe("default");
+    expect(options.allowDangerouslySkipPermissions).not.toBe(true);
+    expect(options.systemPrompt).toMatchObject({
+      type: "preset",
+      preset: "claude_code",
+      append: config.systemPrompt,
+    });
+    const signal = new AbortController().signal;
+    expect(options.hooks?.PreToolUse?.[0]?.onFailure).toBe("block");
+    const hook = options.hooks!.PreToolUse![0]!.hooks[0]!;
+    expect(
+      await hook(
+        {
+          hook_event_name: "PreToolUse",
+          session_id: sessionId,
+          transcript_path: "/tmp/transcript",
+          cwd: "/tmp",
+          tool_name: "Bash",
+          tool_input: { command: "blocked" },
+          tool_use_id: "tool",
+        },
+        "tool",
+        { signal },
+      ),
+    ).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+    expect(
+      await options.canUseTool!(
+        "Bash",
+        { command: "blocked" },
+        {
+          signal,
+          toolUseID: "tool",
+        },
+      ),
+    ).toMatchObject({ behavior: "deny" });
+    expect(approvals).toEqual([false, true]);
+    expect(JSON.stringify(await driver.getState(config.id))).not.toContain(
+      "selected-account-secret",
+    );
+  });
+
   it("revalidates at spawn and rejects a profile revoked after readiness", async () => {
     let available = true;
     let queries = 0;

@@ -350,6 +350,7 @@ function AgentTaskFields({
       workingDirectory: config.workingDirectory ?? "",
     }),
     workspaceId: config.workspaceId ?? "",
+    accountId: config.accountId ?? "",
     routingEnabled: config.routing?.enabled ?? false,
     taskType: config.routing?.taskType ?? "",
     pinDriver: Boolean(config.driver),
@@ -388,6 +389,7 @@ function AgentTaskFields({
             "model",
             "workingDirectory",
             "workspaceId",
+            "accountId",
             "routing",
           ])
             delete updated[field];

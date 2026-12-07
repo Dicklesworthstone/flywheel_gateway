@@ -8,6 +8,8 @@ const SpawnConfigSchema = z.object({
   workingDirectory: z.string().min(1),
   /** Workspace identity used by routing and cost controls */
   workspaceId: z.string().min(1).optional(),
+  /** Verified isolated CAAM profile for this workspace's native Claude SDK session */
+  accountId: z.string().trim().min(1).max(500).optional(),
   /** Explicit choices remain pins when new-session routing is enabled */
   provider: z.enum(["claude", "codex", "gemini"]).optional(),
   model: z.string().min(1).optional(),
@@ -42,6 +44,7 @@ const SpawnedAgentSchema = z.object({
   driver: z.string(),
   provider: z.enum(["claude", "codex", "gemini"]),
   model: z.string(),
+  accountId: z.string().optional(),
   routingDecisionId: z.string().optional(),
   links: z.object({
     self: z.string().url(),
@@ -103,6 +106,8 @@ const AgentDetailSchema = z.object({
   lastActivityAt: z.string().datetime(),
   config: z.object({
     workingDirectory: z.string(),
+    workspaceId: z.string(),
+    accountId: z.string().optional(),
     timeout: z.number(),
     maxTokens: z.number(),
     pty: z.boolean(),

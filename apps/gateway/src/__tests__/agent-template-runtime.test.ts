@@ -18,7 +18,7 @@ async function runTemplateScenario(
       "--eval",
       `
       import assert from "node:assert/strict";
-      import { Hono } from "hono";
+      const { Hono } = await import(${JSON.stringify(import.meta.resolve("hono"))});
       import { ClaudeSDKDriver, createDriverOptions, DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
       const { getManagedAgent, listAgents, _clearAgentsForTest } = await import(${JSON.stringify(moduleUrl("services/agent.ts"))});
       const { createAgentTemplate, getAgentTemplate, listAgentTemplates } = await import(${JSON.stringify(moduleUrl("services/templates-library.service.ts"))});
@@ -131,6 +131,23 @@ test("agent preset HTTP instantiation creates a real queryable SDK agent with th
     assert.equal(agentCount(), 1);
     assert.equal(spawnCalls, 1);
     assert.equal(getAgentTemplate("agt_tpl_refactor").usageCount, 1);
+  `);
+});
+
+test("agent presets preserve account admission and never replace an unavailable selection with gateway credentials", async () => {
+  await runTemplateScenario(`
+    const { createProfile, markVerified } = await import(${JSON.stringify(new URL("../caam/account.service.ts", import.meta.url).href)});
+    const profile = await createProfile({ workspaceId: "account-workspace", provider: "claude",
+      name: "preset-account", authMode: "oauth_browser", credentialSource: "isolated" });
+    await markVerified(profile.id);
+    for (const accountId of ["missing-account", profile.id]) {
+      const response = await instantiate({ accountId, workspaceId: "different-workspace" });
+      const body = await readBody(response, 409);
+      assert.equal(body.error.code, "PROFILE_SCOPE_MISMATCH");
+    }
+    assert.equal(spawnCalls, 0);
+    assert.equal(agentCount(), 0);
+    assert.equal(getAgentTemplate("agt_tpl_refactor").usageCount, 0);
   `);
 });
 

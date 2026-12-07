@@ -1,4 +1,5 @@
 import type { AgentRoutingOptions } from "@flywheel/shared/schemas";
+import { useProfiles } from "../../hooks/useCAAM";
 
 export type SessionDriver = "sdk" | "acp" | "tmux" | "ntm";
 export type SessionProvider = "claude" | "codex" | "gemini";
@@ -9,6 +10,7 @@ export interface NewSessionOptions {
   model: string;
   workingDirectory: string;
   workspaceId: string;
+  accountId: string;
   routingEnabled: boolean;
   taskType: string;
   pinDriver: boolean;
@@ -31,6 +33,7 @@ export function createNewSessionOptions(
     workingDirectory: "/data/projects",
     ...defaults,
     workspaceId: "",
+    accountId: "",
     routingEnabled: false,
     taskType: "",
     pinDriver: false,
@@ -45,6 +48,7 @@ export function buildNewSessionConfig(
 ): {
   workingDirectory?: string;
   workspaceId?: string;
+  accountId?: string;
   driver?: SessionDriver;
   provider?: SessionProvider;
   model?: string;
@@ -54,18 +58,28 @@ export function buildNewSessionConfig(
   const workspaceId = value.workspaceId.trim();
   const model = value.model.trim();
   const taskType = value.taskType.trim();
+  const accountId = value.accountId.trim();
   if (options.requireWorkingDirectory && !workingDirectory) {
     throw new Error("A working directory is required to create an agent.");
   }
   if (value.routingEnabled && value.pinModel && !model) {
     throw new Error("Enter a model name or turn off the model pin.");
   }
+  if (
+    accountId &&
+    (!workspaceId || value.driver !== "sdk" || value.provider !== "claude")
+  ) {
+    throw new Error(
+      "An isolated account requires its workspace ID and the Claude SDK driver.",
+    );
+  }
   return {
     ...(workingDirectory && { workingDirectory }),
     ...(workspaceId && { workspaceId }),
-    ...((!value.routingEnabled || value.pinDriver) &&
+    ...(accountId && { accountId }),
+    ...((accountId || !value.routingEnabled || value.pinDriver) &&
       value.driver && { driver: value.driver }),
-    ...((!value.routingEnabled || value.pinProvider) &&
+    ...((accountId || !value.routingEnabled || value.pinProvider) &&
       value.provider && { provider: value.provider }),
     ...((!value.routingEnabled || value.pinModel) && model && { model }),
     ...(value.routingEnabled && {
@@ -90,10 +104,21 @@ export function NewSessionFields({
   allowGatewayDefaults?: boolean;
   workspacePlaceholder?: string;
 }) {
+  const { data: profiles, error: profileError } = useProfiles({
+    provider: "claude",
+    credentialSource: "isolated",
+  });
+  const isolatedProfiles =
+    profiles?.filter((profile) => profile.credentialSource === "isolated") ??
+    [];
   const driverSelection =
-    value.routingEnabled && !value.pinDriver ? "" : value.driver;
+    value.routingEnabled && !value.pinDriver && !value.accountId
+      ? ""
+      : value.driver;
   const providerSelection =
-    value.routingEnabled && !value.pinProvider ? "" : value.provider;
+    value.routingEnabled && !value.pinProvider && !value.accountId
+      ? ""
+      : value.provider;
   return (
     <fieldset
       disabled={disabled}
@@ -135,6 +160,7 @@ export function NewSessionFields({
         <select
           value={driverSelection}
           aria-label="Agent driver"
+          disabled={Boolean(value.accountId)}
           onChange={(event) =>
             onChange({
               ...value,
@@ -161,6 +187,7 @@ export function NewSessionFields({
         <select
           value={providerSelection}
           aria-label="Model provider"
+          disabled={Boolean(value.accountId)}
           onChange={(event) =>
             onChange({
               ...value,
@@ -221,12 +248,58 @@ export function NewSessionFields({
         <input
           type="text"
           value={value.workspaceId}
+          disabled={Boolean(value.accountId)}
           onChange={(event) =>
             onChange({ ...value, workspaceId: event.target.value })
           }
           placeholder={workspacePlaceholder}
           aria-label="New session workspace ID"
         />
+        <select
+          aria-label="Agent account"
+          value={value.accountId}
+          onChange={(event) => {
+            const profile = isolatedProfiles.find(
+              (entry) => entry.id === event.target.value,
+            );
+            onChange(
+              profile
+                ? {
+                    ...value,
+                    accountId: profile.id,
+                    workspaceId: profile.workspaceId,
+                    provider: "claude",
+                    driver: "sdk",
+                    pinProvider: true,
+                    pinDriver: true,
+                    model:
+                      value.provider === "claude"
+                        ? value.model
+                        : "claude-sonnet-4-20250514",
+                  }
+                : { ...value, accountId: "" },
+            );
+          }}
+        >
+          <option value="">Gateway credentials</option>
+          {value.accountId &&
+            !isolatedProfiles.some(
+              (profile) => profile.id === value.accountId,
+            ) && (
+              <option value={value.accountId}>
+                Selected account (unavailable)
+              </option>
+            )}
+          {isolatedProfiles.map((profile) => (
+            <option
+              key={profile.id}
+              value={profile.id}
+              disabled={profile.status !== "verified"}
+            >
+              {profile.name} · {profile.workspaceId} ({profile.status})
+            </option>
+          ))}
+        </select>
         {value.routingEnabled && (
           <input
             type="text"
@@ -240,6 +313,13 @@ export function NewSessionFields({
           />
         )}
       </div>
+      <p className="muted">
+        Register an isolated Claude profile on Accounts to run with that
+        subscription. Selecting it sets the session workspace and SDK driver.
+        {value.accountId &&
+          " Repository Claude settings and CLAUDE.md files are not loaded automatically for selected accounts. Supply required instructions through a preset, system prompt, or context pack."}
+        {profileError && " Account profiles could not be loaded."}
+      </p>
     </fieldset>
   );
 }

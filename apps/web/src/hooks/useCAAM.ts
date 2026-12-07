@@ -35,6 +35,7 @@ export interface AccountProfile {
   provider: ProviderId;
   name: string;
   authMode: AuthMode;
+  credentialSource?: "vault" | "isolated";
   status: ProfileStatus;
   statusMessage?: string;
   healthScore?: number;
@@ -348,17 +349,27 @@ export function useByoaStatus(
 export function useProfiles(options?: {
   workspaceId?: string;
   provider?: ProviderId;
+  credentialSource?: "vault" | "isolated";
   status?: ProfileStatus[];
 }): UseQueryResult<AccountProfile[]> {
   const params = new URLSearchParams();
   if (options?.workspaceId) params.set("workspaceId", options.workspaceId);
   if (options?.provider) params.set("provider", options.provider);
+  if (options?.credentialSource) {
+    params.set("credentialSource", options.credentialSource);
+  }
   if (options?.status) params.set("status", options.status.join(","));
   const query = params.toString() ? `?${params.toString()}` : "";
 
   let filtered = mockProfiles;
   if (options?.provider) {
     filtered = filtered.filter((p) => p.provider === options.provider);
+  }
+  if (options?.credentialSource) {
+    const credentialSource = options.credentialSource;
+    filtered = filtered.filter(
+      (profile) => (profile.credentialSource ?? "vault") === credentialSource,
+    );
   }
   if (options?.status) {
     const statusFilter = options.status;
@@ -368,6 +379,7 @@ export function useProfiles(options?: {
   return useQuery(`/profiles${query}`, filtered, [
     options?.workspaceId,
     options?.provider,
+    options?.credentialSource,
     options?.status?.join(","),
   ]);
 }
@@ -440,6 +452,7 @@ export function useCreateProfile() {
       provider: ProviderId;
       name: string;
       authMode: AuthMode;
+      credentialSource?: "vault" | "isolated";
       labels?: string[];
     }): Promise<AccountProfile> => {
       setIsLoading(true);
@@ -566,8 +579,55 @@ export function useDeleteProfile() {
 }
 
 /**
- * Hook to activate a profile.
+ * Verify the exact saved identity before offering it for agent creation.
  */
+export function useVerifyProfile() {
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const mockMode = useUiStore((state) => state.mockMode);
+  const verify = useCallback(
+    async (profileId: string): Promise<AccountProfile> => {
+      setIsLoading(true);
+      setError(null);
+      try {
+        if (mockMode)
+          throw new Error("Profile verification requires a live gateway.");
+        const result = await fetchAPI<{ profile: AccountProfile }>(
+          `/profiles/${encodeURIComponent(profileId)}/verify`,
+          { method: "POST" },
+        );
+        if (
+          result.profile.id !== profileId ||
+          result.profile.status !== "verified"
+        ) {
+          if (
+            result.profile.id === profileId &&
+            result.profile.status === "cooldown"
+          ) {
+            throw new Error(
+              "The profile was verified but is still in cooldown. Wait for its cooldown to expire before starting an agent.",
+            );
+          }
+          throw new Error("The gateway did not verify the selected profile.");
+        }
+        return result.profile;
+      } catch (cause) {
+        const failure =
+          cause instanceof Error
+            ? cause
+            : new Error("Profile verification failed");
+        setError(failure);
+        throw failure;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [mockMode],
+  );
+  return { verify, isLoading, error };
+}
+
+/** Activate a vault profile for external CLI use. */
 export function useActivateProfile() {
   "use no memo";
 

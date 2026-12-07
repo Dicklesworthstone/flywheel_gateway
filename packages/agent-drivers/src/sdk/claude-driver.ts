@@ -607,10 +607,11 @@ export class ClaudeSDKDriver extends BaseDriver {
       abortController: controller,
       includePartialMessages: this.streaming,
       executable: "bun",
-      // Preserve Claude Code's tools, project instructions, managed permission
-      // rules and installed hooks. Never enable bypassPermissions.
+      // Filesystem settings can override inherited authentication. Selected
+      // accounts use SDK isolation mode; gateway hooks and native managed
+      // policy still apply. Unbound sessions retain repository settings.
       tools: { type: "preset", preset: "claude_code" },
-      settingSources: ["user", "project", "local"],
+      settingSources: session.environment ? [] : ["user", "project", "local"],
       permissionMode: "default",
       systemPrompt: {
         type: "preset",

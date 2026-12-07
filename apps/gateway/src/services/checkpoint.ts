@@ -944,6 +944,9 @@ export async function restoreManagedCheckpoint(
               ...(source.config.workspaceId !== undefined && {
                 workspaceId: source.config.workspaceId,
               }),
+              ...(source.config.accountId !== undefined && {
+                accountId: source.config.accountId,
+              }),
             }
           : undefined);
       if (!config) {
@@ -1012,13 +1015,14 @@ export async function restoreManagedCheckpoint(
           );
         }
         if (
-          checkpoint.agentConfig &&
-          (checkpoint.agentConfig.driver !== source.driverType ||
-            checkpoint.agentConfig.provider !== source.config.provider)
+          (checkpoint.agentConfig &&
+            (checkpoint.agentConfig.driver !== source.driverType ||
+              checkpoint.agentConfig.provider !== source.config.provider)) ||
+          checkpoint.agentConfig?.accountId !== source.config.accountId
         ) {
           throw new CheckpointError(
             "CHECKPOINT_RESTORE_UNSUPPORTED",
-            "The checkpoint's driver or provider does not match the live agent",
+            "The checkpoint's driver, provider, or account does not match the live agent",
           );
         }
 

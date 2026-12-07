@@ -19,12 +19,44 @@ function connect(
   options: {
     reject?: boolean;
     preset?: "success" | "rejected" | "unconfirmed";
+    account?: boolean;
   } = {},
 ) {
   const creations: Record<string, unknown>[] = [];
   globalThis.fetch = mock(
     async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
+      if (url.startsWith("/api/accounts/profiles") && options.account) {
+        expect(url).toContain("credentialSource=isolated");
+        return Response.json({
+          data: [
+            {
+              id: "isolated-work",
+              credentialSource: "isolated",
+              provider: "claude",
+              workspaceId: "account-workspace",
+              name: "Work isolated",
+              status: "verified",
+            },
+            {
+              id: "vault-work",
+              credentialSource: "vault",
+              provider: "claude",
+              workspaceId: "account-workspace",
+              name: "Same-name vault",
+              status: "verified",
+            },
+            {
+              id: "cooling",
+              credentialSource: "isolated",
+              provider: "claude",
+              workspaceId: "account-workspace",
+              name: "Cooling account",
+              status: "cooldown",
+            },
+          ],
+        });
+      }
       if (url === "/api/templates/agents" && options.preset) {
         return Response.json({
           data: [{ id: "coding-preset", name: "Coding preset" }],
@@ -122,6 +154,52 @@ afterEach(() => {
 });
 
 describe("Agent creation routing opt-in", () => {
+  test("selecting an isolated account binds its workspace and SDK backend for direct and preset creation", async () => {
+    const creations = connect({ account: true, preset: "success" });
+    const view = renderAgents();
+    await waitFor(() =>
+      expect(
+        view.getByText("Work isolated · account-workspace (verified)"),
+      ).toBeDefined(),
+    );
+    expect(view.queryByText("Same-name vault")).toBeNull();
+    expect(
+      (
+        view.getByText(
+          "Cooling account · account-workspace (cooldown)",
+        ) as HTMLOptionElement
+      ).disabled,
+    ).toBe(true);
+    fireEvent.change(view.getByLabelText("Agent account"), {
+      target: { value: "isolated-work" },
+    });
+    expect(
+      (view.getByLabelText("New session workspace ID") as HTMLInputElement)
+        .value,
+    ).toBe("account-workspace");
+    expect(
+      (view.getByLabelText("Agent driver") as HTMLSelectElement).disabled,
+    ).toBe(true);
+    expect(
+      (view.getByLabelText("Model provider") as HTMLSelectElement).disabled,
+    ).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: "Spawn Agent" }));
+    await waitFor(() => expect(creations.length).toBe(1));
+    expect(creations[0]).toMatchObject({
+      accountId: "isolated-work",
+      workspaceId: "account-workspace",
+      driver: "sdk",
+      provider: "claude",
+    });
+    fireEvent.click(view.getByRole("button", { name: /Coding preset/ }));
+    await waitFor(() => expect(creations.length).toBe(2));
+    expect(creations[1]).toMatchObject({
+      accountId: "isolated-work",
+      workspaceId: "account-workspace",
+      driver: "sdk",
+    });
+  });
+
   test("preserves the existing creation defaults when routing is off", async () => {
     const creations = connect();
     const view = renderAgents();

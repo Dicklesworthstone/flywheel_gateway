@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   type ActivityState,
   type Agent,
+  type AgentAccountBinding,
   type AgentConfig,
   type AgentDriver,
   type AgentDriverType,
@@ -31,6 +32,11 @@ import type {
   HandoffDeliveryReceipt,
 } from "@flywheel/shared/types";
 import { eq, notInArray } from "drizzle-orm";
+import {
+  AccountOperationError,
+  getProfile,
+  isProfileAvailable,
+} from "../caam/account.service";
 import { registerDrivers } from "../config/drivers";
 import { agents as agentsTable, db, sqlite } from "../db";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
@@ -704,14 +710,27 @@ async function refreshAgentRecord(
 async function getDriver(
   preferredOverride?: AgentDriverType,
   provider?: ModelProvider,
+  account?: AgentAccountBinding,
 ): Promise<AgentDriver> {
   registerDrivers();
   const preferredType = preferredOverride ?? getConfig().agent.defaultDriver;
-  const result = await selectDriver({
-    preferredType,
-    ...(provider && { provider }),
-  });
-  return result.driver;
+  try {
+    const result = await selectDriver({
+      preferredType,
+      ...(provider && { provider }),
+      ...(account && { account, allowFallback: false }),
+    });
+    return result.driver;
+  } catch (error) {
+    if (account) {
+      throw new AccountOperationError(
+        "PROFILE_NOT_READY",
+        "The selected isolated account is unavailable. Verify it in Accounts and check the gateway's local CAAM configuration.",
+        409,
+      );
+    }
+    throw error;
+  }
 }
 
 const routingProviders: Record<ModelProvider, RoutingModelProvider> = {
@@ -731,7 +750,14 @@ async function getRoutingDriver(
   pinnedDriver: AgentDriverType | undefined,
   requiresUsageAccounting: boolean,
   requiresSystemPrompt: boolean,
+  account?: AgentAccountBinding,
 ): Promise<AgentDriver> {
+  if (account && provider !== account.provider) {
+    throw new AgentError(
+      "MODEL_ROUTING_UNAVAILABLE",
+      "The selected account cannot execute a different provider's model",
+    );
+  }
   // SDK and the configured ACP adapter execute Claude. NTM verifies the
   // requested provider/model in its new-pane receipt, and tmux passes --model
   // to that provider's CLI. Neither terminal backend reports billable usage.
@@ -772,6 +798,7 @@ async function getRoutingDriver(
           preferredType: type,
           allowFallback: false,
           provider,
+          ...(account && { account }),
           ...(requiresUsageAccounting && {
             requiredCapabilities: ["usageAccounting" as const],
           }),
@@ -1078,6 +1105,9 @@ export async function captureAgentCheckpointState(
         driver: record.agent.driverType,
         ...(record.agent.config.workspaceId !== undefined && {
           workspaceId: record.agent.config.workspaceId,
+        }),
+        ...(record.agent.config.accountId !== undefined && {
+          accountId: record.agent.config.accountId,
         }),
         ...(record.agent.config.systemPrompt !== undefined && {
           systemPrompt: record.agent.config.systemPrompt,
@@ -2481,6 +2511,7 @@ function generateAgentId(): string {
 export async function spawnAgent(config: {
   workingDirectory: string;
   workspaceId?: string;
+  accountId?: string;
   agentId?: string;
   name?: string;
   provider?: ModelProvider;
@@ -2511,6 +2542,7 @@ export async function spawnAgent(config: {
   driver: string;
   provider: ModelProvider;
   model: string;
+  accountId?: string;
   routingDecisionId?: string;
 }> {
   const log = getLogger();
@@ -2567,6 +2599,54 @@ export async function spawnAgent(config: {
   let requestedModel =
     config.model ?? defaultModelsByProvider[requestedProvider] ?? "sonnet-4";
   const workspaceId = config.workspaceId ?? config.workingDirectory;
+  const accountId = config.accountId ?? config.recoverySource?.accountId;
+  let account: AgentAccountBinding | undefined;
+  if (accountId !== undefined) {
+    const profile = await getProfile(accountId);
+    if (
+      !profile ||
+      profile.workspaceId !== workspaceId ||
+      profile.provider !== requestedProvider
+    ) {
+      throw new AccountOperationError(
+        "PROFILE_SCOPE_MISMATCH",
+        "Select an account belonging to this workspace and provider",
+        409,
+      );
+    }
+    if (
+      profile.credentialSource !== "isolated" ||
+      profile.provider !== "claude" ||
+      (config.driver !== undefined && config.driver !== "sdk") ||
+      (config.recoveryDriver !== undefined &&
+        config.recoveryDriver.driverType !== "sdk")
+    ) {
+      throw new AccountOperationError(
+        "PROFILE_NOT_READY",
+        "Account-bound execution requires an isolated Claude profile and the SDK driver",
+        409,
+      );
+    }
+    if (!isProfileAvailable(profile)) {
+      throw new AccountOperationError(
+        "PROFILE_NOT_READY",
+        "Verify the selected isolated profile and wait for any cooldown to expire before starting an agent",
+        409,
+      );
+    }
+    if (
+      config.recoverySource?.accountId !== undefined &&
+      config.recoverySource.accountId !== accountId
+    ) {
+      throw new AccountOperationError(
+        "PROFILE_SCOPE_MISMATCH",
+        "Recovery must preserve the source agent's account binding",
+        409,
+      );
+    }
+    account = { accountId, workspaceId, provider: profile.provider };
+  }
+  const requestedDriver = account ? "sdk" : config.driver;
   const candidateDrivers = new Map<string, Promise<AgentDriver>>();
   const resolveCandidateDriver = (
     provider: ModelProvider,
@@ -2577,9 +2657,10 @@ export async function spawnAgent(config: {
     if (!pending) {
       pending = getRoutingDriver(
         provider,
-        config.driver,
+        requestedDriver,
         accounting,
         Boolean(config.systemPrompt),
+        account,
       );
       candidateDrivers.set(key, pending);
     }
@@ -2613,12 +2694,13 @@ export async function spawnAgent(config: {
           // Only caller-supplied choices are pins. Runtime defaults remain eligible
           // for policy selection. A model-only pin also pins its resolved provider.
           pins: {
-            ...((config.provider !== undefined ||
+            ...((account !== undefined ||
+              config.provider !== undefined ||
               config.model !== undefined) && {
               provider: routingProviders[requestedProvider],
             }),
             ...(config.model !== undefined && { model: config.model }),
-            ...(config.driver !== undefined && { driver: config.driver }),
+            ...(requestedDriver !== undefined && { driver: requestedDriver }),
           },
         },
         async (candidate) => {
@@ -2683,6 +2765,13 @@ export async function spawnAgent(config: {
     );
   }
   const { provider, model, requiresUsageAccounting } = costAdmission;
+  if (account && provider !== account.provider) {
+    throw new AccountOperationError(
+      "PROFILE_SCOPE_MISMATCH",
+      "Cost admission cannot change the selected account's provider",
+      409,
+    );
+  }
 
   // Admission can yield to another spawn using this ID. Claim lifecycle state
   // only after checking again, before the next asynchronous operation.
@@ -2710,6 +2799,7 @@ export async function spawnAgent(config: {
     model,
     workingDirectory: config.workingDirectory,
     workspaceId,
+    ...(account && { accountId: account.accountId }),
     ...(config.systemPrompt && { systemPrompt: config.systemPrompt }),
     ...(config.maxTokens && { maxTokens: config.maxTokens }),
     providerOptions: {
@@ -2723,7 +2813,7 @@ export async function spawnAgent(config: {
     drv =
       config.recoveryDriver ??
       drv ??
-      (await getDriver(config.driver, provider));
+      (await getDriver(requestedDriver, provider, account));
     requireUsageAccounting(drv, requiresUsageAccounting);
     if (config.initialCheckpoint && !drv.applyCheckpoint) {
       throw new Error(
@@ -2734,7 +2824,8 @@ export async function spawnAgent(config: {
     if (
       savedConfig &&
       (savedConfig.provider !== provider ||
-        savedConfig.driver !== drv.driverType)
+        savedConfig.driver !== drv.driverType ||
+        savedConfig.accountId !== accountId)
     ) {
       throw new Error(
         "Checkpoint recovery requires the original provider and driver",
@@ -2879,6 +2970,7 @@ export async function spawnAgent(config: {
       driver: agent.driverType,
       provider: agent.config.provider,
       model: agent.config.model,
+      ...(account && { accountId: account.accountId }),
       ...(routingDecision && { routingDecisionId: routingDecision.id }),
     };
   } catch (error) {
@@ -3001,6 +3093,7 @@ export async function spawnAgent(config: {
       throw failure;
     }
     if (error instanceof CheckpointError) throw error;
+    if (error instanceof AccountOperationError) throw error;
     if (error instanceof AgentError) throw error;
     throw new AgentError("SPAWN_FAILED", `Failed to spawn agent: ${error}`);
   }
@@ -3149,6 +3242,7 @@ export async function getAgent(agentId: string): Promise<{
   config: {
     workingDirectory: string;
     workspaceId: string;
+    accountId?: string;
     provider?: ModelProvider;
     model?: string;
     timeout: number;
@@ -3185,6 +3279,7 @@ export async function getAgent(agentId: string): Promise<{
     config: {
       workingDirectory: agent.config.workingDirectory,
       workspaceId: agent.config.workspaceId ?? agent.config.workingDirectory,
+      ...(agent.config.accountId && { accountId: agent.config.accountId }),
       provider: agent.config.provider,
       model: agent.config.model,
       timeout: record.timeout,

@@ -8,6 +8,7 @@ import { AgentRoutingOptionsSchema } from "@flywheel/shared/schemas";
 import { type Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
+import { AccountOperationError } from "../caam/account.service";
 import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import { isAlive } from "../models/agent-state";
@@ -66,6 +67,7 @@ const MAX_CSV_ITEMS = 50;
 const SpawnRequestSchema = z.object({
   workingDirectory: z.string().min(1),
   workspaceId: z.string().min(1).optional(),
+  accountId: z.string().trim().min(1).max(500).optional(),
   agentId: z.string().min(1).optional(),
   provider: z.enum(["claude", "codex", "gemini"]).optional(),
   model: z.string().min(1).optional(),
@@ -102,6 +104,10 @@ function safeParseInt(value: string | undefined, defaultValue: number): number {
 
 function handleAgentError(error: unknown, c: Context) {
   const log = getLogger();
+
+  if (error instanceof AccountOperationError) {
+    return sendError(c, error.code, error.message, error.status);
+  }
 
   if (error instanceof ContextPackError) {
     return sendError(c, error.code, error.message, error.status);
@@ -168,6 +174,7 @@ agents.post("/", async (c) => {
     const result = await spawnAgent({
       workingDirectory: validated.workingDirectory,
       ...(validated.workspaceId && { workspaceId: validated.workspaceId }),
+      ...(validated.accountId && { accountId: validated.accountId }),
       ...(validated.agentId && { agentId: validated.agentId }),
       ...(validated.provider && { provider: validated.provider }),
       ...(validated.model && { model: validated.model }),

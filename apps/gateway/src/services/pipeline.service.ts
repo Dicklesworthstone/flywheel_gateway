@@ -1413,6 +1413,7 @@ async function executeAgentTask(
   const contextPackOwner = Symbol("pipeline-task-context");
   if (config.contextPack) spawnConfig.contextPackOwner = contextPackOwner;
   if (workspaceId) spawnConfig.workspaceId = workspaceId;
+  if (config.accountId !== undefined) spawnConfig.accountId = config.accountId;
   if (config.routing) spawnConfig.routing = config.routing;
   if (config.provider) spawnConfig.provider = config.provider;
   if (config.model) spawnConfig.model = config.model;

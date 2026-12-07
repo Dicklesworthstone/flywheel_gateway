@@ -2856,30 +2856,43 @@ describe("Pipeline agent tasks", () => {
     expect(getRun(run.id)?.context["answer"]).toBe("part ".repeat(1200));
   });
 
-  test("passes routing and explicit pins into execution with configured workspace precedence", async () => {
+  test("passes routing and explicit account pins into execution with configured workspace precedence", async () => {
     const routing = {
       enabled: true,
       taskType: "coding",
       agentTags: { team: "release" },
     };
+    spawn.mockResolvedValue({
+      ...spawnResult,
+      provider: "claude",
+      driver: "sdk",
+    });
     const run = await runPipeline(
       createTaskPipeline({
         workspaceId: "configured-workspace",
+        accountId: "selected-isolated-profile",
         routing,
-        provider: "codex",
+        provider: "claude",
         model: "pipeline-test-model",
-        driver: "acp",
+        driver: "sdk",
       }).id,
-      { params: { workspaceId: "run-workspace", topic: "routing" } },
+      {
+        params: {
+          workspaceId: "run-workspace",
+          accountId: "untrusted-trigger-account",
+          topic: "routing",
+        },
+      },
     );
     await waitUntil(() => send.mock.calls.length === 1);
     expect(spawn.mock.calls[0]?.[0]).toMatchObject({
       workingDirectory: "/tmp",
       workspaceId: "configured-workspace",
+      accountId: "selected-isolated-profile",
       routing,
-      provider: "codex",
+      provider: "claude",
       model: "pipeline-test-model",
-      driver: "acp",
+      driver: "sdk",
     });
     state("idle", "thinking");
     output("Routed response");
@@ -2887,6 +2900,40 @@ describe("Pipeline agent tasks", () => {
     await waitUntil(() => run.status !== "running");
     expect(run.status).toBe("completed");
   });
+
+  for (const accountId of ["unverified-profile", ""]) {
+    test(`fails an unavailable account pin (${accountId || "empty"}) before sending a prompt`, async () => {
+      const errorCode = accountId
+        ? "PROFILE_NOT_READY"
+        : "PROFILE_SCOPE_MISMATCH";
+      spawn.mockRejectedValue(
+        Object.assign(new Error("The selected profile is not ready"), {
+          code: errorCode,
+        }),
+      );
+      const run = await runPipeline(
+        createTaskPipeline({
+          accountId,
+          workspaceId: "configured-workspace",
+          provider: "claude",
+          driver: "sdk",
+        }).id,
+      );
+      await waitUntil(() => run.status !== "running");
+      expect(run.status).toBe("failed");
+      expect(run.steps[0]?.result?.error?.code).toBe(errorCode);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn.mock.calls[0]?.[0]).toMatchObject({
+        accountId,
+        workspaceId: "configured-workspace",
+        provider: "claude",
+        driver: "sdk",
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(run.steps[1]?.status).toBe("pending");
+    });
+  }
 
   test("inherits the run workspace and leaves policy choices unpinned", async () => {
     const run = await runPipeline(

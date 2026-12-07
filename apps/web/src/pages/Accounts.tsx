@@ -15,14 +15,18 @@ import { Modal } from "../components/ui/Modal";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
   type AccountProfile,
+  type AuthMode,
   PROVIDER_INFO,
   type ProviderId,
   useByoaStatus,
+  useCreateProfile,
   usePool,
   useProfiles,
   useRotatePool,
   useUpdateProfile,
+  useVerifyProfile,
 } from "../hooks/useCAAM";
+import { useUiStore } from "../stores/ui";
 
 // ============================================================================
 // Quick Stat Card Component
@@ -166,6 +170,13 @@ function ProviderStatusCard({
 // ============================================================================
 
 export function AccountsPage() {
+  const [workspaceId, setWorkspaceId] = useState("default");
+  const [isolatedName, setIsolatedName] = useState("");
+  const [isolatedMode, setIsolatedMode] = useState<AuthMode>("oauth_browser");
+  const [profileRefresh, setProfileRefresh] = useState(0);
+  const [isolatedMessage, setIsolatedMessage] = useState("");
+  const [isolatedError, setIsolatedError] = useState("");
+  const mockMode = useUiStore((state) => state.mockMode);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [onboardingProvider, setOnboardingProvider] = useState<
     ProviderId | undefined
@@ -175,9 +186,16 @@ export function AccountsPage() {
   );
 
   // Data hooks
-  const { data: byoaStatus, refetch: refetchStatus } = useByoaStatus();
-  const { data: profiles, refetch: refetchProfiles } = useProfiles();
-  const { data: claudePool } = usePool("claude");
+  const { data: byoaStatus, refetch: refetchStatus } =
+    useByoaStatus(workspaceId);
+  const { data: profiles, refetch: refetchProfiles } = useProfiles({
+    workspaceId,
+  });
+  const { data: claudePool } = usePool("claude", workspaceId);
+  const { create: createProfile, isLoading: isCreatingProfile } =
+    useCreateProfile();
+  const { verify: verifyProfile, isLoading: isVerifyingProfile } =
+    useVerifyProfile();
   const { rotate, isLoading: isRotating } = useRotatePool();
   const { update: updateProfile, isLoading: isUpdatingProfile } =
     useUpdateProfile();
@@ -209,17 +227,65 @@ export function AccountsPage() {
     closeOnboarding();
     refetchStatus();
     refetchProfiles();
+    setProfileRefresh((value) => value + 1);
   };
 
   const handleRotate = async (provider: ProviderId) => {
-    await rotate(provider);
+    await rotate(provider, workspaceId);
     refetchProfiles();
   };
 
   const handleReauth = (profile: AccountProfile) => {
+    if (profile.credentialSource === "isolated") {
+      setIsolatedName(profile.name);
+      setIsolatedMode(profile.authMode);
+      void verifyIsolatedProfile(profile);
+      return;
+    }
     setReauthProfile(profile);
     setOnboardingProvider(profile.provider);
     setShowOnboarding(true);
+  };
+
+  const verifyIsolatedProfile = async (existing?: AccountProfile) => {
+    setIsolatedError("");
+    setIsolatedMessage("");
+    try {
+      const name = isolatedName.trim();
+      if (!existing && (!name || !workspaceId.trim())) {
+        throw new Error(
+          "Enter the workspace ID and the existing isolated profile name.",
+        );
+      }
+      const profile =
+        existing ??
+        profiles?.find(
+          (entry) =>
+            entry.credentialSource === "isolated" &&
+            entry.provider === "claude" &&
+            entry.workspaceId === workspaceId &&
+            entry.name === name,
+        ) ??
+        (await createProfile({
+          workspaceId,
+          provider: "claude",
+          name,
+          authMode: isolatedMode,
+          credentialSource: "isolated",
+        }));
+      await verifyProfile(profile.id);
+      setIsolatedMessage(
+        `${profile.name} is verified. Select it when creating an agent or pipeline task.`,
+      );
+    } catch (cause) {
+      setIsolatedError(
+        cause instanceof Error ? cause.message : "Profile verification failed",
+      );
+    } finally {
+      refetchProfiles();
+      refetchStatus();
+      setProfileRefresh((value) => value + 1);
+    }
   };
 
   const handleTagPrimaryProfile = async () => {
@@ -281,6 +347,63 @@ export function AccountsPage() {
         Manage your AI provider accounts for BYOA (Bring Your Own Account). Add
         multiple accounts for failover and load balancing across providers.
       </p>
+      <label>
+        Workspace ID
+        <input
+          aria-label="Account workspace ID"
+          value={workspaceId}
+          onChange={(event) => setWorkspaceId(event.target.value)}
+          disabled={isCreatingProfile || isVerifyingProfile}
+        />
+      </label>
+
+      <section className="card" style={{ margin: "16px 0" }}>
+        <h3>Use an isolated Claude account</h3>
+        <p className="muted">
+          Register an existing isolated CAAM profile on this gateway host, then
+          verify it. Use the workspace ID configured for local CAAM execution.
+          The account will be available in the agent and pipeline forms without
+          switching other sessions.
+        </p>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <input
+            aria-label="Isolated Claude profile name"
+            placeholder="Existing isolated profile name"
+            value={isolatedName}
+            onChange={(event) => setIsolatedName(event.target.value)}
+            disabled={isCreatingProfile || isVerifyingProfile}
+          />
+          <select
+            aria-label="Isolated profile authentication mode"
+            value={isolatedMode}
+            onChange={(event) =>
+              setIsolatedMode(event.target.value as AuthMode)
+            }
+            disabled={isCreatingProfile || isVerifyingProfile}
+          >
+            <option value="oauth_browser">Claude subscription</option>
+            <option value="api_key">Saved API key</option>
+          </select>
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={
+              mockMode ||
+              isCreatingProfile ||
+              isVerifyingProfile ||
+              !workspaceId.trim() ||
+              !isolatedName.trim()
+            }
+            onClick={() => void verifyIsolatedProfile()}
+          >
+            {isCreatingProfile || isVerifyingProfile
+              ? "Verifying profile..."
+              : "Register and verify"}
+          </button>
+        </div>
+        {isolatedError && <p role="alert">{isolatedError}</p>}
+        {isolatedMessage && <output>{isolatedMessage}</output>}
+      </section>
 
       {/* Quick Stats */}
       <section
@@ -392,7 +515,8 @@ export function AccountsPage() {
       <section style={{ marginTop: "32px" }}>
         <h3 style={{ marginBottom: "16px" }}>All Profiles</h3>
         <ProfileList
-          workspaceId="default"
+          key={`${workspaceId}:${profileRefresh}`}
+          workspaceId={workspaceId}
           onAddProfile={handleAddProfile}
           onReauth={handleReauth}
         />
@@ -407,7 +531,7 @@ export function AccountsPage() {
               initialProvider: onboardingProvider,
             })}
             {...(reauthProfile && { existingProfile: reauthProfile })}
-            workspaceId={reauthProfile?.workspaceId ?? "default"}
+            workspaceId={reauthProfile?.workspaceId ?? workspaceId}
             onComplete={handleOnboardingComplete}
             onCancel={closeOnboarding}
           />

@@ -71,6 +71,7 @@ const StepConfigSchema = z.discriminatedUnion("type", [
       prompt: z.string().min(1),
       workingDirectory: z.string().optional(),
       workspaceId: z.string().trim().min(1).optional(),
+      accountId: z.string().trim().min(1).max(500).optional(),
       routing: AgentRoutingOptionsSchema.optional(),
       provider: z.enum(["claude", "codex", "gemini"]).optional(),
       model: z.string().min(1).optional(),

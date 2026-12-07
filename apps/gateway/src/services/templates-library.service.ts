@@ -234,6 +234,7 @@ export const InstantiateAgentTemplateSchema = z
         "workingDirectory must be an absolute directory path",
       ),
     workspaceId: z.string().trim().min(1).max(500).optional(),
+    accountId: z.string().trim().min(1).max(500).optional(),
     agentName: z.string().trim().min(1).max(120).optional(),
     driver: z.enum(["sdk", "acp", "tmux", "ntm", "mock"]).optional(),
     // Recognize the old override, but never silently discard a requested limit.
@@ -544,6 +545,7 @@ export async function instantiateAgentFromTemplate(
     workingDirectory: request.workingDirectory,
     workspaceId,
     provider: tpl.agentType,
+    ...(request.accountId !== undefined && { accountId: request.accountId }),
     model: tpl.modelConfig.model,
     ...(request.driver !== undefined && { driver: request.driver }),
     ...(tpl.systemPrompt !== undefined && { systemPrompt: tpl.systemPrompt }),

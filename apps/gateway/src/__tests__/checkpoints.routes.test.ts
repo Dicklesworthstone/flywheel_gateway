@@ -368,6 +368,48 @@ describe("Live checkpoint restoration routes", () => {
     expect(requests.at(-1)?.resume).toBeUndefined();
   });
 
+  test("rejects an in-place restore with a different account before changing the live session", async () => {
+    const sourceId = await createSource();
+    const before = await captureAgentCheckpointState(sourceId);
+    if (!before.agentConfig)
+      throw new Error("Expected saved runtime configuration");
+    const saved = await createCheckpoint(sourceId, {
+      ...before,
+      agentConfig: { ...before.agentConfig, accountId: "another-account" },
+      conversationHistory: [
+        { role: "user", content: "Unrelated account work" },
+      ],
+    });
+    const driver = getAgentDriver(sourceId);
+    const apply = driver.applyCheckpoint;
+    if (!apply) throw new Error("Expected checkpoint import support");
+    let imports = 0;
+    driver.applyCheckpoint = async (...args) => {
+      imports++;
+      return apply.apply(driver, args);
+    };
+    try {
+      const response = await restore(sourceId, saved.id);
+      expect(response.status).toBe(409);
+      expect((await response.json()).error).toMatchObject({
+        code: "CHECKPOINT_RESTORE_UNSUPPORTED",
+        message:
+          "The checkpoint's driver, provider, or account does not match the live agent",
+      });
+      expect(imports).toBe(0);
+      expect(requests).toHaveLength(0);
+      expect(await getAgentCheckpoints(sourceId)).toHaveLength(1);
+      expect(
+        (await getManagedAgent(sourceId)).config.accountId,
+      ).toBeUndefined();
+      expect(
+        (await captureAgentCheckpointState(sourceId)).conversationHistory,
+      ).toEqual(before.conversationHistory);
+    } finally {
+      driver.applyCheckpoint = apply;
+    }
+  });
+
   test("createNew imports before the replacement becomes ready and preserves the source", async () => {
     const sourceId = await createSource();
     const checkpointId = await saveCheckpoint(sourceId);

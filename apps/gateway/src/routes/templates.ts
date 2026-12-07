@@ -7,6 +7,7 @@ import { type ErrorCode, getHttpStatus } from "@flywheel/shared";
 import { type Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
+import { AccountOperationError } from "../caam/account.service";
 import { requireAdminMiddleware } from "../middleware/auth";
 import { AgentError } from "../services/agent";
 import {
@@ -62,6 +63,8 @@ function handleAgentTemplateError(c: Context, error: unknown) {
   if (error instanceof z.ZodError)
     return sendValidationError(c, transformZodError(error));
   if (error instanceof AgentTemplateError)
+    return sendError(c, error.code, error.message, error.status);
+  if (error instanceof AccountOperationError)
     return sendError(c, error.code, error.message, error.status);
   if (error instanceof AgentError) {
     let status: ContentfulStatusCode = 500;

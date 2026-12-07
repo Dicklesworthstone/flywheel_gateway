@@ -282,6 +282,10 @@ export function AgentsPage() {
           body: JSON.stringify({
             workingDirectory: directory,
             ...(workspaceId && { workspaceId }),
+            ...(newSessionOptions.accountId && {
+              accountId: newSessionOptions.accountId,
+              driver: "sdk",
+            }),
             ...(driver && { driver }),
           }),
         },

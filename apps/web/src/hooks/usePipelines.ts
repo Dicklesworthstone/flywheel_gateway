@@ -56,6 +56,7 @@ export interface AgentTaskConfig {
   prompt: string;
   workingDirectory?: string;
   workspaceId?: string;
+  accountId?: string;
   routing?: AgentRoutingOptions;
   provider?: "claude" | "codex" | "gemini";
   driver?: "sdk" | "acp" | "tmux" | "ntm" | "mock";

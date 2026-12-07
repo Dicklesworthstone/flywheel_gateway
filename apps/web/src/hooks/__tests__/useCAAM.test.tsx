@@ -7,6 +7,7 @@ import {
   useDeviceCodeFlow,
   usePool,
   useProfiles,
+  useVerifyProfile,
 } from "../useCAAM";
 
 try {
@@ -55,6 +56,90 @@ function replaceFetch(
 }
 
 describe("CAAM login flow", () => {
+  test("isolated profile registration verifies the selected identity without global activation", async () => {
+    const profile: AccountProfile = {
+      id: "profile-isolated",
+      workspaceId: "local-workspace",
+      provider: "claude",
+      name: "work",
+      authMode: "oauth_browser",
+      credentialSource: "isolated",
+      status: "unlinked",
+      artifacts: { authFilesPresent: false },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    let saved = false;
+    const calls: { url: string; body: unknown }[] = [];
+    replaceFetch(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST")
+        calls.push({
+          url,
+          body: init.body ? JSON.parse(String(init.body)) : null,
+        });
+      if (url === "/api/accounts/profiles" && init?.method === "POST") {
+        saved = true;
+        return Response.json({ data: profile }, { status: 201 });
+      }
+      if (url === "/api/accounts/profiles/profile-isolated/verify") {
+        return Response.json({
+          data: {
+            profile: {
+              ...profile,
+              status: "verified",
+              artifacts: { authFilesPresent: true },
+            },
+          },
+        });
+      }
+      if (url.startsWith("/api/accounts/profiles"))
+        return Response.json({ data: saved ? [profile] : [] });
+      return Response.json({ data: null });
+    });
+    const view = render(<AccountsPage />);
+    fireEvent.change(view.getByLabelText("Account workspace ID"), {
+      target: { value: "local-workspace" },
+    });
+    fireEvent.change(view.getByLabelText("Isolated Claude profile name"), {
+      target: { value: "work" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Register and verify" }));
+    await waitFor(() =>
+      expect(view.getByRole("status").textContent).toContain(
+        "work is verified",
+      ),
+    );
+    expect(calls).toEqual([
+      {
+        url: "/api/accounts/profiles",
+        body: {
+          workspaceId: "local-workspace",
+          provider: "claude",
+          name: "work",
+          authMode: "oauth_browser",
+          credentialSource: "isolated",
+        },
+      },
+      { url: "/api/accounts/profiles/profile-isolated/verify", body: null },
+    ]);
+  });
+
+  test("verification rejects a success response for a different account", async () => {
+    replaceFetch(async () =>
+      Response.json({
+        data: { profile: { id: "other-account", status: "verified" } },
+      }),
+    );
+    const { result } = renderHook(() => useVerifyProfile());
+    await act(async () => {
+      await expect(result.current.verify("selected-account")).rejects.toThrow(
+        "did not verify the selected profile",
+      );
+    });
+    expect(result.current.error?.message).toContain("selected profile");
+  });
+
   test("preserves the existing profile and selected mode without fabricating a code, URL, or expiry", async () => {
     const fetch = replaceFetch(async () =>
       Response.json({ data: { challenge } }),
