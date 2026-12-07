@@ -716,6 +716,84 @@ describe("Live checkpoint restoration routes", () => {
     ).toMatchObject(sourceHistory);
   });
 
+  test("checks provider readback before confirming a restore or publishing a new copy", async () => {
+    const sourceId = await createSource();
+    const original = await captureAgentCheckpointState(sourceId, {
+      requireDriverCheckpoint: true,
+    });
+    const saved = await createCheckpoint(sourceId, {
+      ...original,
+      toolState: { lastFile: "parser.ts" },
+      conversationHistory: sourceHistory,
+    });
+    const driver = getAgentDriver(sourceId);
+    const apply = driver.applyCheckpoint;
+    if (!apply) throw new Error("Expected checkpoint import support");
+    let replacementId: string | undefined;
+    driver.applyCheckpoint = async (id, snapshot, options) => {
+      if (id !== sourceId) replacementId = id;
+      // Simulate an adapter reporting a successful but incomplete import.
+      snapshot.toolState = {};
+      return apply.call(driver, id, snapshot, options);
+    };
+    try {
+      const inPlace = await restore(sourceId, saved.id);
+      expect(inPlace.status).toBe(409);
+      const error = (await inPlace.json()).error;
+      expect(error.code).toBe("CHECKPOINT_RESTORE_FAILED");
+      const safety = await restoreCheckpoint(error.details.safetyCheckpointId);
+      expect(JSON.stringify(safety.conversationHistory)).toBe(
+        JSON.stringify(original.conversationHistory),
+      );
+      expect(safety.toolState).toEqual(original.toolState);
+      const copied = await restore(sourceId, saved.id, '{"createNew":true}');
+      expect(copied.status).toBe(409);
+      expect(replacementId).toBeDefined();
+      await expect(getManagedAgent(replacementId!)).rejects.toThrow(
+        "not found",
+      );
+      const terminate = driver.terminate;
+      driver.terminate = async () => {
+        throw new Error("Unconfirmed stop");
+      };
+      try {
+        const retained = await restore(
+          sourceId,
+          saved.id,
+          '{"createNew":true}',
+        );
+        expect(retained.status).toBe(409);
+        const recoveryId = (await retained.json()).error.details.newAgentId;
+        expect(recoveryId).toBe(replacementId);
+        managedIds.add(recoveryId);
+        expect((await getManagedAgent(recoveryId)).id).toBe(recoveryId);
+        await expect(sendMessage(recoveryId, "user", "hold")).rejects.toThrow();
+      } finally {
+        driver.terminate = terminate;
+      }
+      expect(requests).toHaveLength(0);
+    } finally {
+      driver.applyCheckpoint = apply;
+    }
+    // Native checkpoints remain a supported readback fallback and the driver
+    // may supply timestamps for the undated turns in a portable archive.
+    const capture = driver.captureCheckpointState;
+    Object.defineProperty(driver, "captureCheckpointState", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      expect((await restore(sourceId, saved.id)).status).toBe(200);
+    } finally {
+      Object.defineProperty(driver, "captureCheckpointState", {
+        value: capture,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
   test("fails invalid snapshot imports atomically and cleans up failed copies", async () => {
     const sourceId = await createSource();
     const before = await captureAgentCheckpointState(sourceId);

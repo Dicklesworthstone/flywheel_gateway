@@ -83,6 +83,7 @@ import {
   removeAutoCheckpointService,
 } from "./auto-checkpoint.service";
 import {
+  CheckpointError,
   createCheckpoint,
   createErrorCheckpoint,
   restoreCheckpoint,
@@ -837,6 +838,77 @@ export function getAgentDriver(agentId: string): AgentDriver {
     "DRIVER_COMMUNICATION_ERROR",
     `The driver owning agent ${agentId} is unavailable`,
   );
+}
+
+/** Apply a portable checkpoint and independently read it back from its owner. */
+export async function applyVerifiedAgentCheckpoint(
+  agentId: string,
+  checkpoint: Checkpoint,
+  options?: Parameters<NonNullable<AgentDriver["applyCheckpoint"]>>[2],
+): Promise<void> {
+  const driver = getAgentDriver(agentId);
+  if (
+    !driver.applyCheckpoint ||
+    !(
+      driver.captureCheckpointState ||
+      (driver.createCheckpoint && driver.getCheckpoint)
+    )
+  ) {
+    throw new CheckpointError(
+      "CHECKPOINT_RESTORE_UNSUPPORTED",
+      `Driver ${driver.driverType} cannot apply and read back a durable checkpoint`,
+    );
+  }
+
+  // Keep our comparison independent of a driver that normalizes its argument.
+  await driver.applyCheckpoint(agentId, structuredClone(checkpoint), options);
+  const actual = await captureAgentCheckpointState(agentId, {
+    requireDriverCheckpoint: true,
+  });
+  // Archives encode Dates as ISO strings, whereas native capture may return Dates.
+  const portableHistory = (history: unknown[]): unknown[] =>
+    JSON.parse(JSON.stringify(history));
+  const expectedHistory = portableHistory(checkpoint.conversationHistory);
+  const observedHistory = portableHistory(actual.conversationHistory);
+  const historyMatches =
+    observedHistory.length === expectedHistory.length &&
+    expectedHistory.every((expected, i) => {
+      const observed = observedHistory[i];
+      if (isDeepStrictEqual(expected, observed)) return true;
+      // The SDK timestamps undated input turns on import. All supplied fields,
+      // including existing timestamps, must still match the persisted turn.
+      if (
+        !expected ||
+        typeof expected !== "object" ||
+        !observed ||
+        typeof observed !== "object" ||
+        !("timestamp" in observed) ||
+        typeof observed.timestamp !== "string" ||
+        !Number.isFinite(Date.parse(observed.timestamp))
+      )
+        return false;
+      const { timestamp: actualTime, ...actualTurn } = observed;
+      const { timestamp: expectedTime, ...expectedTurn } = expected as Record<
+        string,
+        unknown
+      >;
+      return (
+        (expectedTime === undefined ||
+          (typeof expectedTime === "string" &&
+            Date.parse(expectedTime) === Date.parse(actualTime))) &&
+        isDeepStrictEqual(expectedTurn, actualTurn)
+      );
+    });
+  if (
+    !historyMatches ||
+    !isDeepStrictEqual(actual.toolState, checkpoint.toolState) ||
+    !isDeepStrictEqual(actual.tokenUsage, checkpoint.tokenUsage)
+  ) {
+    throw new CheckpointError(
+      "CHECKPOINT_RESTORE_FAILED",
+      "The driver did not restore the saved conversation, tool state, and token usage",
+    );
+  }
 }
 
 /** Return a snapshot of a managed agent, including its effective configuration. */
@@ -2714,9 +2786,7 @@ export async function spawnAgent(config: {
       );
     }
     if (config.initialCheckpoint) {
-      if (!drv.applyCheckpoint)
-        throw new Error("Driver checkpoint import capability changed");
-      await drv.applyCheckpoint(agentId, config.initialCheckpoint);
+      await applyVerifiedAgentCheckpoint(agentId, config.initialCheckpoint);
       agent = {
         ...(await drv.getState(agentId)),
         driverId: drv.driverId,
@@ -2922,6 +2992,15 @@ export async function spawnAgent(config: {
       outcome: "failure",
       metadata: { error: String(error) },
     });
+    if (retainedSession && config.initialCheckpoint) {
+      const failure = new CheckpointError(
+        "CHECKPOINT_RESTORE_FAILED",
+        `Checkpoint recovery failed and cleanup of the replacement could not be confirmed: ${String(error)}`,
+      );
+      failure.details = { newAgentId: agentId };
+      throw failure;
+    }
+    if (error instanceof CheckpointError) throw error;
     if (error instanceof AgentError) throw error;
     throw new AgentError("SPAWN_FAILED", `Failed to spawn agent: ${error}`);
   }

@@ -1034,9 +1034,10 @@ export async function restoreManagedCheckpoint(
         safetyCheckpointId = safety.id;
         await restoreCheckpoint(safety.id, { verify: true });
         assertCurrent();
-        await driver.applyCheckpoint(sessionId, checkpoint, {
+        await lifecycle.applyVerifiedAgentCheckpoint(sessionId, checkpoint, {
           expectedState: before,
         });
+        assertCurrent();
         await lifecycle.getManagedAgent(sessionId);
         return {
           checkpoint,
