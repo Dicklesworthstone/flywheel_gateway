@@ -32,6 +32,7 @@ import {
   clearNotifications,
   clearPreferences,
   createNotification,
+  createWebSocketDeliveryFailureNotification,
   deleteNotification,
   executeAction,
   getNotification,
@@ -46,6 +47,7 @@ import {
   stopNotificationWorker,
   updatePreferences,
 } from "../services/notification.service";
+import type { AckDeliveryFailure } from "../ws/hub";
 
 // ============================================================================
 // Test Setup
@@ -85,6 +87,100 @@ afterEach(async () => {
 // ============================================================================
 // Routing Tests: Per-category preferences
 // ============================================================================
+
+describe("WebSocket delivery fallback", () => {
+  const failure: AckDeliveryFailure = {
+    code: "WS_ACK_TIMEOUT",
+    connectionId: "failed-browser",
+    userId: "ack-recipient",
+    messageId: "unacknowledged-conflict-event",
+    channel: "workspace:conflicts:project",
+    retryCount: 3,
+    pendingCount: 10,
+    notifyRecipient: true,
+  };
+
+  test("uses the recipient's channels and creates one durable notice across failing tabs", () => {
+    updatePreferences("ack-recipient", {
+      categories: {
+        system: {
+          enabled: true,
+          channels: ["in_app", "email"],
+          minPriority: "normal",
+        },
+      },
+      channelConfig: { email: { address: "operator@example.com" } },
+    });
+    const first = createWebSocketDeliveryFailureNotification(failure)!;
+    const second = createWebSocketDeliveryFailureNotification({
+      ...failure,
+      connectionId: "another-browser",
+    })!;
+    expect(second.id).toBe(first.id);
+    expect(first.channels).toEqual(["in_app", "email"]);
+    expect(first.deliveries?.email).toMatchObject({
+      status: "pending",
+      attempts: 0,
+    });
+    expect(getNotifications({ recipientId: "ack-recipient" }).total).toBe(1);
+    expect(getNotifications({ recipientId: "default" }).total).toBe(0);
+    expect(
+      sqlite
+        .query<{ forced: number }, [string]>(
+          "SELECT forced FROM gateway_notification_deliveries WHERE notification_id = ?",
+        )
+        .get(first.id)?.forced,
+    ).toBe(0);
+    const other = createWebSocketDeliveryFailureNotification({
+      ...failure,
+      userId: "another-recipient",
+    })!;
+    expect(other.id).not.toBe(first.id);
+    expect(other.recipientId).toBe("another-recipient");
+  });
+
+  test("honors disabled preferences and has no implicit recipient or recursive fallback", () => {
+    updatePreferences("ack-recipient", { enabled: false });
+    const notice = createWebSocketDeliveryFailureNotification(failure)!;
+    expect(notice.channels).toEqual([]);
+    expect(notice.deliveries).toBeUndefined();
+    expect(
+      createWebSocketDeliveryFailureNotification({
+        ...failure,
+        notifyRecipient: false,
+      }),
+    ).toBeUndefined();
+    const { userId: _userId, ...anonymous } = failure;
+    expect(
+      createWebSocketDeliveryFailureNotification(anonymous),
+    ).toBeUndefined();
+    expect(getNotifications({ recipientId: "ack-recipient" }).total).toBe(1);
+    expect(getNotifications({ recipientId: "default" }).total).toBe(0);
+  });
+
+  test("defers external fallback delivery during the recipient's quiet hours", async () => {
+    updatePreferences("ack-recipient", {
+      categories: {
+        system: { enabled: true, channels: ["email"], minPriority: "normal" },
+      },
+      channelConfig: { email: { address: "operator@example.com" } },
+      quietHours: {
+        enabled: true,
+        start: "00:00",
+        end: "23:59",
+        timezone: "UTC",
+        allowUrgent: true,
+      },
+    });
+    const notification = createWebSocketDeliveryFailureNotification(failure)!;
+    const now = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    now.setUTCHours(12, 0, 0, 0);
+    expect((await processNotificationWork({ now })).deferred).toBe(1);
+    expect(
+      getNotification("ack-recipient", notification.id)?.deliveries?.email,
+    ).toMatchObject({ status: "pending", attempts: 0 });
+  });
+});
 
 describe("Notification Routing - Category Preferences", () => {
   test("routes to category-specific channels", async () => {

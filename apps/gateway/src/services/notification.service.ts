@@ -28,13 +28,14 @@ import {
   type NotificationPriority,
   PRIORITY_ORDER,
   type PreferencesUpdateRequest,
+  WEBSOCKET_DELIVERY_FAILURE_TYPE,
 } from "../models/notification";
 import {
   fetchSafeExternalUrl,
   isPrivateNetworkUrl,
 } from "../utils/url-security";
 import type { Channel } from "../ws/channels";
-import { getHub } from "../ws/hub";
+import { type AckDeliveryFailure, getHub } from "../ws/hub";
 import type { MessageType } from "../ws/messages";
 import {
   decryptChannelConfig,
@@ -1298,6 +1299,63 @@ export async function createNotification(
   emitCreatedNotification(notification, true);
   wakeNotificationWorker();
   return notification;
+}
+
+/** Private fallback for an exhausted WebSocket delivery. The original event
+ * payload never leaves its channel. The recipient's configured channels and
+ * quiet hours apply, and global alert routing must not widen this audience. */
+export function createWebSocketDeliveryFailureNotification(
+  failure: AckDeliveryFailure,
+): Notification | undefined {
+  if (!failure.userId || !failure.notifyRecipient) return undefined;
+  const recipientId = failure.userId;
+  const result = sqlite
+    .transaction(() => {
+      // Reconnecting clients or multiple tabs can fail on the same event. Keep
+      // one fallback per recipient while the bounded inbox retains its receipt.
+      const existing = sqlite
+        .query<{ payload: string }, [string, string, string]>(
+          `SELECT payload FROM gateway_notifications WHERE recipient_id = ?
+           AND json_extract(payload, '$.type') = ?
+           AND json_extract(payload, '$.source.id') = ? LIMIT 1`,
+        )
+        .get(recipientId, WEBSOCKET_DELIVERY_FAILURE_TYPE, failure.messageId);
+      if (existing)
+        return {
+          notification: restoreNotification(existing.payload),
+          created: false,
+        };
+      const request: CreateNotificationRequest = {
+        type: WEBSOCKET_DELIVERY_FAILURE_TYPE,
+        category: "system",
+        priority: "high",
+        title: "Critical real-time updates were not acknowledged",
+        body: `A connection did not acknowledge critical updates after ${failure.retryCount} retries and was closed. Reconnect and review current conflicts, reservations, and notifications.`,
+        recipientId,
+        source: { type: "system", id: failure.messageId, name: "websocket" },
+        link: "/",
+        metadata: {
+          code: failure.code,
+          connectionId: failure.connectionId,
+          retryCount: failure.retryCount,
+          pendingCount: failure.pendingCount,
+        },
+      };
+      return {
+        notification: persistNotification(
+          request,
+          [...new Set(resolveChannels(request, getPreferences(recipientId)))],
+          new Date(),
+        ),
+        created: true,
+      };
+    })
+    .immediate();
+  if (result.created) {
+    emitCreatedNotification(result.notification, false);
+    wakeNotificationWorker();
+  }
+  return attachDeliveries(result.notification);
 }
 
 /** Publish only after source receipts and delivery work have committed. These

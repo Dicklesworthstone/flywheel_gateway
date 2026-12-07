@@ -7,6 +7,7 @@ import {
 } from "@opentelemetry/api";
 import type { ServerWebSocket } from "bun";
 import { InMemoryRateLimiter } from "../middleware/rate-limit";
+import { getConfig } from "../services/config.service";
 import { logger } from "../services/logger";
 import { canSubscribe } from "./authorization";
 import { type Channel, channelToString, parseChannel } from "./channels";
@@ -15,9 +16,9 @@ import { type ConnectionData, getHub } from "./hub";
 import {
   createWSError,
   parseClientMessage,
+  type ReplayContinuation,
   type ServerMessage,
   type SubscribedMessage,
-  type ReplayContinuation,
   serializeServerMessage,
 } from "./messages";
 
@@ -258,6 +259,10 @@ export function handleWSOpen(ws: ServerWebSocket<ConnectionData>): void {
           acknowledgment: true,
         },
         heartbeatIntervalMs: 30000,
+        ackPolicy: {
+          deadlineMs: getConfig().websocket.ackDeadlineMs ?? 30_000,
+          maxRetries: getConfig().websocket.ackMaxRetries ?? 3,
+        },
         docs: "https://docs.flywheel.dev/websocket",
       };
       ws.send(serializeServerMessage(connectedMsg));

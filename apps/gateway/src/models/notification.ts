@@ -26,6 +26,9 @@ export type NotificationCategory =
  */
 export type NotificationChannel = "in_app" | "email" | "slack" | "webhook";
 
+/** Delivery-failure notices must never recursively produce another notice. */
+export const WEBSOCKET_DELIVERY_FAILURE_TYPE = "websocket.delivery_failed";
+
 export type NotificationDeliveryResult =
   | { ok: true; providerMessageId?: string }
   | {

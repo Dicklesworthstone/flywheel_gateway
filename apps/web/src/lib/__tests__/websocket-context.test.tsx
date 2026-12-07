@@ -341,6 +341,11 @@ describe("WebSocketProvider", () => {
         messageIds: ["msg_123"],
       });
     });
+    ws.receive({
+      type: "ack_response",
+      acknowledged: ["msg_123"],
+      notFound: [],
+    });
     ws.sent.length = 0;
     const ids = Array.from({ length: 1000 }, (_, i) => `replay-${i}`);
     act(() => {
@@ -370,6 +375,7 @@ describe("WebSocketProvider", () => {
     const acks = frames.filter((f) => f.type === "ack");
     expect(acks).toHaveLength(4);
     expect(acks.flatMap((f) => f.messageIds)).toEqual(ids);
+    ws.receive({ type: "ack_response", acknowledged: ids, notFound: [] });
 
     // An ACK queued by the old socket cannot leak onto its replacement.
     ws.sent.length = 0;
@@ -394,6 +400,177 @@ describe("WebSocketProvider", () => {
     // Sanity check: API was captured from the provider.
     expect(api).not.toBeNull();
     unmount();
+  });
+
+  it("acknowledges timed redelivery without repeating effects or regressing reconnect cursors", async () => {
+    let api!: ReturnType<typeof useWebSocket>;
+    function Probe() {
+      api = useWebSocket();
+      return null;
+    }
+    const view = render(
+      <WebSocketProvider
+        url="ws://example.test/ws"
+        __testCreateWebSocket={createWebSocket}
+      >
+        <Probe />
+      </WebSocketProvider>,
+    );
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    const handler = mock((_payload: unknown) => {});
+    api.subscribe("system:dcg", handler);
+    const frame = (id: string, cursor: string) => ({
+      type: "message",
+      ackRequired: true,
+      message: { id, channel: "system:dcg", cursor, payload: { id } },
+    });
+    socket.receive(frame("earlier", "cursor-1"));
+    socket.receive(frame("later", "cursor-2"));
+    await waitFor(() =>
+      expect(socket.sent.map((data) => JSON.parse(data))).toContainEqual({
+        type: "ack",
+        messageIds: ["earlier", "later"],
+      }),
+    );
+    socket.sent.length = 0;
+    socket.receive(frame("earlier", "cursor-1"));
+    await waitFor(() =>
+      expect(socket.sent.map((data) => JSON.parse(data))).toContainEqual({
+        type: "ack",
+        messageIds: ["earlier"],
+      }),
+    );
+    expect(handler.mock.calls).toEqual([
+      [{ id: "earlier" }],
+      [{ id: "later" }],
+    ]);
+
+    act(() => api.reconnect());
+    const next = MockWebSocket.instances[1]!;
+    act(() => next.open());
+    expect(next.sent.map((data) => JSON.parse(data))).toContainEqual({
+      type: "subscribe",
+      channel: "system:dcg",
+      cursor: "cursor-2",
+    });
+    next.receive(frame("later", "cursor-2"));
+    expect(handler).toHaveBeenCalledTimes(2);
+    await waitFor(() =>
+      expect(next.sent.map((data) => JSON.parse(data))).toContainEqual({
+        type: "ack",
+        messageIds: ["later"],
+      }),
+    );
+    view.unmount();
+  });
+
+  it("scopes delivery deduplication to active channels and releases it on unsubscribe", () => {
+    let api!: ReturnType<typeof useWebSocket>;
+    function Probe() {
+      api = useWebSocket();
+      return null;
+    }
+    const view = render(
+      <WebSocketProvider
+        url="ws://example.test/ws"
+        __testCreateWebSocket={createWebSocket}
+      >
+        <Probe />
+      </WebSocketProvider>,
+    );
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    const handler = mock((_payload: unknown) => {});
+    const deliver = (channel: string, id = "same-id") =>
+      socket.receive({
+        type: "message",
+        message: { id, channel, payload: channel },
+      });
+    const stop = api.subscribe("system:dcg", handler);
+    api.subscribe("system:health", handler);
+    deliver("system:dcg");
+    deliver("system:health");
+    deliver("system:dcg");
+    expect(handler.mock.calls).toEqual([["system:dcg"], ["system:health"]]);
+    stop();
+    api.subscribe("system:dcg", handler);
+    deliver("system:dcg");
+    expect(handler).toHaveBeenCalledTimes(3);
+    api.unsubscribeAll();
+    api.subscribe("system:health", handler);
+    deliver("system:health");
+    expect(handler).toHaveBeenCalledTimes(4);
+    // A sustained stream remains bounded, and recent frames still deduplicate.
+    for (let i = 0; i < 5000; i++) deliver("system:health", `event-${i}`);
+    deliver("system:health", "event-4999");
+    expect(handler).toHaveBeenCalledTimes(5004);
+    view.unmount();
+  });
+
+  it("retains unconfirmed critical identities across a busy stream and never advances a redelivery cursor", () => {
+    let api!: ReturnType<typeof useWebSocket>;
+    function Probe() {
+      api = useWebSocket();
+      return null;
+    }
+    const view = render(
+      <WebSocketProvider
+        url="ws://example.test/ws"
+        __testCreateWebSocket={createWebSocket}
+      >
+        <Probe />
+      </WebSocketProvider>,
+    );
+    const socket = MockWebSocket.instances[0]!;
+    act(() => socket.open());
+    const handler = mock((_payload: unknown) => {});
+    api.subscribe("system:dcg", handler);
+    const critical = {
+      type: "message",
+      ackRequired: true,
+      message: {
+        id: "critical",
+        channel: "system:dcg",
+        cursor: "old",
+        payload: "approval",
+      },
+    };
+    socket.receive(critical);
+    for (let i = 0; i < 5000; i++) {
+      socket.receive({
+        type: "message",
+        message: {
+          id: `busy-${i}`,
+          channel: "system:dcg",
+          cursor: `cursor-${i}`,
+          payload: i,
+        },
+      });
+    }
+    socket.receive({ ...critical, redelivered: true });
+    expect(handler).toHaveBeenCalledTimes(5001);
+    // An unseen retry is still delivered, but cannot move the replay frontier.
+    socket.receive({
+      type: "message",
+      redelivered: true,
+      message: {
+        id: "unseen",
+        channel: "system:dcg",
+        cursor: "older",
+        payload: "late approval",
+      },
+    });
+    expect(handler.mock.calls.at(-1)).toEqual(["late approval"]);
+    act(() => api.reconnect());
+    const next = MockWebSocket.instances[1]!;
+    act(() => next.open());
+    expect(next.sent.map((data) => JSON.parse(data))).toContainEqual({
+      type: "subscribe",
+      channel: "system:dcg",
+      cursor: "cursor-4999",
+    });
+    view.unmount();
   });
 
   it("resumes each active channel from its last confirmed position", () => {

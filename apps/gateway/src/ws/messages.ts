@@ -297,6 +297,8 @@ export interface ConnectedMessage {
   };
   /** Heartbeat interval in milliseconds */
   heartbeatIntervalMs?: number;
+  /** Critical events must be ACKed before this deadline; retries keep their IDs. */
+  ackPolicy?: { deadlineMs: number; maxRetries: number };
   /** Link to WebSocket documentation */
   docs?: string;
 }
@@ -341,6 +343,8 @@ export interface ChannelMessage {
   message: HubMessage;
   /** Whether this message requires acknowledgment */
   ackRequired?: boolean;
+  /** A retry of an already sent event; it must not advance the resume cursor. */
+  redelivered?: boolean;
 }
 
 /**

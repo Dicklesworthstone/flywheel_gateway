@@ -76,6 +76,8 @@ const websocketConfigSchema = z.object({
   heartbeatIntervalMs: z.number().min(1000).default(30_000),
   maxConnections: z.number().min(1).default(1000),
   messageBufferSize: z.number().min(1).default(100),
+  ackDeadlineMs: z.number().int().min(1000).max(3_600_000).default(30_000),
+  ackMaxRetries: z.number().int().min(0).max(10).default(3),
 });
 
 /**
@@ -424,6 +426,20 @@ function applyEnvOverrides(
     result.security = {
       ...result.security,
       rateLimitPerMinute: Number(process.env["RATE_LIMIT_PER_MINUTE"]),
+    };
+  }
+
+  // Critical WebSocket delivery deadlines (also hot-reloadable).
+  if (process.env["WS_ACK_DEADLINE_MS"] !== undefined) {
+    result.websocket = {
+      ...result.websocket,
+      ackDeadlineMs: Number(process.env["WS_ACK_DEADLINE_MS"]),
+    };
+  }
+  if (process.env["WS_ACK_MAX_RETRIES"] !== undefined) {
+    result.websocket = {
+      ...result.websocket,
+      ackMaxRetries: Number(process.env["WS_ACK_MAX_RETRIES"]),
     };
   }
 

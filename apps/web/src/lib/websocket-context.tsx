@@ -23,6 +23,8 @@ const gatewayToken = import.meta.env["VITE_GATEWAY_TOKEN"]?.trim();
 const WS_READY_STATE_OPEN = 1;
 const MAX_ACK_BATCH = 256;
 const ACK_DELAY_MS = 25;
+const MAX_RECENT_MESSAGE_IDS_PER_CHANNEL = 4096;
+const MAX_UNCONFIRMED_DELIVERIES = 1000;
 
 // ============================================================================
 // Types
@@ -58,6 +60,8 @@ interface ChannelSubscription {
 interface ChannelListeners {
   handlers: Set<ChannelSubscription>;
   replayGapDetected: boolean;
+  /** Keep retry/reconnect deliveries idempotent without retaining all history. */
+  recentMessageIds: Set<string>;
 }
 
 // ============================================================================
@@ -236,6 +240,9 @@ export function WebSocketProvider({
         : new WebSocket(wsUrl);
 
       const pendingAcks = new Set<string>();
+      // Keep unconfirmed critical IDs even if a busy channel evicts them from
+      // its recent cache. The server applies this same outstanding-ACK cap.
+      const unconfirmedDeliveries = new Map<string, ChannelListeners>();
       let ackTimer: ReturnType<typeof setTimeout> | undefined;
 
       const recoverReplayGap = (listeners: ChannelListeners) => {
@@ -315,6 +322,9 @@ export function WebSocketProvider({
             payload?: unknown;
             id?: unknown;
             ackRequired?: unknown;
+            redelivered?: unknown;
+            acknowledged?: unknown;
+            notFound?: unknown;
             message?: {
               id?: unknown;
               channel?: unknown;
@@ -326,6 +336,16 @@ export function WebSocketProvider({
           if (data.type === "heartbeat") {
             // The gateway expires connections that receive but never send.
             ws.send(JSON.stringify({ type: "ping", timestamp: Date.now() }));
+            return;
+          }
+
+          if (data.type === "ack_response") {
+            for (const ids of [data.acknowledged, data.notFound]) {
+              if (!Array.isArray(ids)) continue;
+              for (const id of ids) {
+                if (typeof id === "string") unconfirmedDeliveries.delete(id);
+              }
+            }
             return;
           }
 
@@ -389,12 +409,39 @@ export function WebSocketProvider({
           ) {
             const channel = hubMessage.channel;
 
-            if (subscriptionsRef.current.has(channel)) {
-              if (typeof hubMessage.cursor === "string") {
+            const listeners = subscriptionsRef.current.get(channel);
+            const messageId =
+              typeof hubMessage.id === "string" ? hubMessage.id : undefined;
+            const duplicate =
+              messageId !== undefined &&
+              (listeners?.recentMessageIds.has(messageId) ||
+                (listeners !== undefined &&
+                  unconfirmedDeliveries.get(messageId) === listeners));
+
+            if (listeners && !duplicate) {
+              if (messageId !== undefined) {
+                listeners.recentMessageIds.add(messageId);
+                if (
+                  listeners.recentMessageIds.size >
+                  MAX_RECENT_MESSAGE_IDS_PER_CHANNEL
+                ) {
+                  const oldest = listeners.recentMessageIds
+                    .values()
+                    .next().value;
+                  if (oldest !== undefined)
+                    listeners.recentMessageIds.delete(oldest);
+                }
+              }
+              // An ACK retry may arrive after newer events. Reprocessing it
+              // would duplicate notifications and move reconnect behind work
+              // the browser already received. It still needs an ACK below.
+              if (
+                data.redelivered !== true &&
+                typeof hubMessage.cursor === "string"
+              ) {
                 cursorsRef.current.set(channel, hubMessage.cursor);
               }
-              const handlers = subscriptionsRef.current.get(channel);
-              handlers?.handlers.forEach(({ onMessage }) => {
+              listeners.handlers.forEach(({ onMessage }) => {
                 try {
                   onMessage(hubMessage.payload ?? hubMessage);
                 } catch {
@@ -403,11 +450,20 @@ export function WebSocketProvider({
               });
             }
 
-            if (
-              data.ackRequired === true &&
-              typeof hubMessage.id === "string"
-            ) {
-              acknowledge(hubMessage.id);
+            if (data.ackRequired === true && messageId !== undefined) {
+              if (listeners) {
+                // A protocol-violating peer must not make this map unbounded.
+                if (
+                  unconfirmedDeliveries.size >= MAX_UNCONFIRMED_DELIVERIES &&
+                  !unconfirmedDeliveries.has(messageId)
+                ) {
+                  flushAcks();
+                  ws.close(4008, "Unconfirmed delivery capacity exceeded");
+                  return;
+                }
+                unconfirmedDeliveries.set(messageId, listeners);
+              }
+              acknowledge(messageId);
             }
 
             return;
@@ -440,6 +496,7 @@ export function WebSocketProvider({
       ws.onclose = (event) => {
         clearTimeout(ackTimer);
         pendingAcks.clear();
+        unconfirmedDeliveries.clear();
         // Guard against stale socket callbacks after reconnect
         if (wsRef.current !== ws) return;
         wsRef.current = null;
@@ -531,6 +588,7 @@ export function WebSocketProvider({
         subscriptionsRef.current.set(channel, {
           handlers: new Set(),
           replayGapDetected: false,
+          recentMessageIds: new Set(),
         });
       }
       const subscription: ChannelSubscription = {
@@ -612,6 +670,9 @@ export function WebSocketProvider({
       // Mounted listeners survive endpoint or mock-mode changes. Cursors and
       // outbound messages belong to the previous connection configuration.
       cursorsRef.current.clear();
+      for (const listeners of subscriptionsRef.current.values()) {
+        listeners.recentMessageIds.clear();
+      }
       messageQueueRef.current = [];
     };
   }, [connect]);

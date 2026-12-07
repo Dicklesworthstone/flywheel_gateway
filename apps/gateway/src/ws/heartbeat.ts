@@ -7,7 +7,9 @@
  * - Cleaning up stale connections
  */
 
+import { getConfig } from "../services/config.service";
 import { logger } from "../services/logger";
+import { createWebSocketDeliveryFailureNotification } from "../services/notification.service";
 import { getHub, type WebSocketHub } from "./hub";
 import type { HeartbeatMessage, PongMessage } from "./messages";
 
@@ -24,6 +26,7 @@ export class HeartbeatManager {
   private hub: WebSocketHub;
   private heartbeatInterval: ReturnType<typeof setInterval> | undefined;
   private cleanupInterval: ReturnType<typeof setInterval> | undefined;
+  private acknowledgmentInterval: ReturnType<typeof setInterval> | undefined;
   private readonly intervalMs: number;
   private readonly timeoutMs: number;
 
@@ -64,6 +67,14 @@ export class HeartbeatManager {
       this.cleanupInterval.unref();
     }
 
+    // ACK deadlines are independent of liveness: a client may keep pinging
+    // without ever processing a critical event. Read policy on each sweep so
+    // validated configuration changes take effect without restarting sockets.
+    this.acknowledgmentInterval = setInterval(() => {
+      this.checkAcknowledgments();
+    }, 1000);
+    this.acknowledgmentInterval.unref();
+
     logger.info(
       { intervalMs: this.intervalMs, timeoutMs: this.timeoutMs },
       "Heartbeat manager started",
@@ -84,7 +95,44 @@ export class HeartbeatManager {
       this.cleanupInterval = undefined;
     }
 
+    if (this.acknowledgmentInterval) {
+      clearInterval(this.acknowledgmentInterval);
+      this.acknowledgmentInterval = undefined;
+    }
+
     logger.info("Heartbeat manager stopped");
+  }
+
+  /** Run one deadline sweep; public for deterministic service-level probes. */
+  checkAcknowledgments(now = Date.now()): void {
+    try {
+      const config = getConfig().websocket;
+      const failures = this.hub.retryExpiredAcks(
+        {
+          deadlineMs: config.ackDeadlineMs ?? 30_000,
+          maxRetries: config.ackMaxRetries ?? 3,
+        },
+        now,
+      );
+      for (const failure of failures) {
+        try {
+          createWebSocketDeliveryFailureNotification(failure);
+        } catch (error) {
+          // Delivery uncertainty is explicit; never turn it into a recursive
+          // broadcast on the same failing connection or another recipient.
+          logger.error(
+            {
+              error,
+              connectionId: failure.connectionId,
+              messageId: failure.messageId,
+            },
+            "WebSocket acknowledgment failure notification could not be queued",
+          );
+        }
+      }
+    } catch (error) {
+      logger.error({ error }, "WebSocket acknowledgment deadline sweep failed");
+    }
   }
 
   /**

@@ -35,7 +35,25 @@ WS_HEARTBEAT_INTERVAL=30000   # Heartbeat interval (ms)
 WS_MAX_PAYLOAD=16777216       # Max message size (bytes)
 WS_RECONNECT_DELAY=1000       # Initial reconnect delay (ms)
 WS_MAX_RECONNECT_DELAY=30000  # Max reconnect delay (ms)
+WS_ACK_DEADLINE_MS=30000      # Critical event ACK deadline (1,000–3,600,000 ms)
+WS_ACK_MAX_RETRIES=3          # Retries after the first delivery (0–10)
 ```
+
+Critical events are retried with the same message ID until acknowledged. Clients
+must ACK repeated IDs even when they have already handled the event. Retry frames
+have `redelivered: true`; they must not move a client's resume cursor backwards.
+The dashboard handles these retries without repeating event handlers.
+
+The welcome message advertises the active `ackPolicy`. The corresponding
+configuration fields, `websocket.ackDeadlineMs` and `websocket.ackMaxRetries`,
+support validated hot reload. When the retry budget expires, the gateway reports
+`WS_ACK_TIMEOUT` when the socket is writable and closes it with code `4008`.
+Reconnect and reconcile current state; replay remains subject to event retention.
+
+For authenticated recipients, an exhausted delivery also queues one private
+failure notification per original event while its inbox receipt is retained.
+External delivery uses that recipient's configured channels, preferences, and
+quiet hours. Failure notifications do not recursively generate more notices.
 
 ### Agent Settings
 

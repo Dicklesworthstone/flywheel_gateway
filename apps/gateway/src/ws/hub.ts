@@ -10,6 +10,7 @@
  */
 
 import type { ServerWebSocket } from "bun";
+import { WEBSOCKET_DELIVERY_FAILURE_TYPE } from "../models/notification";
 import {
   captureGatewayStreamEvent,
   shouldCaptureGatewayStreamEvent,
@@ -20,8 +21,8 @@ import {
   durablePageInMemory,
   getDurableChannelHead,
   persistEvent,
-  readEventReplay,
   type ReplayResult,
+  readEventReplay,
 } from "../services/ws-event-log.service";
 import { redactWsPayload } from "../utils/redaction";
 import {
@@ -50,6 +51,24 @@ import { getBufferConfig, RingBuffer } from "./ring-buffer";
  * Prevents memory exhaustion from clients that don't acknowledge messages.
  */
 const MAX_PENDING_ACKS_PER_CONNECTION = 1000;
+const MAX_ACK_REDELIVERIES_PER_SWEEP = 1000;
+
+export interface AckRetryPolicy {
+  deadlineMs: number;
+  maxRetries: number;
+}
+
+/** One exhausted connection is reported once, without copying event payloads. */
+export interface AckDeliveryFailure {
+  code: "WS_ACK_TIMEOUT";
+  connectionId: string;
+  userId?: string;
+  messageId: string;
+  channel: string;
+  retryCount: number;
+  pendingCount: number;
+  notifyRecipient: boolean;
+}
 
 /**
  * Authentication context for a connection.
@@ -75,9 +94,10 @@ export interface PendingAck {
   sentAt: Date;
   /** Number of times this message has been replayed */
   replayCount: number;
+  /** Deadline-driven retries, independent of explicitly requested replay. */
+  deadlineRetries: number;
 }
 
-/**
 /**
  * Backpressure configuration for per-connection outbound queues.
  */
@@ -156,6 +176,13 @@ export interface HubStats {
   messagesPerSecond: number;
   /** Buffer utilization per channel type (0-100) */
   bufferUtilization: Record<string, number>;
+  /** Critical delivery acknowledgments; counters cover this hub's lifetime. */
+  ackDelivery: {
+    pending: number;
+    retries: number;
+    failures: number;
+    lastFailureAt: string | null;
+  };
   /** Event loss telemetry */
   eventLoss: {
     /** Total buffer capacity evictions across all channels */
@@ -206,6 +233,9 @@ export class WebSocketHub {
   private lastBackpressureDropAt: number | null = null;
   /** Backpressure configuration */
   private backpressureConfig: BackpressureConfig;
+  private ackRetryCount = 0;
+  private ackFailureCount = 0;
+  private lastAckFailureAt: number | null = null;
 
   constructor(backpressureConfig?: Partial<BackpressureConfig>) {
     this.backpressureConfig = {
@@ -344,7 +374,7 @@ export class WebSocketHub {
       : undefined;
     if (replay?.retryAfterMs || (replay?.hasMore && replay.lastCursor)) {
       // Join live fan-out only after every replay page has been delivered.
-      this.unsubscribe(connectionId, channel);
+      this.unsubscribe(connectionId, channel, true);
       return {
         missedMessages: replay.messages,
         expired: replay.expired,
@@ -383,7 +413,11 @@ export class WebSocketHub {
    * @param connectionId - The connection ID
    * @param channel - The channel to unsubscribe from
    */
-  unsubscribe(connectionId: string, channel: Channel): void {
+  unsubscribe(
+    connectionId: string,
+    channel: Channel,
+    retainPendingAcks = false,
+  ): void {
     const ws = this.connections.get(connectionId);
     if (!ws) return;
 
@@ -391,6 +425,20 @@ export class WebSocketHub {
 
     // Remove from subscriptions
     ws.data.subscriptions.delete(channelStr);
+
+    // Paginated replay temporarily leaves live fan-out while retaining its ACKs.
+    // An explicit unsubscribe must stop retries and queued delivery immediately.
+    if (!retainPendingAcks) {
+      for (const [id, pending] of ws.data.pendingAcks) {
+        if (pending.message.channel === channelStr)
+          ws.data.pendingAcks.delete(id);
+      }
+      if (ws.data.outboundQueue) {
+        ws.data.outboundQueue = ws.data.outboundQueue.filter(
+          (entry) => entry.channel !== channelStr,
+        );
+      }
+    }
 
     // Remove from subscriber set
     const subs = this.subscribers.get(channelStr);
@@ -655,7 +703,113 @@ export class WebSocketHub {
       message,
       sentAt: new Date(),
       replayCount: 0,
+      deadlineRetries: 0,
     });
+  }
+
+  /**
+   * Retry overdue acknowledgments even while the client is sending heartbeats.
+   * Retries reuse the original message and never move the subscription cursor.
+   * Exhaustion closes the connection and returns a recipient-scoped failure for
+   * the heartbeat worker to enqueue through the notification delivery policy.
+   */
+  retryExpiredAcks(
+    policy: AckRetryPolicy,
+    now = Date.now(),
+  ): AckDeliveryFailure[] {
+    if (
+      !Number.isSafeInteger(policy.deadlineMs) ||
+      policy.deadlineMs < 1000 ||
+      policy.deadlineMs > 3_600_000 ||
+      !Number.isSafeInteger(policy.maxRetries) ||
+      policy.maxRetries < 0 ||
+      policy.maxRetries > 10 ||
+      !Number.isFinite(now)
+    ) {
+      throw new Error("Invalid WebSocket acknowledgment retry policy");
+    }
+
+    const failures: AckDeliveryFailure[] = [];
+    let retries = 0;
+    for (const [connectionId, ws] of this.connections) {
+      const overdue = [...ws.data.pendingAcks.values()].filter(
+        (pending) => now - pending.sentAt.getTime() >= policy.deadlineMs,
+      );
+      const exhausted = overdue.filter(
+        (pending) => pending.deadlineRetries >= policy.maxRetries,
+      );
+      if (exhausted.length > 0) {
+        const isFailureNotice = (pending: PendingAck): boolean => {
+          const payload = pending.message.payload;
+          return (
+            pending.message.type === "notification.created" &&
+            typeof payload === "object" &&
+            payload !== null &&
+            "type" in payload &&
+            payload.type === WEBSOCKET_DELIVERY_FAILURE_TYPE
+          );
+        };
+        // Prefer an original event over a notice when reporting a whole batch.
+        const pending =
+          exhausted.find((entry) => !isFailureNotice(entry)) ?? exhausted[0]!;
+        const failure: AckDeliveryFailure = {
+          code: "WS_ACK_TIMEOUT",
+          connectionId,
+          ...(ws.data.auth.userId && { userId: ws.data.auth.userId }),
+          messageId: pending.message.id,
+          channel: pending.message.channel,
+          retryCount: pending.deadlineRetries,
+          pendingCount: ws.data.pendingAcks.size,
+          notifyRecipient: !isFailureNotice(pending),
+        };
+        this.ackFailureCount++;
+        this.lastAckFailureAt = now;
+        failures.push(failure);
+        logger.warn(failure, "WebSocket acknowledgment deadline exhausted");
+        // A blocked socket cannot safely accept another control frame. Close
+        // without appending more data; durable replay remains available.
+        if (!ws.data.backpressured) {
+          this.sendToConnection(connectionId, {
+            type: "error",
+            code: failure.code,
+            message:
+              "Critical events were not acknowledged within the retry budget",
+            channel: failure.channel,
+            severity: "recoverable",
+            hint: "Acknowledge each message ID, including repeated IDs; reload authoritative state if replay reports a gap.",
+            details: {
+              messageId: failure.messageId,
+              retryCount: failure.retryCount,
+              pendingCount: failure.pendingCount,
+            },
+          });
+        }
+        this.closeConnection(connectionId, 4008, "ack_timeout");
+        continue;
+      }
+
+      for (const pending of overdue) {
+        if (retries >= MAX_ACK_REDELIVERIES_PER_SWEEP) break;
+        if (
+          !this.sendReplayFrame(ws, {
+            type: "message",
+            message: pending.message,
+            ackRequired: true,
+            redelivered: true,
+          })
+        )
+          break;
+        pending.sentAt = new Date(now);
+        pending.replayCount++;
+        pending.deadlineRetries++;
+        this.ackRetryCount++;
+        retries++;
+        // Bun accepted this frame into its buffer. Allow drain before attempting
+        // another retry; a later failed send closes for cursor-based recovery.
+        if (ws.data.backpressured) break;
+      }
+    }
+    return failures;
   }
 
   /**
@@ -749,6 +903,7 @@ export class WebSocketHub {
         type: "message",
         message: pending.message,
         ackRequired: true,
+        redelivered: true,
       };
       if (!this.sendReplayFrame(ws, serverMessage)) break;
       pending.replayCount++;
@@ -808,6 +963,7 @@ export class WebSocketHub {
           message,
           sentAt: new Date(),
           replayCount: (pending?.replayCount ?? 0) + 1,
+          deadlineRetries: pending?.deadlineRetries ?? 0,
         });
       }
     }
@@ -1218,6 +1374,18 @@ export class WebSocketHub {
       subscriptionsByChannel,
       messagesPerSecond,
       bufferUtilization,
+      ackDelivery: {
+        pending: [...this.connections.values()].reduce(
+          (total, ws) => total + ws.data.pendingAcks.size,
+          0,
+        ),
+        retries: this.ackRetryCount,
+        failures: this.ackFailureCount,
+        lastFailureAt:
+          this.lastAckFailureAt === null
+            ? null
+            : new Date(this.lastAckFailureAt).toISOString(),
+      },
       eventLoss: {
         totalCapacityEvictions,
         totalTtlExpirations,
