@@ -15,6 +15,7 @@ import type {
   DriverOptions,
   DriverRegistryEntry,
 } from "./interface";
+import type { AgentAccountBinding } from "./types";
 
 /**
  * Requirements for selecting a driver.
@@ -28,6 +29,8 @@ export interface DriverRequirements {
   requiredCapabilities?: (keyof DriverCapabilities)[];
   /** Model provider (may influence driver selection) */
   provider?: string;
+  /** Account identity must be verified by a backend supporting isolated auth. */
+  account?: AgentAccountBinding;
 }
 
 /**
@@ -202,6 +205,13 @@ export class DriverRegistry {
       requiredCapabilities = [],
       provider,
     } = requirements;
+    const account = requirements.account
+      ? { ...requirements.account }
+      : undefined;
+    if (account && provider && account.provider !== provider) {
+      throw new Error("Selected account does not match the requested provider");
+    }
+    const selectedProvider = provider ?? account?.provider;
     const warnings: string[] = [];
 
     if (!allowFallback && !preferredType) {
@@ -228,12 +238,20 @@ export class DriverRegistry {
       if (!this.entries.has(type)) continue;
 
       const entry = this.entries.get(type)!;
+      if (account && !entry.defaultCapabilities.accountIsolation) {
+        warnings.push(`Driver ${type} cannot isolate the selected account`);
+        continue;
+      }
       if (
-        provider &&
+        selectedProvider &&
         entry.supportedProviders &&
-        !entry.supportedProviders.some((supported) => supported === provider)
+        !entry.supportedProviders.some(
+          (supported) => supported === selectedProvider,
+        )
       ) {
-        warnings.push(`Driver ${type} does not support provider ${provider}`);
+        warnings.push(
+          `Driver ${type} does not support provider ${selectedProvider}`,
+        );
         continue;
       }
       if (!meetsCapabilities(entry.defaultCapabilities)) {
@@ -247,10 +265,21 @@ export class DriverRegistry {
           warnings.push(`Driver ${type} lacks required runtime capabilities`);
           continue;
         }
-        if (await driver.isHealthy()) {
+        if (
+          account &&
+          (!driver.getCapabilities().accountIsolation ||
+            !driver.isAccountHealthy)
+        ) {
+          warnings.push(`Driver ${type} cannot isolate the selected account`);
+          continue;
+        }
+        const healthy = account
+          ? await driver.isAccountHealthy!({ ...account })
+          : await driver.isHealthy();
+        if (healthy) {
           this.logger.info(`Selected driver: ${type}`, {
             action: "select",
-            model: provider ?? "unknown",
+            model: selectedProvider ?? "unknown",
             result: type,
             reason: `${type.toUpperCase()} available and healthy`,
           });
@@ -267,7 +296,9 @@ export class DriverRegistry {
         // Allow a later spawn to pick up changed credentials/configuration.
         // Existing sessions retain their exact owner in the agent service.
         const instanceId = options?.driverId ?? `${type}-default`;
-        if (this.instances.get(instanceId) === driver) {
+        // One account's expired credentials do not invalidate other sessions
+        // or remove their owning backend from recovery's instance inventory.
+        if (!account && this.instances.get(instanceId) === driver) {
           this.instances.delete(instanceId);
         }
         warnings.push(`Driver ${type} is unhealthy`);

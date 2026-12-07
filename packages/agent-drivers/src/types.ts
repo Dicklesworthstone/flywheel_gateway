@@ -38,6 +38,8 @@ export interface DriverCapabilities {
   streaming: boolean;
   /** Driver reports actual provider token usage for durable cost accounting. */
   usageAccounting?: boolean;
+  /** Driver can verify and execute an explicitly selected isolated account. */
+  accountIsolation?: boolean;
 }
 
 // ============================================================================
@@ -45,6 +47,13 @@ export interface DriverCapabilities {
 // ============================================================================
 
 export type ModelProvider = "claude" | "codex" | "gemini";
+
+/** Non-sensitive identity selecting one workspace-local account. */
+export interface AgentAccountBinding {
+  accountId: string;
+  workspaceId: string;
+  provider: ModelProvider;
+}
 
 export interface AgentConfig {
   /** Unique identifier for this agent instance */
@@ -321,6 +330,7 @@ export interface Checkpoint extends CheckpointMetadata {
     | "model"
     | "workingDirectory"
     | "workspaceId"
+    | "accountId"
     | "systemPrompt"
     | "maxTokens"
   > & { driver: AgentDriverType };

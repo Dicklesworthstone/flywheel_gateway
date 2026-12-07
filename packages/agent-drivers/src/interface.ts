@@ -12,6 +12,7 @@
  */
 
 import type {
+  AgentAccountBinding,
   AgentConfig,
   AgentDriverType,
   AgentEvent,
@@ -61,6 +62,13 @@ export interface AgentDriver {
    * Check if the driver is healthy and ready to accept requests.
    */
   isHealthy(): Promise<boolean>;
+
+  /**
+   * Check the selected account's isolated runtime without using ambient
+   * credentials. Backends lacking this operation cannot accept account-bound
+   * selection. Spawning must revalidate the binding before retaining a session.
+   */
+  isAccountHealthy?(binding: AgentAccountBinding): Promise<boolean>;
 
   // ============================================================================
   // Agent Lifecycle

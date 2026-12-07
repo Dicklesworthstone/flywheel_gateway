@@ -2,8 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { createDriverOptions } from "../base-driver";
-import { type ClaudeQuery, ClaudeSDKDriver } from "../sdk/claude-driver";
-import type { AgentConfig, AgentEvent } from "../types";
+import {
+  type ClaudeAccountEnvironment,
+  type ClaudeQuery,
+  ClaudeSDKDriver,
+  createClaudeDriver,
+} from "../sdk/claude-driver";
+import type { AgentAccountBinding, AgentConfig, AgentEvent } from "../types";
 
 const config: AgentConfig = {
   id: "sdk-agent",
@@ -1057,6 +1062,201 @@ describe("ClaudeSDKDriver", () => {
     expect(cp.conversationHistory.length).toBeLessThanOrEqual(5);
     expect(cp.conversationHistory[0]).toMatchObject({ content: "Request 0" });
     expect((await driver.getState(config.id)).tokenUsage.totalTokens).toBe(600);
+  });
+});
+
+describe("Claude SDK isolated account execution", () => {
+  const originalFetch = globalThis.fetch;
+  const account: AgentAccountBinding = {
+    accountId: "profile-alice",
+    workspaceId: "workspace-a",
+    provider: "claude",
+  };
+  const secondAgentId = "sdk-agent-bob";
+  let driver: ClaudeSDKDriver;
+
+  function environment(accountId: string): ClaudeAccountEnvironment {
+    return {
+      set: {
+        HOME: `/tmp/accounts/${accountId}/home`,
+        XDG_CONFIG_HOME: `/tmp/accounts/${accountId}/config`,
+        CLAUDE_CONFIG_DIR: `/tmp/accounts/${accountId}/config/claude-code`,
+      },
+      unset: [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+      ],
+    };
+  }
+
+  afterEach(async () => {
+    globalThis.fetch = originalFetch;
+    for (const id of [config.id, secondAgentId]) {
+      if (driver && (await driver.getState(id).catch(() => null))) {
+        await driver.terminate(id);
+      }
+    }
+  });
+
+  it("verifies the selected profile without an ambient API-key probe or a paid prompt", async () => {
+    let ambientChecks = 0;
+    let queries = 0;
+    const checked: AgentAccountBinding[] = [];
+    globalThis.fetch = (async () => {
+      ambientChecks++;
+      throw new Error("Ambient authentication must not be consulted");
+    }) as unknown as typeof fetch;
+    driver = await createClaudeDriver({
+      apiKey: "unrelated-host-api-key",
+      resolveAccountEnvironment: async (binding) => {
+        checked.push(binding);
+        return environment(binding.accountId);
+      },
+      query: () => {
+        queries++;
+        return stream([]);
+      },
+    });
+    expect(await driver.isAccountHealthy(account)).toBe(true);
+    expect(driver.getCapabilities().accountIsolation).toBe(true);
+    expect(checked).toEqual([account]);
+    expect(ambientChecks).toBe(0);
+    expect(queries).toBe(0);
+  });
+
+  it("isolates concurrent profiles and keeps launch environment out of public state and checkpoints", async () => {
+    const calls: Parameters<ClaudeQuery>[0][] = [];
+    const checked: AgentAccountBinding[] = [];
+    const environments = new Map([
+      [account.accountId, environment(account.accountId)],
+      ["profile-bob", environment("profile-bob")],
+    ]);
+    const turns = new Map<string, number>();
+    driver = new ClaudeSDKDriver(
+      { ...createDriverOptions("sdk"), stallThresholdMs: 0 },
+      {
+        apiKey: "unrelated-host-api-key",
+        baseUrl: "https://unrelated-host-provider.invalid",
+        resolveAccountEnvironment: async (binding) => {
+          checked.push(binding);
+          return environments.get(binding.accountId)!;
+        },
+        query: (args) => {
+          calls.push(args);
+          const home = args.options.env!["HOME"]!;
+          const turn = (turns.get(home) ?? 0) + 1;
+          turns.set(home, turn);
+          return stream([
+            assistant([{ type: "text", text: "Completed" }]),
+            result(12 * turn, 8 * turn),
+          ]);
+        },
+      },
+    );
+    await Promise.all([
+      driver.spawn({ ...config, ...account }),
+      driver.spawn({
+        ...config,
+        ...account,
+        id: secondAgentId,
+        accountId: "profile-bob",
+      }),
+    ]);
+    // A host resolver may reuse or refresh its return object. Existing
+    // sessions must not pick up another profile's paths on their next turn.
+    environments.get(account.accountId)!.set["HOME"] = "/tmp/changed-home";
+    await Promise.all([
+      driver.send(config.id, "Alice work"),
+      driver.send(secondAgentId, "Bob work"),
+    ]);
+    await Promise.all([
+      waitFor(driver, "idle"),
+      waitFor(driver, "idle", secondAgentId),
+    ]);
+    await driver.send(config.id, "Continue Alice work");
+    await waitFor(driver, "idle");
+
+    expect(checked).toHaveLength(2);
+    expect(calls.map((call) => call.options.env!["HOME"])).toEqual([
+      "/tmp/accounts/profile-alice/home",
+      "/tmp/accounts/profile-bob/home",
+      "/tmp/accounts/profile-alice/home",
+    ]);
+    for (const call of calls) {
+      expect(call.options.env!["ANTHROPIC_API_KEY"]).toBeUndefined();
+      expect(call.options.env!["ANTHROPIC_BASE_URL"]).toBeUndefined();
+      expect(call.options.env!["ANTHROPIC_AUTH_TOKEN"]).toBeUndefined();
+      expect(call.options.env!["CLAUDE_CODE_OAUTH_TOKEN"]).toBeUndefined();
+      expect(call.options.env!["PATH"]).toBe(process.env["PATH"]);
+    }
+    const metadata = await driver.createCheckpoint(config.id);
+    const state = await driver.getState(config.id);
+    const checkpoint = await driver.getCheckpoint(config.id, metadata.id);
+    expect(state.config.accountId).toBe(account.accountId);
+    const exposed = JSON.stringify({ state, checkpoint });
+    expect(exposed).not.toContain("/tmp/accounts/");
+    expect(exposed).not.toContain("unrelated-host-api-key");
+    expect(exposed).not.toContain("ANTHROPIC_API_KEY");
+  });
+
+  it("revalidates at spawn and rejects a profile revoked after readiness", async () => {
+    let available = true;
+    let queries = 0;
+    driver = new ClaudeSDKDriver(
+      { ...createDriverOptions("sdk"), stallThresholdMs: 0 },
+      {
+        resolveAccountEnvironment: async (binding) => {
+          if (!available)
+            throw new Error("Selected profile is no longer available");
+          return environment(binding.accountId);
+        },
+        query: () => {
+          queries++;
+          return stream([]);
+        },
+      },
+    );
+    expect(await driver.isAccountHealthy(account)).toBe(true);
+    available = false;
+    await expect(driver.spawn({ ...config, ...account })).rejects.toThrow(
+      "Selected profile is no longer available",
+    );
+    expect(await driver.isAccountHealthy(account)).toBe(false);
+    await expect(driver.getState(config.id)).rejects.toThrow("Agent not found");
+    expect(queries).toBe(0);
+    available = true;
+    expect(
+      (await driver.spawn({ ...config, ...account })).agent.config.accountId,
+    ).toBe(account.accountId);
+  });
+
+  it("fails closed for an unbound resolver, absent workspace, or malformed launch environment", async () => {
+    driver = new ClaudeSDKDriver(createDriverOptions("sdk"), {
+      apiKey: "host-key-is-not-the-selected-account",
+    });
+    expect(await driver.isAccountHealthy(account)).toBe(false);
+    expect(driver.getCapabilities().accountIsolation).toBe(false);
+    await expect(driver.spawn({ ...config, ...account })).rejects.toThrow(
+      "isolated Claude account resolver",
+    );
+    let resolutions = 0;
+    driver = new ClaudeSDKDriver(createDriverOptions("sdk"), {
+      resolveAccountEnvironment: async () => {
+        resolutions++;
+        return { set: { HOME: "private-invalid-value" }, unset: [] };
+      },
+    });
+    await expect(
+      driver.spawn({ ...config, accountId: account.accountId }),
+    ).rejects.toThrow("explicit workspace");
+    expect(resolutions).toBe(0);
+    await expect(driver.spawn({ ...config, ...account })).rejects.toThrow(
+      "invalid isolated environment",
+    );
+    expect(await driver.isAccountHealthy(account)).toBe(false);
+    await expect(driver.getState(config.id)).rejects.toThrow("Agent not found");
   });
 });
 

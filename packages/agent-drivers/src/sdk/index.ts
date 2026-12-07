@@ -8,6 +8,7 @@
  */
 
 export {
+  type ClaudeAccountEnvironment,
   type ClaudeDriverOptions,
   type ClaudeQuery,
   ClaudeSDKDriver,

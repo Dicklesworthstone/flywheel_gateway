@@ -10,6 +10,7 @@ import type {
 } from "../interface";
 import { DriverRegistry } from "../registry";
 import type {
+  AgentAccountBinding,
   AgentConfig,
   AgentEvent,
   AgentState,
@@ -23,6 +24,7 @@ import type {
  */
 function createMockDriver(type: AgentDriverType, healthy = true): AgentDriver {
   const capabilities: DriverCapabilities = {
+    accountIsolation: type === "sdk",
     structuredEvents:
       type === "sdk" || type === "acp" || type === "claude_code_ws",
     toolCalls: type === "sdk" || type === "acp" || type === "claude_code_ws",
@@ -248,6 +250,84 @@ describe("DriverRegistry", () => {
     it("should fall back to SDK when no preference given", async () => {
       const result = await registry.selectDriver();
       expect(result.type).toBe("sdk");
+    });
+
+    it("checks the selected account without probing ambient credentials", async () => {
+      const account: AgentAccountBinding = {
+        accountId: "profile-alice",
+        workspaceId: "workspace-a",
+        provider: "claude",
+      };
+      const checked: AgentAccountBinding[] = [];
+      const driver = createMockDriver("sdk", false);
+      let ambientChecks = 0;
+      driver.isHealthy = async () => {
+        ambientChecks++;
+        return false;
+      };
+      driver.isAccountHealthy = async (binding) => {
+        checked.push(binding);
+        return true;
+      };
+      registry.register({
+        type: "sdk",
+        factory: async () => driver,
+        description: "Account-aware SDK",
+        supportedProviders: ["claude"],
+        defaultCapabilities: driver.getCapabilities(),
+      });
+      expect((await registry.selectDriver({ account })).driver).toBe(driver);
+      expect(checked).toEqual([account]);
+      expect(ambientChecks).toBe(0);
+    });
+
+    it("never drops an account binding into ambient fallback or evicts another session's owner", async () => {
+      const sdk = createMockDriver("sdk");
+      sdk.isAccountHealthy = async () => false;
+      let ambientChecks = 0;
+      const initialized: AgentDriverType[] = [];
+      for (const type of ["sdk", "claude_code_ws", "acp", "tmux"] as const) {
+        const driver = type === "sdk" ? sdk : createMockDriver(type);
+        driver.isHealthy = async () => {
+          ambientChecks++;
+          return true;
+        };
+        registry.register({
+          type,
+          factory: async () => {
+            initialized.push(type);
+            return driver;
+          },
+          description: type,
+          defaultCapabilities: driver.getCapabilities(),
+        });
+      }
+      await expect(
+        registry.selectDriver({
+          account: {
+            accountId: "expired-profile",
+            workspaceId: "workspace-a",
+            provider: "claude",
+          },
+        }),
+      ).rejects.toThrow("cannot isolate the selected account");
+      expect(ambientChecks).toBe(0);
+      expect(initialized).toEqual(["sdk"]);
+      expect(registry.getInstances()).toContain(sdk);
+    });
+
+    it("rejects an account/provider mismatch before instantiating a backend", async () => {
+      await expect(
+        registry.selectDriver({
+          provider: "codex",
+          account: {
+            accountId: "claude-profile",
+            workspaceId: "workspace-a",
+            provider: "claude",
+          },
+        }),
+      ).rejects.toThrow("does not match the requested provider");
+      expect(registry.getInstances()).toEqual([]);
     });
 
     it("should skip drivers that don't meet capability requirements", async () => {

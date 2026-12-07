@@ -1,4 +1,5 @@
 /** Claude Code execution through the official Agent SDK. */
+import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type {
   SDKMessage,
@@ -14,10 +15,12 @@ import {
 import type { DriverOptions } from "../interface";
 import type {
   Agent,
+  AgentAccountBinding,
   AgentConfig,
   Checkpoint,
   CheckpointMetadata,
   ContextUsage,
+  DriverCapabilities,
   SendResult,
   TokenUsage,
 } from "../types";
@@ -26,6 +29,12 @@ export type ClaudeQuery = (args: {
   prompt: string;
   options: SDKOptions;
 }) => AsyncIterable<SDKMessage> & { close(): void };
+
+/** Trusted host result; credentials and paths stay outside public agent state. */
+export interface ClaudeAccountEnvironment {
+  set: Record<string, string>;
+  unset: string[];
+}
 
 export interface ClaudeToolRequest {
   agent: AgentConfig;
@@ -49,6 +58,10 @@ export interface ClaudeDriverOptions extends DriverOptions {
   simulation?: boolean;
   /** Injectable SDK boundary for contract tests; production uses query(). */
   query?: ClaudeQuery;
+  /** Verify the exact account and resolve its isolated child environment. */
+  resolveAccountEnvironment?: (
+    binding: AgentAccountBinding,
+  ) => Promise<ClaudeAccountEnvironment>;
   /** Host policy runs before every tool, including tools allowed by SDK settings. */
   authorizeTool?: (
     request: ClaudeToolRequest,
@@ -72,6 +85,8 @@ interface ClaudeAgentSession {
   sdkSessionId: string | undefined;
   /** SDK modelUsage is cumulative even when resuming in a new query(). */
   sdkUsage: Map<string, TokenUsage>;
+  /** Private launch snapshot, never included in state, history, or checkpoints. */
+  environment: Record<string, string | undefined> | undefined;
 }
 
 const MAX_RESPONSE_CHARS = 16 * 1024 * 1024;
@@ -125,6 +140,7 @@ export class ClaudeSDKDriver extends BaseDriver {
   private readonly simulation: boolean;
   private readonly runQuery: ClaudeQuery | undefined;
   private readonly authorizeTool: ClaudeDriverOptions["authorizeTool"];
+  private readonly resolveAccountEnvironment: ClaudeDriverOptions["resolveAccountEnvironment"];
   private sessions = new Map<string, ClaudeAgentSession>();
 
   constructor(config: BaseDriverConfig, options: ClaudeDriverOptions = {}) {
@@ -141,6 +157,7 @@ export class ClaudeSDKDriver extends BaseDriver {
     this.simulation = options.simulation ?? false;
     this.runQuery = options.query;
     this.authorizeTool = options.authorizeTool;
+    this.resolveAccountEnvironment = options.resolveAccountEnvironment;
     if (
       !Number.isFinite(this.terminationTimeoutMs) ||
       this.terminationTimeoutMs <= 0
@@ -153,6 +170,75 @@ export class ClaudeSDKDriver extends BaseDriver {
     ) {
       throw new Error("maxHistoryMessages must be an integer of at least two");
     }
+  }
+
+  override getCapabilities(): DriverCapabilities {
+    return {
+      ...super.getCapabilities(),
+      accountIsolation:
+        Boolean(this.resolveAccountEnvironment) && !this.simulation,
+    };
+  }
+
+  async isAccountHealthy(binding: AgentAccountBinding): Promise<boolean> {
+    try {
+      await this.getAccountEnvironment(binding);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async getAccountEnvironment(
+    binding: AgentAccountBinding,
+  ): Promise<Record<string, string | undefined>> {
+    if (
+      this.simulation ||
+      !this.resolveAccountEnvironment ||
+      binding.provider !== "claude" ||
+      !binding.accountId?.trim() ||
+      !binding.workspaceId?.trim()
+    ) {
+      throw new Error(
+        "Account-bound execution requires an isolated Claude account resolver and an explicit workspace",
+      );
+    }
+    const changes = await this.resolveAccountEnvironment({ ...binding });
+    const validName = (name: unknown): name is string =>
+      typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+    if (
+      !changes ||
+      typeof changes.set !== "object" ||
+      changes.set === null ||
+      Array.isArray(changes.set) ||
+      !Array.isArray(changes.unset) ||
+      !changes.unset.every(validName) ||
+      !Object.entries(changes.set).every(
+        ([name, value]) =>
+          validName(name) && typeof value === "string" && !value.includes("\0"),
+      ) ||
+      !["HOME", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"].every((name) => {
+        const value = changes.set[name];
+        return typeof value === "string" && isAbsolute(value);
+      })
+    ) {
+      // Never include a resolver response in diagnostics: API-key profiles
+      // can contain a credential even though account metadata cannot.
+      throw new Error(
+        "Account resolver returned an invalid isolated environment",
+      );
+    }
+    const environment: Record<string, string | undefined> = { ...process.env };
+    for (const name of changes.unset) delete environment[name];
+    for (const [name, value] of Object.entries(changes.set)) {
+      Object.defineProperty(environment, name, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return environment;
   }
 
   protected async doHealthCheck(): Promise<boolean> {
@@ -187,6 +273,16 @@ export class ClaudeSDKDriver extends BaseDriver {
     const history = this.readConversationHistory(
       config.providerOptions?.["conversationHistory"],
     );
+    // Readiness checks are only observations. Revalidate at the actual spawn
+    // boundary, then retain this session's own immutable launch inputs.
+    const environment =
+      config.accountId !== undefined
+        ? await this.getAccountEnvironment({
+            accountId: config.accountId,
+            workspaceId: config.workspaceId ?? "",
+            provider: config.provider,
+          })
+        : undefined;
     const session: ClaudeAgentSession = {
       config,
       conversationHistory: history,
@@ -196,6 +292,7 @@ export class ClaudeSDKDriver extends BaseDriver {
       checkpoints: new Map(),
       sdkSessionId: undefined,
       sdkUsage: new Map(),
+      environment,
     };
     this.sessions.set(config.id, session);
     const now = new Date();
@@ -523,9 +620,11 @@ export class ClaudeSDKDriver extends BaseDriver {
         }),
       },
       env: {
-        ...process.env,
-        ...(this.apiKey && { ANTHROPIC_API_KEY: this.apiKey }),
-        ANTHROPIC_BASE_URL: this.baseUrl,
+        ...(session.environment ?? {
+          ...process.env,
+          ...(this.apiKey && { ANTHROPIC_API_KEY: this.apiKey }),
+          ANTHROPIC_BASE_URL: this.baseUrl,
+        }),
         CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(this.defaultMaxTokens),
         CLAUDE_AGENT_SDK_CLIENT_APP: "flywheel_gateway-agent",
       },
@@ -1029,13 +1128,7 @@ export class ClaudeSDKDriver extends BaseDriver {
 export async function createClaudeDriver(
   options?: ClaudeDriverOptions,
 ): Promise<ClaudeSDKDriver> {
-  const driver = new ClaudeSDKDriver(
-    createDriverOptions("sdk", options),
-    options,
-  );
-  if (!(await driver.isHealthy()))
-    logDriver("warn", "sdk", "driver_unhealthy", {
-      reason: "authentication_or_provider_unavailable",
-    });
-  return driver;
+  // The registry checks readiness with the requested account, when present.
+  // Probing ambient API credentials here would inspect the wrong identity.
+  return new ClaudeSDKDriver(createDriverOptions("sdk", options), options);
 }
