@@ -4746,7 +4746,7 @@ test("real ACP outcomes stop pipelines without retrying or destroying reusable s
         const run = await pipeline.runPipeline(definition.id);
         if (reason === "user_cancel" || reason === "cancel_completes") {
           await waitFor(async () => (await requests()).some(request => request.text === prompt));
-          const taskAgent = (await agent.listAgents({})).agents[0]?.agentId;
+          const taskAgent = (await agent.listAgents({ runtimeAvailable: true })).agents[0]?.agentId;
           assert.ok(taskAgent);
           await driver.interrupt(taskAgent);
         }
@@ -4785,7 +4785,7 @@ test("real ACP outcomes stop pipelines without retrying or destroying reusable s
         console.log("acp-outcomes-ok");
       } finally {
         await pipeline.clearAll();
-        for (const entry of (await agent.listAgents({})).agents)
+        for (const entry of (await agent.listAgents({ runtimeAvailable: true })).agents)
           await agent.terminateAgent(entry.agentId, false);
         agent._clearAgentsForTest();
       }

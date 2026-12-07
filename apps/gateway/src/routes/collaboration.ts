@@ -143,7 +143,10 @@ const MailEventSchema = z.object({
   threadId: z.string().optional(),
 });
 
-type LiveAgent = Awaited<ReturnType<typeof getAgent>>;
+type LiveAgent = Extract<
+  Awaited<ReturnType<typeof getAgent>>,
+  { runtimeAvailable: true }
+>;
 
 function agentKey(projectId: string, agentId: string): string {
   return JSON.stringify([projectId, agentId]);
@@ -516,6 +519,7 @@ async function buildCollabGraphData(
   do {
     const page = await listAgents({
       limit: 1000,
+      runtimeAvailable: true,
       ...(agentCursor && { cursor: agentCursor }),
     });
     const details = await Promise.allSettled(
@@ -523,7 +527,8 @@ async function buildCollabGraphData(
     );
     for (const detail of details) {
       // Agents can terminate between discovery and detail reads.
-      if (detail.status === "fulfilled") liveAgents.push(detail.value);
+      if (detail.status === "fulfilled" && detail.value.runtimeAvailable)
+        liveAgents.push(detail.value);
     }
     agentCursor = page.pagination.hasMore
       ? page.pagination.nextCursor

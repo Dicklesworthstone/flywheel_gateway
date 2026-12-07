@@ -15,7 +15,8 @@ async function runRecoveryScenario(scenario: string): Promise<void> {
       `
         import assert from "node:assert/strict";
         import { DriverRegistry, setDriverRegistry } from "@flywheel/agent-drivers";
-        const { initializeAgentService, getAgent, getManagedAgent, _clearAgentsForTest } =
+        const { initializeAgentService, getAgent, getManagedAgent, listAgents, getAgentOutput,
+          terminateAgent, interruptAgent, captureAgentCheckpointState, _clearAgentsForTest } =
           await import(${JSON.stringify(agentModuleUrl)});
         const { db, agents, checkpoints } = await import(${JSON.stringify(dbModuleUrl)});
         const { getAgentState } = await import(${JSON.stringify(stateModuleUrl)});
@@ -690,7 +691,195 @@ test("unavailable saved sessions do not block startup or erase terminal history"
     const stored = await db.select().from(checkpoints);
     assert.equal(stored.length, 1);
     assert.equal(stored[0].state.conversationHistory[0].content, "Keep this work");
+    const inventory = await listAgents({});
+    assert.equal(inventory.pagination.total, 3);
+    assert.ok(inventory.agents.every(agent => !agent.runtimeAvailable && agent.metadataSource === "legacy"));
+    const unavailable = await getAgent("unreachable");
+    assert.equal(unavailable.state, "failed");
+    assert.equal(unavailable.driver, null);
+    assert.equal(unavailable.config.provider, undefined);
+    assert.equal(unavailable.config.workingDirectory, null);
+    assert.equal(unavailable.config.workspaceId, null);
+    assert.equal(unavailable.stats.tokensUsed, null);
+    assert.deepEqual((await listAgents({ runtimeAvailable: true })).agents, []);
+    assert.equal((await listAgents({ state: ["terminated"] })).agents[0].agentId, "already-terminated");
+    assert.deepEqual((await listAgents({ driver: ["sdk"] })).agents, []);
     await initializeAgentService();
+  `);
+});
+
+test("saved inventory preserves safe runtime metadata without acquiring an old session", async () => {
+  await runLiveRecoveryScenario(`
+    const before = await getAgent("source");
+    assert.equal(before.runtimeAvailable, true);
+    assert.equal(before.metadataSource, "live");
+    _clearAgentsForTest();
+    const coldRegistry = new DriverRegistry();
+    coldRegistry.selectDriver = async () => { throw new Error("Inventory must not select a driver"); };
+    setDriverRegistry(coldRegistry);
+    await initializeAgentService();
+    const saved = await getAgent("source");
+    assert.equal(saved.runtimeAvailable, false);
+    assert.equal(saved.metadataSource, "saved");
+    assert.equal(saved.state, "failed");
+    assert.equal(saved.driver, "sdk");
+    assert.deepEqual(saved.config, before.config);
+    assert.deepEqual(saved.stats, before.stats);
+    const serialized = JSON.stringify(saved);
+    for (const privateField of ["systemPrompt", "providerOptions", "temperature", "Preserve project instructions"])
+      assert.equal(serialized.includes(privateField), false);
+    const callsBefore = [...driver.calls];
+    for (const mutation of [
+      () => getManagedAgent("source"),
+      () => sendMessage("source", "user", "must not execute"),
+      () => interruptAgent("source", "SIGINT"),
+      () => terminateAgent("source"),
+      () => resumeAgent("source"),
+      () => recoverAgent("source", "restart"),
+      () => captureAgentCheckpointState("source", { requireDriverCheckpoint: true }),
+    ]) {
+      await assert.rejects(mutation);
+    }
+    assert.deepEqual(driver.calls, callsBefore);
+    assert.equal((await listAgents({ runtimeAvailable: false })).agents.length, 1);
+    assert.equal((await getAgent("source")).runtimeAvailable, false);
+  `);
+});
+
+test("saved inventory REST reads remain available while runtime actions reject the saved ID", async () => {
+  const routesModuleUrl = new URL("../routes/agents.ts", import.meta.url).href;
+  const honoModuleUrl = import.meta.resolve("hono");
+  await runRecoveryScenario(`
+    const { Hono } = await import(${JSON.stringify(honoModuleUrl)});
+    const { agents: agentRoutes } = await import(${JSON.stringify(routesModuleUrl)});
+    const app = new Hono().route("/agents", agentRoutes);
+    await save("legacy-terminated", "terminated");
+    const response = await app.request("/agents?runtimeAvailable=false");
+    assert.equal(response.status, 200);
+    const inventory = await response.json();
+    assert.equal(inventory.object, "list");
+    assert.equal(inventory.data.length, 1);
+    assert.equal(inventory.data[0].agentId, "legacy-terminated");
+    assert.equal(inventory.data[0].runtimeAvailable, false);
+    assert.equal(inventory.data[0].driver, null);
+    const detailResponse = await (await app.request("/agents/legacy-terminated")).json();
+    assert.equal(detailResponse.object, "agent");
+    const detail = detailResponse.data;
+    assert.equal(detail.runtimeAvailable, false);
+    assert.equal(detail.config.workingDirectory, null);
+    assert.equal(detail.handoffCapabilities.capture, false);
+    assert.equal(detail.handoffCapabilities.receive, false);
+    const statusResponse = await app.request("/agents/legacy-terminated/status");
+    assert.equal(statusResponse.status, 200);
+    const statusEnvelope = await statusResponse.json();
+    assert.equal(statusEnvelope.object, "agent_status");
+    const status = statusEnvelope.data;
+    assert.equal(status.lifecycleState, "terminated");
+    assert.equal(status.runtimeAvailable, false);
+    assert.equal(status.uptime, null);
+    assert.equal(status.stateEnteredAt, null);
+    assert.equal(status.healthChecks.process, "unhealthy");
+    assert.equal(status.metrics.tokensUsed, null);
+    assert.equal(getAgentState("legacy-terminated"), undefined);
+    const liveInventory = await (await app.request("/agents?runtimeAvailable=true")).json();
+    assert.deepEqual(liveInventory.data, []);
+    assert.equal((await app.request("/agents?runtimeAvailable=unknown")).status, 400);
+    assert.equal((await app.request("/agents/legacy-terminated/health-score")).status, 404);
+    assert.equal((await app.request("/agents/legacy-terminated", { method: "DELETE" })).status, 404);
+    assert.equal((await app.request("/agents/legacy-terminated/output")).status, 200);
+    assert.equal((await getAgent("legacy-terminated")).runtimeAvailable, false);
+  `);
+});
+
+test("native failure checkpoint references remain discoverable after termination and cold restart", async () => {
+  const checkpointModuleUrl = new URL(
+    "../services/checkpoint.ts",
+    import.meta.url,
+  ).href;
+  await runLiveRecoveryScenario(`
+    const { restoreCheckpoint } = await import(${JSON.stringify(checkpointModuleUrl)});
+    const history = [{ role: "user", content: "Review the completed file change before retrying" }];
+    driver.histories.set("source", history);
+    driver.captureCheckpointState = async id => driver.getCheckpoint(id);
+    driver.updateState("source", { activityState: "error" });
+    const failed = await getAgent("source");
+    assert.ok(failed.recoveryCheckpointId);
+    const terminated = await terminateAgent("source", false);
+    assert.equal(terminated.recoveryCheckpointId, failed.recoveryCheckpointId);
+    assert.equal((await getAgent("source")).runtimeAvailable, false);
+    _clearAgentsForTest();
+    setDriverRegistry(new DriverRegistry());
+    await initializeAgentService();
+    const saved = await getAgent("source");
+    assert.equal(saved.runtimeAvailable, false);
+    assert.equal(saved.metadataSource, "saved");
+    assert.equal(saved.recoveryCheckpointId, failed.recoveryCheckpointId);
+    const checkpoint = await restoreCheckpoint(saved.recoveryCheckpointId, { verify: true });
+    assert.deepEqual(checkpoint.conversationHistory, history);
+    assert.equal(JSON.stringify(saved).includes(history[0].content), false);
+    await assert.rejects(() => getManagedAgent("source"));
+  `);
+});
+
+test("inventory merges live and saved sessions once and paginates ties consistently", async () => {
+  await runLiveRecoveryScenario(`
+    await save("z-saved", "terminated");
+    await save("a-saved", "failed");
+    const all = await listAgents({});
+    assert.equal(all.pagination.total, 3);
+    assert.equal(all.agents.filter(agent => agent.agentId === "source").length, 1);
+    assert.equal(all.agents.find(agent => agent.agentId === "source").runtimeAvailable, true);
+    const visited = [];
+    let cursor;
+    do {
+      const page = await listAgents({ limit: 1, ...(cursor && { cursor }) });
+      assert.equal(page.pagination.total, 3);
+      visited.push(...page.agents.map(agent => agent.agentId));
+      cursor = page.pagination.nextCursor;
+    } while (cursor);
+    assert.deepEqual(visited, all.agents.map(agent => agent.agentId));
+    assert.equal(new Set(visited).size, 3);
+    assert.equal((await listAgents({ runtimeAvailable: true })).pagination.total, 1);
+    assert.equal((await listAgents({ runtimeAvailable: false })).pagination.total, 2);
+    assert.equal((await listAgents({ driver: ["sdk"] })).pagination.total, 1);
+    const recent = await listAgents({ createdAfter: "2026-01-02T00:00:00Z" });
+    assert.equal(recent.pagination.total, 0);
+  `);
+});
+
+test("saved output paginates retained chunks and respects expiry and disabled persistence", async () => {
+  const dbModuleUrl = new URL("../db/index.ts", import.meta.url).href;
+  await runRecoveryScenario(`
+    const { wsEventLog, sqlite } = await import(${JSON.stringify(dbModuleUrl)});
+    await save("saved-output", "terminated");
+    const put = async (id, agentId, type, content, expiresAt, sequence) =>
+      db.insert(wsEventLog).values({
+        id, channel: "agent:output:" + agentId, cursor: id, sequence,
+        messageType: "output.chunk", payload: JSON.stringify({ type, content, sequence, streamType: "stdout" }),
+        createdAt: new Date(), expiresAt,
+      });
+    const future = new Date(Date.now() + 60_000);
+    await put("old-output", "saved-output", "text", "expired", new Date(Date.now() - 1000), 1);
+    await put("first-output", "saved-output", "text", "first", future, 2);
+    await put("foreign-output", "someone-else", "text", "private-other", future, 1);
+    await put("object-output", "saved-output", "tool_use", { name: "Read", path: "src/main.ts" }, future, 3);
+    await put("last-output", "saved-output", "text", "last", future, 4);
+    const first = await getAgentOutput("saved-output", { limit: 1 });
+    assert.equal(first.chunks[0].content, "first");
+    assert.equal(first.pagination.hasMore, true);
+    assert.ok(first.pagination.cursor.startsWith("retained:"));
+    const rest = await getAgentOutput("saved-output", { cursor: first.pagination.cursor, limit: 2 });
+    assert.deepEqual(rest.chunks.map(chunk => chunk.content), [{ name: "Read", path: "src/main.ts" }, "last"]);
+    assert.equal(rest.pagination.hasMore, false);
+    const textOnly = await getAgentOutput("saved-output", { types: ["text"], limit: 100 });
+    assert.deepEqual(textOnly.chunks.map(chunk => chunk.content), ["first", "last"]);
+    await assert.rejects(() => getAgentOutput("saved-output", { cursor: "2" }), /retained cursor/);
+    await save("other-saved", "terminated");
+    await assert.rejects(() => getAgentOutput("other-saved", { cursor: first.pagination.cursor }));
+    await assert.rejects(() => getAgentOutput("missing", {}));
+    process.env.WS_EVENT_LOG_ENABLED = "false";
+    assert.deepEqual((await getAgentOutput("saved-output", {})).chunks, []);
+    assert.equal(sqlite.query("SELECT count(*) AS count FROM ws_event_log").get().count, 5);
   `);
 });
 

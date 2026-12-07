@@ -16,7 +16,7 @@ import { sqlite } from "../db/connection";
 import { getLogger } from "../middleware/correlation";
 import { LifecycleState } from "../models/agent-state";
 import { getHub } from "../ws/hub";
-import { getAgent, getManagedAgent, listAgents } from "./agent";
+import { AgentError, getAgent, getManagedAgent, listAgents } from "./agent";
 import { getAgentErrorRatePerMinute } from "./agent-health-score.events";
 import { getAgentState } from "./agent-state-machine";
 import { routeAlert } from "./alert-channel.service";
@@ -242,6 +242,14 @@ export class AgentHealthScoreService {
     agentId: string,
     options: { forceRefresh?: boolean; agentCount?: number } = {},
   ): Promise<AgentHealthScoreResult> {
+    // Inventory/history is readable after retirement, but it cannot supply
+    // live health (including a cached score from the prior runtime).
+    if (!(await getAgent(agentId)).runtimeAvailable) {
+      throw new AgentError(
+        "AGENT_NOT_FOUND",
+        `Agent ${agentId} has no live runtime`,
+      );
+    }
     const ttlMs = this.config.ttlMs ?? DEFAULT_CACHE_TTL_MS;
     const now = Date.now();
     const cached = this.scoreCache.get(agentId);
@@ -255,9 +263,6 @@ export class AgentHealthScoreService {
     const log = getLogger();
     const costWindowMs = this.config.costWindowMs ?? DEFAULT_COST_WINDOW_MS;
     const errorWindowMs = 60_000;
-
-    // Validate the managed session even if its driver is temporarily unavailable.
-    await getAgent(agentId);
 
     // State duration health
     const stateRecord = getAgentState(agentId);
@@ -292,7 +297,9 @@ export class AgentHealthScoreService {
     let costBurnRate = 1;
     try {
       const agentCount =
-        options.agentCount ?? (await listAgents({ limit: 1000 })).agents.length;
+        options.agentCount ??
+        (await listAgents({ limit: 1000, runtimeAvailable: true })).agents
+          .length;
       costBurnRate = await this.computeCostBurnRate(
         agentId,
         agentCount,
@@ -613,7 +620,7 @@ export function startAgentHealthScoreBroadcaster(
 
     (async () => {
       try {
-        const agentsList = await listAgents({ limit });
+        const agentsList = await listAgents({ limit, runtimeAvailable: true });
         const agentIds = agentsList.agents.map((a) => a.agentId);
         const agentCount = agentIds.length;
         await Promise.all(

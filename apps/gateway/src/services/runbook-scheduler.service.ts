@@ -45,7 +45,7 @@ const productionDependencies: RunbookSchedulerDependencies = {
       pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
     },
   getMaintenanceMode: () => getMaintenanceState().mode,
-  listAgents,
+  listAgents: (options) => listAgents({ ...options, runtimeAvailable: true }),
   collectTelemetry: collectAgentRecoveryTelemetry,
   triggerRecovery: triggerAgentRecovery,
   schedule: (task, delayMs) => {

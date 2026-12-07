@@ -197,7 +197,11 @@ function checkpointList(
   });
 }
 
-function recoveryPanel(agentId = "session/a", disabled = false) {
+function recoveryPanel(
+  agentId = "session/a",
+  disabled = false,
+  runtimeAvailable = true,
+) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false, gcTime: 0 },
@@ -206,11 +210,12 @@ function recoveryPanel(agentId = "session/a", disabled = false) {
   });
   clients.add(client);
   const onInspect = mock((_id: string) => {});
-  const element = (id: string, off: boolean) => (
+  const element = (id: string, off: boolean, live = runtimeAvailable) => (
     <QueryClientProvider client={client}>
       <SessionCheckpointPanel
         agentId={id}
         disabled={off}
+        runtimeAvailable={live}
         onInspectAgent={onInspect}
       />
     </QueryClientProvider>
@@ -219,11 +224,107 @@ function recoveryPanel(agentId = "session/a", disabled = false) {
   return {
     ...view,
     onInspect,
-    changeSession: (id: string, off = false) => view.rerender(element(id, off)),
+    changeSession: (id: string, off = false, live = runtimeAvailable) =>
+      view.rerender(element(id, off, live)),
   };
 }
 
 describe("session checkpoint recovery", () => {
+  test("keeps saved checkpoints inspectable and restores unavailable sessions only into a new runtime", async () => {
+    const posted: { path: string; body: unknown }[] = [];
+    installFetch(async (path, init) => {
+      if (init?.method === "POST") {
+        posted.push({ path, body: JSON.parse(String(init.body)) });
+        return resource({
+          checkpointId: "cp/one",
+          sourceSessionId: "session/a",
+          sessionId: "new-runtime",
+          createdNew: true,
+          messageCount: 4,
+        });
+      }
+      return path.includes("/checkpoints?")
+        ? checkpointList([checkpoint()])
+        : resource(checkpoint());
+    });
+    const view = recoveryPanel("session/a", false, false);
+    const save = view.getByRole("button", {
+      name: "Save checkpoint now",
+    }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(
+      (view.getByLabelText("Checkpoint description") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    fireEvent.click(save);
+    expect(posted).toHaveLength(0);
+    fireEvent.click(
+      await view.findByRole("button", { name: "Inspect cp/one" }),
+    );
+    await view.findByText(/Integrity: verified/);
+    fireEvent.click(view.getByRole("button", { name: "Review restore" }));
+    expect(
+      (
+        view.getByRole("radio", {
+          name: "Restore this session in place",
+        }) as HTMLInputElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      (
+        view.getByRole("radio", {
+          name: "Create a new session",
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: "Confirm restore" }));
+    await view.findByText("new-runtime");
+    expect(posted).toEqual([
+      {
+        path: "/api/sessions/session%2Fa/checkpoints/cp%2Fone/restore",
+        body: { verify: true, createNew: true },
+      },
+    ]);
+  });
+
+  test("cancels an in-place restore review when the source runtime becomes unavailable", async () => {
+    let posts = 0;
+    installFetch(async (path, init) => {
+      if (init?.method === "POST") posts++;
+      return path.includes("/checkpoints?")
+        ? checkpointList([checkpoint()])
+        : resource(checkpoint());
+    });
+    const view = recoveryPanel();
+    fireEvent.click(
+      await view.findByRole("button", { name: "Inspect cp/one" }),
+    );
+    fireEvent.click(
+      await view.findByRole("button", { name: "Review restore" }),
+    );
+    fireEvent.click(
+      view.getByRole("radio", { name: "Restore this session in place" }),
+    );
+    view.changeSession("session/a", false, false);
+    expect(view.queryByRole("button", { name: "Confirm restore" })).toBeNull();
+    expect(posts).toBe(0);
+    fireEvent.click(view.getByRole("button", { name: "Review restore" }));
+    expect(
+      (
+        view.getByRole("radio", {
+          name: "Create a new session",
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    expect(
+      (
+        view.getByRole("radio", {
+          name: "Restore this session in place",
+        }) as HTMLInputElement
+      ).disabled,
+    ).toBe(true);
+  });
+
   test("loads older checkpoints and blocks restore when integrity verification fails", async () => {
     const requests: string[] = [];
     installFetch(async (path) => {

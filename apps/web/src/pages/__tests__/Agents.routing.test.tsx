@@ -153,6 +153,160 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+describe("Agent inventory", () => {
+  test("pages through saved sessions, inspects retained output, and enables runtime controls only for live owners", async () => {
+    const requests: string[] = [];
+    const mutations: string[] = [];
+    const saved = (agentId: string) => ({
+      agentId,
+      name: agentId,
+      state: "terminated",
+      driver: null,
+      runtimeAvailable: false,
+      metadataSource: "legacy",
+      createdAt: "2026-12-01T12:00:00.000Z",
+      lastActivityAt: "2026-12-02T12:00:00.000Z",
+    });
+    const live = {
+      ...saved("live-owner"),
+      state: "idle",
+      driver: "sdk",
+      runtimeAvailable: true,
+      metadataSource: "live",
+    };
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const path = String(input);
+        requests.push(path);
+        if (init?.method && init.method !== "GET") mutations.push(path);
+        const url = new URL(path, "http://gateway.test");
+        if (url.pathname === "/api/agents") {
+          if (url.searchParams.get("runtimeAvailable") === "true")
+            return Response.json({ data: [live], hasMore: false, total: 1 });
+          if (url.searchParams.has("cursor"))
+            return Response.json({
+              data: [saved("saved-old")],
+              hasMore: false,
+              total: 2,
+            });
+          return Response.json({
+            data: [saved("saved-recent")],
+            hasMore: true,
+            nextCursor: "inventory+/older",
+            total: 2,
+          });
+        }
+        if (url.pathname.endsWith("/output")) {
+          return Response.json({
+            data: [
+              {
+                id: "retained-output",
+                content: "Retained work from the saved session",
+                timestamp: "2026-12-02T12:00:00.000Z",
+                type: "stdout",
+              },
+            ],
+          });
+        }
+        if (
+          /^\/api\/agents\/(saved-recent|saved-old|live-owner)$/.test(
+            url.pathname,
+          )
+        ) {
+          const agentId = url.pathname.split("/").at(-1)!;
+          return Response.json({
+            data: {
+              ...(agentId === "live-owner" ? live : saved(agentId)),
+              config: { workingDirectory: "/work", workspaceId: "work" },
+              handoffCapabilities: {
+                capture: false,
+                receive: false,
+                ready: false,
+                reason: "Unavailable",
+              },
+            },
+          });
+        }
+        return Response.json({ data: [] });
+      },
+    ) as unknown as typeof fetch;
+
+    const view = renderAgents();
+    await view.findByText("Retained work from the saved session");
+    expect(
+      view.getByRole("heading", { name: "Saved Agent Output" }),
+    ).toBeDefined();
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        view.getByRole("button", {
+          name: "Interrupt (SIGINT)",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      (view.getByRole("button", { name: "Terminate" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        view.getByRole("button", {
+          name: "Save checkpoint now",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: "Terminate" }));
+    expect(mutations).toHaveLength(0);
+    expect(requests.some((path) => path.endsWith("/checkpoints/auto"))).toBe(
+      false,
+    );
+
+    fireEvent.click(view.getByRole("button", { name: "Load older sessions" }));
+    await view.findAllByText("saved-old");
+    expect(requests).toContain("/api/agents?cursor=inventory%2B%2Folder");
+    expect(
+      view.queryByRole("button", { name: "Load older sessions" }),
+    ).toBeNull();
+    fireEvent.change(view.getByLabelText("Agent inventory"), {
+      target: { value: "live" },
+    });
+    await view.findAllByText("live-owner");
+    expect(requests).toContain("/api/agents?runtimeAvailable=true");
+    expect(view.queryByText("saved-old")).toBeNull();
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(false);
+    expect(
+      (
+        view.getByRole("button", {
+          name: "Interrupt (SIGINT)",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
+    expect(
+      (view.getByRole("button", { name: "Terminate" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+
+  test("surfaces invalid pagination instead of repeatedly requesting the same inventory page", async () => {
+    globalThis.fetch = mock(async (input: string | URL | Request) =>
+      String(input) === "/api/agents"
+        ? Response.json({ data: [], hasMore: true })
+        : Response.json({ data: [] }),
+    ) as unknown as typeof fetch;
+    const view = renderAgents();
+    await view.findByText("The gateway returned an invalid agent inventory.");
+    expect(
+      view.queryByRole("button", { name: "Load older sessions" }),
+    ).toBeNull();
+  });
+});
+
 describe("Agent creation routing opt-in", () => {
   test("selecting an isolated account binds its workspace and SDK backend for direct and preset creation", async () => {
     const creations = connect({ account: true, preset: "success" });

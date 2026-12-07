@@ -73,6 +73,45 @@ View structured events:
 - `text_delta` - Agent output text
 - `error` - An error occurred
 
+## Saved Session Inventory
+
+The **Agents** page includes sessions saved before a restart and sessions whose
+managed runtime has ended. Use **All sessions**, **Live sessions**, or **Saved
+sessions** to filter the inventory, and **Load older sessions** to page through
+history. Selecting a saved session keeps its retained output and checkpoint
+history available. Sending prompts, interrupting, terminating, saving a new live
+checkpoint, and restoring in place require a currently owned runtime.
+
+The API exposes the same distinction:
+
+| Request or field | Meaning |
+|------------------|---------|
+| `GET /api/agents` | Live and saved inventory, with cursor pagination |
+| `GET /api/agents?runtimeAvailable=true` | Only sessions the gateway currently owns |
+| `GET /api/agents?runtimeAvailable=false` | Saved sessions without a controlled runtime |
+| `GET /api/agents/{id}` | Public metadata, including saved sessions |
+| `runtimeAvailable` | Whether runtime actions can target a managed owner |
+| `metadataSource` | `live`, `saved` snapshot, or `legacy` database row |
+
+Legacy records leave unknown driver, workspace, limits, and counters as `null`;
+the gateway does not infer missing launch configuration from a model or repository
+URL. Saved public snapshots exclude prompts, environment variables, credentials,
+conversation contents, and tool state. Checkpoints retain their own existing
+storage and verification rules.
+
+`GET /api/agents/{id}/output` reads saved-session output from retained WebSocket
+events, with the existing retention and persistence settings. Follow its returned
+cursor to read further chunks. Saved output uses an agent-scoped `retained:`
+cursor; after a live session becomes unavailable, start again without its old
+live-output cursor. Expired or unrecorded output cannot be reconstructed.
+
+Restore a verified checkpoint into a **new session** to continue saved work. A
+native runtime failure's `recoveryCheckpointId`, when captured successfully,
+remains discoverable after cleanup and restart. Review completed external effects
+and any surviving external process before starting replacement work: a saved
+record is evidence of history, not proof that replay is safe or an unmanaged
+process has stopped.
+
 ## Session Controls
 
 | Action | Description | When Available |

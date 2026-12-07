@@ -162,7 +162,7 @@ export const MobileAgentCard = memo(function MobileAgentCard({
     <div className={`relative overflow-hidden ${className}`}>
       {/* Swipe action buttons (revealed on swipe left) */}
       <div className="absolute inset-y-0 right-0 flex items-stretch">
-        {isRunning && (
+        {isRunning && onRestart && (
           <button
             type="button"
             className="w-15 bg-yellow-600 flex items-center justify-center text-white"
@@ -172,7 +172,7 @@ export const MobileAgentCard = memo(function MobileAgentCard({
             <RefreshCw size={20} />
           </button>
         )}
-        {isRunning ? (
+        {isRunning && onStop && (
           <button
             type="button"
             className="w-15 bg-orange-600 flex items-center justify-center text-white"
@@ -181,7 +181,8 @@ export const MobileAgentCard = memo(function MobileAgentCard({
           >
             <Pause size={20} />
           </button>
-        ) : (
+        )}
+        {!isRunning && onStart && (
           <button
             type="button"
             className="w-15 bg-green-600 flex items-center justify-center text-white"
@@ -191,7 +192,7 @@ export const MobileAgentCard = memo(function MobileAgentCard({
             <Play size={20} />
           </button>
         )}
-        {isStopped && (
+        {isStopped && onDelete && (
           <button
             type="button"
             className="w-15 bg-red-600 flex items-center justify-center text-white"
@@ -304,42 +305,50 @@ export const MobileAgentCard = memo(function MobileAgentCard({
             <div className="flex gap-2 mt-4">
               {isRunning && (
                 <>
-                  <button
-                    type="button"
-                    className="flex-1 py-2 px-3 bg-yellow-600 hover:bg-yellow-700 text-white text-sm rounded-lg flex items-center justify-center gap-2 min-h-[44px]"
-                    onClick={() => handleAction("restart")}
-                  >
-                    <RefreshCw size={16} />
-                    Restart
-                  </button>
-                  <button
-                    type="button"
-                    className="flex-1 py-2 px-3 bg-orange-600 hover:bg-orange-700 text-white text-sm rounded-lg flex items-center justify-center gap-2 min-h-[44px]"
-                    onClick={() => handleAction("stop")}
-                  >
-                    <Pause size={16} />
-                    Stop
-                  </button>
+                  {onRestart && (
+                    <button
+                      type="button"
+                      className="flex-1 py-2 px-3 bg-yellow-600 hover:bg-yellow-700 text-white text-sm rounded-lg flex items-center justify-center gap-2 min-h-[44px]"
+                      onClick={() => handleAction("restart")}
+                    >
+                      <RefreshCw size={16} />
+                      Restart
+                    </button>
+                  )}
+                  {onStop && (
+                    <button
+                      type="button"
+                      className="flex-1 py-2 px-3 bg-orange-600 hover:bg-orange-700 text-white text-sm rounded-lg flex items-center justify-center gap-2 min-h-[44px]"
+                      onClick={() => handleAction("stop")}
+                    >
+                      <Pause size={16} />
+                      Stop
+                    </button>
+                  )}
                 </>
               )}
               {isStopped && (
                 <>
-                  <button
-                    type="button"
-                    className="flex-1 py-2 px-3 bg-green-600 hover:bg-green-700 text-white text-sm rounded-lg flex items-center justify-center gap-2 min-h-[44px]"
-                    onClick={() => handleAction("start")}
-                  >
-                    <Play size={16} />
-                    Start
-                  </button>
-                  <button
-                    type="button"
-                    className="flex-1 py-2 px-3 bg-red-600 hover:bg-red-700 text-white text-sm rounded-lg flex items-center justify-center gap-2 min-h-[44px]"
-                    onClick={() => handleAction("delete")}
-                  >
-                    <Trash2 size={16} />
-                    Delete
-                  </button>
+                  {onStart && (
+                    <button
+                      type="button"
+                      className="flex-1 py-2 px-3 bg-green-600 hover:bg-green-700 text-white text-sm rounded-lg flex items-center justify-center gap-2 min-h-[44px]"
+                      onClick={() => handleAction("start")}
+                    >
+                      <Play size={16} />
+                      Start
+                    </button>
+                  )}
+                  {onDelete && (
+                    <button
+                      type="button"
+                      className="flex-1 py-2 px-3 bg-red-600 hover:bg-red-700 text-white text-sm rounded-lg flex items-center justify-center gap-2 min-h-[44px]"
+                      onClick={() => handleAction("delete")}
+                    >
+                      <Trash2 size={16} />
+                      Delete
+                    </button>
+                  )}
                 </>
               )}
             </div>

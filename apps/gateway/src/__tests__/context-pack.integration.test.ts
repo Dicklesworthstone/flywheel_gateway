@@ -288,7 +288,7 @@ test("pipeline tasks attach real scoped sources and preserve durable pack and hi
     assert.equal(history.entries[0].metadata.contextPackDigest, pack.digest);
     pipeline._evictPipelineCacheForTesting();
     assert.equal(pipeline.getRun(run.id).steps[0].result.output.contextPackDigest, pack.digest);
-    assert.equal((await managed.listAgents({})).agents.filter(item => item.agentId === receipt.agentId).length, 0);
+    assert.equal((await managed.listAgents({ runtimeAvailable: true })).agents.filter(item => item.agentId === receipt.agentId).length, 0);
 
     const before = sourceCalls().length;
     const plain = await startTask({ contextPack: undefined });
@@ -310,7 +310,7 @@ test("detached pipeline tasks retain attachment provenance and release their pri
     const receipt = run.steps[0].result.output;
     assert.equal(receipt.status, "submitted");
     assert.equal(receipt.contextPackSources.search.status, "available");
-    assert.ok((await managed.listAgents({})).agents.some(item => item.agentId === receipt.agentId));
+    assert.ok((await managed.listAgents({ runtimeAvailable: true })).agents.some(item => item.agentId === receipt.agentId));
     assert.equal(managed.getAgentContextRotationBlocker(receipt.agentId), undefined);
     await waitFor(async () => (await driver.getState(receipt.agentId)).activityState === "idle");
     const binding = await getAgentContextPackBinding(receipt.agentId);
@@ -350,7 +350,7 @@ test("pipeline context failures never dispatch an uncontextualized task or leave
     assert.equal(unsupported.status, "failed");
     assert.equal(unsupported.error.code, "CONTEXT_PACK_UNSUPPORTED");
     assert.equal(providerRequests.length, 0);
-    assert.deepEqual((await managed.listAgents({})).agents.map(item => item.agentId), ["source"]);
+    assert.deepEqual((await managed.listAgents({ runtimeAvailable: true })).agents.map(item => item.agentId), ["source"]);
     assert.equal(sqlite.query("SELECT count(*) AS count FROM gateway_kv_store WHERE namespace LIKE 'context-packs:%'").get().count, 0);
   `);
 }, 20000);
@@ -360,7 +360,7 @@ test("pipeline cancellation during source retrieval denies external attachment a
     process.env.CONTEXT_SOURCE_GATE = join(root, "release-source");
     const run = await startTask({});
     await waitFor(() => sourceCalls().some(call => call.tool === "bv"));
-    const task = (await managed.listAgents({})).agents.find(item => item.agentId !== "source");
+    const task = (await managed.listAgents({ runtimeAvailable: true })).agents.find(item => item.agentId !== "source");
     assert.ok(task);
     await assert.rejects(getAgentContextPackBinding(task.agentId), { code: "CONTEXT_PACK_IN_USE" });
     await assert.rejects(getAgentContextPackBinding(task.agentId, Symbol("forged-owner")), { code: "CONTEXT_PACK_IN_USE" });
@@ -368,13 +368,13 @@ test("pipeline cancellation during source retrieval denies external attachment a
     pipeline.cancelRun(run.id);
     await settle(run);
     assert.equal(run.status, "cancelled");
-    assert.deepEqual((await managed.listAgents({})).agents.map(item => item.agentId), ["source"]);
+    assert.deepEqual((await managed.listAgents({ runtimeAvailable: true })).agents.map(item => item.agentId), ["source"]);
     writeFileSync(process.env.CONTEXT_SOURCE_GATE, "release");
     await waitFor(() => sourceCalls().some(call => call.stage === "released"));
     await Bun.sleep(25);
     assert.equal(providerRequests.length, 0);
     assert.equal(packs.listSavedContextPacks(task.agentId).length, 0);
-    assert.deepEqual((await managed.listAgents({})).agents.map(item => item.agentId), ["source"]);
+    assert.deepEqual((await managed.listAgents({ runtimeAvailable: true })).agents.map(item => item.agentId), ["source"]);
   `);
 }, 20000);
 
@@ -386,7 +386,7 @@ test("context timeouts release agents before stalled retrieval finishes and chan
     await settle(timed);
     assert.equal(timed.status, "failed");
     assert.equal(timed.error.code, "AGENT_TASK_TIMEOUT");
-    assert.deepEqual((await managed.listAgents({})).agents.map(item => item.agentId), ["source"]);
+    assert.deepEqual((await managed.listAgents({ runtimeAvailable: true })).agents.map(item => item.agentId), ["source"]);
     writeFileSync(process.env.CONTEXT_SOURCE_GATE, "release");
     await waitFor(() => sourceCalls().some(call => call.stage === "released"));
 
@@ -394,7 +394,7 @@ test("context timeouts release agents before stalled retrieval finishes and chan
     mkdirSync(join(root, "project-stale"));
     const stale = await startTask({ workingDirectory: join(root, "project-stale"), workspaceId: "project-stale" });
     await waitFor(() => sourceCalls().some(call => call.tool === "bv" && call.cwd === join(root, "project-stale")));
-    const task = (await managed.listAgents({})).agents.find(item => item.agentId !== "source");
+    const task = (await managed.listAgents({ runtimeAvailable: true })).agents.find(item => item.agentId !== "source");
     const checkpoint = await driver.getCheckpoint(task.agentId, (await driver.createCheckpoint(task.agentId)).id);
     await driver.applyCheckpoint(task.agentId, { ...checkpoint, toolState: { changedDuringBuild: true } });
     writeFileSync(process.env.CONTEXT_SOURCE_GATE, "release");
@@ -402,7 +402,7 @@ test("context timeouts release agents before stalled retrieval finishes and chan
     assert.equal(stale.status, "failed");
     assert.equal(stale.error.code, "CONTEXT_PACK_STALE");
     assert.equal(providerRequests.length, 0);
-    assert.deepEqual((await managed.listAgents({})).agents.map(item => item.agentId), ["source"]);
+    assert.deepEqual((await managed.listAgents({ runtimeAvailable: true })).agents.map(item => item.agentId), ["source"]);
   `);
 }, 20000);
 
@@ -424,7 +424,7 @@ test("a transient context source failure retries with a fresh agent and dispatch
     assert.equal(receipt.agentId, attempts[1]);
     assert.equal(packs.listSavedContextPacks(attempts[0]).length, 0);
     assert.equal(packs.listSavedContextPacks(attempts[1]).length, 1);
-    assert.deepEqual((await managed.listAgents({})).agents.map(item => item.agentId), ["source"]);
+    assert.deepEqual((await managed.listAgents({ runtimeAvailable: true })).agents.map(item => item.agentId), ["source"]);
 
     const invalidDefinition = taskDefinition({ maxTokens: 4000, prompt: "Task instructions. ".repeat(4000),
       contextPack: { taskContext: "Small lookup", searchQuery: "parser" } });
@@ -459,7 +459,7 @@ test("pipeline validation rejects context scope overrides and invalid budgets be
     const run = await pipeline.runPipeline(invalid.id);
     await waitFor(() => run.status === "failed");
     assert.equal(run.error.code, "INVALID_PIPELINE");
-    assert.deepEqual((await managed.listAgents({})).agents.map(item => item.agentId), ["source"]);
+    assert.deepEqual((await managed.listAgents({ runtimeAvailable: true })).agents.map(item => item.agentId), ["source"]);
     assert.equal(providerRequests.length, 0);
     assert.equal(sourceCalls().length, 0);
   `);

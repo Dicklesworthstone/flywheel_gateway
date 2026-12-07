@@ -209,6 +209,18 @@ agents.get("/", async (c) => {
     const driverParam = c.req.query("driver");
     const createdAfterParam = c.req.query("createdAfter");
     const createdBeforeParam = c.req.query("createdBefore");
+    const runtimeParam = c.req.query("runtimeAvailable");
+    if (
+      runtimeParam !== undefined &&
+      !["true", "false"].includes(runtimeParam)
+    ) {
+      return sendError(
+        c,
+        "INVALID_REQUEST",
+        "runtimeAvailable must be true or false",
+        400,
+      );
+    }
 
     const listQuery = parseListQuery(
       {
@@ -227,6 +239,9 @@ agents.get("/", async (c) => {
       }),
       ...(createdAfterParam && { createdAfter: createdAfterParam }),
       ...(createdBeforeParam && { createdBefore: createdBeforeParam }),
+      ...(runtimeParam !== undefined && {
+        runtimeAvailable: runtimeParam === "true",
+      }),
       limit: listQuery.limit,
       ...(listQuery.cursor && { cursor: listQuery.cursor }),
     });
@@ -295,6 +310,7 @@ agents.get("/health-scores", async (c) => {
     );
 
     const agentsList = await listAgents({
+      runtimeAvailable: true,
       limit: listQuery.limit,
       ...(listQuery.cursor && { cursor: listQuery.cursor }),
     });
@@ -330,7 +346,14 @@ agents.get("/:agentId", async (c) => {
       "agent",
       {
         ...result,
-        handoffCapabilities: await getAgentHandoffCapabilities(agentId),
+        handoffCapabilities: result.runtimeAvailable
+          ? await getAgentHandoffCapabilities(agentId)
+          : {
+              capture: false,
+              receive: false,
+              ready: false,
+              reason: "This saved session has no live runtime owner",
+            },
       },
       200,
       {
@@ -384,9 +407,6 @@ agents.get("/:agentId/status", async (c) => {
 
     // Get lifecycle state
     const stateRecord = getAgentState(agentId);
-    if (!stateRecord) {
-      return sendNotFound(c, "agent", agentId);
-    }
 
     // Get agent details for additional metrics
     let agentDetails: Awaited<ReturnType<typeof getAgent>> | null;
@@ -397,22 +417,46 @@ agents.get("/:agentId/status", async (c) => {
       agentDetails = null;
     }
 
+    if (!stateRecord) {
+      if (!agentDetails) return sendNotFound(c, "agent", agentId);
+      // Historical inventory remains queryable without manufacturing a live
+      // lifecycle record, process uptime, or a transition timestamp.
+      return sendResource(c, "agent_status", {
+        agentId,
+        lifecycleState: agentDetails.state,
+        stateEnteredAt: null,
+        uptime: null,
+        createdAt: agentDetails.createdAt,
+        lastActivity: agentDetails.lastActivityAt,
+        runtimeAvailable: agentDetails.runtimeAvailable,
+        metadataSource: agentDetails.metadataSource,
+        healthChecks: {
+          lifecycle: "unhealthy",
+          process: "unhealthy",
+          driver: "unhealthy",
+        },
+        metrics: agentDetails.stats,
+        history: [],
+      });
+    }
+
     const now = new Date();
     const stateEnteredAt = stateRecord.stateEnteredAt;
-    const uptime = Math.floor(
-      (now.getTime() - stateRecord.createdAt.getTime()) / 1000,
-    );
+    const uptime = agentDetails?.runtimeAvailable
+      ? Math.floor((now.getTime() - stateRecord.createdAt.getTime()) / 1000)
+      : null;
 
     // Build health checks based on state
     const healthChecks: Record<string, "healthy" | "degraded" | "unhealthy"> = {
       lifecycle: isAlive(stateRecord.currentState) ? "healthy" : "unhealthy",
     };
 
-    if (agentDetails) {
+    if (agentDetails?.runtimeAvailable) {
       healthChecks["process"] = "healthy";
       healthChecks["driver"] = "healthy";
-    } else if (!isAlive(stateRecord.currentState)) {
+    } else {
       healthChecks["process"] = "unhealthy";
+      healthChecks["driver"] = "unhealthy";
     }
 
     // Get recent history (last 10 transitions)
@@ -426,6 +470,8 @@ agents.get("/:agentId/status", async (c) => {
       createdAt: stateRecord.createdAt.toISOString(),
       lastActivity:
         agentDetails?.lastActivityAt ?? stateEnteredAt.toISOString(),
+      runtimeAvailable: agentDetails?.runtimeAvailable ?? false,
+      ...(agentDetails && { metadataSource: agentDetails.metadataSource }),
       healthChecks,
       metrics: agentDetails
         ? {

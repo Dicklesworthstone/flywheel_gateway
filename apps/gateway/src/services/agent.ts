@@ -32,6 +32,7 @@ import type {
   HandoffDeliveryReceipt,
 } from "@flywheel/shared/types";
 import { eq, notInArray } from "drizzle-orm";
+import { z } from "zod";
 import {
   AccountOperationError,
   getProfile,
@@ -111,6 +112,7 @@ import {
   AgentHistoryRecorder,
   detachManagedHistoryObservations,
 } from "./history.service";
+import { kvGet, kvSet } from "./kv-persistence.service";
 import {
   type ModelProvider as RoutingModelProvider,
   RoutingSelectionError,
@@ -124,6 +126,7 @@ import {
   pushOutput,
 } from "./output.service";
 import { countTokens } from "./tokenizer.service";
+import { channelEventPersistenceEnabled } from "./ws-event-log.service";
 
 // In-memory agent registry
 const agents = new Map<string, AgentRecord>();
@@ -219,10 +222,196 @@ interface AgentRecord {
   /** Count of messages sent BY the agent - TODO: implement when output streaming is added */
   messagesSent: number;
   toolCalls: number;
+  /** Durable reference state, never permission to replay the failed prompt. */
+  recoveryCheckpointId?: string;
   /** A consumer still owns this exact ID and cannot follow a replacement. */
   contextRotationBlocker?: string;
   /** Unserializable capability held only by the task that owns prompt admission. */
   contextPackOwner?: symbol;
+}
+
+/** Public inventory data is never a credential or proof of runtime ownership. */
+const AgentInventorySnapshotSchema = z.object({
+  version: z.literal(1),
+  agentId: z.string(),
+  driver: z.enum(["sdk", "claude_code_ws", "acp", "tmux", "ntm", "mock"]),
+  createdAt: z.string().datetime(),
+  lastActivityAt: z.string().datetime(),
+  recoveryCheckpointId: z.string().min(1).optional(),
+  config: z.object({
+    workingDirectory: z.string(),
+    workspaceId: z.string(),
+    accountId: z.string().optional(),
+    provider: z.enum(["claude", "codex", "gemini"]),
+    model: z.string(),
+    timeout: z.number().finite().positive(),
+    maxTokens: z.number().finite().positive(),
+    pty: z.boolean(),
+  }),
+  stats: z.object({
+    messagesReceived: z.number().int().nonnegative(),
+    messagesSent: z.number().int().nonnegative(),
+    tokensUsed: z.number().int().nonnegative(),
+    toolCalls: z.number().int().nonnegative(),
+  }),
+});
+
+type AgentInventorySnapshot = z.infer<typeof AgentInventorySnapshotSchema>;
+
+export interface AgentInventorySummary {
+  agentId: string;
+  state: string;
+  driver: string | null;
+  createdAt: string;
+  lastActivityAt: string;
+  runtimeAvailable: boolean;
+  metadataSource: "live" | "saved" | "legacy";
+}
+
+export type LiveAgentDetail = AgentInventorySummary & {
+  runtimeAvailable: true;
+  metadataSource: "live";
+  driver: string;
+  config: AgentInventorySnapshot["config"];
+  stats: AgentInventorySnapshot["stats"];
+  recoveryCheckpointId?: string;
+  contextUsage?: { tokens: number; estimated: boolean };
+};
+
+export type SavedAgentDetail = AgentInventorySummary & {
+  runtimeAvailable: false;
+  metadataSource: "saved" | "legacy";
+  recoveryCheckpointId?: string;
+  config: {
+    workingDirectory: string | null;
+    workspaceId: string | null;
+    accountId?: string;
+    provider?: ModelProvider;
+    model: string;
+    timeout: number | null;
+    maxTokens: number | null;
+    pty: boolean | null;
+  };
+  stats: {
+    messagesReceived: number | null;
+    messagesSent: number | null;
+    tokensUsed: number | null;
+    toolCalls: number | null;
+  };
+};
+
+export type AgentDetail = LiveAgentDetail | SavedAgentDetail;
+
+const AGENT_INVENTORY_NAMESPACE = "agent-inventory";
+
+function describeLiveAgent(record: AgentRecord): LiveAgentDetail {
+  const { agent } = record;
+  return {
+    agentId: agent.id,
+    state: pausedAgents.has(agent.id) ? "paused" : agent.activityState,
+    driver: agent.driverType,
+    createdAt: record.createdAt.toISOString(),
+    lastActivityAt: agent.lastActivityAt.toISOString(),
+    runtimeAvailable: true,
+    metadataSource: "live",
+    ...(record.recoveryCheckpointId && {
+      recoveryCheckpointId: record.recoveryCheckpointId,
+    }),
+    config: {
+      workingDirectory: agent.config.workingDirectory,
+      workspaceId: agent.config.workspaceId ?? agent.config.workingDirectory,
+      ...(agent.config.accountId && { accountId: agent.config.accountId }),
+      provider: agent.config.provider,
+      model: agent.config.model,
+      timeout: record.timeout,
+      maxTokens: agent.config.maxTokens ?? 100000,
+      pty: agent.driverType === "tmux" || agent.driverType === "ntm",
+    },
+    ...(agent.contextUsage && { contextUsage: { ...agent.contextUsage } }),
+    stats: {
+      messagesReceived: record.messagesReceived,
+      messagesSent: record.messagesSent,
+      tokensUsed: agent.tokenUsage.totalTokens,
+      toolCalls: record.toolCalls,
+    },
+  };
+}
+
+function saveAgentInventory(record: AgentRecord, required = false): void {
+  const detail = describeLiveAgent(record);
+  // Explicit allowlist: never serialize AgentConfig/providerOptions, prompts,
+  // environment, account credentials, tool state, or a private driver identity.
+  const parsed = AgentInventorySnapshotSchema.safeParse({
+    version: 1,
+    agentId: detail.agentId,
+    driver: detail.driver,
+    createdAt: detail.createdAt,
+    lastActivityAt: detail.lastActivityAt,
+    ...(detail.recoveryCheckpointId && {
+      recoveryCheckpointId: detail.recoveryCheckpointId,
+    }),
+    config: detail.config,
+    stats: detail.stats,
+  });
+  if (!parsed.success) {
+    if (required)
+      throw new Error("Agent inventory metadata could not be validated");
+    getLogger().warn(
+      { agentId: detail.agentId },
+      "Agent inventory snapshot could not be saved",
+    );
+    return;
+  }
+  kvSet(AGENT_INVENTORY_NAMESPACE, detail.agentId, parsed.data, { required });
+}
+
+function readAgentInventory(
+  agentId: string,
+): AgentInventorySnapshot | undefined {
+  const saved = AgentInventorySnapshotSchema.safeParse(
+    kvGet<unknown>(AGENT_INVENTORY_NAMESPACE, agentId),
+  );
+  return saved.success && saved.data.agentId === agentId
+    ? saved.data
+    : undefined;
+}
+
+function describeSavedAgent(
+  row: typeof agentsTable.$inferSelect,
+): SavedAgentDetail {
+  const saved = readAgentInventory(row.id);
+  return {
+    agentId: row.id,
+    // Saved activity is not a live status observation. A confirmed terminal
+    // receipt is retained; otherwise make runtime unavailability explicit.
+    state: ["failed", "terminated"].includes(row.status)
+      ? row.status
+      : "unavailable",
+    driver: saved?.driver ?? null,
+    createdAt: row.createdAt.toISOString(),
+    lastActivityAt: saved?.lastActivityAt ?? row.updatedAt.toISOString(),
+    runtimeAvailable: false,
+    metadataSource: saved ? "saved" : "legacy",
+    ...(saved?.recoveryCheckpointId && {
+      recoveryCheckpointId: saved.recoveryCheckpointId,
+    }),
+    config: saved?.config ?? {
+      // repoUrl may be a remote URL in a legacy row. Do not invent a local cwd,
+      // workspace, backend, provider, or policy from that value/model name.
+      workingDirectory: null,
+      workspaceId: null,
+      model: row.model,
+      timeout: null,
+      maxTokens: null,
+      pty: null,
+    },
+    stats: saved?.stats ?? {
+      messagesReceived: null,
+      messagesSent: null,
+      tokensUsed: null,
+      toolCalls: null,
+    },
+  };
 }
 
 // A newly recovered owner must review old packs even when it reuses an agent ID.
@@ -278,6 +467,15 @@ function captureRuntimeRecoveryCheckpoint(
         tags: ["error", "auto", "runtime-recovery", code],
         compress: true,
       });
+      record.recoveryCheckpointId = checkpoint.id;
+      if (
+        agents.get(agentId) === record &&
+        agentDrivers.get(agentId) === driver
+      ) {
+        // Keep the reference reachable after terminal cleanup or restart.
+        // The checkpoint contents stay in the existing checkpoint store.
+        saveAgentInventory(record);
+      }
       return checkpoint.id;
     } catch (error) {
       // A capture failure must not hide the original failure or prevent stop.
@@ -619,6 +817,22 @@ async function handleAgentEvents(
         getAgentHistoryRecorder(owner).observe(event);
       }
 
+      // Checkpoint public metadata at lifecycle/usage boundaries, never on a
+      // read or for every streamed token. A later process may describe this
+      // session without claiming that the old backend is still controlled.
+      if (
+        owner &&
+        agents.get(agentId) === owner &&
+        ["state_change", "usage", "terminated", "error"].includes(event.type)
+      ) {
+        await refreshAgentRecord(owner, drv);
+        if (agents.get(agentId) === owner) {
+          if (event.timestamp > owner.agent.lastActivityAt)
+            owner.agent.lastActivityAt = event.timestamp;
+          saveAgentInventory(owner);
+        }
+      }
+
       if (
         event.type === "file_read" ||
         event.type === "file_write" ||
@@ -880,6 +1094,7 @@ async function handleAgentEvents(
             }
           }
         }
+
         if (recoveryCheckpointId) {
           failure.details = { recoveryCheckpointId };
         }
@@ -996,7 +1211,9 @@ async function getRoutingDriver(
   // requested provider/model in its new-pane receipt, and tmux passes --model
   // to that provider's CLI. Neither terminal backend reports billable usage.
   const supported = new Set<AgentDriverType>(
-    provider === "claude" ? ["sdk", "acp", "ntm", "tmux"] : ["acp", "ntm", "tmux"],
+    provider === "claude"
+      ? ["sdk", "acp", "ntm", "tmux"]
+      : ["acp", "ntm", "tmux"],
   );
   if (pinnedDriver && !supported.has(pinnedDriver)) {
     throw new AgentError(
@@ -3172,6 +3389,7 @@ export async function spawnAgent(config: {
       }),
     };
 
+    saveAgentInventory(record, true);
     agents.set(agentId, record);
 
     recordManagedAgentTimeline(agentId, {
@@ -3300,6 +3518,7 @@ export async function spawnAgent(config: {
             messagesSent: 0,
             toolCalls: 0,
           });
+          saveAgentInventory(agents.get(agentId)!);
           pausedAgents.add(agentId);
           const lifecycle = getAgentState(agentId)?.currentState;
           if (
@@ -3388,18 +3607,13 @@ export async function spawnAgent(config: {
 export async function listAgents(options: {
   state?: string[];
   driver?: string[];
+  runtimeAvailable?: boolean;
   createdAfter?: string;
   createdBefore?: string;
   limit?: number;
   cursor?: string;
 }): Promise<{
-  agents: Array<{
-    agentId: string;
-    state: string;
-    driver: string;
-    createdAt: string;
-    lastActivityAt: string;
-  }>;
+  agents: AgentInventorySummary[];
   pagination: {
     nextCursor?: string;
     hasMore: boolean;
@@ -3407,28 +3621,38 @@ export async function listAgents(options: {
   };
 }> {
   const limit = Math.min(Math.max(1, options.limit ?? 50), 1000);
-  let agentList = Array.from(agents.values());
-  for (const record of agentList) {
+  const owned = Array.from(agents.values());
+  for (const record of owned) {
     try {
       await refreshAgentRecord(record, getAgentDriver(record.agent.id));
     } catch {
       // Records remain queryable if their owning driver is unavailable.
     }
   }
+  // This map contains descriptions only. Persisted data must never be inserted
+  // into agents/agentDrivers or become authority to execute on a saved ID.
+  const inventory = new Map<string, AgentInventorySummary>();
+  if (options.runtimeAvailable !== true) {
+    for (const row of await db.select().from(agentsTable)) {
+      if (!agents.has(row.id)) inventory.set(row.id, describeSavedAgent(row));
+    }
+  }
+  if (options.runtimeAvailable !== false) {
+    for (const record of agents.values()) {
+      inventory.set(record.agent.id, describeLiveAgent(record));
+    }
+  }
+  let agentList = Array.from(inventory.values());
 
   // Filter by state
   if (options.state?.length) {
-    agentList = agentList.filter((r) =>
-      options.state?.includes(
-        pausedAgents.has(r.agent.id) ? "paused" : r.agent.activityState,
-      ),
-    );
+    agentList = agentList.filter((r) => options.state?.includes(r.state));
   }
 
   // Filter by driver
   if (options.driver?.length) {
-    agentList = agentList.filter((r) =>
-      options.driver?.includes(r.agent.driverType),
+    agentList = agentList.filter(
+      (r) => r.driver !== null && options.driver?.includes(r.driver),
     );
   }
 
@@ -3436,21 +3660,22 @@ export async function listAgents(options: {
   if (options.createdAfter) {
     const parsed = new Date(options.createdAfter);
     if (!Number.isNaN(parsed.getTime())) {
-      agentList = agentList.filter((r) => r.createdAt >= parsed);
+      agentList = agentList.filter((r) => new Date(r.createdAt) >= parsed);
     }
   }
   if (options.createdBefore) {
     const parsed = new Date(options.createdBefore);
     if (!Number.isNaN(parsed.getTime())) {
-      agentList = agentList.filter((r) => r.createdAt <= parsed);
+      agentList = agentList.filter((r) => new Date(r.createdAt) <= parsed);
     }
   }
 
   // Sort by createdAt descending
   agentList.sort((a, b) => {
-    const timeDiff = b.createdAt.getTime() - a.createdAt.getTime();
+    const timeDiff =
+      new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     if (timeDiff !== 0) return timeDiff;
-    return b.agent.id.localeCompare(a.agent.id);
+    return b.agentId.localeCompare(a.agentId);
   });
 
   const total = agentList.length;
@@ -3473,14 +3698,14 @@ export async function listAgents(options: {
 
     if (cursorId && cursorCreatedAtMs !== undefined) {
       agentList = agentList.filter((record) => {
-        const createdAtMs = record.createdAt.getTime();
+        const createdAtMs = new Date(record.createdAt).getTime();
         if (createdAtMs < cursorCreatedAtMs) return true;
         if (createdAtMs > cursorCreatedAtMs) return false;
-        return record.agent.id.localeCompare(cursorId) < 0;
+        return record.agentId.localeCompare(cursorId) < 0;
       });
     } else if (cursorId) {
       const cursorIndex = agentList.findIndex(
-        (record) => record.agent.id === cursorId,
+        (record) => record.agentId === cursorId,
       );
       if (cursorIndex >= 0) {
         agentList = agentList.slice(cursorIndex + 1);
@@ -3494,16 +3719,21 @@ export async function listAgents(options: {
   const lastRecord = pageAgents[pageAgents.length - 1];
   const nextCursor =
     hasMore && lastRecord
-      ? createCursor(lastRecord.agent.id, lastRecord.createdAt.getTime())
+      ? createCursor(
+          lastRecord.agentId,
+          new Date(lastRecord.createdAt).getTime(),
+        )
       : undefined;
 
   return {
     agents: pageAgents.map((r) => ({
-      agentId: r.agent.id,
-      state: pausedAgents.has(r.agent.id) ? "paused" : r.agent.activityState,
-      driver: r.agent.driverType,
-      createdAt: r.createdAt.toISOString(),
-      lastActivityAt: r.agent.lastActivityAt.toISOString(),
+      agentId: r.agentId,
+      state: r.state,
+      driver: r.driver,
+      createdAt: r.createdAt,
+      lastActivityAt: r.lastActivityAt,
+      runtimeAvailable: r.runtimeAvailable,
+      metadataSource: r.metadataSource,
     })),
     pagination: {
       ...(nextCursor && { nextCursor }),
@@ -3516,34 +3746,15 @@ export async function listAgents(options: {
 /**
  * Get agent details.
  */
-export async function getAgent(agentId: string): Promise<{
-  agentId: string;
-  state: string;
-  driver: string;
-  createdAt: string;
-  lastActivityAt: string;
-  /** Saved reference state, never evidence that the failed prompt is replayable. */
-  recoveryCheckpointId?: string;
-  config: {
-    workingDirectory: string;
-    workspaceId: string;
-    accountId?: string;
-    provider?: ModelProvider;
-    model?: string;
-    timeout: number;
-    maxTokens: number;
-    pty: boolean;
-  };
-  contextUsage?: { tokens: number; estimated: boolean };
-  stats: {
-    messagesReceived: number;
-    messagesSent: number;
-    tokensUsed: number;
-    toolCalls: number;
-  };
-}> {
+export async function getAgent(agentId: string): Promise<AgentDetail> {
   const record = agents.get(agentId);
   if (!record) {
+    const [row] = await db
+      .select()
+      .from(agentsTable)
+      .where(eq(agentsTable.id, agentId));
+    if (agents.has(agentId)) return getAgent(agentId);
+    if (row) return describeSavedAgent(row);
     throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
   }
 
@@ -3553,9 +3764,15 @@ export async function getAgent(agentId: string): Promise<{
   } catch {
     // Proceed with cached record when driver is unavailable (e.g., mock test record)
   }
-  const { agent } = record;
+  // Driver refresh yields: termination may have retired the owner meanwhile.
+  if (agents.get(agentId) !== record) {
+    throw new AgentError(
+      "AGENT_NOT_FOUND",
+      "Agent ownership changed while reading its recovery state",
+    );
+  }
   const recoveryCheckpointId = await (recoveryCheckpoints.get(record) ??
-    (agent.activityState === "error" && agents.get(agentId) === record
+    (record.agent.activityState === "error"
       ? getAgentRecoveryCheckpoint(agentId)
       : undefined));
   if (agents.get(agentId) !== record) {
@@ -3564,31 +3781,9 @@ export async function getAgent(agentId: string): Promise<{
       "Agent ownership changed while reading its recovery state",
     );
   }
-
   return {
-    agentId: agent.id,
-    state: pausedAgents.has(agent.id) ? "paused" : agent.activityState,
-    driver: agent.driverType,
-    createdAt: record.createdAt.toISOString(),
-    lastActivityAt: agent.lastActivityAt.toISOString(),
+    ...describeLiveAgent(record),
     ...(recoveryCheckpointId && { recoveryCheckpointId }),
-    config: {
-      workingDirectory: agent.config.workingDirectory,
-      workspaceId: agent.config.workspaceId ?? agent.config.workingDirectory,
-      ...(agent.config.accountId && { accountId: agent.config.accountId }),
-      provider: agent.config.provider,
-      model: agent.config.model,
-      timeout: record.timeout,
-      maxTokens: agent.config.maxTokens ?? 100000,
-      pty: false,
-    },
-    ...(agent.contextUsage && { contextUsage: { ...agent.contextUsage } }),
-    stats: {
-      messagesReceived: record.messagesReceived,
-      messagesSent: record.messagesSent,
-      tokensUsed: agent.tokenUsage.totalTokens,
-      toolCalls: record.toolCalls,
-    },
   };
 }
 
@@ -3720,6 +3915,7 @@ export async function terminateAgent(
     // Preserve ownership when termination fails so the process remains visible
     // and an operator can retry. Forgetting it would orphan a still-live agent.
     if (terminated) {
+      if (record) saveAgentInventory(record);
       stopAgentHistory(agentId, record, "agent_terminated", true);
       agents.delete(agentId);
       agentDrivers.delete(agentId);
@@ -3973,6 +4169,7 @@ async function sendAgentMessage(
       },
     );
     record.messagesReceived++;
+    saveAgentInventory(record);
 
     // Notify auto-checkpoint system of new message
     try {
@@ -4050,7 +4247,8 @@ async function sendAgentMessage(
 
 /**
  * Get agent output with cursor-based pagination.
- * Uses the in-memory ring buffer for fast access.
+ * Live sessions use the ring buffer; saved sessions use retained event-log
+ * chunks without copying them into another store or extending retention.
  */
 export async function getAgentOutput(
   agentId: string,
@@ -4076,7 +4274,13 @@ export async function getAgentOutput(
   const record = agents.get(agentId);
 
   if (!record) {
-    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+    const [row] = await db
+      .select({ id: agentsTable.id })
+      .from(agentsTable)
+      .where(eq(agentsTable.id, agentId));
+    if (!row)
+      throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+    return getRetainedAgentOutput(agentId, options);
   }
 
   // Build options conditionally (for exactOptionalPropertyTypes)
@@ -4101,6 +4305,88 @@ export async function getAgentOutput(
   return {
     chunks,
     pagination: result.pagination,
+  };
+}
+
+function getRetainedAgentOutput(
+  agentId: string,
+  options: { cursor?: string; limit?: number; types?: string[] },
+): Awaited<ReturnType<typeof getAgentOutput>> {
+  const channel = `agent:output:${agentId}`;
+  let after = 0;
+  if (options.cursor && options.cursor !== "0") {
+    const decoded = options.cursor.startsWith("retained:")
+      ? decodeCursor(options.cursor.slice("retained:".length))
+      : undefined;
+    if (
+      decoded?.id !== agentId ||
+      typeof decoded.sortValue !== "number" ||
+      !Number.isSafeInteger(decoded.sortValue) ||
+      decoded.sortValue < 0
+    ) {
+      throw new AgentError(
+        "INVALID_REQUEST",
+        "Saved output requires its retained cursor; reload output without the live-session cursor",
+      );
+    }
+    after = decoded.sortValue;
+  }
+  const cursorFor = (position: number) =>
+    `retained:${createCursor(agentId, position)}`;
+  if (!channelEventPersistenceEnabled(channel)) {
+    return {
+      chunks: [],
+      pagination: { cursor: cursorFor(after), hasMore: false },
+    };
+  }
+  const limit = Math.min(1000, Math.max(1, options.limit ?? 100));
+  const rows = sqlite
+    .query<
+      {
+        position: number;
+        timestamp: number;
+        content: string;
+        contentType: string;
+        outputType: string;
+        streamType: string | null;
+        sequence: number | null;
+      },
+      [string, number, string, number]
+    >(`
+    WITH retained AS (
+      SELECT rowid AS position, created_at AS timestamp,
+        CASE WHEN json_valid(payload) THEN json_extract(payload, '$.content') END AS content,
+        CASE WHEN json_valid(payload) THEN json_type(payload, '$.content') END AS contentType,
+        CASE WHEN json_valid(payload) THEN json_extract(payload, '$.type') END AS outputType,
+        CASE WHEN json_valid(payload) THEN json_extract(payload, '$.streamType') END AS streamType,
+        CASE WHEN json_valid(payload) THEN json_extract(payload, '$.sequence') END AS sequence
+      FROM ws_event_log
+      WHERE channel = ? AND message_type = 'output.chunk' AND rowid > ?
+        AND (expires_at IS NULL OR expires_at > unixepoch())
+    )
+    SELECT * FROM retained
+    WHERE contentType IN ('text', 'object') AND typeof(outputType) = 'text'
+      AND (json_array_length(?3) = 0 OR outputType IN (SELECT value FROM json_each(?3)))
+    ORDER BY position ASC LIMIT ?4
+  `)
+    .all(channel, after, JSON.stringify(options.types ?? []), limit + 1);
+  const page = rows.slice(0, limit);
+  return {
+    chunks: page.map((row) => ({
+      cursor: cursorFor(row.position),
+      timestamp: new Date(row.timestamp * 1000).toISOString(),
+      type: row.outputType,
+      content:
+        row.contentType === "object"
+          ? (JSON.parse(row.content) as Record<string, unknown>)
+          : row.content,
+      ...(row.streamType && { streamType: row.streamType }),
+      ...(row.sequence !== null && { sequence: row.sequence }),
+    })),
+    pagination: {
+      cursor: cursorFor(page[page.length - 1]?.position ?? after),
+      hasMore: rows.length > limit,
+    },
   };
 }
 
@@ -4623,6 +4909,7 @@ export async function initializeAgentService(): Promise<void> {
 
       // Preserve the owner's provider, workspace, instructions, and restored
       // context instead of reconstructing a Claude config from a model label.
+      const savedInventory = readAgentInventory(row.id);
       const record: AgentRecord = {
         agent: {
           id: row.id,
@@ -4636,13 +4923,19 @@ export async function initializeAgentService(): Promise<void> {
           startedAt: state.startedAt,
         },
         createdAt: row.createdAt,
-        timeout: 3600000, // Default 1 hour
-        messagesReceived: 0,
-        messagesSent: 0,
-        toolCalls: 0,
+        timeout: savedInventory?.config.timeout ?? 3600000,
+        messagesReceived: savedInventory?.stats.messagesReceived ?? 0,
+        messagesSent: savedInventory?.stats.messagesSent ?? 0,
+        toolCalls: savedInventory?.stats.toolCalls ?? 0,
+        ...(savedInventory?.recoveryCheckpointId && {
+          recoveryCheckpointId: savedInventory.recoveryCheckpointId,
+        }),
       };
 
       recoveryOwner = record;
+      // The backend already owns a live session. Optional display metadata
+      // must not make us abandon that owner when storage is unavailable.
+      saveAgentInventory(record);
       agents.set(row.id, record);
       agentDrivers.set(row.id, drv);
       if (row.status === "paused") pausedAgents.add(row.id);

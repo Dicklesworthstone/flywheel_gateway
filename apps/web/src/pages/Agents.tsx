@@ -1,4 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type InfiniteData,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { AgentOutputSearch } from "../components/AgentOutputSearch";
 import { AgentContextPanel } from "../components/agents/AgentContextPanel";
@@ -32,11 +38,20 @@ import { useUiStore } from "../stores/ui";
 interface LiveAgentItem {
   agentId: string;
   state: string;
-  driver: string;
+  driver: string | null;
   createdAt: string;
   lastActivityAt: string;
   model?: string;
   name?: string;
+  runtimeAvailable?: boolean;
+  metadataSource?: "live" | "saved" | "legacy";
+}
+
+interface AgentInventoryPage {
+  agents: LiveAgentItem[];
+  hasMore: boolean;
+  nextCursor?: string;
+  total?: number;
 }
 
 interface AgentHealthScoreItem {
@@ -183,33 +198,65 @@ export function AgentsPage() {
   const [selectedContextPack, setSelectedContextPack] =
     useState<ContextPackSummary | null>(null);
   const [inspectorStatus, setInspectorStatus] = useState<string | null>(null);
+  const [inventoryFilter, setInventoryFilter] = useState<
+    "all" | "live" | "saved"
+  >("all");
 
   const {
-    data: apiAgents,
+    data: inventory,
     isLoading,
     error,
-  } = useQuery({
-    queryKey: ["agents", "list", mockMode],
-    queryFn: async (): Promise<LiveAgentItem[]> => {
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage,
+  } = useInfiniteQuery({
+    queryKey: ["agents", "list", mockMode, inventoryFilter],
+    initialPageParam: "",
+    queryFn: async ({ pageParam, signal }): Promise<AgentInventoryPage> => {
       if (mockMode) {
-        return mockAgents.map((a) => ({
-          agentId: a.id,
-          name: a.name,
-          state: a.status,
-          driver: "sdk",
-          model: a.model,
-          createdAt: new Date().toISOString(),
-          lastActivityAt: new Date().toISOString(),
-        }));
+        return {
+          agents: mockAgents.map((a) => ({
+            agentId: a.id,
+            name: a.name,
+            state: a.status,
+            driver: "sdk",
+            model: a.model,
+            createdAt: new Date().toISOString(),
+            lastActivityAt: new Date().toISOString(),
+          })),
+          hasMore: false,
+        };
       }
-      const res = await fetch("/api/agents");
+      const params = new URLSearchParams();
+      if (pageParam) params.set("cursor", pageParam);
+      if (inventoryFilter !== "all")
+        params.set("runtimeAvailable", String(inventoryFilter === "live"));
+      const query = params.size > 0 ? `?${params}` : "";
+      const res = await fetch(`/api/agents${query}`, { signal });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
       const json = await res.json();
       const list = json.data ?? json.agents ?? [];
-      return Array.isArray(list) ? list : [];
+      if (
+        !Array.isArray(list) ||
+        (json.hasMore === true &&
+          (typeof json.nextCursor !== "string" ||
+            !json.nextCursor ||
+            json.nextCursor === pageParam))
+      ) {
+        throw new Error("The gateway returned an invalid agent inventory.");
+      }
+      return {
+        agents: list,
+        hasMore: json.hasMore === true,
+        ...(typeof json.nextCursor === "string" && {
+          nextCursor: json.nextCursor,
+        }),
+        ...(typeof json.total === "number" && { total: json.total }),
+      };
     },
+    getNextPageParam: (page) => (page.hasMore ? page.nextCursor : undefined),
     staleTime: 10_000,
     // Discovery still needs polling: a newly spawned agent does not yet have
     // a per-agent subscription in this browser.
@@ -307,6 +354,7 @@ export function AgentsPage() {
       };
     },
     onSuccess: (data) => {
+      setInventoryFilter("all");
       setSelectedAgentId(data.agentId);
       toast.success(`Created agent ${data.agentId} from the preset.`);
     },
@@ -315,6 +363,15 @@ export function AgentsPage() {
     },
   });
 
+  const apiAgents = inventory
+    ? [
+        ...new Map(
+          inventory.pages.flatMap((page) =>
+            page.agents.map((agent) => [agent.agentId, agent] as const),
+          ),
+        ).values(),
+      ]
+    : undefined;
   const agentsList: LiveAgentItem[] =
     apiAgents ??
     (allowMockFallback
@@ -333,6 +390,12 @@ export function AgentsPage() {
     agentsList.find((agent) => agent.agentId === selectedAgentId)?.agentId ??
     agentsList[0]?.agentId ??
     "";
+  const activeAgent = agentsList.find(
+    (agent) => agent.agentId === activeAgentId,
+  );
+  const runtimeAvailable =
+    Boolean(activeAgentId) && activeAgent?.runtimeAvailable !== false;
+  const inventoryTotal = inventory?.pages[0]?.total;
   const attachedContextPack =
     selectedContextPack?.sessionId === activeAgentId && !mockMode
       ? selectedContextPack
@@ -348,7 +411,11 @@ export function AgentsPage() {
     if (selectedAgentId) setContextAgentId(selectedAgentId);
     else if (!contextAgentId && activeAgentId) setContextAgentId(activeAgentId);
   }, [selectedAgentId, activeAgentId, contextAgentId]);
-  const agentIds = JSON.stringify(agentsList.map((agent) => agent.agentId));
+  const agentIds = JSON.stringify(
+    agentsList
+      .filter((agent) => agent.runtimeAvailable !== false)
+      .map((agent) => agent.agentId),
+  );
 
   useEffect(() => {
     if (mockMode) return;
@@ -363,18 +430,25 @@ export function AgentsPage() {
           };
           if (typeof event.currentState !== "string") return;
           const state = event.currentState;
-          queryClient.setQueryData<LiveAgentItem[]>(
-            ["agents", "list", false],
+          queryClient.setQueriesData<InfiniteData<AgentInventoryPage>>(
+            { queryKey: ["agents", "list", false] },
             (previous) =>
-              previous?.map((agent) =>
-                agent.agentId === agentId
-                  ? {
-                      ...agent,
-                      state,
-                      lastActivityAt: event.timestamp ?? agent.lastActivityAt,
-                    }
-                  : agent,
-              ),
+              previous && {
+                ...previous,
+                pages: previous.pages.map((page) => ({
+                  ...page,
+                  agents: page.agents.map((agent) =>
+                    agent.agentId === agentId
+                      ? {
+                          ...agent,
+                          state,
+                          lastActivityAt:
+                            event.timestamp ?? agent.lastActivityAt,
+                        }
+                      : agent,
+                  ),
+                })),
+              },
           );
         },
         () => {
@@ -417,7 +491,7 @@ export function AgentsPage() {
         };
       },
       staleTime: 10_000,
-      enabled: Boolean(activeAgentId),
+      enabled: runtimeAvailable,
       refetchInterval: mockMode ? false : 15_000,
     });
 
@@ -510,15 +584,16 @@ export function AgentsPage() {
     },
     staleTime: 5_000,
     enabled: Boolean(activeAgentId),
-    refetchInterval: mockMode
-      ? false
-      : connectionStatus.state === "connected"
-        ? 10_000
-        : 2_000,
+    refetchInterval:
+      mockMode || !runtimeAvailable
+        ? false
+        : connectionStatus.state === "connected"
+          ? 10_000
+          : 2_000,
   });
 
   useEffect(() => {
-    if (mockMode || !activeAgentId) return;
+    if (mockMode || !activeAgentId || !runtimeAvailable) return;
     let pending: OutputLine[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     const flushOutput = () => {
@@ -564,7 +639,7 @@ export function AgentsPage() {
       if (timer !== undefined) clearTimeout(timer);
       flushOutput();
     };
-  }, [mockMode, activeAgentId, queryClient, subscribe]);
+  }, [mockMode, activeAgentId, runtimeAvailable, queryClient, subscribe]);
 
   const coalescedOutput = useMemo(
     () => coalesceOutputLines(agentOutputChunks ?? []),
@@ -609,6 +684,7 @@ export function AgentsPage() {
     },
     onSuccess: (body) => {
       const agentId = body.data?.agentId ?? body.agentId;
+      setInventoryFilter("all");
       if (typeof agentId === "string") setSelectedAgentId(agentId);
       queryClient.invalidateQueries({ queryKey: ["agents"] });
     },
@@ -815,7 +891,27 @@ export function AgentsPage() {
                 {detectedClis.summary.agentsTotal ?? 0} CLIs detected
               </StatusPill>
             )}
-            <StatusPill tone="muted">{agentsList.length} total</StatusPill>
+            <StatusPill tone="muted">
+              {inventoryTotal ?? agentsList.length} total
+            </StatusPill>
+            <label>
+              Sessions{" "}
+              <select
+                aria-label="Agent inventory"
+                value={inventoryFilter}
+                disabled={mockMode}
+                onChange={(event) => {
+                  setInventoryFilter(
+                    event.target.value as typeof inventoryFilter,
+                  );
+                  setSelectedAgentId(null);
+                }}
+              >
+                <option value="all">All sessions</option>
+                <option value="live">Live sessions</option>
+                <option value="saved">Saved sessions</option>
+              </select>
+            </label>
             <button
               type="button"
               className="btn btn--sm btn--ghost"
@@ -845,7 +941,11 @@ export function AgentsPage() {
                       : rawState === "terminating"
                         ? "terminating"
                         : "stopped";
-              const rawModel = (agent.model ?? agent.driver).toLowerCase();
+              const rawModel = (
+                agent.model ??
+                agent.driver ??
+                "unknown"
+              ).toLowerCase();
               const mappedModel: AgentInfo["model"] = rawModel.includes(
                 "claude",
               )
@@ -860,15 +960,22 @@ export function AgentsPage() {
                   key={agent.agentId}
                   agent={{
                     id: agent.agentId,
-                    name: agent.name ?? `${agent.driver} agent`,
+                    name:
+                      agent.name ?? `${agent.driver ?? "Unknown driver"} agent`,
                     status: mappedStatus,
                     model: mappedModel,
+                    ...(agent.runtimeAvailable === false && {
+                      currentTask: "Saved session · runtime unavailable",
+                    }),
                     lastActivity:
                       Date.parse(agent.lastActivityAt) || Date.now(),
                   }}
                   onSelect={(id) => setSelectedAgentId(id)}
-                  onStop={(id) => interruptMutation.mutate(id)}
-                  onDelete={(id) => terminateMutation.mutate(id)}
+                  {...(!mockMode &&
+                    agent.runtimeAvailable !== false && {
+                      onStop: (id: string) => interruptMutation.mutate(id),
+                      onDelete: (id: string) => terminateMutation.mutate(id),
+                    })}
                 />
               );
             })}
@@ -886,13 +993,16 @@ export function AgentsPage() {
               const score = healthScoreMap.get(agent.agentId);
               return (
                 <div key={agent.agentId} className="table__row">
-                  <span>{agent.name ?? `${agent.driver} agent`}</span>
+                  <span>
+                    {agent.name ?? `${agent.driver ?? "Unknown driver"} agent`}
+                  </span>
                   <StatusPill
                     tone={statusTone[agent.state.toLowerCase()] ?? "muted"}
                   >
                     {agent.state}
+                    {agent.runtimeAvailable === false ? " · saved" : ""}
                   </StatusPill>
-                  <span>{agent.model ?? agent.driver}</span>
+                  <span>{agent.model ?? agent.driver ?? "Not recorded"}</span>
                   <span className="mono">
                     {agent.agentId}
                     {score !== undefined ? ` (${score}%)` : ""}
@@ -908,7 +1018,10 @@ export function AgentsPage() {
                       <button
                         type="button"
                         onClick={() => terminateMutation.mutate(agent.agentId)}
-                        disabled={terminateMutation.isPending}
+                        disabled={
+                          terminateMutation.isPending ||
+                          agent.runtimeAvailable === false
+                        }
                       >
                         Terminate
                       </button>
@@ -919,12 +1032,27 @@ export function AgentsPage() {
             })}
           </div>
         )}
+        {hasNextPage && (
+          <button
+            type="button"
+            disabled={isFetchingNextPage}
+            onClick={() => void fetchNextPage()}
+          >
+            {isFetchingNextPage ? "Loading sessions…" : "Load older sessions"}
+          </button>
+        )}
       </div>
 
       {/* Wave 9 Live Agent Output Stream (VirtualizedOutput + useLogParser) & Interactive Controls */}
       <div className="card" style={{ marginTop: 16 }}>
         <div className="card__header">
-          <h3>Live Agent Console & Output Stream</h3>
+          <h3>
+            {runtimeAvailable
+              ? "Live Agent Console & Output Stream"
+              : activeAgentId
+                ? "Saved Agent Output"
+                : "Agent Output"}
+          </h3>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             <StatusPill tone="positive">
               {activeAgentId || "No agent selected"}
@@ -936,9 +1064,11 @@ export function AgentsPage() {
             >
               {mockMode
                 ? "Demo"
-                : connectionStatus.state === "connected"
-                  ? "Live"
-                  : "Polling"}
+                : !runtimeAvailable
+                  ? "Saved session"
+                  : connectionStatus.state === "connected"
+                    ? "Live"
+                    : "Polling"}
             </StatusPill>
             <button
               type="button"
@@ -952,7 +1082,7 @@ export function AgentsPage() {
               type="button"
               onClick={() => interruptMutation.mutate(activeAgentId)}
               disabled={
-                !activeAgentId || interruptMutation.isPending || mockMode
+                !runtimeAvailable || interruptMutation.isPending || mockMode
               }
               style={{ fontSize: 12 }}
             >
@@ -960,6 +1090,14 @@ export function AgentsPage() {
             </button>
           </div>
         </div>
+        {activeAgent?.runtimeAvailable === false && (
+          <p aria-live="polite">
+            The gateway no longer controls this session. Retained output,
+            checkpoint history, and recovery remain available. Restore a
+            checkpoint into a new session to continue work. An external process
+            may still be running; review it before starting replacement work.
+          </p>
+        )}
         {outputError && !mockMode && (
           <p className="error-text" role="alert">
             {outputError.message}
@@ -980,14 +1118,16 @@ export function AgentsPage() {
             autoScroll={true}
           />
         </div>
-        <ContextPackPanel
-          key={activeAgentId}
-          agentId={activeAgentId}
-          instructionDraft={promptInput}
-          selectedPack={attachedContextPack}
-          onSelect={setSelectedContextPack}
-          sending={sendMessageMutation.isPending}
-        />
+        {runtimeAvailable && (
+          <ContextPackPanel
+            key={activeAgentId}
+            agentId={activeAgentId}
+            instructionDraft={promptInput}
+            selectedPack={attachedContextPack}
+            onSelect={setSelectedContextPack}
+            sending={sendMessageMutation.isPending}
+          />
+        )}
         {sendMessageMutation.error &&
           sendMessageMutation.variables?.agentId === activeAgentId && (
             <p role="alert" className="error-text">
@@ -998,7 +1138,9 @@ export function AgentsPage() {
           <input
             type="text"
             value={promptInput}
-            disabled={!activeAgentId || sendMessageMutation.isPending}
+            disabled={
+              !runtimeAvailable || sendMessageMutation.isPending || mockMode
+            }
             onChange={(e) => setPromptInput(e.target.value)}
             placeholder={`Send prompt or instruction to ${activeAgentId}...`}
             aria-label="Send prompt to agent"
@@ -1008,7 +1150,7 @@ export function AgentsPage() {
             type="button"
             className="primary-button"
             disabled={
-              !activeAgentId ||
+              !runtimeAvailable ||
               !promptInput.trim() ||
               sendMessageMutation.isPending ||
               mockMode
@@ -1031,8 +1173,13 @@ export function AgentsPage() {
       <AgentContextPanel
         key={`context-automation:${contextAgentId}`}
         agentId={contextAgentId}
-        isLive={agentsList.some((agent) => agent.agentId === contextAgentId)}
+        isLive={agentsList.some(
+          (agent) =>
+            agent.agentId === contextAgentId &&
+            agent.runtimeAvailable !== false,
+        )}
         onInspectAgent={(agentId) => {
+          setInventoryFilter("all");
           setSelectedAgentId(agentId);
           void queryClient.invalidateQueries({ queryKey: ["agents", "list"] });
         }}
@@ -1043,6 +1190,7 @@ export function AgentsPage() {
         agentId={activeAgentId}
         agents={agentsList}
         onInspectAgent={(agentId) => {
+          setInventoryFilter("all");
           setSelectedAgentId(agentId);
           void queryClient.invalidateQueries({ queryKey: ["agents", "list"] });
         }}
@@ -1087,7 +1235,7 @@ export function AgentsPage() {
                 })
               }
               disabled={
-                !activeAgentId ||
+                !runtimeAvailable ||
                 toggleAutoCheckpointMutation.isPending ||
                 mockMode
               }
@@ -1101,7 +1249,9 @@ export function AgentsPage() {
           <SessionCheckpointPanel
             agentId={activeAgentId}
             disabled={mockMode}
+            runtimeAvailable={runtimeAvailable}
             onInspectAgent={(agentId) => {
+              setInventoryFilter("all");
               setSelectedAgentId(agentId);
               void queryClient.invalidateQueries({
                 queryKey: ["agents", "list"],

@@ -98,9 +98,14 @@ export const AgentStateSchema = z
     "waiting_input",
     "error",
     "stalled",
+    "paused",
+    "failed",
+    "terminated",
+    "unavailable",
   ])
   .openapi({
-    description: "Current activity state of the agent",
+    description:
+      "Live activity or recorded terminal status; unavailable means no live runtime owns the saved session",
   });
 
 registry.register("AgentState", AgentStateSchema);
@@ -168,11 +173,24 @@ export const AgentSchema = z
       example: "agent_abc123",
     }),
     state: AgentStateSchema,
-    driver: z.string().openapi({
-      description: "Agent driver type",
+    driver: z.string().nullable().openapi({
+      description:
+        "Recorded agent driver type; null for legacy inventory without a backend snapshot",
       example: "sdk",
     }),
-    workingDirectory: z.string().openapi({
+    runtimeAvailable: z.boolean().optional().openapi({
+      description:
+        "Whether the gateway currently owns this runtime; false inventory records permit history reads but no runtime actions",
+    }),
+    metadataSource: z.enum(["live", "saved", "legacy"]).optional().openapi({
+      description:
+        "Origin of public agent metadata; legacy records leave unknown configuration and counters null",
+    }),
+    recoveryCheckpointId: z.string().optional().openapi({
+      description:
+        "Saved reference state for a failed runtime; requires review before starting new work",
+    }),
+    workingDirectory: z.string().optional().openapi({
       description: "Agent working directory path",
     }),
     pid: z.number().optional().openapi({

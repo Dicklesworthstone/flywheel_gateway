@@ -1,6 +1,33 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 
+const routingAdapterSource = String.raw`
+import { createInterface } from "node:readline";
+const provider = process.env.FLYWHEEL_ROUTING_TEST_PROVIDER;
+const sessionId = provider + "-session";
+let model = provider + "-default";
+let turns = 0;
+const configOptions = () => [{id:"model", name:"Model", category:"model", type:"select", currentValue:model,
+  options:[{value:provider + "-default", name:"Default"},{value:provider + "-selected", name:"Selected"}]}];
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+const reply = (id, result) => send({jsonrpc:"2.0", id, result});
+createInterface({input:process.stdin}).on("line", line => {
+  const {id, method, params} = JSON.parse(line);
+  if (method === "initialize") return reply(id, {protocolVersion:1, agentCapabilities:{}});
+  if (method === "session/new") return reply(id, {sessionId, configOptions:configOptions()});
+  if (method === "session/set_config_option") {
+    model = params.value;
+    return reply(id, {configOptions:configOptions()});
+  }
+  if (method === "session/prompt") {
+    send({jsonrpc:"2.0", method:"session/update", params:{sessionId, update:{
+      sessionUpdate:"agent_message_chunk", content:{type:"text", text:JSON.stringify({
+        provider, model, turns:++turns, prompt:params.prompt})}}}});
+    return reply(id, {stopReason:"end_turn"});
+  }
+});
+`;
+
 async function runRoutingScenario(scenario: string): Promise<void> {
   const serviceUrl = new URL("../services/agent.ts", import.meta.url).href;
   const routingUrl = new URL(
@@ -121,6 +148,13 @@ async function runRoutingScenario(scenario: string): Promise<void> {
       });
       register(driver);
       setDriverRegistry(registry);
+      const registerConfiguredAcp = async (providers) => {
+        const { registerDrivers } = await import(${JSON.stringify(new URL("../config/drivers.ts", import.meta.url).href)});
+        registerDrivers(registry, { FLYWHEEL_ACP_ADAPTERS: JSON.stringify(Object.fromEntries(providers.map(provider => [provider, {
+          binary: process.execPath, args: ["-e", ${JSON.stringify(routingAdapterSource)}],
+          env: { FLYWHEEL_ROUTING_TEST_PROVIDER: provider }, rpcTimeoutMs: 1500, promptTimeoutMs: 1500,
+        }]))) });
+      };
       const start = (options = {}) => spawnAgent({
         workingDirectory: "/tmp", workspaceId: "routing-workspace", driver: "sdk", ...options,
       });
@@ -238,6 +272,84 @@ test("routes Codex and Gemini through explicitly selected model-aware terminal b
     assert.equal(driver.spawns.length, 0);
     assert.equal(terminal.sends.length + ntm.sends.length, 0);
     assert.equal(db.select().from(costRecords).all().length, 0);
+  `);
+});
+
+test("routes Codex and Gemini through their configured ACP processes and retains both session owners", async () => {
+  await runRoutingScenario(`
+    await registerConfiguredAcp(["codex", "gemini"]);
+    const selected = policy([{ provider: "openai", model: "codex-selected" }]);
+    const running = [];
+    try {
+      const codex = await start({ driver: "acp", provider: "codex", systemPrompt: "Preserve the task constraints", routing: { enabled: true } });
+      running.push(codex.agentId);
+      updateRoutingPolicy(selected.id, { route: { preferred: [{ provider: "google", model: "gemini-selected" }] } });
+      const gemini = await start({ driver: "acp", provider: "gemini", routing: { enabled: true } });
+      running.push(gemini.agentId);
+      const owners = [];
+      for (const [result, provider, routingProvider] of [[codex, "codex", "openai"], [gemini, "gemini", "google"]]) {
+        assert.equal(result.driver, "acp");
+        assert.equal(result.provider, provider);
+        assert.equal(result.model, provider + "-selected");
+        const managed = await getManagedAgent(result.agentId);
+        assert.equal(managed.driverId, "acp-" + provider + "-default");
+        const owner = registry.getInstance(managed.driverId);
+        assert.ok(owner);
+        owners.push(owner);
+        const decision = listRoutingDecisions({ agentId: result.agentId, purpose: "execution" })[0];
+        assert.equal(decision.id, result.routingDecisionId);
+        assert.equal(decision.status, "spawned");
+        assert.equal(decision.effective.provider, routingProvider);
+        assert.equal(decision.effective.model, provider + "-selected");
+        await sendMessage(result.agentId, "user", "Continue with " + provider);
+        const deadline = Date.now() + 1500;
+        while ((await owner.getState(result.agentId)).activityState !== "idle") {
+          assert.ok(Date.now() < deadline, "ACP peer must finish the prompt");
+          await Bun.sleep(5);
+        }
+        const output = JSON.parse((await owner.getOutput(result.agentId)).find(line => line.type === "text").content);
+        assert.equal(output.provider, provider);
+        assert.equal(output.model, provider + "-selected");
+        assert.equal(output.turns, 1, "model routing must not submit a hidden prompt");
+        assert.deepEqual(output.prompt.at(-1), { type: "text", text: "Continue with " + provider });
+        if (provider === "codex") assert.match(output.prompt[0].text, /Preserve the task constraints/);
+      }
+      assert.notEqual(owners[0], owners[1]);
+      assert.equal((await owners[0].getState(codex.agentId)).config.provider, "codex");
+      assert.equal((await owners[1].getState(gemini.agentId)).config.provider, "gemini");
+      assert.equal(driver.healthCalls, 0);
+      assert.equal(driver.spawns.length, 0);
+      assert.equal(db.select().from(costRecords).all().length, 0);
+    } finally {
+      for (const id of running) await terminateAgent(id, false);
+    }
+  `);
+});
+
+test("configured ACP routing skips absent providers and preserves accounting and account admission", async () => {
+  await runRoutingScenario(`
+    await registerConfiguredAcp(["codex"]);
+    policy([{ provider: "google", model: "gemini-selected" }, { provider: "openai", model: "codex-selected" }]);
+    const result = await start({ driver: "acp", routing: { enabled: true } });
+    try {
+      assert.equal(result.provider, "codex");
+      assert.equal(result.model, "codex-selected");
+      const decision = listRoutingDecisions({ agentId: result.agentId, purpose: "execution" })[0];
+      assert.equal(decision.steps[0].outcome, "skipped_unavailable");
+      assert.match(decision.steps[0].reason, /does not support provider gemini/);
+      await assert.rejects(start({ driver: "acp", provider: "gemini", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+      const isolated = await newAccount({ provider: "codex" });
+      await assert.rejects(start({ driver: "acp", provider: "codex", accountId: isolated.id, routing: { enabled: true } }), error => error.code === "PROFILE_NOT_READY");
+      await price("codex-selected", "openai");
+      cap({ onSoftCap: "notify", onHardCap: "pause" });
+      await assert.rejects(start({ driver: "acp", provider: "codex", routing: { enabled: true } }), error => error.code === "MODEL_ROUTING_UNAVAILABLE");
+      assert.equal(db.select().from(agents).all().length, 1, "rejected candidates must not start an agent");
+      assert.equal(driver.healthCalls, 0);
+      assert.equal(driver.spawns.length, 0);
+      assert.equal(db.select().from(costRecords).all().length, 0);
+    } finally {
+      await terminateAgent(result.agentId, false);
+    }
   `);
 });
 

@@ -311,9 +311,11 @@ function isSavedCheckpoint(value: unknown): value is SavedCheckpoint {
 function CheckpointHistory({
   agentId,
   onInspectAgent,
+  runtimeAvailable,
 }: {
   agentId: string;
   onInspectAgent: (agentId: string) => void;
+  runtimeAvailable: boolean;
 }) {
   const client = useQueryClient();
   const { subscribe, status } = useWebSocket();
@@ -328,6 +330,10 @@ function CheckpointHistory({
   const operation = useRef<AbortController | null>(null);
 
   useEffect(() => () => operation.current?.abort(), []);
+  useEffect(() => {
+    setConfirming(false);
+    if (!runtimeAvailable) setCreateNew(true);
+  }, [runtimeAvailable]);
   useEffect(() => {
     const refresh = () => {
       void client.invalidateQueries({
@@ -414,6 +420,11 @@ function CheckpointHistory({
       idempotencyKey: string;
       requestKey: string[];
     }) => {
+      if (!runtimeAvailable && (input.kind === "create" || !input.createNew)) {
+        throw new Error(
+          "This session has no live runtime. Restore a saved checkpoint into a new session.",
+        );
+      }
       const result = await readResource<SavedCheckpoint | RestorationReceipt>(
         input.kind === "create"
           ? base
@@ -564,17 +575,19 @@ function CheckpointHistory({
           <input
             value={description}
             maxLength={500}
-            disabled={busy}
+            disabled={busy || !runtimeAvailable}
             onChange={(event) => setDescription(event.target.value)}
             placeholder="Optional milestone or recovery note"
           />
         </label>{" "}
-        <button type="submit" disabled={busy}>
+        <button type="submit" disabled={busy || !runtimeAvailable}>
           Save checkpoint now
         </button>
       </form>
       <p className="muted">
-        Saving captures the live agent’s conversation and runtime state.
+        {runtimeAvailable
+          ? "Saving captures the live agent’s conversation and runtime state."
+          : "This saved session has no connected runtime. Recover its conversation in a new session."}{" "}
         Restoring a checkpoint does not roll back workspace files.
       </p>
       {busy && (
@@ -745,6 +758,7 @@ function CheckpointHistory({
                   type="radio"
                   name="checkpoint-restore-target"
                   checked={!createNew}
+                  disabled={!runtimeAvailable}
                   onChange={() => setCreateNew(false)}
                 />
                 Restore this session in place
@@ -782,10 +796,12 @@ function CheckpointHistory({
 function CheckpointWorkspace({
   agentId,
   disabled,
+  runtimeAvailable,
   onInspectAgent,
 }: {
   agentId: string;
   disabled: boolean;
+  runtimeAvailable: boolean;
   onInspectAgent: (agentId: string) => void;
 }) {
   const [sourceId, setSourceId] = useState(agentId);
@@ -822,6 +838,7 @@ function CheckpointWorkspace({
         <CheckpointHistory
           key={sourceId}
           agentId={sourceId}
+          runtimeAvailable={sourceId === agentId && runtimeAvailable}
           onInspectAgent={onInspectAgent}
         />
       ) : (
@@ -834,6 +851,7 @@ function CheckpointWorkspace({
 export function SessionCheckpointPanel(props: {
   agentId: string;
   disabled: boolean;
+  runtimeAvailable: boolean;
   onInspectAgent: (agentId: string) => void;
 }) {
   // A source change unmounts all in-flight operations and confirmation state.

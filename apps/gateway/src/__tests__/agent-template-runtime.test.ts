@@ -263,7 +263,10 @@ test("a real driver spawn failure is reported and does not count as a template u
     assert.equal(error.code, "SPAWN_FAILED");
     assert.equal(response.headers.get("location"), null);
     assert.equal(spawnCalls, 1);
-    assert.equal((await listAgents({})).agents.length, 0);
+    assert.equal((await listAgents({ runtimeAvailable: true })).agents.length, 0);
+    const saved = await listAgents({ runtimeAvailable: false });
+    assert.equal(saved.agents.length, 1);
+    assert.equal(saved.agents[0].state, "failed");
     assert.equal(sqlite.query("SELECT status FROM agents").get().status, "failed");
     assert.equal(getAgentTemplate("agt_tpl_refactor").usageCount, 0);
   `);

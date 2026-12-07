@@ -13,7 +13,8 @@ import { useUiStore } from "../stores/ui";
 export interface HandoffAgentSummary {
   agentId: string;
   state: string;
-  driver: string;
+  driver: string | null;
+  runtimeAvailable?: boolean;
 }
 
 export interface HandoffAgent extends HandoffAgentSummary {
@@ -167,7 +168,11 @@ export function useHandoffs(
       ...new Set([
         agentId,
         ...agents
-          .filter((agent) => agent.state === "idle" || agent.state === "paused")
+          .filter(
+            (agent) =>
+              agent.runtimeAvailable !== false &&
+              (agent.state === "idle" || agent.state === "paused"),
+          )
           .map((agent) => agent.agentId),
       ]),
     ]
