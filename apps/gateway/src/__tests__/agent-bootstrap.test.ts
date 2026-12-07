@@ -67,9 +67,9 @@ async function runLiveRecoveryScenario(scenario: string): Promise<void> {
   ).href;
   await runRecoveryScenario(`
     const { BaseDriver, createDriverOptions, PartialAgentSpawnError } = await import("@flywheel/agent-drivers");
-    const { recoverAgent, resumeAgent, sendMessage, getAgentDriver, spawnAgent, AgentSpawnCleanupError } =
+    const { recoverAgent, resumeAgent, sendMessage, getAgentDriver, spawnAgent, AgentSpawnCleanupError, AgentSpawnPreflightError } =
       await import(${JSON.stringify(agentModuleUrl)});
-    const { createProfile, markVerified } = await import(${JSON.stringify(accountModuleUrl)});
+    const { createProfile, markVerified, AccountOperationError } = await import(${JSON.stringify(accountModuleUrl)});
     class RecoveryDriver extends BaseDriver {
       calls = [];
       histories = new Map();
@@ -432,6 +432,195 @@ test("partial native spawn failures with confirmed cleanup do not retain a live-
     await assert.rejects(driver.getState("stopped-partial"));
     assert.throws(() => getAgentDriver("stopped-partial"), error => error.code === "DRIVER_COMMUNICATION_ERROR");
     assert.equal(getAgentState("stopped-partial"), undefined);
+  `);
+});
+
+test("unavailable account admission has an explicit receipt before any driver spawn", async () => {
+  await runLiveRecoveryScenario(`
+    const unverified = await createProfile({
+      workspaceId: "workspace", provider: "claude", name: "not-yet-verified",
+      authMode: "oauth_browser", credentialSource: "isolated",
+    });
+    driver.calls.length = 0;
+    await assert.rejects(spawnAgent({
+      agentId: "unverified-attempt", workingDirectory: "/work/repo", workspaceId: "workspace",
+      provider: "claude", accountId: unverified.id, recoveryDriver: driver,
+    }), error => error instanceof AgentSpawnPreflightError &&
+      error instanceof AccountOperationError && error.code === "PROFILE_NOT_READY" && error.status === 409);
+    assert.deepEqual(driver.calls, []);
+    assert.equal(getAgentState("unverified-attempt"), undefined);
+  `);
+});
+
+test("private account selection failure is distinguished from an invoked driver spawn", async () => {
+  await runLiveRecoveryScenario(`
+    driver.calls.length = 0;
+    registry.selectDriver = async () => { throw new Error("private credential rejected"); };
+    await assert.rejects(spawnAgent({
+      agentId: "preflight-refused", workingDirectory: "/work/repo", workspaceId: "workspace",
+      provider: "claude", accountId: sourceProfile.id,
+    }), error => error instanceof AgentSpawnPreflightError &&
+      error.code === "PROFILE_NOT_READY" && error.status === 409 &&
+      !error.message.includes("private credential rejected"));
+    assert.deepEqual(driver.calls, []);
+    assert.equal(getAgentState("preflight-refused"), undefined);
+    assert.throws(() => getAgentDriver("preflight-refused"), error => error.code === "DRIVER_COMMUNICATION_ERROR");
+  `);
+});
+
+test("an account error after driver spawn was invoked never gains a preflight receipt", async () => {
+  await runLiveRecoveryScenario(`
+    driver.calls.length = 0;
+    driver.spawn = async () => {
+      driver.calls.push("spawn:invoked-refusal");
+      throw new AccountOperationError("PROFILE_NOT_READY", "private verification failed", 409);
+    };
+    await assert.rejects(spawnAgent({
+      agentId: "invoked-refusal", workingDirectory: "/work/repo", workspaceId: "workspace",
+      provider: "claude", accountId: sourceProfile.id, recoveryDriver: driver,
+    }), error => error instanceof AccountOperationError &&
+      !(error instanceof AgentSpawnPreflightError) && error.code === "PROFILE_NOT_READY");
+    assert.deepEqual(driver.calls, ["spawn:invoked-refusal"]);
+  `);
+});
+
+async function runRoutedAccountScenario(scenario: string): Promise<void> {
+  const routingUrl = new URL(
+    "../services/model-router.service.ts",
+    import.meta.url,
+  ).href;
+  const costUrl = new URL(
+    "../services/cost-tracker.service.ts",
+    import.meta.url,
+  ).href;
+  const capsUrl = new URL("../services/cost-cap.service.ts", import.meta.url)
+    .href;
+  await runLiveRecoveryScenario(`
+    const { createRoutingPolicy, listRoutingDecisions } = await import(${JSON.stringify(routingUrl)});
+    const { upsertRateCard } = await import(${JSON.stringify(costUrl)});
+    const { upsertCostCapPolicy, recordWorkspaceSpend } = await import(${JSON.stringify(capsUrl)});
+    const accountBindings = [];
+    let accountReady = true;
+    let metered = true;
+    const capabilities = driver.getCapabilities();
+    driver.getCapabilities = () => ({ ...capabilities, accountIsolation: true, usageAccounting: metered });
+    driver.isAccountHealthy = async binding => {
+      accountBindings.push(structuredClone(binding));
+      return accountReady;
+    };
+    driver.doHealthCheck = async () => { throw new Error("Bound accounts must not probe ambient credentials"); };
+    registry.register({
+      type: "sdk", description: "Routed account fixture", supportedProviders: ["claude"],
+      defaultCapabilities: driver.getCapabilities(), factory: async () => driver,
+    });
+    registry.selectDriver = DriverRegistry.prototype.selectDriver.bind(registry);
+    driver.calls.length = 0;
+    const startRouted = (agentId, options = {}) => spawnAgent({
+      agentId, workingDirectory: "/work/repo", workspaceId: "workspace",
+      accountId: sourceProfile.id, routing: { enabled: true }, ...options,
+    });
+    const policy = (preferred = [{ provider: "anthropic", model: "account-model" }]) =>
+      createRoutingPolicy({ name: "Account model selection", route: { preferred } });
+    const requireMetering = async () => {
+      await upsertRateCard({ model: "account-model", provider: "anthropic",
+        promptCostPer1kTokens: 1, completionCostPer1kTokens: 2 });
+      upsertCostCapPolicy({ workspaceId: "workspace", softCapUsd: 0.5, hardCapUsd: 2,
+        safetyFloorEssentialAgents: 0, actions: { onSoftCap: "notify", onHardCap: "pause" } });
+    };
+    ${scenario}
+  `);
+}
+
+test("routed account readiness failure keeps its preflight receipt before model selection", async () => {
+  await runRoutedAccountScenario(`
+    policy();
+    accountReady = false;
+    await assert.rejects(startRouted("routed-preflight-refused"), error =>
+      error instanceof AgentSpawnPreflightError && error instanceof AccountOperationError &&
+      error.code === "PROFILE_NOT_READY" && error.status === 409);
+    assert.deepEqual(accountBindings, [{
+      accountId: sourceProfile.id, workspaceId: "workspace", provider: "claude",
+    }]);
+    assert.deepEqual(driver.calls, []);
+    assert.equal(listRoutingDecisions({ agentId: "routed-preflight-refused" }).length, 0);
+    assert.equal(getAgentState("routed-preflight-refused"), undefined);
+    assert.throws(() => getAgentDriver("routed-preflight-refused"), error => error.code === "DRIVER_COMMUNICATION_ERROR");
+  `);
+});
+
+test("routed accounts reuse one readiness selection while preserving model eligibility and instructions", async () => {
+  await runRoutedAccountScenario(`
+    policy([
+      { provider: "openai", model: "wrong-provider" },
+      { provider: "anthropic", model: "unknown-price" },
+      { provider: "anthropic", model: "account-model" },
+    ]);
+    await requireMetering();
+    const result = await startRouted("routed-account", { systemPrompt: "Preserve project instructions" });
+    assert.equal(result.accountId, sourceProfile.id);
+    assert.equal(result.provider, "claude");
+    assert.equal(result.driver, "sdk");
+    assert.equal(result.model, "account-model");
+    assert.equal(accountBindings.length, 1, "Model candidate checks must reuse the account preflight");
+    assert.deepEqual(driver.calls, ["spawn:routed-account"]);
+    const agent = await driver.getState(result.agentId);
+    assert.equal(agent.config.systemPrompt, "Preserve project instructions");
+    assert.equal(agent.config.accountId, sourceProfile.id);
+    const decision = listRoutingDecisions({ agentId: result.agentId })[0];
+    assert.equal(decision.status, "spawned");
+    assert.ok(decision.steps.some(step => step.reason?.includes("rate card")));
+  `);
+});
+
+test("routed account metering and hard-budget failures never become account preflight failures", async () => {
+  await runRoutedAccountScenario(`
+    policy();
+    await requireMetering();
+    metered = false;
+    await assert.rejects(startRouted("unmetered-account"), error =>
+      error.code === "MODEL_ROUTING_UNAVAILABLE" && !(error instanceof AgentSpawnPreflightError));
+    assert.deepEqual(driver.calls, []);
+    metered = true;
+    await recordWorkspaceSpend({ workspaceId: "workspace", amountUsd: 3 });
+    await assert.rejects(startRouted("over-budget-account"), error =>
+      error.code === "QUOTA_EXCEEDED" && !(error instanceof AgentSpawnPreflightError));
+    assert.deepEqual(driver.calls, []);
+    assert.equal(accountBindings.length, 2);
+    assert.equal(getAgentState("unmetered-account"), undefined);
+    assert.equal(getAgentState("over-budget-account"), undefined);
+    assert.equal(listRoutingDecisions({ agentId: "unmetered-account" })[0].status, "no_eligible_model");
+    assert.equal(listRoutingDecisions({ agentId: "over-budget-account" })[0].status, "failed");
+  `);
+});
+
+test("routed account pins retain their errors and do not authorize account fallback", async () => {
+  await runRoutedAccountScenario(`
+    policy();
+    await assert.rejects(startRouted("wrong-model", { model: "outside-policy" }), error =>
+      error.code === "MODEL_ROUTING_UNAVAILABLE" && !(error instanceof AgentSpawnPreflightError));
+    await assert.rejects(startRouted("wrong-driver", { driver: "tmux" }), error =>
+      error instanceof AccountOperationError && error.code === "PROFILE_NOT_READY" &&
+      !(error instanceof AgentSpawnPreflightError));
+    await assert.rejects(startRouted("wrong-provider", { provider: "codex" }), error =>
+      error.code === "PROFILE_SCOPE_MISMATCH" && !(error instanceof AgentSpawnPreflightError));
+    assert.deepEqual(driver.calls, []);
+    assert.equal(accountBindings.length, 1);
+  `);
+});
+
+test("a routed account error after driver invocation does not inherit readiness proof", async () => {
+  await runRoutedAccountScenario(`
+    policy();
+    driver.spawn = async () => {
+      driver.calls.push("spawn:routed-invoked-refusal");
+      throw new AccountOperationError("PROFILE_NOT_READY", "Profile changed after selection", 409);
+    };
+    await assert.rejects(startRouted("routed-invoked-refusal"), error =>
+      error instanceof AccountOperationError && !(error instanceof AgentSpawnPreflightError) &&
+      error.code === "PROFILE_NOT_READY");
+    assert.deepEqual(driver.calls, ["spawn:routed-invoked-refusal"]);
+    assert.equal(accountBindings.length, 1);
+    assert.equal(listRoutingDecisions({ agentId: "routed-invoked-refusal" })[0].status, "failed");
   `);
 });
 

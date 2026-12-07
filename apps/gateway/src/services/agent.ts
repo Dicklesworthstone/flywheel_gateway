@@ -819,6 +819,7 @@ async function getRoutingDriver(
   requiresUsageAccounting: boolean,
   requiresSystemPrompt: boolean,
   account?: AgentAccountBinding,
+  verifiedAccountDriver?: AgentDriver,
 ): Promise<AgentDriver> {
   if (account && provider !== account.provider) {
     throw new AgentError(
@@ -861,27 +862,37 @@ async function getRoutingDriver(
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await Promise.race([
-        selectDriver({
-          preferredType: type,
-          allowFallback: false,
-          provider,
-          ...(account && { account }),
-          ...(requiresUsageAccounting && {
-            requiredCapabilities: ["usageAccounting" as const],
-          }),
-        }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("Backend availability check timed out")),
-            3000,
-          );
-        }),
-      ]);
+      const result = verifiedAccountDriver
+        ? { driver: verifiedAccountDriver }
+        : await Promise.race([
+            selectDriver({
+              preferredType: type,
+              allowFallback: false,
+              provider,
+              ...(account && { account }),
+              ...(requiresUsageAccounting && {
+                requiredCapabilities: ["usageAccounting" as const],
+              }),
+            }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("Backend availability check timed out")),
+                3000,
+              );
+            }),
+          ]);
       // A factory must still return the exact backend admitted for this policy.
       if (result.driver.driverType !== type) {
         lastReason =
           "Requested driver " + type + " is unavailable or incompatible";
+        continue;
+      }
+      if (
+        account &&
+        (!result.driver.getCapabilities().accountIsolation ||
+          !result.driver.isAccountHealthy)
+      ) {
+        lastReason = "The selected driver cannot isolate the bound account";
         continue;
       }
       requireUsageAccounting(result.driver, requiresUsageAccounting);
@@ -2655,6 +2666,7 @@ export async function spawnAgent(config: {
 
   let drv: AgentDriver | undefined;
   let spawned = false;
+  let driverSpawnInvoked = false;
   let spawnedAgent: Agent | undefined;
   let routingDecision: SelectedRoutingDecision | undefined;
 
@@ -2697,7 +2709,7 @@ export async function spawnAgent(config: {
       );
     }
     if (!isProfileAvailable(profile)) {
-      throw new AccountOperationError(
+      throw new AgentSpawnPreflightError(
         "PROFILE_NOT_READY",
         "Verify the selected isolated profile and wait for any cooldown to expire before starting an agent",
         409,
@@ -2717,6 +2729,28 @@ export async function spawnAgent(config: {
     accountProfileName = profile.name;
   }
   const requestedDriver = account ? "sdk" : config.driver;
+  let verifiedAccountDriver: AgentDriver | undefined;
+  if (account && routingOptions?.enabled) {
+    // Resolve the exact account before routing turns backend failures into
+    // unavailable model candidates. This is still before driver.spawn: only
+    // credential verification and shared driver initialization can occur.
+    try {
+      verifiedAccountDriver = await getDriver(
+        requestedDriver,
+        requestedProvider,
+        account,
+      );
+    } catch (error) {
+      if (error instanceof AccountOperationError) {
+        throw new AgentSpawnPreflightError(
+          error.code,
+          error.message,
+          error.status,
+        );
+      }
+      throw error;
+    }
+  }
   const candidateDrivers = new Map<string, Promise<AgentDriver>>();
   const resolveCandidateDriver = (
     provider: ModelProvider,
@@ -2731,6 +2765,7 @@ export async function spawnAgent(config: {
         accounting,
         Boolean(config.systemPrompt),
         account,
+        verifiedAccountDriver,
       );
       candidateDrivers.set(key, pending);
     }
@@ -2931,6 +2966,7 @@ export async function spawnAgent(config: {
       }
     }
 
+    driverSpawnInvoked = true;
     const result = await drv.spawn(agentConfig);
     spawned = true;
     spawnedAgent = result.agent;
@@ -3166,7 +3202,16 @@ export async function spawnAgent(config: {
     }
     if (retainedSession) throw new AgentSpawnCleanupError(agentId);
     if (error instanceof CheckpointError) throw error;
-    if (error instanceof AccountOperationError) throw error;
+    if (error instanceof AccountOperationError) {
+      if (!driverSpawnInvoked) {
+        throw new AgentSpawnPreflightError(
+          error.code,
+          error.message,
+          error.status,
+        );
+      }
+      throw error;
+    }
     if (error instanceof AgentError) throw error;
     throw new AgentError("SPAWN_FAILED", `Failed to spawn agent: ${error}`);
   }
@@ -4215,6 +4260,13 @@ export class AgentSpawnCleanupError extends AgentError {
     );
     this.name = "AgentSpawnCleanupError";
   }
+}
+
+/** Account admission failed before driver.spawn was invoked for this attempt.
+ * Health probes and metadata updates may have occurred, but no task was sent.
+ * This receipt must never be inferred from an ordinary account error's code. */
+export class AgentSpawnPreflightError extends AccountOperationError {
+  public override name = "AgentSpawnPreflightError";
 }
 
 export class AgentRecoveryError extends AgentError {
