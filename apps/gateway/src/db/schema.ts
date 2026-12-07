@@ -526,6 +526,11 @@ export const accountProfiles = sqliteTable(
     provider: text("provider").notNull(), // 'claude' | 'codex' | 'gemini'
     name: text("name").notNull(), // Profile label (e.g., "work", "personal")
     authMode: text("auth_mode").notNull(), // 'oauth_browser' | 'device_code' | 'api_key'
+    credentialSource: text("credential_source", {
+      enum: ["vault", "isolated"],
+    })
+      .notNull()
+      .default("vault"),
 
     // Status & health (no secrets)
     status: text("status").notNull().default("unlinked"), // 'unlinked' | 'linked' | 'verified' | 'expired' | 'cooldown' | 'error'

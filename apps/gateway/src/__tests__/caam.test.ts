@@ -118,6 +118,7 @@ import {
   getProfile,
   listProfiles,
   markVerified,
+  resolveIsolatedProfileEnvironment,
   setCooldown,
   updateProfile,
   verifyProfile,
@@ -132,6 +133,7 @@ import {
   CaamRunner,
   DockerExecutor,
   LocalExecutor,
+  parseIsolatedProfileEnvironment,
   setCaamRunnerForTesting,
 } from "../caam/runner";
 import type { AccountProfile, ProviderId } from "../caam/types";
@@ -182,6 +184,7 @@ describe("CAAM Account Service", () => {
       expect(profile.provider).toBe("claude");
       expect(profile.name).toBe("Test Profile");
       expect(profile.authMode).toBe("device_code");
+      expect(profile.credentialSource).toBe("vault");
       expect(profile.status).toBe("unlinked");
       expect(profile.artifacts.authFilesPresent).toBe(false);
     });
@@ -2092,5 +2095,432 @@ describe("CAAM Login Routes", () => {
     );
     expect(res.status).toBe(400);
     expect((await getByoaStatus(profile.workspaceId)).ready).toBe(false);
+  });
+});
+
+describe("CAAM isolated profile execution", () => {
+  const privateEnvironment = {
+    set: {
+      HOME: "/tmp/flywheel-isolated-work/home",
+      XDG_CONFIG_HOME: "/tmp/flywheel-isolated-work/xdg_config",
+      CLAUDE_CONFIG_DIR: "/tmp/flywheel-isolated-work/claude",
+      ANTHROPIC_API_KEY: "synthetic-isolated-key",
+    },
+    unset: ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
+  };
+  const accepted = {
+    provider: "claude",
+    profile: "work",
+    valid: true,
+    source: "isolated",
+    method: "active",
+    outcome: "accepted",
+  };
+
+  function installIsolatedRunner(
+    options: {
+      verification?: unknown;
+      environment?: unknown;
+      local?: boolean;
+      fail?: boolean;
+      changeEnvironment?: boolean;
+      onVerify?: () => Promise<void>;
+    } = {},
+  ) {
+    const calls: string[][] = [];
+    let environmentReads = 0;
+    const runner = new CaamRunner({
+      isLocalWorkspace: (workspaceId) =>
+        options.local !== false && workspaceId === "isolated-ws",
+      exec: async ({ workspaceId, args }) => {
+        expect(workspaceId).toBe("isolated-ws");
+        calls.push([...args]);
+        if (options.fail) {
+          return {
+            exitCode: 1,
+            stdout: "synthetic-isolated-key",
+            stderr: "synthetic-isolated-key",
+          };
+        }
+        if (args[0] === "profile") {
+          await options.onVerify?.();
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify(options.verification ?? [accepted]),
+            stderr: "",
+          };
+        }
+        if (args[0] === "env") {
+          environmentReads++;
+          const value =
+            options.changeEnvironment && environmentReads > 1
+              ? {
+                  ...privateEnvironment,
+                  set: {
+                    ...privateEnvironment.set,
+                    ANTHROPIC_API_KEY: "changed-key",
+                  },
+                }
+              : (options.environment ?? privateEnvironment);
+          return { exitCode: 0, stdout: JSON.stringify(value), stderr: "" };
+        }
+        throw new Error(`Unexpected isolated profile command: ${args[0]}`);
+      },
+    });
+    setCaamRunnerForTesting(runner);
+    return { calls, runner };
+  }
+
+  async function isolatedProfile() {
+    return createProfile({
+      workspaceId: "isolated-ws",
+      provider: "claude",
+      name: "work",
+      authMode: "oauth_browser",
+      credentialSource: "isolated",
+    });
+  }
+
+  afterEach(async () => {
+    setCaamRunnerForTesting(null);
+    await db.delete(accountPoolMembers);
+    await db.delete(accountProfiles);
+    await db.delete(accountPools);
+  });
+
+  test("keeps same-named vault and isolated identities separate from global rotation", async () => {
+    const isolated = await isolatedProfile();
+    expect(isolated.credentialSource).toBe("isolated");
+    expect(await getPool("isolated-ws", "claude")).toBeNull();
+    const vault = await createProfile({
+      workspaceId: "isolated-ws",
+      provider: "claude",
+      name: "work",
+      authMode: "oauth_browser",
+    });
+    const pool = (await getPool("isolated-ws", "claude"))!;
+    expect((await getPoolProfiles(pool.id)).map((entry) => entry.id)).toEqual([
+      vault.id,
+    ]);
+    await markVerified(isolated.id);
+    const { calls } = installIsolatedRunner();
+    await expect(activateProfile(isolated.id)).rejects.toMatchObject({
+      code: "PROFILE_SOURCE_UNSUPPORTED",
+    });
+    expect(calls).toHaveLength(0);
+    expect(
+      (await getPool("isolated-ws", "claude"))?.activeProfileId,
+    ).toBeUndefined();
+    expect(await peekNextProfile("isolated-ws", "claude")).toBeNull();
+  });
+
+  test("registers and verifies isolated metadata through the API without resolving credentials", async () => {
+    const { calls } = installIsolatedRunner();
+    const created = await accountsRoutes.request("/profiles", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        workspaceId: "isolated-ws",
+        provider: "claude",
+        name: "work",
+        authMode: "oauth_browser",
+        credentialSource: "isolated",
+      }),
+    });
+    expect(created.status).toBe(201);
+    const record = (await created.json()).data;
+    expect(record.credentialSource).toBe("isolated");
+    const verified = await accountsRoutes.request(
+      `/profiles/${record.id}/verify`,
+      { method: "POST" },
+    );
+    expect(verified.status).toBe(200);
+    const body = await verified.json();
+    expect(body.data.profile.status).toBe("verified");
+    expect(body.data.profile.credentialSource).toBe("isolated");
+    expect(calls).toEqual([
+      ["profile", "verify", "claude", "work", "--json", "--timeout", "15s"],
+    ]);
+    expect(JSON.stringify(body)).not.toContain("synthetic-isolated-key");
+    expect(JSON.stringify(body)).not.toContain("CLAUDE_CONFIG_DIR");
+    const listed = await accountsRoutes.request(
+      "/profiles?credentialSource=isolated&workspaceId=isolated-ws",
+    );
+    expect(
+      (await listed.json()).data.map((item: AccountProfile) => item.id),
+    ).toEqual([record.id]);
+  });
+
+  test("resolves private set/unset only after current exact identity verification", async () => {
+    const profile = await isolatedProfile();
+    await markVerified(profile.id);
+    const { calls } = installIsolatedRunner();
+    const previousHome = process.env["HOME"];
+    const previousKey = process.env["ANTHROPIC_API_KEY"];
+    const result = await resolveIsolatedProfileEnvironment(
+      profile.id,
+      "isolated-ws",
+      "claude",
+    );
+    expect(result).toEqual(privateEnvironment);
+    expect(calls.map((args) => args.slice(0, 2))).toEqual([
+      ["env", "claude"],
+      ["profile", "verify"],
+      ["env", "claude"],
+    ]);
+    expect(process.env["HOME"]).toBe(previousHome);
+    expect(process.env["ANTHROPIC_API_KEY"]).toBe(previousKey);
+    expect(JSON.stringify(await getProfile(profile.id))).not.toContain(
+      "synthetic-isolated-key",
+    );
+    expect(
+      JSON.stringify(
+        realSqlite
+          .query("SELECT * FROM account_profiles WHERE id = ?")
+          .get(profile.id),
+      ),
+    ).not.toContain("synthetic-isolated-key");
+  });
+
+  test("rejects unverified, wrong-workspace, wrong-provider, vault, and missing profiles before any CLI operation", async () => {
+    const profile = await isolatedProfile();
+    const { calls } = installIsolatedRunner();
+    await expect(
+      resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_NOT_READY" });
+    await markVerified(profile.id);
+    await expect(
+      resolveIsolatedProfileEnvironment(profile.id, "other", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_SCOPE_MISMATCH" });
+    await expect(
+      resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "codex"),
+    ).rejects.toMatchObject({ code: "PROFILE_SCOPE_MISMATCH" });
+    const vault = await createProfile({
+      workspaceId: "isolated-ws",
+      provider: "claude",
+      name: "work",
+      authMode: "oauth_browser",
+    });
+    await markVerified(vault.id);
+    await expect(
+      resolveIsolatedProfileEnvironment(vault.id, "isolated-ws", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_SOURCE_UNSUPPORTED" });
+    await expect(
+      resolveIsolatedProfileEnvironment("missing", "isolated-ws", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_NOT_FOUND" });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("isolated cooldown gates execution without touching the same-named vault", async () => {
+    const profile = await isolatedProfile();
+    await markVerified(profile.id);
+    const { calls } = installIsolatedRunner();
+    await setCooldown(profile.id, 5, "Quota reached");
+    expect((await getProfile(profile.id))?.status).toBe("cooldown");
+    await expect(
+      resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_NOT_READY" });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("expired profiles cannot release private execution input", async () => {
+    const profile = await isolatedProfile();
+    await markVerified(profile.id);
+    await db
+      .update(accountProfiles)
+      .set({ tokenExpiresAt: new Date(Date.now() - 1000) })
+      .where(eq(accountProfiles.id, profile.id));
+    const { calls } = installIsolatedRunner();
+    await expect(
+      resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_NOT_READY" });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("cannot use a remote workspace's credential paths on the gateway host", async () => {
+    const profile = await isolatedProfile();
+    await markVerified(profile.id);
+    const { calls } = installIsolatedRunner({ local: false });
+    await expect(
+      resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_SCOPE_MISMATCH" });
+    expect(calls).toHaveLength(0);
+    expect(
+      new CaamRunner(new DockerExecutor()).isLocalWorkspace("isolated-ws"),
+    ).toBe(false);
+    expect(
+      new CaamRunner(new LocalExecutor("isolated-ws")).isLocalWorkspace(
+        "isolated-ws",
+      ),
+    ).toBe(true);
+    expect(
+      new CaamRunner(new LocalExecutor("other")).isLocalWorkspace(
+        "isolated-ws",
+      ),
+    ).toBe(false);
+  });
+
+  for (const mismatch of [
+    { source: "vault" },
+    { method: "passive" },
+    { profile: "other" },
+    { provider: "codex" },
+    { outcome: "rejected" },
+    { valid: false },
+  ]) {
+    test(`rejects mismatched isolated verification ${JSON.stringify(mismatch)}`, async () => {
+      const profile = await isolatedProfile();
+      installIsolatedRunner({ verification: [{ ...accepted, ...mismatch }] });
+      await expect(verifyProfile(profile.id)).rejects.toMatchObject({
+        code: "VERIFICATION_FAILED",
+      });
+      expect((await getProfile(profile.id))?.status).toBe("error");
+    });
+  }
+
+  test("credential replacement during verification is rejected", async () => {
+    const profile = await isolatedProfile();
+    await markVerified(profile.id);
+    installIsolatedRunner({ changeEnvironment: true });
+    await expect(
+      resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_CHANGED" });
+  });
+
+  test("isolated profile rename invalidates evidence and rejects invalid registration names", async () => {
+    const profile = await isolatedProfile();
+    await markVerified(profile.id);
+    await expect(
+      updateProfile(profile.id, { name: "../another" }),
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    expect((await getProfile(profile.id))?.status).toBe("verified");
+    const renamed = await updateProfile(profile.id, { name: "another" });
+    expect(renamed?.status).toBe("unlinked");
+    expect(renamed?.lastVerifiedAt).toBeUndefined();
+    expect(renamed?.artifacts.authFilesPresent).toBe(false);
+  });
+
+  test("a concurrent metadata identity change cannot inherit isolated verification", async () => {
+    const profile = await isolatedProfile();
+    installIsolatedRunner({
+      onVerify: async () => {
+        await db
+          .update(accountProfiles)
+          .set({ name: "replacement" })
+          .where(eq(accountProfiles.id, profile.id));
+      },
+    });
+    await expect(verifyProfile(profile.id)).rejects.toMatchObject({
+      code: "PROFILE_CHANGED",
+    });
+    const current = await getProfile(profile.id);
+    expect(current?.name).toBe("replacement");
+    expect(current?.status).toBe("unlinked");
+    expect(current?.lastVerifiedAt).toBeUndefined();
+  });
+
+  test("a concurrent metadata identity change cannot release an isolated environment", async () => {
+    const profile = await isolatedProfile();
+    await markVerified(profile.id);
+    installIsolatedRunner({
+      onVerify: async () => {
+        await db
+          .update(accountProfiles)
+          .set({ credentialSource: "vault" })
+          .where(eq(accountProfiles.id, profile.id));
+      },
+    });
+    await expect(
+      resolveIsolatedProfileEnvironment(profile.id, "isolated-ws", "claude"),
+    ).rejects.toMatchObject({ code: "PROFILE_CHANGED" });
+  });
+
+  test("never reflects secret-bearing CLI failures through account verification", async () => {
+    const profile = await isolatedProfile();
+    installIsolatedRunner({ fail: true });
+    const response = await accountsRoutes.request(
+      `/profiles/${profile.id}/verify`,
+      { method: "POST" },
+    );
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain("synthetic-isolated-key");
+    expect(JSON.stringify(await getProfile(profile.id))).not.toContain(
+      "synthetic-isolated-key",
+    );
+  });
+
+  test("validates environment data without reflecting rejected credential values", () => {
+    expect(() =>
+      parseIsolatedProfileEnvironment(
+        {
+          ...privateEnvironment,
+          set: { ...privateEnvironment.set, XDG_CONFIG_HOME: "relative" },
+        },
+        "claude",
+      ),
+    ).toThrow("isolated credential paths");
+    expect(() =>
+      parseIsolatedProfileEnvironment(
+        {
+          set: {
+            HOME: "relative",
+            CLAUDE_CONFIG_DIR: "/tmp/claude",
+            ANTHROPIC_API_KEY: "synthetic-isolated-key",
+          },
+          unset: [],
+        },
+        "claude",
+      ),
+    ).toThrow("isolated credential paths");
+    expect(() =>
+      parseIsolatedProfileEnvironment(
+        {
+          set: {
+            ...privateEnvironment.set,
+            ANTHROPIC_API_KEY: "synthetic-isolated-key\0",
+          },
+          unset: [],
+        },
+        "claude",
+      ),
+    ).toThrow("invalid isolated environment");
+  });
+
+  test("login guidance and completion remain in the isolated namespace", async () => {
+    const profile = await isolatedProfile();
+    const { calls } = installIsolatedRunner();
+    const response = await accountsRoutes.request(
+      "/providers/claude/login/start",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          profileId: profile.id,
+          workspaceId: profile.workspaceId,
+        }),
+      },
+    );
+    expect(response.status).toBe(201);
+    const body = await response.json();
+    expect(body.data.challenge.instructions).toContain(
+      "caam profile verify claude 'work' --json",
+    );
+    expect(body.data.challenge.instructions).not.toContain("backup");
+    calls.length = 0;
+    const complete = await accountsRoutes.request(
+      "/providers/claude/login/complete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId: profile.id }),
+      },
+    );
+    expect(complete.status).toBe(200);
+    expect((await complete.json()).data.verifiedVia).toBe(
+      "caam_isolated_active",
+    );
+    expect(
+      calls.every((args) => args[0] === "profile" && args[1] === "verify"),
+    ).toBe(true);
   });
 });

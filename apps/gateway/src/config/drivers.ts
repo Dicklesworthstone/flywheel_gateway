@@ -9,6 +9,7 @@ import {
   type DriverRegistryEntry,
   getDriverRegistry,
 } from "@flywheel/agent-drivers";
+import { resolveIsolatedProfileEnvironment } from "../caam/account.service";
 import {
   cancelApproval,
   createApprovalRequest,
@@ -308,10 +309,20 @@ export function registerDrivers() {
   const sdkDriverEntry: DriverRegistryEntry = {
     type: "sdk",
     factory: (options) =>
-      createClaudeDriver({ ...options, authorizeTool: authorizeClaudeTool }),
+      createClaudeDriver({
+        ...options,
+        authorizeTool: authorizeClaudeTool,
+        resolveAccountEnvironment: (binding) =>
+          resolveIsolatedProfileEnvironment(
+            binding.accountId,
+            binding.workspaceId,
+            binding.provider,
+          ),
+      }),
     description: "Claude SDK Driver",
     supportedProviders: ["claude"],
     defaultCapabilities: {
+      accountIsolation: true,
       usageAccounting: true,
       streaming: true,
       interrupt: true,

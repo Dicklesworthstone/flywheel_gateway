@@ -190,6 +190,13 @@
       "when": 1796252400000,
       "tag": "0026_operator_digest_provenance",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1796590800000,
+      "tag": "0027_isolated_account_profiles",
+      "breakpoints": true
     }
   ]
 }

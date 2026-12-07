@@ -10,6 +10,15 @@
  */
 export type ProviderId = "claude" | "codex" | "gemini";
 
+/** CAAM vault snapshots and isolated live profiles have separate identities. */
+export type CredentialSource = "vault" | "isolated";
+
+/** Private subprocess input. Never persist or return this through an API. */
+export interface IsolatedProfileEnvironment {
+  set: Record<string, string>;
+  unset: string[];
+}
+
 /**
  * Authentication modes for provider accounts.
  * Harmonized with CAAM CLI (see coding_agent_account_manager/internal/provider/provider.go).
@@ -60,6 +69,7 @@ export interface AccountProfile {
   provider: ProviderId;
   name: string;
   authMode: AuthMode;
+  credentialSource: CredentialSource;
   status: ProfileStatus;
   statusMessage?: string;
 
@@ -173,6 +183,7 @@ export interface CooldownReason {
 export interface ListProfilesOptions {
   workspaceId?: string;
   provider?: ProviderId;
+  credentialSource?: CredentialSource;
   status?: ProfileStatus[];
   limit?: number;
   cursor?: string;
@@ -186,6 +197,7 @@ export interface CreateProfileOptions {
   provider: ProviderId;
   name: string;
   authMode: AuthMode;
+  credentialSource?: CredentialSource;
   labels?: string[];
 }
 
@@ -300,6 +312,17 @@ export interface CaamCliProfileValidation {
   valid: boolean;
   method: "passive";
   error?: string;
+  checked_at?: string;
+}
+
+/** Active read-only verification of the isolated login used by `caam env`. */
+export interface CaamIsolatedProfileVerification {
+  provider: string;
+  profile: string;
+  valid: boolean;
+  method: "active";
+  source: "isolated";
+  outcome: string;
   checked_at?: string;
 }
 

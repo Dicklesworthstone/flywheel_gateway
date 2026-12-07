@@ -5,6 +5,7 @@
  * Gateway stores only metadata - auth artifacts live in workspace containers.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import {
   and,
   desc,
@@ -25,7 +26,11 @@ import {
 } from "../db/schema";
 import { getLogger } from "../middleware/correlation";
 import { audit } from "../services/audit";
-import { getCaamRunner, type ICaamRunner } from "./runner";
+import {
+  getCaamRunner,
+  type ICaamRunner,
+  parseIsolatedProfileEnvironment,
+} from "./runner";
 import type {
   AccountPool,
   AccountProfile,
@@ -33,6 +38,7 @@ import type {
   CaamCliProfileValidation,
   CreateProfileOptions,
   HealthStatus,
+  IsolatedProfileEnvironment,
   ListProfilesOptions,
   ProfileStatus,
   ProviderId,
@@ -47,6 +53,9 @@ export class AccountOperationError extends Error {
   constructor(
     public readonly code:
       | "PROFILE_NOT_READY"
+      | "PROFILE_NOT_FOUND"
+      | "PROFILE_SOURCE_UNSUPPORTED"
+      | "PROFILE_CHANGED"
       | "PROFILE_SCOPE_MISMATCH"
       | "VERIFICATION_FAILED"
       | "ACTIVATION_FAILED"
@@ -54,7 +63,7 @@ export class AccountOperationError extends Error {
       | "CAAM_UNAVAILABLE"
       | "INVALID_REQUEST",
     message: string,
-    public readonly status: 400 | 409 | 502 | 503,
+    public readonly status: 400 | 404 | 409 | 502 | 503,
   ) {
     super(message);
   }
@@ -220,6 +229,11 @@ export async function listProfiles(options: ListProfilesOptions = {}): Promise<{
   if (options.provider) {
     conditions.push(eq(accountProfiles.provider, options.provider));
   }
+  if (options.credentialSource) {
+    conditions.push(
+      eq(accountProfiles.credentialSource, options.credentialSource),
+    );
+  }
   await refreshProfileStatuses(and(...conditions));
   if (options.status && options.status.length > 0) {
     conditions.push(inArray(accountProfiles.status, options.status));
@@ -288,12 +302,37 @@ async function createProfileUnlocked(
   const now = new Date();
   const id = generateId("prof");
 
+  if (
+    options.credentialSource !== undefined &&
+    options.credentialSource !== "vault" &&
+    options.credentialSource !== "isolated"
+  ) {
+    throw new AccountOperationError(
+      "INVALID_REQUEST",
+      "Invalid credential source",
+      400,
+    );
+  }
+  if (
+    options.credentialSource === "isolated" &&
+    (!/^[a-zA-Z0-9_.@+][a-zA-Z0-9_.@+-]{0,99}$/.test(options.name) ||
+      options.name === "." ||
+      options.name === "..")
+  ) {
+    throw new AccountOperationError(
+      "INVALID_REQUEST",
+      "Use the exact registered isolated CAAM profile name",
+      400,
+    );
+  }
+
   const insertRow = {
     id,
     workspaceId: options.workspaceId,
     provider: options.provider,
     name: options.name,
     authMode: options.authMode,
+    credentialSource: options.credentialSource ?? "vault",
     status: "unlinked" as const,
     authFilesPresent: false,
     labels: options.labels ?? null,
@@ -303,9 +342,12 @@ async function createProfileUnlocked(
 
   await db.insert(accountProfiles).values(insertRow);
 
-  // Ensure pool exists and add profile to it
-  const pool = await ensurePool(options.workspaceId, options.provider);
-  await addProfileToPool(pool.id, id, 0);
+  // Vault pool rotation mutates the live login. Isolated identities are selected
+  // per process and must never be considered by that switching mechanism.
+  if (insertRow.credentialSource === "vault") {
+    const pool = await ensurePool(options.workspaceId, options.provider);
+    await addProfileToPool(pool.id, id, 0);
+  }
 
   // Log audit event
   audit({
@@ -349,6 +391,20 @@ async function updateProfileUnlocked(
   const now = new Date();
   const profileId = profile.id;
 
+  if (
+    profile.credentialSource === "isolated" &&
+    options.name !== undefined &&
+    (!/^[a-zA-Z0-9_.@+][a-zA-Z0-9_.@+-]{0,99}$/.test(options.name) ||
+      options.name === "." ||
+      options.name === "..")
+  ) {
+    throw new AccountOperationError(
+      "INVALID_REQUEST",
+      "Use the exact registered isolated CAAM profile name",
+      400,
+    );
+  }
+
   const updateData: Record<string, unknown> = { updatedAt: now };
 
   if (options.name !== undefined) updateData["name"] = options.name;
@@ -361,8 +417,8 @@ async function updateProfileUnlocked(
   if (options.cooldownUntil !== undefined)
     updateData["cooldownUntil"] = options.cooldownUntil;
 
-  // The name identifies an entry in CAAM's vault. Editing it does not rename
-  // that entry or transfer evidence about its credentials to another account.
+  // The name identifies an entry in the selected CAAM namespace. Editing it
+  // does not rename that entry or transfer its credential verification.
   const changedIdentity =
     options.name !== undefined && options.name !== profile.name;
   if (changedIdentity) {
@@ -493,22 +549,24 @@ async function setCooldownUnlocked(
       409,
     );
   }
-  try {
-    await getCaamRunner().setCooldown(
-      profile.workspaceId,
-      profile.provider,
-      profile.name,
-      minutes,
-      reason,
-    );
-  } catch (error) {
-    throw new AccountOperationError(
-      "COOLDOWN_FAILED",
-      error instanceof Error
-        ? error.message
-        : "CAAM could not set the profile cooldown",
-      503,
-    );
+  if (profile.credentialSource === "vault") {
+    try {
+      await getCaamRunner().setCooldown(
+        profile.workspaceId,
+        profile.provider,
+        profile.name,
+        minutes,
+        reason,
+      );
+    } catch (error) {
+      throw new AccountOperationError(
+        "COOLDOWN_FAILED",
+        error instanceof Error
+          ? error.message
+          : "CAAM could not set the profile cooldown",
+        503,
+      );
+    }
   }
 
   const now = new Date();
@@ -556,6 +614,13 @@ async function activateProfileUnlocked(
 ): Promise<AccountProfile> {
   const log = getLogger();
   const profileId = profile.id;
+  if (profile.credentialSource !== "vault") {
+    throw new AccountOperationError(
+      "PROFILE_SOURCE_UNSUPPORTED",
+      "Select this isolated profile when creating an agent; it cannot replace the global vault login",
+      409,
+    );
+  }
   if (!isProfileAvailable(profile)) {
     throw new AccountOperationError(
       "PROFILE_NOT_READY",
@@ -662,6 +727,40 @@ export function verifyProfile(
   profileId: string,
 ): Promise<AccountProfile | null> {
   return withProfileMutation(profileId, async (profile) => {
+    if (profile.credentialSource === "isolated") {
+      try {
+        await verifyIsolatedProfileIdentity(profile, getCaamRunner());
+      } catch (error) {
+        const failure =
+          error instanceof AccountOperationError
+            ? error
+            : new AccountOperationError(
+                "CAAM_UNAVAILABLE",
+                "The selected isolated profile could not be verified",
+                503,
+              );
+        await updateProfileUnlocked(profile, {
+          status: "error",
+          statusMessage: failure.message,
+        });
+        throw failure;
+      }
+      const current = await getProfile(profile.id);
+      if (
+        !current ||
+        current.name !== profile.name ||
+        current.workspaceId !== profile.workspaceId ||
+        current.provider !== profile.provider ||
+        current.credentialSource !== "isolated"
+      ) {
+        throw new AccountOperationError(
+          "PROFILE_CHANGED",
+          "The selected profile identity changed during verification",
+          409,
+        );
+      }
+      return markVerifiedUnlocked(current);
+    }
     let validation: CaamCliProfileValidation;
     try {
       const runner = getCaamRunner();
@@ -706,6 +805,155 @@ export function verifyProfile(
   });
 }
 
+async function verifyIsolatedProfileIdentity(
+  profile: AccountProfile,
+  runner: ICaamRunner,
+): Promise<void> {
+  if (!runner.verifyIsolatedProfile) {
+    throw new AccountOperationError(
+      "CAAM_UNAVAILABLE",
+      "The configured CAAM runner cannot verify isolated profiles",
+      503,
+    );
+  }
+  try {
+    const result = await runner.verifyIsolatedProfile(
+      profile.workspaceId,
+      profile.provider,
+      profile.name,
+    );
+    if (
+      result.provider !== profile.provider ||
+      result.profile !== profile.name ||
+      result.source !== "isolated" ||
+      result.method !== "active" ||
+      result.outcome !== "accepted" ||
+      result.valid !== true
+    ) {
+      throw new Error("Unconfirmed isolated credential identity");
+    }
+  } catch {
+    // A runner's output can contain credentials. Publish only our own text.
+    throw new AccountOperationError(
+      "VERIFICATION_FAILED",
+      "CAAM could not verify the exact isolated profile; check its login in the workspace terminal",
+      409,
+    );
+  }
+}
+
+/** Trusted driver input only. The result must never enter AgentConfig, a
+ * checkpoint, database record, route response, or log payload. */
+export async function resolveIsolatedProfileEnvironment(
+  profileId: string,
+  workspaceId: string,
+  provider: ProviderId,
+): Promise<IsolatedProfileEnvironment> {
+  const environment = await withProfileMutation(profileId, async (profile) => {
+    if (profile.workspaceId !== workspaceId || profile.provider !== provider) {
+      throw new AccountOperationError(
+        "PROFILE_SCOPE_MISMATCH",
+        "The selected account belongs to a different workspace or provider",
+        409,
+      );
+    }
+    if (profile.credentialSource !== "isolated") {
+      throw new AccountOperationError(
+        "PROFILE_SOURCE_UNSUPPORTED",
+        "Agent credential selection requires an isolated profile, not a vault snapshot",
+        409,
+      );
+    }
+    if (!isProfileAvailable(profile)) {
+      throw new AccountOperationError(
+        "PROFILE_NOT_READY",
+        "Verify the isolated profile and wait for any cooldown before starting an agent",
+        409,
+      );
+    }
+
+    const runner = getCaamRunner();
+    if (!runner.isLocalWorkspace?.(workspaceId)) {
+      throw new AccountOperationError(
+        "PROFILE_SCOPE_MISMATCH",
+        "Host-native agents can only use the configured local CAAM workspace",
+        409,
+      );
+    }
+    if (!runner.getIsolatedProfileEnvironment) {
+      throw new AccountOperationError(
+        "CAAM_UNAVAILABLE",
+        "The configured CAAM runner cannot resolve isolated credentials",
+        503,
+      );
+    }
+    const readEnvironment = async () => {
+      try {
+        return parseIsolatedProfileEnvironment(
+          await runner.getIsolatedProfileEnvironment!(
+            workspaceId,
+            provider,
+            profile.name,
+          ),
+          provider,
+        );
+      } catch {
+        throw new AccountOperationError(
+          "CAAM_UNAVAILABLE",
+          "CAAM could not resolve the selected isolated profile environment",
+          503,
+        );
+      }
+    };
+    // Detect a credential or registration change around the provider probe.
+    // CAAM separately verifies that its inspected source is stable during it.
+    const before = await readEnvironment();
+    await verifyIsolatedProfileIdentity(profile, runner);
+    const after = await readEnvironment();
+    if (!isDeepStrictEqual(before, after)) {
+      throw new AccountOperationError(
+        "PROFILE_CHANGED",
+        "The isolated profile changed during verification; verify and retry",
+        409,
+      );
+    }
+    const current = await getProfile(profileId);
+    if (
+      current &&
+      (current.name !== profile.name ||
+        current.workspaceId !== workspaceId ||
+        current.provider !== provider ||
+        current.credentialSource !== "isolated")
+    ) {
+      throw new AccountOperationError(
+        "PROFILE_CHANGED",
+        "The selected profile identity changed during verification",
+        409,
+      );
+    }
+    if (!current || !isProfileAvailable(current)) {
+      throw new AccountOperationError(
+        "PROFILE_NOT_READY",
+        "The selected isolated profile is no longer available",
+        409,
+      );
+    }
+    await db
+      .update(accountProfiles)
+      .set({ lastVerifiedAt: new Date(), updatedAt: new Date() })
+      .where(eq(accountProfiles.id, profileId));
+    return after;
+  });
+  if (!environment) {
+    throw new AccountOperationError(
+      "PROFILE_NOT_FOUND",
+      "Account profile not found",
+      404,
+    );
+  }
+  return environment;
+}
+
 export function markVerified(
   profileId: string,
   authFileHash?: string,
@@ -730,7 +978,7 @@ async function markVerifiedUnlocked(
       status: cooling ? "cooldown" : "verified",
       statusMessage: cooling ? (profile.statusMessage ?? null) : null,
       cooldownUntil: cooling ? profile.cooldownUntil : null,
-      // A new passive verification establishes current credentials, but CAAM
+      // A new verification establishes current credentials, but CAAM
       // does not supply their expiry here. Retire the previous credential's dates.
       expiresAt: null,
       tokenExpiresAt: null,
@@ -846,7 +1094,12 @@ export async function getPoolProfiles(
   const profiles = await db
     .select()
     .from(accountProfiles)
-    .where(inArray(accountProfiles.id, profileIds));
+    .where(
+      and(
+        inArray(accountProfiles.id, profileIds),
+        eq(accountProfiles.credentialSource, "vault"),
+      ),
+    );
 
   // Sort by priority
   const profileMap = new Map(
@@ -868,6 +1121,14 @@ export async function addProfileToPool(
   profileId: string,
   priority = 0,
 ): Promise<void> {
+  const profile = await getProfile(profileId);
+  if (profile?.credentialSource !== "vault") {
+    throw new AccountOperationError(
+      "PROFILE_SOURCE_UNSUPPORTED",
+      "Only vault profiles can join a globally activated account pool",
+      409,
+    );
+  }
   const now = new Date();
   const id = generateId("pmem");
 
@@ -957,6 +1218,7 @@ function rowToProfile(row: {
   provider: string;
   name: string;
   authMode: string;
+  credentialSource: "vault" | "isolated";
   status: string;
   statusMessage: string | null;
   healthScore: number | null;
@@ -987,6 +1249,7 @@ function rowToProfile(row: {
     provider: row.provider as ProviderId,
     name: row.name,
     authMode: row.authMode as AccountProfile["authMode"],
+    credentialSource: row.credentialSource,
     status: row.status as ProfileStatus,
     artifacts: {
       authFilesPresent: row.authFilesPresent,

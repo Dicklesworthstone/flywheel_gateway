@@ -9,6 +9,7 @@
  * @see /data/projects/coding_agent_account_manager for the CAAM CLI source
  */
 
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
 import type {
@@ -18,6 +19,8 @@ import type {
   CaamCliProfileValidation,
   CaamCliRotationResult,
   CaamCliStatus,
+  CaamIsolatedProfileVerification,
+  IsolatedProfileEnvironment,
   ProviderId,
 } from "./types";
 
@@ -157,6 +160,69 @@ function activationFailure(result: CaamExecResult<unknown>): string {
   return "CAAM did not confirm activation of the requested profile";
 }
 
+function assertIsolatedProfileName(profile: string): void {
+  if (
+    !/^[a-zA-Z0-9_.@+][a-zA-Z0-9_.@+-]{0,99}$/.test(profile) ||
+    profile === "." ||
+    profile === ".."
+  ) {
+    throw new Error("Select a registered isolated CAAM profile name");
+  }
+}
+
+/** Validate even injected runner implementations at the private boundary. */
+export function parseIsolatedProfileEnvironment(
+  value: unknown,
+  provider: ProviderId,
+): IsolatedProfileEnvironment {
+  const key = z
+    .string()
+    .regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/)
+    .max(200)
+    .refine(
+      (name) => !["__proto__", "constructor", "prototype"].includes(name),
+    );
+  const parsed = z
+    .object({
+      set: z.record(
+        key,
+        z
+          .string()
+          .max(65536)
+          .refine((item) => !item.includes("\0")),
+      ),
+      unset: z.array(key).max(200),
+    })
+    .strict()
+    .safeParse(value);
+  if (!parsed.success || Object.keys(parsed.data.set).length > 200) {
+    throw new Error("CAAM returned an invalid isolated environment");
+  }
+  const environment = parsed.data;
+  const profilePathKey =
+    provider === "claude"
+      ? "CLAUDE_CONFIG_DIR"
+      : provider === "codex"
+        ? "CODEX_HOME"
+        : "HOME";
+  if (
+    !environment.set["HOME"] ||
+    !isAbsolute(environment.set["HOME"]) ||
+    !environment.set[profilePathKey] ||
+    !isAbsolute(environment.set[profilePathKey]) ||
+    (provider === "claude" &&
+      (!environment.set["XDG_CONFIG_HOME"] ||
+        !isAbsolute(environment.set["XDG_CONFIG_HOME"]))) ||
+    JSON.stringify(environment).length > 262144
+  ) {
+    throw new Error("CAAM did not supply isolated credential paths");
+  }
+  return {
+    set: { ...environment.set },
+    unset: [...new Set(environment.unset)],
+  };
+}
+
 /**
  * Options for workspace execution.
  */
@@ -191,6 +257,19 @@ export interface ICaamRunner {
     provider: ProviderId,
     profile: string,
   ): Promise<CaamCliProfileValidation>;
+
+  /** These capabilities are required for isolated execution; no fallback. */
+  isLocalWorkspace?(workspaceId: string): boolean;
+  verifyIsolatedProfile?(
+    workspaceId: string,
+    provider: ProviderId,
+    profile: string,
+  ): Promise<CaamIsolatedProfileVerification>;
+  getIsolatedProfileEnvironment?(
+    workspaceId: string,
+    provider: ProviderId,
+    profile: string,
+  ): Promise<IsolatedProfileEnvironment>;
 
   // Activation
   activate(
@@ -245,6 +324,104 @@ export class CaamRunner implements ICaamRunner {
 
   constructor(executor?: WorkspaceExecutor) {
     this.executor = executor ?? new LocalExecutor();
+  }
+
+  isLocalWorkspace(workspaceId: string): boolean {
+    return this.executor.isLocalWorkspace?.(workspaceId) === true;
+  }
+
+  /** Verify the isolated registration, never the same-named vault snapshot. */
+  async verifyIsolatedProfile(
+    workspaceId: string,
+    provider: ProviderId,
+    profile: string,
+  ): Promise<CaamIsolatedProfileVerification> {
+    assertIsolatedProfileName(profile);
+    const value = await this.execPrivateJson(workspaceId, [
+      "profile",
+      "verify",
+      provider,
+      profile,
+      "--json",
+      "--timeout",
+      "15s",
+    ]);
+    const parsed = z
+      .array(
+        z.object({
+          provider: z.literal(provider),
+          profile: z.literal(profile),
+          valid: z.literal(true),
+          source: z.literal("isolated"),
+          method: z.literal("active"),
+          outcome: z.literal("accepted"),
+          error: z.literal("").optional(),
+          checked_at: z.string().datetime({ offset: true }).optional(),
+        }),
+      )
+      .length(1)
+      .safeParse(value);
+    if (!parsed.success) {
+      throw new Error("CAAM did not verify the exact isolated profile");
+    }
+    const verified = parsed.data[0]!;
+    return {
+      provider: verified.provider,
+      profile: verified.profile,
+      valid: verified.valid,
+      method: verified.method,
+      source: verified.source,
+      outcome: verified.outcome,
+      ...(verified.checked_at !== undefined && {
+        checked_at: verified.checked_at,
+      }),
+    };
+  }
+
+  /** Resolve private process input without changing Gateway's environment. */
+  async getIsolatedProfileEnvironment(
+    workspaceId: string,
+    provider: ProviderId,
+    profile: string,
+  ): Promise<IsolatedProfileEnvironment> {
+    if (!this.isLocalWorkspace(workspaceId)) {
+      throw new Error(
+        "Isolated execution requires the configured local CAAM workspace",
+      );
+    }
+    assertIsolatedProfileName(profile);
+    return parseIsolatedProfileEnvironment(
+      await this.execPrivateJson(workspaceId, [
+        "env",
+        provider,
+        profile,
+        "--json",
+      ]),
+      provider,
+    );
+  }
+
+  /** stdout can contain credentials. Never pass it or stderr to the logger,
+   * error messages, generic CLI result wrappers, or persistence. */
+  private async execPrivateJson(
+    workspaceId: string,
+    args: string[],
+  ): Promise<unknown> {
+    try {
+      const result = await this.executor.exec({
+        workspaceId,
+        args,
+        timeout: 30000,
+      });
+      if (result.exitCode !== 0 || result.stdout.length > 262144) {
+        throw new Error("CAAM isolated profile operation failed");
+      }
+      return JSON.parse(result.stdout);
+    } catch {
+      throw new Error(
+        "CAAM could not read or verify the selected isolated profile; inspect it in the workspace terminal",
+      );
+    }
   }
 
   /**
@@ -746,6 +923,8 @@ export class CaamRunner implements ICaamRunner {
  * Interface for workspace command execution.
  */
 export interface WorkspaceExecutor {
+  /** Only a local executor can supply paths to a host-native agent process. */
+  isLocalWorkspace?(workspaceId: string): boolean;
   exec(options: WorkspaceExecOptions): Promise<{
     stdout: string;
     stderr: string;
@@ -765,6 +944,10 @@ export class LocalExecutor implements WorkspaceExecutor {
     if (workspaceId.trim().length === 0) {
       throw new Error("A local CAAM workspace ID is required");
     }
+  }
+
+  isLocalWorkspace(workspaceId: string): boolean {
+    return workspaceId === this.workspaceId;
   }
 
   async exec(options: WorkspaceExecOptions): Promise<{

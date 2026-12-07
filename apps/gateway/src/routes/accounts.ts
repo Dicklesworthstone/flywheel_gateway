@@ -21,7 +21,7 @@ import {
 } from "../caam/account.service";
 import { handleRateLimit, peekNextProfile, rotate } from "../caam/rotation";
 import { getCaamRunner } from "../caam/runner";
-import type { AccountProfile } from "../caam/types";
+import { type AccountProfile, gatewayAuthModeToCaam } from "../caam/types";
 import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
@@ -42,6 +42,7 @@ accounts.use("*", requireAdminMiddleware());
 // ============================================================================
 
 const ProviderSchema = z.enum(["claude", "codex", "gemini"]);
+const CredentialSourceSchema = z.enum(["vault", "isolated"]);
 const AuthModeSchema = z.enum([
   "oauth_browser",
   "device_code",
@@ -62,6 +63,7 @@ const CreateProfileSchema = z.object({
   provider: ProviderSchema,
   name: z.string().min(1).max(100),
   authMode: AuthModeSchema,
+  credentialSource: CredentialSourceSchema.optional(),
   labels: z.array(z.string()).optional(),
 });
 
@@ -80,6 +82,7 @@ const StartLoginSchema = z.object({
   profileId: z.string().min(1).optional(),
   mode: AuthModeSchema.optional(),
   name: z.string().min(1).max(100).optional(),
+  credentialSource: CredentialSourceSchema.optional(),
 });
 
 const CompleteLoginSchema = z.object({ profileId: z.string().min(1) }).strict();
@@ -95,6 +98,20 @@ function loginInstructions(profile: AccountProfile): {
 } {
   const { provider, authMode } = profile;
   const name = quoteProfileName(profile.name);
+  if (profile.credentialSource === "isolated") {
+    const command = `caam profile add ${provider} ${name} --auth-mode ${gatewayAuthModeToCaam(authMode)}`;
+    const verification = `caam profile verify ${provider} ${name} --json`;
+    const login =
+      authMode === "api_key" || authMode === "vertex_adc"
+        ? `Configure the intended ${provider} account using its supported ${authMode === "api_key" ? "API key" : "Vertex ADC"} setup inside this isolated profile. Keep credentials in the workspace.`
+        : provider === "claude"
+          ? `Run \`caam exec claude ${name}\`, complete /login inside Claude Code, then /exit.`
+          : `Run \`caam login ${provider} ${name}${authMode === "device_code" ? " --device-code" : ""}\` and follow the provider's instructions.`;
+    return {
+      command,
+      instructions: `In your workspace terminal:\n1. Create the isolated profile with \`${command}\` if it does not already exist.\n2. ${login}\n3. Stop the login session and run \`${verification}\`.\n4. Click "I completed login" to verify this isolated profile, then select it when creating an agent.`,
+    };
+  }
   const verification = `caam validate ${provider} ${name} --json`;
   const finish = `Run \`${verification}\`, then click "I completed login" to verify this saved profile.`;
 
@@ -174,10 +191,13 @@ accounts.get("/profiles", async (c) => {
     const providerParam = c.req.query("provider");
     const statusParam = c.req.query("status");
     const limitParam = c.req.query("limit");
+    const credentialSource = c.req.query("credentialSource");
 
     // Build options object conditionally (for exactOptionalPropertyTypes)
     const options: Parameters<typeof listProfiles>[0] = {};
     if (workspaceId) options.workspaceId = workspaceId;
+    if (credentialSource)
+      options.credentialSource = CredentialSourceSchema.parse(credentialSource);
     // Validate provider parameter - only include if valid
     if (providerParam) {
       const providerResult = ProviderSchema.safeParse(providerParam);
@@ -229,6 +249,9 @@ accounts.post("/profiles", async (c) => {
       provider: validated.provider,
       name: validated.name,
       authMode: validated.authMode,
+      ...(validated.credentialSource && {
+        credentialSource: validated.credentialSource,
+      }),
     };
     if (validated.labels) options.labels = validated.labels;
 
@@ -319,6 +342,18 @@ accounts.post("/profiles/:id/activate", async (c) => {
   }
 });
 
+/** Verify the stored identity in its own CAAM credential namespace. */
+accounts.post("/profiles/:id/verify", async (c) => {
+  try {
+    const id = c.req.param("id");
+    const profile = await verifyProfile(id);
+    if (!profile) return sendNotFound(c, "profile", id);
+    return sendResource(c, "profile_verification", { profile });
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
 /**
  * POST /accounts/profiles/:id/cooldown - Set profile cooldown
  */
@@ -363,6 +398,8 @@ accounts.post("/providers/:provider/login/start", async (c) => {
         existing.workspaceId !== validated.workspaceId ||
         (validated.mode !== undefined &&
           validated.mode !== existing.authMode) ||
+        (validated.credentialSource !== undefined &&
+          validated.credentialSource !== existing.credentialSource) ||
         (validated.name !== undefined && validated.name !== existing.name))
     ) {
       return sendError(
@@ -397,6 +434,9 @@ accounts.post("/providers/:provider/login/start", async (c) => {
         provider,
         name: validated.name ?? `${provider}-${Date.now()}`,
         authMode: mode,
+        ...(validated.credentialSource && {
+          credentialSource: validated.credentialSource,
+        }),
       }));
 
     const runner = getCaamRunner();
@@ -449,17 +489,19 @@ accounts.post("/providers/:provider/login/complete", async (c) => {
       );
     }
 
-    // CAAM's passive validator establishes artifact presence and structure. It
-    // does not return a content hash, so never persist an account label or a
-    // user-supplied string as an authentication file hash. Verify and publish
-    // under the account mutation lock, protecting against concurrent renames.
+    // Verify the selected CAAM namespace under the mutation lock. Neither
+    // verification result supplies a content hash; never store account labels
+    // or caller-supplied strings as authentication file hashes.
     const profile = await verifyProfile(profileId);
     if (!profile) return sendNotFound(c, "profile", profileId);
 
     return sendResource(c, "login_complete", {
       profile,
       status: "linked",
-      verifiedVia: "caam_passive",
+      verifiedVia:
+        profile.credentialSource === "isolated"
+          ? "caam_isolated_active"
+          : "caam_passive",
     });
   } catch (error) {
     return handleError(error, c);

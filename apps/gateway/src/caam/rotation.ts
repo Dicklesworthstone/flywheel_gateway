@@ -13,6 +13,7 @@ import {
   type AccountPoolMutation,
   getPool,
   getPoolProfiles,
+  getProfile,
   isProfileAvailable,
   withAccountPoolMutation,
 } from "./account.service";
@@ -272,6 +273,21 @@ async function handleRateLimitPool(
       success: false,
       newProfileId: "",
       reason: "No active profile to cooldown",
+      retriesRemaining: 0,
+    };
+  }
+
+  const active = await getProfile(pool.activeProfileId);
+  if (
+    !active ||
+    active.credentialSource !== "vault" ||
+    active.workspaceId !== workspaceId ||
+    active.provider !== provider
+  ) {
+    return {
+      success: false,
+      newProfileId: "",
+      reason: "The active pool entry is not a vault profile in this workspace",
       retriesRemaining: 0,
     };
   }
