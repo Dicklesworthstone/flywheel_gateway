@@ -1625,12 +1625,12 @@ function assertLoopsResumable(
   run: PipelineRun,
   state: RunExecutionState | undefined,
 ): void {
-  const reject = (stepId: string, reason: string): never => {
+  function reject(stepId: string, reason: string): never {
     throw new PipelineResumeError(
       "UNSAFE_LOOP_RESUME",
       `Loop ${stepId} cannot resume: ${reason}. Inspect completed iterations and external effects before starting replacement work.`,
     );
-  };
+  }
   const locations = new Map<
     string,
     {
