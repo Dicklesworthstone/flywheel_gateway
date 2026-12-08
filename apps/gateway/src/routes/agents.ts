@@ -126,6 +126,7 @@ function handleAgentError(error: unknown, c: Context) {
     if (
       [
         "AGENT_PAUSED",
+        "WORKSPACE_EMERGENCY_STOP",
         "AGENT_RECOVERY_BUSY",
         "AGENT_RECOVERY_CONFLICT",
         "AGENT_RECOVERY_UNSUPPORTED",

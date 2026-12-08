@@ -13,6 +13,7 @@ import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
+import { listAgentWorkspaces, pauseWorkspaceAgents } from "../services/agent";
 import {
   type ApprovalStatus,
   cancelApproval,
@@ -27,11 +28,14 @@ import {
   addRule,
   clearEmergencyStop,
   emergencyStop,
+  getEmergencyStopState,
   getConfig as getSafetyConfig,
   getSafetyStats,
   getViolationStats,
   getViolations,
+  listSafetyWorkspaceIds,
   preFlightCheck,
+  recordEmergencyStopOutcomes,
   recordUsage,
   removeRule,
   toggleRule,
@@ -885,7 +889,7 @@ const RecordSafetyUsageSchema = z.object({
 });
 
 const EmergencyStopSchema = z.object({
-  workspaceId: z.string().default("default"),
+  workspaceId: z.string().min(1),
   reason: z.string().min(1).default("Operator initiated emergency stop"),
 });
 
@@ -1069,32 +1073,105 @@ safety.get("/stats", async (c) => {
   return sendResource(c, "safety_stats", stats);
 });
 
+safety.get("/workspaces", (c) => {
+  const workspaces = new Map(
+    listAgentWorkspaces().map((workspace) => [
+      workspace.workspaceId,
+      workspace,
+    ]),
+  );
+  for (const workspaceId of listSafetyWorkspaceIds()) {
+    if (!workspaces.has(workspaceId))
+      workspaces.set(workspaceId, {
+        workspaceId,
+        liveAgents: 0,
+        savedAgents: 0,
+      });
+  }
+  const items = [...workspaces.values()]
+    .map((workspace) => ({
+      ...workspace,
+      emergencyStop: getEmergencyStopState(workspace.workspaceId),
+    }))
+    .sort(
+      (a, b) =>
+        b.liveAgents - a.liveAgents ||
+        a.workspaceId.localeCompare(b.workspaceId),
+    );
+  return sendList(c, items, { total: items.length });
+});
+
+safety.get("/emergency-stop", (c) => {
+  const workspaceId = c.req.query("workspaceId");
+  if (!workspaceId)
+    return sendError(c, "INVALID_REQUEST", "Select a workspace", 400);
+  return sendResource(c, "emergency_stop", getEmergencyStopState(workspaceId));
+});
+
 safety.post("/emergency-stop", async (c) => {
-  const body = await c.req.json().catch(() => ({}));
+  const body = await c.req.json().catch(() => null);
   const parsed = EmergencyStopSchema.safeParse(body);
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
   const { workspaceId, reason } = parsed.data;
   const initiatedBy = getSafetyActor(c);
-  await emergencyStop(workspaceId, reason, initiatedBy);
-  return sendResource(c, "emergency_stop", {
-    active: true,
-    workspaceId,
-    reason,
-    initiatedBy,
-    timestamp: new Date().toISOString(),
-  });
+  // Persist the stop before closing and interrupting every locally owned agent.
+  const activated = await emergencyStop(workspaceId, reason, initiatedBy);
+  const attempt = pauseWorkspaceAgents(workspaceId);
+  const saveProgress = () => {
+    const progress = attempt.progress();
+    return recordEmergencyStopOutcomes(
+      workspaceId,
+      activated.stopId!,
+      progress.agents,
+      progress.pending,
+    );
+  };
+  saveProgress();
+  const completed = attempt.settled.then(saveProgress);
+  // The driver's cancellation contract remains owned until it actually settles.
+  // A slow backend must not prevent the console from receiving the active stop.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let state: ReturnType<typeof getEmergencyStopState>;
+  try {
+    state =
+      (await Promise.race([
+        completed,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 1000);
+        }),
+      ])) ?? saveProgress();
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  // Promise.race retains the rejection handler for late receipt writes. Log a
+  // failed late write while the durable admission stop remains in force.
+  void completed.catch((error: unknown) =>
+    getLogger().error(
+      { error, workspaceId },
+      "Unable to retain emergency interruption receipt",
+    ),
+  );
+  return sendResource(
+    c,
+    "emergency_stop",
+    {
+      ...state,
+      timestamp: new Date().toISOString(),
+    },
+    state.interruption?.pending ? 202 : 200,
+  );
 });
 
 safety.delete("/emergency-stop", async (c) => {
-  const workspaceId = c.req.query("workspaceId") ?? "default";
+  const workspaceId = c.req.query("workspaceId");
+  if (!workspaceId)
+    return sendError(c, "INVALID_REQUEST", "Select a workspace", 400);
   const clearedBy = getSafetyActor(c);
-  await clearEmergencyStop(workspaceId, clearedBy);
+  const state = await clearEmergencyStop(workspaceId, clearedBy);
   return sendResource(c, "emergency_stop", {
-    active: false,
-    workspaceId,
-    clearedBy,
+    ...state,
     timestamp: new Date().toISOString(),
   });
 });

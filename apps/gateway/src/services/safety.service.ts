@@ -9,14 +9,15 @@
  * Rate limits are kept in-memory for performance.
  */
 
-import { and, desc, eq, sql } from "drizzle-orm";
-import { db } from "../db";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { db, sqlite } from "../db";
 import {
   budgetUsage as budgetUsageTable,
   safetyConfigs,
   safetyRules,
   safetyViolations,
 } from "../db/schema";
+import { kvClearNamespace, kvGet, kvSet } from "./kv-persistence.service";
 import { logger } from "./logger";
 import {
   evaluateRules,
@@ -185,6 +186,100 @@ export interface PreFlightCheckResult {
     percentage: number;
   };
   evaluationTimeMs: number;
+}
+
+export interface EmergencyStopAgentOutcome {
+  agentId: string;
+  outcome: "paused" | "unconfirmed";
+  error?: string;
+}
+
+export interface EmergencyStopState {
+  workspaceId: string;
+  active: boolean;
+  /** Retained after clearing so requests crossing a stop stay cancelled. */
+  stopId?: string;
+  reason?: string;
+  initiatedBy?: string;
+  activatedAt?: string;
+  clearedBy?: string;
+  clearedAt?: string;
+  interruption?: {
+    updatedAt: string;
+    pending: boolean;
+    agents: EmergencyStopAgentOutcome[];
+  };
+}
+
+const EMERGENCY_STOP_NAMESPACE = "workspace_emergency_stop";
+const REQUIRED = { required: true } as const;
+
+/** Read directly from SQLite at dispatch boundaries, including peer stops. */
+export function getEmergencyStopState(workspaceId: string): EmergencyStopState {
+  const saved = kvGet<EmergencyStopState>(
+    EMERGENCY_STOP_NAMESPACE,
+    workspaceId,
+    REQUIRED,
+  );
+  if (
+    saved &&
+    (saved.workspaceId !== workspaceId ||
+      typeof saved.active !== "boolean" ||
+      typeof saved.stopId !== "string")
+  ) {
+    throw new Error("The persisted workspace emergency stop is invalid");
+  }
+  // Preserve stops from older gateways. Ordinary rule edits cannot clear a
+  // modern latch, which is stored independently of the visible deny rules.
+  const legacy = db
+    .select()
+    .from(safetyRules)
+    .where(
+      and(
+        eq(safetyRules.workspaceId, workspaceId),
+        eq(safetyRules.name, "Emergency Stop"),
+        eq(safetyRules.action, "deny"),
+      ),
+    )
+    .orderBy(desc(safetyRules.createdAt))
+    .get();
+  if (saved?.active || !legacy) return saved ?? { workspaceId, active: false };
+  return {
+    workspaceId,
+    active: true,
+    stopId: legacy.id,
+    reason: legacy.message.replace(/^Emergency stop active: /, ""),
+    activatedAt: legacy.createdAt.toISOString(),
+  };
+}
+
+export function listSafetyWorkspaceIds(): string[] {
+  return db
+    .select({ workspaceId: safetyConfigs.workspaceId })
+    .from(safetyConfigs)
+    .all()
+    .map((row) => row.workspaceId);
+}
+
+/** A late interruption may update its own stop, never a newer generation. */
+export function recordEmergencyStopOutcomes(
+  workspaceId: string,
+  stopId: string,
+  agents: EmergencyStopAgentOutcome[],
+  pending = false,
+): EmergencyStopState {
+  return sqlite
+    .transaction(() => {
+      const current = getEmergencyStopState(workspaceId);
+      if (current.stopId !== stopId) return current;
+      const next = {
+        ...current,
+        interruption: { updatedAt: new Date().toISOString(), pending, agents },
+      };
+      kvSet(EMERGENCY_STOP_NAMESPACE, workspaceId, next, REQUIRED);
+      return next;
+    })
+    .immediate();
 }
 
 // ============================================================================
@@ -722,9 +817,24 @@ export async function preFlightCheck(
   // Emergency-stop records are a workspace-wide latch. Ordinary category
   // toggles, missing fields, or later policy edits must not bypass the stop.
   // The records remain active until clearEmergencyStop removes them.
-  const stopRule = Object.values(config.categories)
+  const stopState = getEmergencyStopState(request.workspaceId);
+  const existingStopRule = Object.values(config.categories)
     .flatMap((category) => category.rules)
     .find((rule) => rule.name === "Emergency Stop" && rule.action === "deny");
+  const stopRule: SafetyRule | undefined = stopState.active
+    ? (existingStopRule ?? {
+        id: stopState.stopId!,
+        name: "Emergency Stop",
+        description: "Workspace execution is stopped",
+        category: request.operation.type,
+        conditions: [],
+        conditionLogic: "and",
+        action: "deny",
+        severity: "critical",
+        message: `Emergency stop active: ${stopState.reason ?? "Operator stop"}`,
+        enabled: true,
+      })
+    : undefined;
 
   const result: PreFlightCheckResult = {
     allowed: true,
@@ -1334,6 +1444,7 @@ export async function getViolationStats(workspaceId: string): Promise<{
  * Get safety statistics for a workspace.
  */
 export async function getSafetyStats(workspaceId: string): Promise<{
+  emergencyStop: EmergencyStopState;
   config: {
     enabled: boolean;
     categoriesEnabled: SafetyCategory[];
@@ -1356,6 +1467,7 @@ export async function getSafetyStats(workspaceId: string): Promise<{
   }
 
   return {
+    emergencyStop: getEmergencyStopState(workspaceId),
     config: {
       enabled: config.enabled,
       categoriesEnabled: enabledCategories,
@@ -1371,16 +1483,43 @@ export async function getSafetyStats(workspaceId: string): Promise<{
 // Emergency Controls
 // ============================================================================
 
+/** Retain violation history when replacing the visible stop rules. */
+function removeEmergencyStopRules(workspaceId: string): void {
+  const matching = and(
+    eq(safetyRules.workspaceId, workspaceId),
+    eq(safetyRules.name, "Emergency Stop"),
+  );
+  db.update(safetyViolations)
+    .set({ ruleId: null })
+    .where(
+      inArray(
+        safetyViolations.ruleId,
+        db.select({ id: safetyRules.id }).from(safetyRules).where(matching),
+      ),
+    )
+    .run();
+  db.delete(safetyRules).where(matching).run();
+}
+
 /**
- * Emergency kill switch - immediately disable all agent operations.
+ * Durably close workspace admission before the caller interrupts live agents.
  */
 export async function emergencyStop(
   workspaceId: string,
   reason: string,
   initiatedBy: string,
-): Promise<void> {
-  // These durable records latch the whole workspace in preFlightCheck. Keep
-  // the ordinary safety configuration intact so clearing the stop restores it.
+): Promise<EmergencyStopState> {
+  const config = await getConfig(workspaceId);
+  const now = new Date();
+  const state: EmergencyStopState = {
+    workspaceId,
+    active: true,
+    stopId: generateId("stop"),
+    reason,
+    initiatedBy,
+    activatedAt: now.toISOString(),
+  };
+  // Keep visible rules while storing the execution latch independently.
   const denyAllRule: Omit<SafetyRule, "id"> = {
     name: "Emergency Stop",
     description: `Emergency stop initiated by ${initiatedBy}: ${reason}`,
@@ -1393,11 +1532,33 @@ export async function emergencyStop(
     enabled: true,
   };
 
-  // We add this rule to the DB directly
-  await addRule(workspaceId, denyAllRule);
-  await addRule(workspaceId, { ...denyAllRule, category: "filesystem" });
-  await addRule(workspaceId, { ...denyAllRule, category: "git" });
-  await addRule(workspaceId, { ...denyAllRule, category: "network" });
+  sqlite
+    .transaction(() => {
+      removeEmergencyStopRules(workspaceId);
+      for (const category of ["execution", "filesystem", "git", "network"]) {
+        db.insert(safetyRules)
+          .values({
+            id: generateId("rule"),
+            configId: config.id,
+            workspaceId,
+            name: denyAllRule.name,
+            description: denyAllRule.description,
+            category,
+            conditions: JSON.stringify(denyAllRule.conditions),
+            conditionLogic: denyAllRule.conditionLogic,
+            action: denyAllRule.action,
+            severity: denyAllRule.severity,
+            message: denyAllRule.message,
+            enabled: true,
+            priority: 100,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+      kvSet(EMERGENCY_STOP_NAMESPACE, workspaceId, state, REQUIRED);
+    })
+    .immediate();
 
   logger.warn(
     {
@@ -1407,6 +1568,7 @@ export async function emergencyStop(
     },
     "Emergency stop activated",
   );
+  return state;
 }
 
 /**
@@ -1415,18 +1577,22 @@ export async function emergencyStop(
 export async function clearEmergencyStop(
   workspaceId: string,
   clearedBy: string,
-): Promise<void> {
-  // Find and remove emergency stop rules
-  const stopRules = await db.query.safetyRules.findMany({
-    where: and(
-      eq(safetyRules.workspaceId, workspaceId),
-      eq(safetyRules.name, "Emergency Stop"),
-    ),
-  });
-
-  for (const rule of stopRules) {
-    await removeRule(workspaceId, rule.id);
-  }
+): Promise<EmergencyStopState> {
+  const state = sqlite
+    .transaction(() => {
+      const current = getEmergencyStopState(workspaceId);
+      removeEmergencyStopRules(workspaceId);
+      const cleared = {
+        ...current,
+        active: false,
+        clearedBy,
+        clearedAt: new Date().toISOString(),
+      };
+      if (current.stopId)
+        kvSet(EMERGENCY_STOP_NAMESPACE, workspaceId, cleared, REQUIRED);
+      return cleared;
+    })
+    .immediate();
 
   logger.info(
     {
@@ -1435,6 +1601,7 @@ export async function clearEmergencyStop(
     },
     "Emergency stop cleared",
   );
+  return state;
 }
 
 // ============================================================================
@@ -1446,6 +1613,7 @@ export async function clearEmergencyStop(
  */
 export async function _clearAllSafetyData(): Promise<void> {
   stopCleanupJob();
+  kvClearNamespace(EMERGENCY_STOP_NAMESPACE);
   await db.delete(safetyViolations);
   await db.delete(safetyRules);
   await db.delete(safetyConfigs);

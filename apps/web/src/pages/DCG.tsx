@@ -27,7 +27,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
   type DCGAllowlistEntry,
@@ -49,6 +49,48 @@ import {
   useTestCommand,
   useTogglePack,
 } from "../hooks/useDCG";
+import { useUiStore } from "../stores/ui";
+
+interface WorkspaceEmergencyStop {
+  workspaceId: string;
+  active: boolean;
+  reason?: string;
+  activatedAt?: string;
+  interruption?: {
+    pending: boolean;
+    agents: Array<{
+      agentId: string;
+      outcome: "paused" | "unconfirmed";
+      error?: string;
+    }>;
+  };
+}
+
+interface SafetyWorkspace {
+  workspaceId: string;
+  liveAgents: number;
+  savedAgents: number;
+}
+
+interface GuardrailTelemetry {
+  config: {
+    enabled: boolean;
+    totalRules: number;
+    enabledRules: number;
+  };
+  violations: { total: number };
+}
+
+async function fetchSafety<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(
+      body?.error?.message ?? body?.message ?? `HTTP ${response.status}`,
+    );
+  }
+  return body?.data ?? body;
+}
 
 // ============================================================================
 // Tab Types
@@ -953,73 +995,161 @@ export function DCGPage() {
   const { data: allowlist, refetch: refetchAllowlist } = useDCGAllowlist();
 
   // Workspace Guardrail Engine (safety.service) state
-  const [guardrailStats, setGuardrailStats] = useState<{
-    enabled: boolean;
-    totalRules: number;
-    enabledRules: number;
-    categoriesEnabled: string[];
-    violationsTotal: number;
-    violationsBlocked: number;
-  } | null>(null);
-  const [emergencyStopActive, setEmergencyStopActive] = useState(false);
+  const mockMode = useUiStore((state) => state.mockMode);
+  const [workspaces, setWorkspaces] = useState<SafetyWorkspace[]>([]);
+  const [workspaceId, setWorkspaceId] = useState("");
+  const [workspacesLoading, setWorkspacesLoading] = useState(true);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [guardrailStats, setGuardrailStats] =
+    useState<GuardrailTelemetry | null>(null);
+  const [emergencyStop, setEmergencyStop] =
+    useState<WorkspaceEmergencyStop | null>(null);
+  const [guardrailLoading, setGuardrailLoading] = useState(false);
+  const [guardrailMutating, setGuardrailMutating] = useState(false);
+  const [guardrailError, setGuardrailError] = useState<string | null>(null);
+  const guardrailGeneration = useRef(0);
+  const selectedWorkspace = useRef("");
   const [preflightSummary, setPreflightSummary] = useState<string | null>(null);
+  const emergencyStopActive = emergencyStop?.active === true;
 
-  const fetchGuardrailTelemetry = useCallback(async () => {
-    try {
-      const res = await fetch("/api/safety/stats?workspaceId=default");
-      if (res.ok) {
-        const json = await res.json();
-        const d = json.data ?? json;
-        if (d?.config) {
-          setGuardrailStats({
-            enabled: Boolean(d.config.enabled),
-            totalRules: d.config.totalRules ?? 0,
-            enabledRules: d.config.enabledRules ?? 0,
-            categoriesEnabled: Array.isArray(d.config.categoriesEnabled)
-              ? d.config.categoriesEnabled
-              : [],
-            violationsTotal: d.violations?.total ?? 0,
-            violationsBlocked: d.violations?.blocked ?? 0,
-          });
-        }
-      }
-    } catch {
-      // Best-effort telemetry fetch
-    }
+  const selectWorkspace = useCallback((next: string) => {
+    // Invalidate manual refreshes as well as effect-owned requests immediately.
+    guardrailGeneration.current++;
+    selectedWorkspace.current = next;
+    setWorkspaceId(next);
+    setEmergencyStop(null);
+    setGuardrailStats(null);
+    setGuardrailError(null);
+    setPreflightSummary(null);
+    setGuardrailMutating(false);
   }, []);
 
   useEffect(() => {
-    fetchGuardrailTelemetry();
+    let cancelled = false;
+    selectWorkspace("");
+    setWorkspaces([]);
+    setWorkspaceError(null);
+    setWorkspacesLoading(!mockMode);
+    if (mockMode) return;
+    void fetchSafety<SafetyWorkspace[]>("/api/safety/workspaces")
+      .then((items) => {
+        if (cancelled) return;
+        if (!Array.isArray(items)) throw new Error("Invalid workspace list");
+        setWorkspaces(items);
+        selectWorkspace(items[0]?.workspaceId ?? "");
+      })
+      .catch((error: unknown) => {
+        if (!cancelled)
+          setWorkspaceError(
+            `Cannot load workspaces: ${error instanceof Error ? error.message : String(error)}`,
+          );
+      })
+      .finally(() => {
+        if (!cancelled) setWorkspacesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      guardrailGeneration.current++;
+    };
+  }, [mockMode, selectWorkspace]);
+
+  const fetchGuardrailTelemetry = useCallback(async () => {
+    if (mockMode || !workspaceId) return;
+    const generation = ++guardrailGeneration.current;
+    setGuardrailLoading(true);
+    setGuardrailError(null);
+    const query = `workspaceId=${encodeURIComponent(workspaceId)}`;
+    // Routine statistics must not delay an emergency control or its status.
+    void fetchSafety<GuardrailTelemetry>(`/api/safety/stats?${query}`)
+      .then((telemetry) => {
+        if (
+          generation === guardrailGeneration.current &&
+          telemetry?.config &&
+          telemetry.violations
+        )
+          setGuardrailStats(telemetry);
+      })
+      .catch(() => {
+        // The independent stop status request reports control-plane failures.
+      });
+    try {
+      const status = await fetchSafety<WorkspaceEmergencyStop>(
+        `/api/safety/emergency-stop?${query}`,
+      );
+      if (generation !== guardrailGeneration.current) return;
+      if (
+        status?.workspaceId !== workspaceId ||
+        typeof status.active !== "boolean"
+      )
+        throw new Error("Invalid workspace stop status");
+      setEmergencyStop(status);
+    } catch (error) {
+      if (generation === guardrailGeneration.current)
+        setGuardrailError(
+          `Cannot refresh workspace status: ${error instanceof Error ? error.message : String(error)}`,
+        );
+    } finally {
+      if (generation === guardrailGeneration.current)
+        setGuardrailLoading(false);
+    }
+  }, [workspaceId, mockMode]);
+
+  useEffect(() => {
+    void fetchGuardrailTelemetry();
+    return () => {
+      guardrailGeneration.current++;
+    };
   }, [fetchGuardrailTelemetry]);
 
-  const handleToggleEmergencyStop = async () => {
+  useEffect(() => {
+    if (!emergencyStop?.interruption?.pending || guardrailMutating) return;
+    const timer = setTimeout(() => void fetchGuardrailTelemetry(), 2000);
+    return () => clearTimeout(timer);
+  }, [emergencyStop, guardrailMutating, fetchGuardrailTelemetry]);
+
+  const handleEmergencyStop = async (clear: boolean) => {
+    if (
+      useUiStore.getState().mockMode ||
+      !workspaceId ||
+      !emergencyStop ||
+      guardrailLoading ||
+      guardrailMutating
+    )
+      return;
+    const generation = ++guardrailGeneration.current;
+    setGuardrailMutating(true);
+    setGuardrailError(null);
     try {
-      if (emergencyStopActive) {
-        const res = await fetch(
-          "/api/safety/emergency-stop?workspaceId=default&clearedBy=operator",
-          { method: "DELETE" },
+      const state = await fetchSafety<WorkspaceEmergencyStop>(
+        clear
+          ? `/api/safety/emergency-stop?workspaceId=${encodeURIComponent(workspaceId)}`
+          : "/api/safety/emergency-stop",
+        clear
+          ? { method: "DELETE" }
+          : {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                workspaceId,
+                reason: "Operator triggered emergency stop from DCG console",
+              }),
+            },
+      );
+      if (generation !== guardrailGeneration.current) return;
+      if (
+        state?.workspaceId !== workspaceId ||
+        typeof state.active !== "boolean"
+      )
+        throw new Error("Invalid workspace stop response");
+      setEmergencyStop(state);
+    } catch (error) {
+      if (generation === guardrailGeneration.current)
+        setGuardrailError(
+          `Cannot ${clear ? "clear" : "activate"} emergency stop: ${error instanceof Error ? error.message : String(error)}. Refresh workspace status to verify the current stop.`,
         );
-        if (res.ok) {
-          setEmergencyStopActive(false);
-          await fetchGuardrailTelemetry();
-        }
-      } else {
-        const res = await fetch("/api/safety/emergency-stop", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            workspaceId: "default",
-            reason: "Operator triggered emergency stop from DCG console",
-            initiatedBy: "operator",
-          }),
-        });
-        if (res.ok) {
-          setEmergencyStopActive(true);
-          await fetchGuardrailTelemetry();
-        }
-      }
-    } catch {
-      // Ignore network errors
+    } finally {
+      if (generation === guardrailGeneration.current)
+        setGuardrailMutating(false);
     }
   };
 
@@ -1047,22 +1177,25 @@ export function DCGPage() {
   };
 
   const handleTest = async (command: string) => {
+    const testedWorkspace = workspaceId;
     setExplainResult(null);
     const result = await test(command);
     setTestResult(result);
+    if (!testedWorkspace || useUiStore.getState().mockMode) return;
     try {
       const pfRes = await fetch("/api/safety/preflight", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          workspaceId: "default",
+          workspaceId: testedWorkspace,
           agentId: "dcg-tester",
           sessionId: "dcg-test-session",
           operation: { type: "execution", fields: { command } },
         }),
       });
-      if (pfRes.ok) {
+      if (pfRes.ok && selectedWorkspace.current === testedWorkspace) {
         const pfJson = await pfRes.json();
+        if (selectedWorkspace.current !== testedWorkspace) return;
         const pf = pfJson.data ?? pfJson;
         setPreflightSummary(
           `Guardrail Pre-Flight: ${pf.action?.toUpperCase() ?? "ALLOW"} (${pf.violations?.length ?? 0} rule matches, ${pf.evaluationTimeMs ?? 0}ms)`,
@@ -1138,22 +1271,17 @@ export function DCGPage() {
             </StatusPill>
           )}
           {guardrailStats && (
-            <StatusPill tone={guardrailStats.enabled ? "positive" : "muted"}>
-              Guardrails: {guardrailStats.enabledRules}/
-              {guardrailStats.totalRules} rules (
-              {guardrailStats.violationsTotal} violations)
+            <StatusPill
+              tone={guardrailStats.config.enabled ? "positive" : "muted"}
+            >
+              Guardrails: {guardrailStats.config.enabledRules}/
+              {guardrailStats.config.totalRules} rules (
+              {guardrailStats.violations.total} violations)
             </StatusPill>
           )}
           {preflightSummary && (
             <StatusPill tone="muted">{preflightSummary}</StatusPill>
           )}
-          <button
-            type="button"
-            className={`btn btn--sm ${emergencyStopActive ? "btn--secondary" : "btn--danger"}`}
-            onClick={handleToggleEmergencyStop}
-          >
-            {emergencyStopActive ? "Clear Emergency Stop" : "Emergency Stop"}
-          </button>
           {pending &&
             pending.filter((p) => p.status === "pending").length > 0 && (
               <StatusPill tone="warning">
@@ -1162,6 +1290,137 @@ export function DCGPage() {
             )}
         </div>
       </div>
+
+      <section className="card" aria-label="Workspace emergency stop">
+        <div className="card__header" style={{ flexWrap: "wrap", gap: "12px" }}>
+          <label htmlFor="safety-workspace">Workspace</label>
+          <select
+            id="safety-workspace"
+            value={workspaceId}
+            onChange={(event) => selectWorkspace(event.target.value)}
+            disabled={mockMode || workspacesLoading || guardrailMutating}
+          >
+            {workspaces.length === 0 && (
+              <option value="">No workspace available</option>
+            )}
+            {workspaces.map((workspace) => (
+              <option key={workspace.workspaceId} value={workspace.workspaceId}>
+                {workspace.workspaceId} ({workspace.liveAgents} live agents)
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn btn--sm btn--secondary"
+            disabled={
+              mockMode || !workspaceId || guardrailLoading || guardrailMutating
+            }
+            onClick={() => void fetchGuardrailTelemetry()}
+          >
+            {guardrailLoading
+              ? "Refreshing workspace status…"
+              : "Refresh workspace status"}
+          </button>
+          <button
+            type="button"
+            className={`btn btn--sm ${emergencyStopActive ? "btn--secondary" : "btn--danger"}`}
+            disabled={
+              mockMode ||
+              !emergencyStop ||
+              guardrailLoading ||
+              guardrailMutating
+            }
+            onClick={() => void handleEmergencyStop(emergencyStopActive)}
+          >
+            {guardrailMutating
+              ? "Updating emergency stop…"
+              : emergencyStopActive
+                ? "Clear Emergency Stop"
+                : "Emergency Stop"}
+          </button>
+          {emergencyStopActive && (
+            <button
+              type="button"
+              className="btn btn--sm btn--danger"
+              disabled={guardrailLoading || guardrailMutating || mockMode}
+              onClick={() => void handleEmergencyStop(false)}
+            >
+              Retry interruptions
+            </button>
+          )}
+        </div>
+        <div className="card__body">
+          {mockMode ? (
+            <p>
+              Demo mode is read-only. Turn off demo mode to control a real
+              workspace.
+            </p>
+          ) : (
+            <>
+              {(workspaceError || guardrailError) && (
+                <p role="alert">{workspaceError ?? guardrailError}</p>
+              )}
+              {workspacesLoading && <p>Loading workspaces…</p>}
+              {!workspacesLoading && !workspaceError && !workspaceId && (
+                <p>
+                  No managed agents or configured workspaces are available yet.
+                </p>
+              )}
+              {workspaceId && !emergencyStop && !guardrailError && (
+                <p>Reading the saved emergency stop for this workspace…</p>
+              )}
+              {emergencyStop && (
+                <>
+                  <p>
+                    <strong>
+                      {guardrailError
+                        ? `Last confirmed emergency stop: ${emergencyStopActive ? "active" : "clear"}.`
+                        : emergencyStopActive
+                          ? "Workspace emergency stop is active."
+                          : "Workspace emergency stop is clear."}
+                    </strong>{" "}
+                    {emergencyStopActive && emergencyStop.reason}
+                  </p>
+                  <p>
+                    Emergency stop blocks new agents, prompts, and resumes for
+                    this workspace and requests interruption of agents owned by
+                    this gateway. Clearing it leaves those agents paused; review
+                    each agent and resume it explicitly.
+                  </p>
+                  {emergencyStop.interruption && (
+                    <>
+                      {emergencyStop.interruption.pending && (
+                        <output>
+                          Interruption is pending. Admission is closed while the
+                          driver responds.
+                        </output>
+                      )}
+                      {emergencyStop.interruption.agents.length === 0 ? (
+                        <p>
+                          No live agents were owned by this gateway when the
+                          stop was requested.
+                        </p>
+                      ) : (
+                        <ul aria-label="Agent interruption receipts">
+                          {emergencyStop.interruption.agents.map((receipt) => (
+                            <li key={receipt.agentId}>
+                              <strong>{receipt.agentId}</strong>:{" "}
+                              {receipt.outcome === "paused"
+                                ? "Interruption confirmed; agent paused"
+                                : "Interruption unconfirmed"}
+                              {receipt.error && ` — ${receipt.error}`}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </>
+          )}
+        </div>
+      </section>
 
       {/* Quick Stats */}
       <section

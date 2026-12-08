@@ -126,6 +126,10 @@ import {
   pushOutput,
 } from "./output.service";
 import { getAgentRecoveryAdmissionBlocker } from "./runbook.service";
+import {
+  type EmergencyStopAgentOutcome,
+  getEmergencyStopState,
+} from "./safety.service";
 import { countTokens } from "./tokenizer.service";
 import { channelEventPersistenceEnabled } from "./ws-event-log.service";
 
@@ -144,6 +148,8 @@ const agentDrivers = new Map<string, AgentDriver>();
 // Pausing is an admission decision, independent of a driver's transient idle
 // notifications. The database's paused status restores this gate on reload.
 const pausedAgents = new Set<string>();
+/** An in-flight recovery cannot undo an operator stop after it clears. */
+const emergencyPausedAgents = new WeakSet<AgentRecord>();
 const activeRecoveries = new Set<string>();
 const activeContextCompactions = new Set<string>();
 
@@ -304,6 +310,60 @@ export type SavedAgentDetail = AgentInventorySummary & {
 export type AgentDetail = LiveAgentDetail | SavedAgentDetail;
 
 const AGENT_INVENTORY_NAMESPACE = "agent-inventory";
+
+/** Inventory scope without polling providers or treating saved IDs as live. */
+export function listAgentWorkspaces(): Array<{
+  workspaceId: string;
+  liveAgents: number;
+  savedAgents: number;
+}> {
+  const workspaces = new Map<
+    string,
+    { workspaceId: string; liveAgents: number; savedAgents: number }
+  >();
+  const add = (workspaceId: string, live: boolean) => {
+    const entry = workspaces.get(workspaceId) ?? {
+      workspaceId,
+      liveAgents: 0,
+      savedAgents: 0,
+    };
+    if (live) entry.liveAgents++;
+    else entry.savedAgents++;
+    workspaces.set(workspaceId, entry);
+  };
+  for (const { id } of db
+    .select({ id: agentsTable.id })
+    .from(agentsTable)
+    .all()) {
+    if (agents.has(id)) continue;
+    const saved = readAgentInventory(id);
+    if (saved) add(saved.config.workspaceId, false);
+  }
+  for (const { agent } of agents.values())
+    add(agent.config.workspaceId ?? agent.config.workingDirectory, true);
+  return [...workspaces.values()];
+}
+
+/** Capture a durable stop generation, rechecked at every dispatch boundary. */
+function workspaceExecutionAdmission(
+  workspaceId: string,
+  deferInitialCheck = false,
+): () => void {
+  const admitted = getEmergencyStopState(workspaceId);
+  const assertCurrent = () => {
+    const current = getEmergencyStopState(workspaceId);
+    if (current.active || current.stopId !== admitted.stopId) {
+      throw new AgentError(
+        "WORKSPACE_EMERGENCY_STOP",
+        current.active
+          ? `Workspace ${workspaceId} is stopped: ${current.reason ?? "Operator emergency stop"}`
+          : `Workspace ${workspaceId} was stopped during admission; explicitly retry after reviewing the stop`,
+      );
+    }
+  };
+  if (!deferInitialCheck) assertCurrent();
+  return assertCurrent;
+}
 
 function describeLiveAgent(record: AgentRecord): LiveAgentDetail {
   const { agent } = record;
@@ -3108,6 +3168,7 @@ export async function spawnAgent(config: {
   let requestedModel =
     config.model ?? defaultModelsByProvider[requestedProvider] ?? "sonnet-4";
   const workspaceId = config.workspaceId ?? config.workingDirectory;
+  const assertWorkspaceCurrent = workspaceExecutionAdmission(workspaceId);
   const accountId = config.accountId ?? config.recoverySource?.accountId;
   let account: AgentAccountBinding | undefined;
   let accountProfileName: string | undefined;
@@ -3417,11 +3478,15 @@ export async function spawnAgent(config: {
       }
     }
 
+    assertWorkspaceCurrent();
     config.assertRecoveryCurrent?.();
     driverSpawnInvoked = true;
     const result = await drv.spawn(agentConfig);
     spawned = true;
     spawnedAgent = result.agent;
+    // A stop can arrive while a backend is starting. Do not publish it as ready,
+    // even if the operator has already cleared that stop.
+    assertWorkspaceCurrent();
     let agent = result.agent;
     if (
       account &&
@@ -3447,6 +3512,7 @@ export async function spawnAgent(config: {
       );
     }
     if (config.initialCheckpoint) {
+      assertWorkspaceCurrent();
       config.assertRecoveryCurrent?.();
       await applyVerifiedAgentCheckpoint(agentId, config.initialCheckpoint);
       agent = {
@@ -3454,6 +3520,7 @@ export async function spawnAgent(config: {
         driverId: drv.driverId,
         driverType: drv.driverType,
       };
+      assertWorkspaceCurrent();
     }
 
     const record: AgentRecord = {
@@ -3506,6 +3573,8 @@ export async function spawnAgent(config: {
         updatedAt: new Date(),
       })
       .where(eq(agentsTable.id, agentId));
+
+    assertWorkspaceCurrent();
 
     log.info(
       {
@@ -4176,7 +4245,11 @@ async function sendAgentMessage(
     throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
   }
 
+  const assertWorkspaceCurrent = workspaceExecutionAdmission(
+    record.agent.config.workspaceId ?? record.agent.config.workingDirectory,
+  );
   const assertAdmission = () => {
+    assertWorkspaceCurrent();
     if (signal?.aborted) {
       throw new AgentError(
         "AGENT_SEND_CANCELLED",
@@ -4339,6 +4412,11 @@ async function sendAgentMessage(
       }
     }
     log.error({ error, agentId }, "Failed to send message");
+    if (
+      error instanceof AgentError &&
+      error.code === "WORKSPACE_EMERGENCY_STOP"
+    )
+      throw error;
     throw new AgentError(
       "DRIVER_COMMUNICATION_ERROR",
       `Failed to send: ${error}`,
@@ -4557,8 +4635,25 @@ async function persistAgentPause(agentId: string): Promise<void> {
 async function releaseAgentPause(
   agentId: string,
   beforeActivate?: () => void,
+  explicitResume = false,
 ): Promise<void> {
-  beforeActivate?.();
+  const record = agents.get(agentId);
+  if (!record)
+    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  const assertWorkspaceCurrent = workspaceExecutionAdmission(
+    record.agent.config.workspaceId ?? record.agent.config.workingDirectory,
+  );
+  const assertActivation = () => {
+    assertWorkspaceCurrent();
+    if (!explicitResume && emergencyPausedAgents.has(record)) {
+      throw new AgentError(
+        "AGENT_PAUSED",
+        "An emergency stop paused this agent; resume it explicitly after reviewing the stop",
+      );
+    }
+    beforeActivate?.();
+  };
+  assertActivation();
   const lifecycle = getAgentState(agentId)?.currentState;
   if (
     lifecycle &&
@@ -4575,11 +4670,11 @@ async function releaseAgentPause(
     .set({ status: "ready", updatedAt: new Date() })
     .where(eq(agentsTable.id, agentId))
     .returning({ id: agentsTable.id });
-  if (saved.length !== 1 || !agents.has(agentId)) {
+  if (saved.length !== 1 || agents.get(agentId) !== record) {
     throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
   }
   try {
-    beforeActivate?.();
+    assertActivation();
   } catch (error) {
     // The policy may change while the durable ready status is being written.
     // Keep the in-memory gate closed and restore the durable paused status.
@@ -4587,6 +4682,7 @@ async function releaseAgentPause(
     throw error;
   }
   pausedAgents.delete(agentId);
+  emergencyPausedAgents.delete(record);
   if (getAgentState(agentId)?.currentState === LifecycleState.PAUSED) {
     markAgentIdle(agentId);
   }
@@ -4609,6 +4705,12 @@ export async function resumeAgent(
     );
   }
   assertAgentRecoveryAdmission(agentId);
+  const record = agents.get(agentId);
+  if (!record)
+    throw new AgentError("AGENT_NOT_FOUND", `Agent ${agentId} not found`);
+  const assertWorkspaceCurrent = workspaceExecutionAdmission(
+    record.agent.config.workspaceId ?? record.agent.config.workingDirectory,
+  );
   activeRecoveries.add(agentId);
   try {
     const current = await getManagedAgent(agentId);
@@ -4618,13 +4720,71 @@ export async function resumeAgent(
         "The owning driver must be idle before this agent can resume",
       );
     }
-    await releaseAgentPause(agentId, () =>
-      assertAgentRecoveryAdmission(agentId),
+    await releaseAgentPause(
+      agentId,
+      () => {
+        assertWorkspaceCurrent();
+        assertAgentRecoveryAdmission(agentId);
+      },
+      true,
     );
     return { agentId, state: "ready" };
   } finally {
     activeRecoveries.delete(agentId);
   }
+}
+
+/** Close all matching admission gates before awaiting any driver's interrupt. */
+export function pauseWorkspaceAgents(workspaceId: string): {
+  settled: Promise<EmergencyStopAgentOutcome[]>;
+  progress: () => { agents: EmergencyStopAgentOutcome[]; pending: boolean };
+} {
+  const owned = [...agents.values()].filter(
+    ({ agent }) =>
+      (agent.config.workspaceId ?? agent.config.workingDirectory) ===
+      workspaceId,
+  );
+  const outcomes: EmergencyStopAgentOutcome[] = owned.map(({ agent }) => ({
+    agentId: agent.id,
+    outcome: "unconfirmed",
+    error: "Interruption is still pending; agent admission is closed",
+  }));
+  let remaining = owned.length;
+  for (const record of owned) {
+    pausedAgents.add(record.agent.id);
+    emergencyPausedAgents.add(record);
+  }
+  const settled = Promise.all(
+    owned.map(async (record, index): Promise<EmergencyStopAgentOutcome> => {
+      const agentId = record.agent.id;
+      let outcome: EmergencyStopAgentOutcome;
+      try {
+        // A competing recovery may hold the interrupt lease. Persist the pause
+        // anyway; its eventual activation cannot undo this operator stop.
+        await persistAgentPause(agentId);
+        if (agents.get(agentId) !== record)
+          throw new Error("Agent ownership changed before interruption");
+        await recoverAgent(agentId, "pause");
+        outcome = { agentId, outcome: "paused" };
+      } catch (error) {
+        outcome = {
+          agentId,
+          outcome: "unconfirmed",
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      outcomes[index] = outcome;
+      remaining--;
+      return outcome;
+    }),
+  );
+  return {
+    settled,
+    progress: () => ({
+      agents: structuredClone(outcomes),
+      pending: remaining > 0,
+    }),
+  };
 }
 
 /**
@@ -4667,6 +4827,10 @@ export async function recoverAgent(
     throw new AgentError("INVALID_REQUEST", "Unknown agent recovery action");
   }
   const replacesSession = action === "restart" || action === "downgrade_model";
+  const assertWorkspaceCurrent = workspaceExecutionAdmission(
+    record.agent.config.workspaceId ?? record.agent.config.workingDirectory,
+    !replacesSession,
+  );
   if (
     replacesSession &&
     (!driver.createCheckpoint ||
@@ -4698,6 +4862,7 @@ export async function recoverAgent(
   let replacementOwner: AgentRecord | undefined;
   let sourceRetired = false;
   const assertOwnership = () => {
+    if (replacesSession) assertWorkspaceCurrent();
     assertAgentRecoveryAdmission(agentId, options.recoveryAdmission);
     if (replacementOwner) {
       assertAgentRecoveryAdmission(
@@ -4746,7 +4911,10 @@ export async function recoverAgent(
 
     if (!replacesSession) {
       if (action === "interrupt" && !wasPaused) {
-        await releaseAgentPause(agentId, assertOwnership);
+        await releaseAgentPause(agentId, () => {
+          assertWorkspaceCurrent();
+          assertOwnership();
+        });
       }
       return result;
     }
