@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { WebSocketProvider } from "../../lib/websocket-context";
 import { useUiStore } from "../../stores/ui";
 import { AgentsPage } from "../Agents";
 
@@ -13,7 +14,14 @@ const { act, cleanup, fireEvent, render, waitFor } = await import(
   "@testing-library/react"
 );
 const originalFetch = globalThis.fetch;
+const originalPageUrl = window.location.href;
 const clients = new Set<QueryClient>();
+
+function setPageUrl(url: string) {
+  (
+    window as unknown as { happyDOM: { setURL(value: string): void } }
+  ).happyDOM.setURL(url);
+}
 
 function connect(
   options: {
@@ -135,7 +143,7 @@ function connect(
   return creations;
 }
 
-function renderAgents() {
+function renderAgents(createSocket?: (url: string) => WebSocket) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false, gcTime: 0 },
@@ -145,7 +153,16 @@ function renderAgents() {
   clients.add(client);
   const view = render(
     <QueryClientProvider client={client}>
-      <AgentsPage />
+      {createSocket ? (
+        <WebSocketProvider
+          url="ws://gateway.test/ws"
+          __testCreateWebSocket={createSocket}
+        >
+          <AgentsPage />
+        </WebSocketProvider>
+      ) : (
+        <AgentsPage />
+      )}
     </QueryClientProvider>,
   );
   return { ...view, client };
@@ -247,6 +264,325 @@ afterEach(() => {
   for (const client of clients) client.clear();
   clients.clear();
   globalThis.fetch = originalFetch;
+  setPageUrl(originalPageUrl);
+});
+
+describe("Agent incident review", () => {
+  test("refreshes the exact linked runtime after lifecycle events even when it is outside the inventory page", async () => {
+    const agentId = "linked-runtime";
+    setPageUrl(`http://gateway.test/agents?agentId=${agentId}`);
+    let runtimeAvailable = true;
+    let selectedReads = 0;
+    connectHistory(
+      () => [historyAgent("other-session")],
+      ({ agentId: requested }) =>
+        Response.json({
+          data: [
+            retainedChunk(
+              requested,
+              1,
+              runtimeAvailable
+                ? "Live work before exit"
+                : "Retained work after exit",
+            ),
+          ],
+          hasMore: false,
+          nextCursor: retainedCursor(requested, 1),
+        }),
+    );
+    const fallbackFetch = globalThis.fetch;
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input) === `/api/agents/${agentId}`) {
+          selectedReads++;
+          return Response.json({
+            data: historyAgent(agentId, runtimeAvailable),
+          });
+        }
+        return fallbackFetch(input, init);
+      },
+    ) as unknown as typeof fetch;
+    const socket = {
+      readyState: 0,
+      send: mock((_message: string) => {}),
+      close: () => {
+        socket.readyState = 3;
+      },
+      onopen: null as (() => void) | null,
+      onmessage: null as ((event: { data: string }) => void) | null,
+      onclose: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+    };
+    const view = renderAgents(() => socket as unknown as WebSocket);
+    await view.findByText("Live work before exit");
+    await act(async () => {
+      socket.readyState = 1;
+      socket.onopen?.();
+    });
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(false);
+    const readsBeforeExit = selectedReads;
+    runtimeAvailable = false;
+    await act(async () => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "message",
+          message: {
+            id: "runtime-exited",
+            channel: `agent:state:${agentId}`,
+            payload: { currentState: "terminated" },
+          },
+        }),
+      });
+    });
+    await view.findByText("Retained work after exit");
+    expect(selectedReads).toBeGreaterThan(readsBeforeExit);
+    expect(
+      view.getByRole("heading", { name: "Saved Agent Output" }),
+    ).toBeDefined();
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        view.getByRole("button", {
+          name: "Interrupt (SIGINT)",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+  });
+
+  test("opens a notification's saved session outside the loaded page and reviews its exact incident without restarting work", async () => {
+    const agentId = "saved-linked";
+    setPageUrl(`http://gateway.test/agents?agentId=${agentId}`);
+    const outputRequests = connectHistory(
+      () => [historyAgent("unrelated-live-owner", true)],
+      ({ agentId: requested }) =>
+        Response.json({
+          data: [retainedChunk(requested, 1, `Retained work for ${requested}`)],
+          hasMore: false,
+          nextCursor: retainedCursor(requested, 1),
+        }),
+    );
+    const fallbackFetch = globalThis.fetch;
+    const writes: string[] = [];
+    let reviewed = false;
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const path = String(input);
+        if (init?.method && init.method !== "GET") writes.push(path);
+        if (path === `/api/agents/${agentId}`) {
+          return Response.json({ data: historyAgent(agentId) });
+        }
+        if (path === `/api/agents/${agentId}/incidents/current`) {
+          return Response.json({
+            data: {
+              incident: {
+                id: "failure-before-cleanup",
+                agentId,
+                kind: "failed",
+                active: !reviewed,
+                createdAt: "2026-12-01T12:00:00.000Z",
+                recoveryCheckpointId: "checkpoint-retained",
+              },
+            },
+          });
+        }
+        if (
+          path ===
+          `/api/agents/${agentId}/incidents/failure-before-cleanup/acknowledge`
+        ) {
+          expect(init?.method).toBe("POST");
+          expect(init?.body).toBeUndefined();
+          reviewed = true;
+          return Response.json({ data: { incident: { active: false } } });
+        }
+        return fallbackFetch(input, init);
+      },
+    ) as unknown as typeof fetch;
+
+    const view = renderAgents();
+    await view.findByText(`Retained work for ${agentId}`);
+    await view.findByRole("heading", { name: "Agent failure needs review" });
+    expect(view.getByText("checkpoint-retained")).toBeDefined();
+    expect(
+      view.getByRole("heading", { name: "Saved Agent Output" }),
+    ).toBeDefined();
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    for (const name of [
+      "Interrupt (SIGINT)",
+      "Save checkpoint now",
+      "Enable Auto-Checkpoint",
+    ]) {
+      expect(
+        (view.getByRole("button", { name }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+    }
+    expect(outputRequests.length).toBeGreaterThan(0);
+    expect(outputRequests.every((request) => request.agentId === agentId)).toBe(
+      true,
+    );
+    fireEvent.click(
+      view.getByRole("button", { name: "Mark incident reviewed" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.queryByRole("region", { name: "Agent incident" }) === null,
+      ).toBe(true),
+    );
+    expect(writes).toEqual([
+      `/api/agents/${agentId}/incidents/failure-before-cleanup/acknowledge`,
+    ]);
+    expect(view.getByText(`Retained work for ${agentId}`)).toBeDefined();
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+  });
+
+  test("keeps a missing notification target selected until the operator explicitly chooses loaded sessions", async () => {
+    setPageUrl("http://gateway.test/agents?agentId=missing-session");
+    const outputRequests = connectHistory(
+      () => [historyAgent("live-owner", true)],
+      ({ agentId }) =>
+        Response.json({
+          data: [
+            {
+              sequence: 1,
+              timestamp: "2026-12-01T12:00:00.000Z",
+              type: "text",
+              content: `Output for ${agentId}`,
+            },
+          ],
+        }),
+    );
+    const fallbackFetch = globalThis.fetch;
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const path = String(input);
+        if (path === "/api/agents/missing-session") {
+          return Response.json(
+            { error: { message: "Session is unavailable" } },
+            { status: 404 },
+          );
+        }
+        if (path === "/api/agents/missing-session/incidents/current") {
+          return Response.json(
+            { error: { message: "Session is unavailable" } },
+            { status: 404 },
+          );
+        }
+        return fallbackFetch(input, init);
+      },
+    ) as unknown as typeof fetch;
+
+    const view = renderAgents();
+    await view.findByText(
+      /Could not load session missing-session: Session is unavailable/,
+    );
+    expect(outputRequests).toHaveLength(0);
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        view.getByRole("button", {
+          name: "Interrupt (SIGINT)",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      view.queryByRole("button", { name: "Mark incident reviewed" }),
+    ).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Show loaded sessions" }));
+    await view.findByText("Output for live-owner");
+    expect(
+      outputRequests.every((request) => request.agentId === "live-owner"),
+    ).toBe(true);
+    expect(
+      (view.getByLabelText("Send prompt to agent") as HTMLInputElement)
+        .disabled,
+    ).toBe(false);
+  });
+
+  test("refreshes a superseded incident after a conflict and requires a separate review of its replacement", async () => {
+    const agentId = "changing-incident";
+    connectHistory(
+      () => [historyAgent(agentId)],
+      () => Response.json({ data: [], hasMore: false }),
+    );
+    const fallbackFetch = globalThis.fetch;
+    const acknowledgements: string[] = [];
+    let episode = "initial-failure";
+    let reviewed = false;
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const path = String(input);
+        if (path === `/api/agents/${agentId}/incidents/current`) {
+          return Response.json({
+            data: {
+              incident: {
+                id: episode,
+                agentId,
+                kind: episode === "initial-failure" ? "failed" : "stalled",
+                active: !reviewed,
+                createdAt: "2026-12-01T12:00:00.000Z",
+              },
+            },
+          });
+        }
+        if (path.endsWith("/acknowledge")) {
+          expect(init?.method).toBe("POST");
+          acknowledgements.push(path);
+          if (episode === "initial-failure") {
+            episode = "new-stall";
+            return Response.json(
+              {
+                error: {
+                  code: "AGENT_RECOVERY_CONFLICT",
+                  message: "This incident has been superseded",
+                },
+              },
+              { status: 409 },
+            );
+          }
+          reviewed = true;
+          return Response.json({ data: { incident: { active: false } } });
+        }
+        return fallbackFetch(input, init);
+      },
+    ) as unknown as typeof fetch;
+
+    const view = renderAgents();
+    await view.findByRole("heading", { name: "Agent failure needs review" });
+    fireEvent.click(
+      view.getByRole("button", { name: "Mark incident reviewed" }),
+    );
+    await view.findByRole("heading", { name: "Agent stall needs review" });
+    await view.findByText("This incident has been superseded");
+    expect(acknowledgements).toEqual([
+      `/api/agents/${agentId}/incidents/initial-failure/acknowledge`,
+    ]);
+    fireEvent.click(
+      view.getByRole("button", { name: "Mark incident reviewed" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.queryByRole("region", { name: "Agent incident" }) === null,
+      ).toBe(true),
+    );
+    expect(acknowledgements).toEqual([
+      `/api/agents/${agentId}/incidents/initial-failure/acknowledge`,
+      `/api/agents/${agentId}/incidents/new-stall/acknowledge`,
+    ]);
+  });
 });
 
 describe("Agent inventory", () => {

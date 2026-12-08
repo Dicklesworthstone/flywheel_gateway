@@ -54,6 +54,17 @@ interface AgentInventoryPage {
   total?: number;
 }
 
+interface AgentIncident {
+  id: string;
+  agentId: string;
+  kind: "failed" | "stalled";
+  active: boolean;
+  createdAt: string;
+  resolvedAt?: string;
+  resolution?: "operator_acknowledged" | "operator_stop" | "recovered";
+  recoveryCheckpointId?: string;
+}
+
 interface AgentHealthScoreItem {
   agentId: string;
   overallScore?: number;
@@ -276,6 +287,11 @@ function coalesceOutputLines(lines: OutputLine[]): OutputLine[] {
   return result;
 }
 
+function linkedAgentId(): string | null {
+  if (typeof window === "undefined") return null;
+  return new URLSearchParams(window.location.search).get("agentId") || null;
+}
+
 export function AgentsPage() {
   const queryClient = useQueryClient();
   const { status: connectionStatus, subscribe } = useWebSocket();
@@ -291,7 +307,9 @@ export function AgentsPage() {
     createNewSessionOptions(),
   );
   const { driver, workingDirectory } = newSessionOptions;
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(() =>
+    mockMode ? null : linkedAgentId(),
+  );
   const [contextAgentId, setContextAgentId] = useState("");
   const [promptInput, setPromptInput] = useState("");
   const [selectedContextPack, setSelectedContextPack] =
@@ -300,6 +318,16 @@ export function AgentsPage() {
   const [inventoryFilter, setInventoryFilter] = useState<
     "all" | "live" | "saved"
   >("all");
+
+  useEffect(() => {
+    if (mockMode || typeof window === "undefined") return;
+    const followLocation = () => {
+      setInventoryFilter("all");
+      setSelectedAgentId(linkedAgentId());
+    };
+    window.addEventListener("popstate", followLocation);
+    return () => window.removeEventListener("popstate", followLocation);
+  }, [mockMode]);
 
   const {
     data: inventory,
@@ -470,7 +498,7 @@ export function AgentsPage() {
         ).values(),
       ]
     : undefined;
-  const agentsList: LiveAgentItem[] =
+  const inventoryAgents: LiveAgentItem[] =
     apiAgents ??
     (allowMockFallback
       ? mockAgents.map((a) => ({
@@ -484,7 +512,56 @@ export function AgentsPage() {
         }))
       : []);
 
+  // Notification links may target a saved session outside the current page.
+  // Read that exact record instead of walking the entire inventory or silently
+  // selecting a different live agent while the requested one is unavailable.
+  const selectedAgentQuery = useQuery({
+    queryKey: ["agents", "selected", selectedAgentId, mockMode],
+    enabled:
+      !mockMode &&
+      Boolean(selectedAgentId) &&
+      !inventoryAgents.some((agent) => agent.agentId === selectedAgentId),
+    retry: false,
+    staleTime: 5_000,
+    refetchInterval: mockMode ? false : 10_000,
+    queryFn: async ({ signal }): Promise<LiveAgentItem> => {
+      const res = await fetch(
+        `/api/agents/${encodeURIComponent(selectedAgentId!)}`,
+        {
+          signal,
+        },
+      );
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+      const data = body.data ?? body;
+      if (
+        data.agentId !== selectedAgentId ||
+        typeof data.state !== "string" ||
+        typeof data.createdAt !== "string" ||
+        typeof data.lastActivityAt !== "string"
+      )
+        throw new Error("The gateway returned an invalid selected session.");
+      return {
+        agentId: data.agentId,
+        state: data.state,
+        driver: typeof data.driver === "string" ? data.driver : null,
+        createdAt: data.createdAt,
+        lastActivityAt: data.lastActivityAt,
+        runtimeAvailable: data.runtimeAvailable === true,
+        ...(typeof data.name === "string" && { name: data.name }),
+        ...(typeof data.model === "string" && { model: data.model }),
+      };
+    },
+  });
+  const selectedRecord = selectedAgentQuery.data;
+  const agentsList =
+    !mockMode &&
+    selectedRecord?.agentId === selectedAgentId &&
+    !inventoryAgents.some((agent) => agent.agentId === selectedAgentId)
+      ? [selectedRecord, ...inventoryAgents]
+      : inventoryAgents;
   const activeAgentId =
+    (!mockMode ? selectedAgentId : null) ??
     agentsList.find((agent) => agent.agentId === selectedAgentId)?.agentId ??
     agentsList[0]?.agentId ??
     "";
@@ -492,7 +569,55 @@ export function AgentsPage() {
     (agent) => agent.agentId === activeAgentId,
   );
   const runtimeAvailable =
-    Boolean(activeAgentId) && activeAgent?.runtimeAvailable !== false;
+    Boolean(activeAgent) && activeAgent?.runtimeAvailable !== false;
+
+  const incidentQuery = useQuery({
+    queryKey: ["agents", "incident", activeAgentId, mockMode],
+    enabled: !mockMode && Boolean(activeAgentId),
+    retry: false,
+    refetchInterval: 5_000,
+    queryFn: async ({ signal }): Promise<AgentIncident | null> => {
+      const res = await fetch(
+        `/api/agents/${encodeURIComponent(activeAgentId)}/incidents/current`,
+        { signal },
+      );
+      if (res.status === 404) return null;
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+      const incident = (body.data ?? body).incident ?? null;
+      if (incident === null) return null;
+      if (
+        incident.agentId !== activeAgentId ||
+        typeof incident.id !== "string" ||
+        !["failed", "stalled"].includes(incident.kind) ||
+        typeof incident.active !== "boolean" ||
+        typeof incident.createdAt !== "string"
+      )
+        throw new Error("The gateway returned an invalid agent incident.");
+      return incident as AgentIncident;
+    },
+  });
+  const acknowledgeIncidentMutation = useMutation({
+    retry: false,
+    mutationFn: async (target: { agentId: string; incidentId: string }) => {
+      const res = await fetch(
+        `/api/agents/${encodeURIComponent(target.agentId)}/incidents/${encodeURIComponent(target.incidentId)}/acknowledge`,
+        { method: "POST" },
+      );
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+      return body;
+    },
+    onSuccess: () => toast.success("Incident marked reviewed."),
+    onSettled: async (_data, _error, target) => {
+      await queryClient.invalidateQueries({
+        queryKey: ["agents", "incident", target.agentId],
+      });
+    },
+  });
+  const currentIncident = incidentQuery.data?.active
+    ? incidentQuery.data
+    : null;
   const inventoryTotal = inventory?.pages[0]?.total;
   const attachedContextPack =
     selectedContextPack?.sessionId === activeAgentId && !mockMode
@@ -528,6 +653,12 @@ export function AgentsPage() {
           };
           if (typeof event.currentState !== "string") return;
           const state = event.currentState;
+          void queryClient.invalidateQueries({
+            queryKey: ["agents", "incident", agentId],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ["agents", "selected", agentId],
+          });
           queryClient.setQueriesData<InfiniteData<AgentInventoryPage>>(
             { queryKey: ["agents", "list", false] },
             (previous) =>
@@ -552,6 +683,12 @@ export function AgentsPage() {
         () => {
           void queryClient.invalidateQueries({
             queryKey: ["agents", "list", false],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ["agents", "selected", agentId],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ["agents", "incident", agentId],
           });
         },
       ),
@@ -1090,6 +1227,20 @@ export function AgentsPage() {
           </div>
         </div>
         {isLoading && <p className="muted">Loading agents...</p>}
+        {!mockMode && selectedAgentQuery.isFetching && (
+          <p className="muted">Loading selected session…</p>
+        )}
+        {!mockMode && selectedAgentQuery.error && (
+          <div role="alert" className="error-text">
+            <p>
+              Could not load session {selectedAgentId}:{" "}
+              {selectedAgentQuery.error.message}
+            </p>
+            <button type="button" onClick={() => setSelectedAgentId(null)}>
+              Show loaded sessions
+            </button>
+          </div>
+        )}
         {error && !allowMockFallback && (
           <p className="error-text">{(error as Error).message}</p>
         )}
@@ -1210,6 +1361,68 @@ export function AgentsPage() {
           </button>
         )}
       </div>
+
+      {currentIncident && (
+        <section
+          className="card"
+          aria-label="Agent incident"
+          style={{ marginTop: 16 }}
+        >
+          <div className="card__header">
+            <h3>
+              {currentIncident.kind === "failed"
+                ? "Agent failure needs review"
+                : "Agent stall needs review"}
+            </h3>
+            <StatusPill
+              tone={currentIncident.kind === "failed" ? "danger" : "warning"}
+            >
+              {currentIncident.agentId}
+            </StatusPill>
+          </div>
+          <p>
+            Review the session output and recovery checkpoints below, then mark
+            this incident reviewed.
+          </p>
+          <p className="muted">
+            Detected{" "}
+            <time dateTime={currentIncident.createdAt}>
+              {new Date(currentIncident.createdAt).toLocaleString()}
+            </time>
+          </p>
+          {currentIncident.recoveryCheckpointId && (
+            <p>
+              Recovery checkpoint:{" "}
+              <code>{currentIncident.recoveryCheckpointId}</code>
+            </p>
+          )}
+          <button
+            type="button"
+            disabled={acknowledgeIncidentMutation.isPending}
+            onClick={() =>
+              acknowledgeIncidentMutation.mutate({
+                agentId: currentIncident.agentId,
+                incidentId: currentIncident.id,
+              })
+            }
+          >
+            {acknowledgeIncidentMutation.isPending
+              ? "Marking reviewed…"
+              : "Mark incident reviewed"}
+          </button>
+          {acknowledgeIncidentMutation.variables?.agentId === activeAgentId &&
+            acknowledgeIncidentMutation.error && (
+              <p role="alert" className="error-text">
+                {acknowledgeIncidentMutation.error.message}
+              </p>
+            )}
+        </section>
+      )}
+      {incidentQuery.error && (
+        <p role="alert" className="error-text">
+          Could not load the current incident: {incidentQuery.error.message}
+        </p>
+      )}
 
       <div className="card" style={{ marginTop: 16 }}>
         <div className="card__header">
