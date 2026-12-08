@@ -232,6 +232,7 @@ export function digestMatchesPreferences(
 interface DigestSchedulerOptions {
   now: Date;
   getPreferences: (recipientId: string) => NotificationPreferences;
+  isActionable: (notificationId: string, now: Date) => boolean;
   /** Synchronous callback inserts the inbox and external outbox inside the
    * scheduler's transaction. Publishing must happen only after it commits. */
   persist: (
@@ -287,6 +288,21 @@ export function generateScheduledNotificationDigests(
             ).changes;
           if (!claimed) return undefined;
           discardDisabledDigestItems(prefs);
+          // A resolved alert must not return as a fresh call to action in the
+          // next digest. Recheck durable sources under this same write lock.
+          const pendingItems = sqlite
+            .query<{ notification_id: string }, [string, number]>(
+              `SELECT notification_id FROM gateway_notification_digest_items
+               WHERE recipient_id = ? AND digest_notification_id IS NULL AND created_at <= ?`,
+            )
+            .all(recipientId, period.scheduledAt.getTime());
+          const removeItem = sqlite.query(
+            "DELETE FROM gateway_notification_digest_items WHERE notification_id = ? AND digest_notification_id IS NULL",
+          );
+          for (const item of pendingItems) {
+            if (!options.isActionable(item.notification_id, options.now))
+              removeItem.run(item.notification_id);
+          }
           const eligible = eligibleCategories(prefs);
           const groups = sqlite
             .query(
@@ -313,7 +329,8 @@ export function generateScheduledNotificationDigests(
                 `SELECT 1 FROM gateway_notification_digest_items i
                  WHERE i.recipient_id = ? AND i.digest_notification_id IS NULL AND i.created_at <= ?
                    AND (EXISTS (SELECT 1 FROM gateway_notification_source_receipts r WHERE r.notification_id = i.notification_id)
-                     OR EXISTS (SELECT 1 FROM gateway_slo_notification_receipts r WHERE r.notification_id = i.notification_id))
+                     OR EXISTS (SELECT 1 FROM gateway_slo_notification_receipts r WHERE r.notification_id = i.notification_id)
+                     OR EXISTS (SELECT 1 FROM gateway_operational_notification_receipts r WHERE r.notification_id = i.notification_id))
                    AND ${eligible.sql} LIMIT 1`,
               )
               .get(

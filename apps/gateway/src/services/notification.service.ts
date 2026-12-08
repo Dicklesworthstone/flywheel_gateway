@@ -1385,6 +1385,7 @@ export function processNotificationDigests(now = new Date()): Notification[] {
   const generated = generateScheduledNotificationDigests({
     now,
     getPreferences,
+    isActionable: operatorNotificationIsActionable,
     persist: persistNotification,
     prune: pruneNotifications,
   });
@@ -1857,6 +1858,7 @@ export function clearNotifications(): void {
   sqlite.query("DELETE FROM gateway_notification_digest_receipts").run();
   sqlite.query("DELETE FROM gateway_notification_source_receipts").run();
   sqlite.query("DELETE FROM gateway_slo_notification_receipts").run();
+  sqlite.query("DELETE FROM gateway_operational_notification_receipts").run();
 }
 
 /**

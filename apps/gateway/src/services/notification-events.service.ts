@@ -1,4 +1,4 @@
-/** Recover operator notifications from durable approval and budget state. */
+/** Recover operator notifications from authoritative, durable attention states. */
 import { sqlite } from "../db/connection";
 import { isAuthEnabled } from "../middleware/auth";
 import type {
@@ -8,7 +8,8 @@ import type {
 import { logger } from "./logger";
 import type { SloEvaluationStatus } from "./slo.service";
 
-type SourceKind = "approval" | "budget" | "slo";
+type OperationalSourceKind = "conflict" | "handoff" | "agent";
+type SourceKind = "approval" | "budget" | "slo" | OperationalSourceKind;
 
 interface SloEventRow {
   id: string;
@@ -66,6 +67,203 @@ interface BudgetRow {
   used_units: number;
   budget_units: number;
   period_end: number;
+}
+
+interface ConflictRow {
+  id: string;
+  conflict_type:
+    | "reservation_overlap"
+    | "git_merge_conflict"
+    | "git_potential_conflict"
+    | "resource_contention"
+    | "deadlock_detected";
+  severity: "info" | "warning" | "error" | "critical";
+  severity_rank: number;
+  project_id: string;
+  agent_count: number;
+  resource_count: number;
+  detected_at: string;
+  previously_notified?: number;
+}
+
+interface HandoffRow {
+  id: string;
+  phase: "pending" | "failed";
+  source_agent_id: string;
+  target_agent_id: string | null;
+  project_id: string;
+  urgency: "low" | "normal" | "high" | "critical";
+  expires_at: string;
+  delivery_status: string | null;
+  created_at: number;
+}
+
+// The same source predicates serve discovery and delayed delivery. JSON is
+// projected defensively so one malformed record cannot poison the whole pass.
+const CONFLICT_SOURCES = `
+  WITH conflicts AS (
+    SELECT key, CASE WHEN json_valid(value_json) THEN value_json ELSE '{}' END AS payload
+    FROM gateway_kv_store WHERE namespace = 'coordination_conflicts'
+  ), sources AS (
+    SELECT key AS id, json_extract(payload, '$.id') AS stored_id,
+      json_extract(payload, '$.type') AS conflict_type,
+      json_extract(payload, '$.severity') AS severity,
+      CASE json_extract(payload, '$.severity')
+        WHEN 'info' THEN 0 WHEN 'warning' THEN 1 WHEN 'error' THEN 2 WHEN 'critical' THEN 3
+        ELSE -1 END AS severity_rank,
+      json_extract(payload, '$.projectId') AS project_id,
+      CASE WHEN json_type(payload, '$.involvedAgents') = 'array'
+        THEN json_array_length(payload, '$.involvedAgents') ELSE 0 END AS agent_count,
+      CASE WHEN json_type(payload, '$.affectedResources') = 'array'
+        THEN json_array_length(payload, '$.affectedResources') ELSE 0 END AS resource_count,
+      json_extract(payload, '$.detectedAt') AS detected_at,
+      json_extract(payload, '$.resolvedAt') AS resolved_at
+    FROM conflicts
+  )
+  SELECT * FROM sources
+  WHERE stored_id = id AND severity_rank >= 0 AND resolved_at IS NULL
+    AND conflict_type IN ('reservation_overlap', 'git_merge_conflict', 'git_potential_conflict',
+      'resource_contention', 'deadlock_detected')
+    AND typeof(project_id) = 'text' AND julianday(detected_at) IS NOT NULL`;
+
+const HANDOFF_SOURCES = `
+  WITH handoffs AS (
+    SELECT id, phase, source_agent_id, target_agent_id, project_id, created_at,
+      CASE WHEN json_valid(record_json) THEN record_json ELSE '{}' END AS payload
+    FROM handoff_records WHERE phase IN ('pending', 'failed')
+  )
+  SELECT id, phase, source_agent_id, target_agent_id, project_id, created_at,
+    json_extract(payload, '$.request.urgency') AS urgency,
+    json_extract(payload, '$.request.expiresAt') AS expires_at,
+    json_extract(payload, '$.deliveryReceipt.status') AS delivery_status
+  FROM handoffs
+  WHERE json_extract(payload, '$.id') = id AND json_extract(payload, '$.phase') = phase
+    AND json_extract(payload, '$.request.urgency') IN ('low', 'normal', 'high', 'critical')`;
+
+function conflictMinimumSeverity(): number {
+  const configuration = sqlite
+    .query<{ severity: string | null }, []>(
+      `SELECT CASE WHEN json_valid(value_json) THEN json_extract(value_json, '$.minSeverity') END AS severity
+       FROM gateway_kv_store WHERE namespace = 'coordination_conflict_config' AND key = 'alerts'`,
+    )
+    .get();
+  switch (configuration?.severity) {
+    case "info":
+      return 0;
+    case "error":
+      return 2;
+    case "critical":
+      return 3;
+    default:
+      return 1;
+  }
+}
+
+function conflictNotification(
+  row: ConflictRow,
+  recipientId: string,
+): CreateNotificationRequest {
+  const labels: Record<ConflictRow["conflict_type"], string> = {
+    reservation_overlap: "File reservation conflict",
+    git_merge_conflict: "Git merge conflict",
+    git_potential_conflict: "Potential Git conflict",
+    resource_contention: "Agents are contending for a resource",
+    deadlock_detected: "Agent coordination deadlock",
+  };
+  return {
+    type: row.previously_notified ? "conflict.escalated" : "conflict.detected",
+    category: "coordination",
+    priority: (
+      {
+        info: "low",
+        warning: "normal",
+        error: "high",
+        critical: "urgent",
+      } as const
+    )[row.severity],
+    title: labels[row.conflict_type],
+    // File paths, diffs, commands and arbitrary source metadata stay in the
+    // authenticated coordination view rather than external delivery payloads.
+    body: `${row.agent_count} agents have an unresolved ${row.severity} conflict affecting ${row.resource_count} resources. Review the conflict before continuing overlapping work.`,
+    recipientId,
+    source: { type: "system", id: row.id, name: "coordination" },
+    link: "/collaboration",
+    metadata: {
+      conflictId: row.id,
+      conflictType: row.conflict_type,
+      severity: row.severity,
+      projectId: row.project_id,
+      detectedAt: row.detected_at,
+    },
+  };
+}
+
+function handoffNotification(
+  row: HandoffRow,
+  recipientId: string,
+): CreateNotificationRequest {
+  const failed = row.phase === "failed";
+  return {
+    type: failed ? "handoff.failed" : "handoff.requested",
+    category: "coordination",
+    priority: failed
+      ? row.delivery_status === "uncertain" || row.urgency === "critical"
+        ? "urgent"
+        : "high"
+      : row.urgency === "critical"
+        ? "urgent"
+        : row.urgency,
+    title: failed
+      ? "A handoff needs recovery"
+      : "A handoff is awaiting acceptance",
+    body: failed
+      ? "A work handoff did not complete. Review its delivery receipt and both agents before retrying; the previous transfer may already have applied changes."
+      : `A work handoff is waiting for acceptance. Review it before ${row.expires_at}.`,
+    recipientId,
+    source: { type: "agent", id: row.source_agent_id },
+    link: "/agents",
+    metadata: {
+      handoffId: row.id,
+      phase: row.phase,
+      projectId: row.project_id,
+      sourceAgentId: row.source_agent_id,
+      ...(row.target_agent_id && { targetAgentId: row.target_agent_id }),
+      ...(!failed && { expiresAt: row.expires_at }),
+    },
+  };
+}
+
+function operationalSourceIsActionable(
+  kind: OperationalSourceKind,
+  sourceId: string,
+  sourceState: string,
+  now: Date,
+): boolean {
+  if (kind === "conflict") {
+    return Boolean(
+      sqlite
+        .query(`SELECT 1 FROM (${CONFLICT_SOURCES}) c
+          WHERE c.id = ? AND c.severity = ? AND c.severity_rank >= ?
+            AND julianday(c.detected_at) <= julianday(?)`)
+        .get(
+          sourceId,
+          sourceState,
+          conflictMinimumSeverity(),
+          now.toISOString(),
+        ),
+    );
+  }
+  if (kind === "handoff") {
+    return Boolean(
+      sqlite
+        .query(`SELECT 1 FROM (${HANDOFF_SOURCES}) h
+          WHERE h.id = ? AND h.phase = ? AND (h.phase = 'failed' OR
+            (typeof(h.expires_at) = 'text' AND julianday(h.expires_at) > julianday(?)))`)
+        .get(sourceId, sourceState, now.toISOString()),
+    );
+  }
+  // Agent incidents are admitted only once their authoritative producer is wired.
+  return false;
 }
 
 let invalidConfiguration: string | undefined;
@@ -161,8 +359,8 @@ function budgetNotification(
 /** Select and persist each notification together with its source receipt under
  * the same write lock. A crash, second worker, inbox deletion or restart cannot
  * lose the event between an in-memory callback and outbox creation, or send a
- * second copy. Pending approvals and current unacknowledged budget alerts are
- * recovered even when they were created while notification delivery was down. */
+ * second copy. Current approvals, budgets, conflicts and handoffs are recovered
+ * even when their producers ran while notification delivery was down. */
 export function generateOperatorNotifications(options: {
   now: Date;
   persist: (request: CreateNotificationRequest, now: Date) => Notification;
@@ -178,6 +376,8 @@ export function generateOperatorNotifications(options: {
          SELECT notification_id FROM gateway_notification_source_receipts
          WHERE recipient_id NOT IN (SELECT value FROM json_each(?1))
          UNION ALL SELECT notification_id FROM gateway_slo_notification_receipts
+         WHERE recipient_id NOT IN (SELECT value FROM json_each(?1))
+         UNION ALL SELECT notification_id FROM gateway_operational_notification_receipts
          WHERE recipient_id NOT IN (SELECT value FROM json_each(?1))
        )`,
     )
@@ -227,7 +427,7 @@ export function generateOperatorNotifications(options: {
             )
             .all(nowSeconds, nowSeconds, nowSeconds, recipientId, limit);
           const record = (
-            kind: SourceKind,
+            kind: "approval" | "budget" | "slo",
             id: string,
             request: CreateNotificationRequest,
           ) => {
@@ -271,6 +471,78 @@ export function generateOperatorNotifications(options: {
             .all(recipientId, limit);
           for (const row of sloEvents)
             record("slo", row.id, sloNotification(row, recipientId));
+          const recordOperational = (
+            kind: OperationalSourceKind,
+            id: string,
+            state: string,
+            request: CreateNotificationRequest,
+          ) => {
+            const notification = options.persist(request, options.now);
+            sqlite
+              .query(`INSERT INTO gateway_operational_notification_receipts
+                (source_kind, source_id, source_state, recipient_id, notification_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)`)
+              .run(
+                kind,
+                id,
+                state,
+                recipientId,
+                notification.id,
+                options.now.getTime(),
+              );
+            result.push(notification);
+          };
+          const conflicts = sqlite
+            .query<ConflictRow, [string, number, string, string, number]>(
+              `SELECT c.*, EXISTS (
+                SELECT 1 FROM gateway_operational_notification_receipts previous
+                WHERE previous.source_kind = 'conflict' AND previous.source_id = c.id
+                  AND previous.recipient_id = ?
+              ) AS previously_notified
+              FROM (${CONFLICT_SOURCES}) c
+              WHERE c.severity_rank >= ? AND julianday(c.detected_at) <= julianday(?)
+                AND NOT EXISTS (
+                  SELECT 1 FROM gateway_operational_notification_receipts r
+                  WHERE r.source_kind = 'conflict' AND r.source_id = c.id AND r.recipient_id = ?
+                    AND CASE r.source_state WHEN 'info' THEN 0 WHEN 'warning' THEN 1
+                      WHEN 'error' THEN 2 WHEN 'critical' THEN 3 ELSE -1 END >= c.severity_rank
+                )
+              ORDER BY c.detected_at, c.id LIMIT ?`,
+            )
+            .all(
+              recipientId,
+              conflictMinimumSeverity(),
+              options.now.toISOString(),
+              recipientId,
+              limit,
+            );
+          for (const row of conflicts)
+            recordOperational(
+              "conflict",
+              row.id,
+              row.severity,
+              conflictNotification(row, recipientId),
+            );
+          const handoffs = sqlite
+            .query<HandoffRow, [string, string, number]>(
+              `SELECT h.* FROM (${HANDOFF_SOURCES}) h
+              WHERE (h.phase = 'failed' OR
+                  (typeof(h.expires_at) = 'text' AND julianday(h.expires_at) > julianday(?)))
+                AND NOT EXISTS (
+                  SELECT 1 FROM gateway_operational_notification_receipts r
+                  WHERE r.source_kind = 'handoff' AND r.source_id = h.id
+                    AND r.source_state = h.phase AND r.recipient_id = ?
+                )
+              ORDER BY h.created_at, h.id LIMIT ?`,
+            )
+            .all(options.now.toISOString(), recipientId, limit);
+          for (const row of handoffs)
+            recordOperational(
+              "handoff",
+              row.id,
+              row.phase,
+              handoffNotification(row, recipientId),
+            );
           return result;
         })
         .immediate();
@@ -289,21 +561,28 @@ export function generateOperatorNotifications(options: {
 }
 
 /** Recheck before external delivery, including after a quiet period or retry.
- * Resolved/expired approvals and acknowledged/obsolete budget warnings should
- * not ask an operator to act on an issue which no longer needs attention. */
+ * Resolved, expired and superseded sources must not ask an operator to act on
+ * an issue which no longer needs attention. */
 export function operatorNotificationIsActionable(
   notificationId: string,
   now: Date,
 ): boolean {
   const receipt = sqlite
     .query<
-      { source_kind: SourceKind; source_id: string; recipient_id: string },
+      {
+        source_kind: SourceKind;
+        source_id: string;
+        source_state: string | null;
+        recipient_id: string;
+      },
       [string]
     >(
-      `SELECT source_kind, source_id, recipient_id
+      `SELECT source_kind, source_id, NULL AS source_state, recipient_id
        FROM gateway_notification_source_receipts WHERE notification_id = ?1
-       UNION ALL SELECT 'slo', event_id, recipient_id
-       FROM gateway_slo_notification_receipts WHERE notification_id = ?1 LIMIT 1`,
+       UNION ALL SELECT 'slo', event_id, NULL, recipient_id
+       FROM gateway_slo_notification_receipts WHERE notification_id = ?1
+       UNION ALL SELECT source_kind, source_id, source_state, recipient_id
+       FROM gateway_operational_notification_receipts WHERE notification_id = ?1 LIMIT 1`,
     )
     .get(notificationId);
   if (!receipt) {
@@ -320,6 +599,18 @@ export function operatorNotificationIsActionable(
   }
   if (!getOperatorNotificationRecipients().includes(receipt.recipient_id))
     return false;
+  if (
+    receipt.source_kind === "conflict" ||
+    receipt.source_kind === "handoff" ||
+    receipt.source_kind === "agent"
+  ) {
+    return operationalSourceIsActionable(
+      receipt.source_kind,
+      receipt.source_id,
+      receipt.source_state ?? "",
+      now,
+    );
+  }
   if (receipt.source_kind === "slo") {
     return Boolean(
       sqlite

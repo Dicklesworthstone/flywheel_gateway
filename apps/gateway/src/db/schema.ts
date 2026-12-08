@@ -2276,6 +2276,32 @@ export const gatewayNotificationSourceReceipts = sqliteTable(
   ],
 );
 
+/** Operational attention states retain their own audience and deduplication evidence. */
+export const gatewayOperationalNotificationReceipts = sqliteTable(
+  "gateway_operational_notification_receipts",
+  {
+    sourceKind: text("source_kind").notNull(),
+    sourceId: text("source_id").notNull(),
+    sourceState: text("source_state").notNull(),
+    recipientId: text("recipient_id").notNull(),
+    notificationId: text("notification_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [
+        table.sourceKind,
+        table.sourceId,
+        table.sourceState,
+        table.recipientId,
+      ],
+    }),
+    uniqueIndex(
+      "gateway_operational_notification_receipts_notification_idx",
+    ).on(table.notificationId),
+  ],
+);
+
 /** Written before invoking the external CLI; unresolved commands are never replayed automatically. */
 export const brMutationIntents = sqliteTable(
   "br_mutation_intents",

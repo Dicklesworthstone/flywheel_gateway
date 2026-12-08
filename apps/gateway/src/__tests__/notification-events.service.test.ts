@@ -1,8 +1,18 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { HandoffContext } from "@flywheel/shared/types";
+import nodemailer from "nodemailer";
 import { sqlite } from "../db/connection";
 import { recordAgentUsage } from "../services/agent-cost.service";
 import { encryptChannelConfig } from "../services/alert-channel.service";
@@ -19,7 +29,22 @@ import {
   getBudgetAlerts,
   updateBudget,
 } from "../services/budget.service";
+import {
+  _evictConflictCacheForTesting,
+  clearConflictState,
+  detectResourceContention,
+  recordResourceAccess,
+  resolveConflict,
+  updateAlertConfig,
+} from "../services/conflict.service";
 import { upsertRateCard } from "../services/cost-tracker.service";
+import {
+  _clearAllHandoffs,
+  acceptHandoff,
+  cancelHandoff,
+  failHandoff,
+  initiateHandoff,
+} from "../services/handoff.service";
 import {
   clearNotifications,
   clearPreferences,
@@ -55,6 +80,8 @@ const envKeys = [
   "JWT_SECRET",
   "GATEWAY_NOTIFICATION_RECIPIENTS",
   "ALERT_CHANNEL_ENCRYPTION_KEY",
+  "SMTP_HOST",
+  "SMTP_FROM",
 ] as const;
 const saved = new Map<string, string | undefined>();
 const approvalIds: string[] = [];
@@ -117,11 +144,73 @@ async function budget() {
   return { ...created, projectId };
 }
 
+function conflict() {
+  const projectId = crypto.randomUUID();
+  for (const agentId of ["source-agent", "target-agent"]) {
+    recordResourceAccess({
+      projectId,
+      resourceId: "/secret-file-path/config.ts",
+      agentId,
+      accessType: "write",
+      timestamp: new Date(),
+    });
+  }
+  return detectResourceContention(projectId)[0]!;
+}
+
+function handoffContext(): HandoffContext {
+  return {
+    taskDescription: "secret-task-description",
+    currentPhase: "implementing",
+    progressPercentage: 50,
+    startedAt: new Date(),
+    filesModified: [],
+    filesCreated: ["/secret-file-path/config.ts"],
+    filesDeleted: [],
+    uncommittedChanges: [],
+    decisionsMade: [],
+    conversationSummary: "secret-conversation",
+    keyPoints: [],
+    userRequirements: [],
+    constraints: [],
+    workingMemory: { token: "secret-memory-value" },
+    hypotheses: [],
+    todoItems: [],
+    environmentSnapshot: {
+      workingDirectory: "/secret-working-directory",
+      gitBranch: "main",
+      gitCommit: "test-commit",
+      uncommittedFiles: [],
+      envVars: {},
+    },
+  };
+}
+
+async function handoff() {
+  const result = await initiateHandoff({
+    sourceAgentId: "source-agent",
+    targetAgentId: "target-agent",
+    projectId: "notification-handoff-project",
+    reason: "session_limit",
+    urgency: "high",
+    context: handoffContext(),
+    resourceManifest: {
+      fileReservations: [],
+      checkpoints: [],
+      pendingMessages: [],
+      activeSubscriptions: [],
+    },
+  });
+  expect(result.success).toBe(true);
+  return { id: result.handoffId!, expiresAt: result.expiresAt! };
+}
+
 function webhookPreferences(recipientId = "operator") {
   updatePreferences(recipientId, {
     categories: {
       security: { channels: ["in_app", "webhook"] },
       costs: { channels: ["in_app", "webhook"] },
+      coordination: { channels: ["in_app", "webhook"] },
     },
     channelConfig: { webhook: { url: "https://93.184.216.34/notifications" } },
   });
@@ -136,6 +225,8 @@ beforeEach(async () => {
   originalFetch = globalThis.fetch;
   clearNotifications();
   clearPreferences();
+  clearConflictState();
+  _clearAllHandoffs();
   sqlite
     .query(`INSERT INTO agents (id, repo_url, task, model, status, created_at, updated_at)
     VALUES ('notification-event-agent', 'https://example.com/test', 'Operator event test', 'notification-event-model', 'idle', unixepoch(), unixepoch())
@@ -163,6 +254,8 @@ afterEach(async () => {
     .run();
   clearNotifications();
   clearPreferences();
+  clearConflictState();
+  _clearAllHandoffs();
   for (const key of envKeys) {
     const value = saved.get(key);
     if (value === undefined) delete process.env[key];
@@ -171,6 +264,293 @@ afterEach(async () => {
 });
 
 describe("Production operator notification sources", () => {
+  test("stored resource contention reaches the inbox and delivery worker once without exposing paths", async () => {
+    const source = conflict();
+    _evictConflictCacheForTesting();
+    webhookPreferences();
+    const send = mock(async () => new Response("accepted"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    const work = await processNotificationWork();
+    expect(work.operatorNotificationsGenerated).toBe(1);
+    expect(work.sent).toBe(1);
+    const notification = getNotifications({ recipientId: "operator" })
+      .notifications[0]!;
+    expect(notification.type).toBe("conflict.detected");
+    expect(notification.link).toBe("/collaboration");
+    expect(notification.metadata?.["conflictId"]).toBe(source.id);
+    expect(notification.deliveries?.webhook?.status).toBe("sent");
+    expect(JSON.stringify(notification)).not.toContain("secret-");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(deleteNotification("operator", notification.id)).toBe(true);
+    expect(processOperatorNotifications()).toEqual([]);
+    expect((await processNotificationWork()).sent).toBe(0);
+  });
+
+  test("conflict severity policy and escalation replace obsolete queued alerts without duplicates", async () => {
+    const source = conflict();
+    webhookPreferences();
+    updateAlertConfig({ minSeverity: "error" });
+    expect(processOperatorNotifications()).toEqual([]);
+    const severity = sqlite.query(
+      "UPDATE gateway_kv_store SET value_json = json_set(value_json, '$.severity', ?) WHERE namespace = 'coordination_conflicts' AND key = ?",
+    );
+    severity.run("error", source.id);
+    const first = processOperatorNotifications()[0]!;
+    expect(first.priority).toBe("high");
+    severity.run("critical", source.id);
+    const send = mock(async () => new Response("accepted"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    const work = await processNotificationWork();
+    expect(work.operatorNotificationsGenerated).toBe(1);
+    expect(work.cancelled).toBe(1);
+    expect(work.sent).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    const escalation = getNotifications({
+      recipientId: "operator",
+    }).notifications.find((item) => item.type === "conflict.escalated")!;
+    expect(escalation.priority).toBe("urgent");
+    expect(
+      getNotification("operator", first.id)?.deliveries?.webhook?.status,
+    ).toBe("cancelled");
+    expect(processOperatorNotifications()).toEqual([]);
+    severity.run("warning", source.id);
+    updateAlertConfig({ minSeverity: "warning" });
+    expect(processOperatorNotifications()).toEqual([]);
+  });
+
+  test("a real pending handoff reaches email through the durable worker without its context", async () => {
+    const source = await handoff();
+    process.env["SMTP_HOST"] = "smtp.example.com";
+    process.env["SMTP_FROM"] = "gateway@example.com";
+    updatePreferences("operator", {
+      categories: { coordination: { channels: ["in_app", "email"] } },
+      channelConfig: { email: { address: "operator@example.com" } },
+    });
+    const send = mock(async (_message: unknown) => ({
+      messageId: "coordination-email",
+      accepted: ["operator@example.com"],
+      rejected: [],
+      pending: [],
+      response: "250 accepted",
+    }));
+    const transport = spyOn(nodemailer, "createTransport").mockReturnValue({
+      sendMail: send,
+      close: () => {},
+    } as ReturnType<typeof nodemailer.createTransport>);
+    try {
+      const work = await processNotificationWork();
+      expect(work.operatorNotificationsGenerated).toBe(1);
+      expect(work.sent).toBe(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      const notification = getNotifications({ recipientId: "operator" })
+        .notifications[0]!;
+      expect(notification.type).toBe("handoff.requested");
+      expect(notification.metadata?.["handoffId"]).toBe(source.id);
+      expect(notification.link).toBe("/agents");
+      expect(notification.deliveries?.email?.status).toBe("sent");
+      expect(JSON.stringify(notification)).not.toContain("secret-");
+      expect(JSON.stringify(send.mock.calls)).not.toContain("secret-");
+      expect((await processNotificationWork()).sent).toBe(0);
+    } finally {
+      transport.mockRestore();
+    }
+  });
+
+  test.each([
+    "accepted",
+    "cancelled",
+    "expired",
+  ] as const)("a queued handoff request is suppressed after it is %s", async (condition) => {
+    const source = await handoff();
+    webhookPreferences();
+    const notification = processOperatorNotifications()[0]!;
+    if (condition === "accepted") {
+      expect(
+        (
+          await acceptHandoff({
+            handoffId: source.id,
+            receivingAgentId: "target-agent",
+          })
+        ).success,
+      ).toBe(true);
+    } else if (condition === "cancelled") {
+      expect(
+        (await cancelHandoff({ handoffId: source.id, agentId: "source-agent" }))
+          .success,
+      ).toBe(true);
+    }
+    const now =
+      condition === "expired"
+        ? new Date(source.expiresAt.getTime() + 1)
+        : new Date();
+    const send = mock(async () => new Response("unexpected"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    const work = await processNotificationWork({ now });
+    expect(work.operatorNotificationsGenerated).toBe(0);
+    expect(work.cancelled).toBe(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      getNotification("operator", notification.id)?.deliveries?.webhook?.status,
+    ).toBe("cancelled");
+  });
+
+  test("failed handoff recovery is announced once even after its acceptance deadline", async () => {
+    const source = await handoff();
+    webhookPreferences();
+    const pending = processOperatorNotifications()[0]!;
+    await acceptHandoff({
+      handoffId: source.id,
+      receivingAgentId: "target-agent",
+    });
+    await failHandoff({
+      handoffId: source.id,
+      errorCode: "HANDOFF_INTERRUPTED",
+      errorMessage: "secret-transfer-error",
+      recoverable: false,
+    });
+    const now = new Date(source.expiresAt.getTime() + 1);
+    const send = mock(async () => new Response("accepted"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    const work = await processNotificationWork({ now });
+    expect(work.operatorNotificationsGenerated).toBe(1);
+    expect(work.cancelled).toBe(1);
+    expect(work.sent).toBe(1);
+    const failure = getNotifications({
+      recipientId: "operator",
+    }).notifications.find((item) => item.type === "handoff.failed")!;
+    expect(failure.metadata?.["phase"]).toBe("failed");
+    expect(failure.priority).toBe("high");
+    expect(JSON.stringify(failure)).not.toContain("secret-");
+    expect(
+      getNotification("operator", pending.id)?.deliveries?.webhook?.status,
+    ).toBe("cancelled");
+    expect(
+      (await processNotificationWork({ now })).operatorNotificationsGenerated,
+    ).toBe(0);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  test("coordination sources require the configured operator audience and its category preferences", async () => {
+    conflict();
+    process.env["JWT_SECRET"] = "test-auth-enabled";
+    delete process.env["GATEWAY_NOTIFICATION_RECIPIENTS"];
+    webhookPreferences("scoped-user");
+    expect(processOperatorNotifications()).toEqual([]);
+    process.env["GATEWAY_NOTIFICATION_RECIPIENTS"] = "operator,second";
+    webhookPreferences();
+    webhookPreferences("second");
+    updatePreferences("operator", {
+      categories: { coordination: { enabled: false } },
+    });
+    updatePreferences("second", {
+      categories: { coordination: { minPriority: "high" } },
+    });
+    const generated = processOperatorNotifications();
+    expect(generated.map((item) => item.recipientId)).toEqual([
+      "operator",
+      "second",
+    ]);
+    expect(generated.every((item) => item.channels.length === 0)).toBe(true);
+    expect(
+      getNotifications({ recipientId: "scoped-user" }).notifications,
+    ).toEqual([]);
+    const send = mock(async () => new Response("unexpected"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    expect((await processNotificationWork()).sent).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test("operational receipts, inbox rows and external jobs roll back as one transaction", async () => {
+    conflict();
+    await handoff();
+    sqlite.exec(
+      "CREATE TRIGGER fail_coordination_receipt BEFORE INSERT ON gateway_operational_notification_receipts WHEN NEW.recipient_id = 'broken-coordination-operator' BEGIN SELECT RAISE(ABORT, 'test disk failure'); END;",
+    );
+    process.env["GATEWAY_NOTIFICATION_RECIPIENTS"] =
+      "broken-coordination-operator";
+    webhookPreferences("broken-coordination-operator");
+    expect(processOperatorNotifications()).toEqual([]);
+    expect(
+      getNotifications({ recipientId: "broken-coordination-operator" })
+        .notifications,
+    ).toEqual([]);
+    expect(
+      sqlite
+        .query("SELECT COUNT(*) AS count FROM gateway_notification_deliveries")
+        .get(),
+    ).toEqual({ count: 0 });
+    process.env["GATEWAY_NOTIFICATION_RECIPIENTS"] = "operator";
+    expect(processOperatorNotifications()).toHaveLength(2);
+    expect(processOperatorNotifications()).toEqual([]);
+  });
+
+  test.each([
+    false,
+    true,
+  ])("coordination digests suppress obsolete inputs and preserve operator provenance (resolved: %s)", async (resolved) => {
+    const source = conflict();
+    const now = new Date();
+    const due = new Date(now.getTime() + 60_000);
+    webhookPreferences();
+    updatePreferences("operator", {
+      defaultChannels: ["webhook"],
+      categories: { coordination: { channels: ["in_app"] } },
+      digest: {
+        enabled: true,
+        frequency: "daily",
+        timeOfDay: due.toISOString().slice(11, 16),
+        timezone: "UTC",
+      },
+    });
+    const notification = processOperatorNotifications(now)[0]!;
+    if (resolved)
+      resolveConflict(source.id, { type: "manual", description: "Resolved" });
+    const digests = processNotificationDigests(due);
+    if (resolved) {
+      expect(digests).toEqual([]);
+      expect(
+        sqlite
+          .query(
+            "SELECT 1 FROM gateway_notification_digest_items WHERE notification_id = ?",
+          )
+          .get(notification.id),
+      ).toBeNull();
+    } else {
+      expect(digests).toHaveLength(1);
+      const digest = digests[0]!;
+      expect(digest.metadata?.["digest"]).toMatchObject({
+        operatorScoped: true,
+        count: 1,
+      });
+      // Membership retention cannot strip the summary's operator provenance.
+      sqlite
+        .query(
+          "DELETE FROM gateway_notification_digest_items WHERE notification_id = ?",
+        )
+        .run(notification.id);
+      sqlite
+        .query("DELETE FROM gateway_notifications WHERE id = ?")
+        .run(notification.id);
+      process.env["GATEWAY_NOTIFICATION_RECIPIENTS"] = "";
+      const send = mock(async () => new Response("unexpected"));
+      globalThis.fetch = send as unknown as typeof fetch;
+      expect((await processNotificationWork({ now: due })).cancelled).toBe(1);
+      expect(send).not.toHaveBeenCalled();
+    }
+  });
+
+  test("bounded discovery skips malformed records and drains a backlog without repeating earlier sources", () => {
+    for (let index = 0; index < 25; index++) conflict();
+    sqlite
+      .query(
+        "INSERT INTO gateway_kv_store (namespace, key, value_json, updated_at) VALUES ('coordination_conflicts', 'malformed-notification-source', '{', 0)",
+      )
+      .run();
+    expect(processOperatorNotifications()).toHaveLength(20);
+    expect(processOperatorNotifications()).toHaveLength(5);
+    expect(processOperatorNotifications()).toEqual([]);
+  });
+
   test("real approval creation reaches the outbox and worker without exposing commands", async () => {
     const request = await approval();
     webhookPreferences();
@@ -586,7 +966,7 @@ describe("Production operator notification sources", () => {
     }
   });
 
-  test("fresh processes recover a durable source, race safely and retain receipts after deletion", async () => {
+  test("fresh processes recover approval, conflict and handoff sources, race safely and retain receipts after deletion", async () => {
     const directory = await mkdtemp(
       join(tmpdir(), "flywheel-operator-events-"),
     );
@@ -599,6 +979,14 @@ describe("Production operator notification sources", () => {
       "../services/approval.service.ts",
       import.meta.url,
     ).href;
+    const conflictUrl = new URL(
+      "../services/conflict.service.ts",
+      import.meta.url,
+    ).href;
+    const handoffUrl = new URL(
+      "../services/handoff.service.ts",
+      import.meta.url,
+    ).href;
     const run = async (source: string) => {
       const child = Bun.spawn([process.execPath, "--eval", source], {
         env: {
@@ -609,6 +997,8 @@ describe("Production operator notification sources", () => {
           DB_AUTO_MIGRATE: "1",
           NOTIFICATION_SERVICE_URL: serviceUrl,
           APPROVAL_SERVICE_URL: approvalUrl,
+          CONFLICT_SERVICE_URL: conflictUrl,
+          HANDOFF_SERVICE_URL: handoffUrl,
           GATEWAY_NOTIFICATION_RECIPIENTS: "operator",
         },
         stdout: "pipe",
@@ -626,9 +1016,20 @@ describe("Production operator notification sources", () => {
     await run(`
       const approval = await import(process.env.APPROVAL_SERVICE_URL);
       const service = await import(process.env.NOTIFICATION_SERVICE_URL);
-      service.updatePreferences('operator', { categories: { security: { channels: ['in_app'] } } });
+      const conflict = await import(process.env.CONFLICT_SERVICE_URL);
+      const handoff = await import(process.env.HANDOFF_SERVICE_URL);
+      service.updatePreferences('operator', { categories: { security: { channels: ['in_app'] }, coordination: { channels: ['in_app'] } } });
       const source = await approval.createApprovalRequest({ agentId: 'agent', sessionId: 'session', workspaceId: 'workspace', rule: ${JSON.stringify(rule)}, operation: { type: 'execution', description: 'review' } });
-      console.log(JSON.stringify({ id: source.id }));
+      for (const agentId of ['first-agent', 'second-agent']) {
+        conflict.recordResourceAccess({ projectId: 'restart-project', resourceId: 'secret-resource', agentId, accessType: 'write', timestamp: new Date() });
+      }
+      const detected = conflict.detectResourceContention('restart-project')[0];
+      if (!detected) throw new Error('Conflict source was not persisted');
+      const context = ${JSON.stringify(handoffContext())};
+      context.startedAt = new Date(context.startedAt);
+      const transfer = await handoff.initiateHandoff({ sourceAgentId: 'first-agent', targetAgentId: 'second-agent', projectId: 'restart-project', reason: 'session_limit', context, resourceManifest: { fileReservations: [], checkpoints: [], pendingMessages: [], activeSubscriptions: [] } });
+      if (!transfer.success) throw new Error('Handoff source was not persisted');
+      console.log(JSON.stringify({ approvalId: source.id, conflictId: detected.id, handoffId: transfer.handoffId }));
     `);
     const processSource = `
       const service = await import(process.env.NOTIFICATION_SERVICE_URL);
@@ -636,10 +1037,11 @@ describe("Production operator notification sources", () => {
     `;
     const results = await Promise.all([run(processSource), run(processSource)]);
     const ids = results.flat();
-    expect(ids).toHaveLength(1);
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(3);
     const remaining = await run(`
       const service = await import(process.env.NOTIFICATION_SERVICE_URL);
-      service.deleteNotification('operator', ${JSON.stringify(ids[0])});
+      for (const id of ${JSON.stringify(ids)}) service.deleteNotification('operator', id);
       console.log(JSON.stringify(service.processOperatorNotifications()));
     `);
     expect(remaining).toEqual([]);
