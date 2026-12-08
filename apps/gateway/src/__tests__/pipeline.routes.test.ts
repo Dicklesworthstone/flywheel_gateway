@@ -6804,6 +6804,13 @@ describe("Durable sub-pipeline recovery", () => {
       expect(childIds(child.id)).toEqual([]);
       expect(existsSync(markerPath)).toBe(false);
       expect(snapshot(run.id)["subPipelines"]).toBeUndefined();
+      expect(
+        sqlite
+          .query(
+            "SELECT json_extract(value_json, '$.admittedRuns') AS count FROM gateway_kv_store WHERE namespace = 'pipeline_run_admission' AND key = ?",
+          )
+          .get(run.id),
+      ).toEqual({ count: 1 });
     } finally {
       sqlite.exec("DROP TRIGGER reject_sub_pipeline_admission");
     }
@@ -6853,6 +6860,13 @@ describe("Durable sub-pipeline recovery", () => {
     expect(readFileSync(markerPath, "utf8")).toBe("first|");
     expect(childIds(child.id)).toEqual([childId]);
     expect(snapshot(run.id)["subPipelines"]['["child"]']).toEqual(receipt);
+    expect(
+      sqlite
+        .query(
+          "SELECT json_extract(value_json, '$.admittedRuns') AS count FROM gateway_kv_store WHERE namespace = 'pipeline_run_admission' AND key = ?",
+        )
+        .get(run.id),
+    ).toEqual({ count: 2 });
   });
 
   test("a completed child is consumed after interruption before the parent records its result", async () => {
@@ -7285,7 +7299,7 @@ describe("Durable sub-pipeline recovery", () => {
         for (const userId of ["alice", "bob"])
           if (!p.submitApproval(saved.childId, "gate", {userId,decision:"approved",timestamp:new Date()})) throw new Error("Vote rejected");
         await waitFor(() => run.status !== "running");
-        console.log(JSON.stringify({status:run.status,child:run.context.child_result,count:sqlite.query("SELECT COUNT(*) AS n FROM pipeline_runs WHERE pipeline_id = ?").get(saved.childPipelineId).n}));
+        console.log(JSON.stringify({status:run.status,child:run.context.child_result,count:sqlite.query("SELECT COUNT(*) AS n FROM pipeline_runs WHERE pipeline_id = ?").get(saved.childPipelineId).n,budget:sqlite.query("SELECT json_extract(value_json, '$.admittedRuns') AS count FROM gateway_kv_store WHERE namespace = 'pipeline_run_admission' AND key = ?").get(run.id).count}));
         process.exit(0);
       `,
         ],
@@ -7305,6 +7319,7 @@ describe("Durable sub-pipeline recovery", () => {
           context: { finished: true },
         },
         count: 1,
+        budget: 2,
       });
       expect(readFileSync(markerPath, "utf8")).toBe("once|");
     } finally {
@@ -7315,6 +7330,380 @@ describe("Durable sub-pipeline recovery", () => {
       await ownerErrors;
     }
   }, 30000);
+});
+
+describe("Bounded sub-pipeline admission", () => {
+  function invoke(
+    pipelineId: string,
+    id = "child",
+    detached = false,
+  ): CreatePipelineInput["steps"][number] {
+    return {
+      id,
+      name: id,
+      type: "sub_pipeline",
+      config: {
+        type: "sub_pipeline",
+        config: {
+          pipelineId,
+          inputs: {},
+          outputVariable: `${id}_result`,
+          waitForCompletion: !detached,
+        },
+      },
+    };
+  }
+
+  function guardFixtureRecursion(): void {
+    // Keep the pre-fix regression finite; this trigger is only a fixture fuse,
+    // not the production admission bound whose behavior these tests require.
+    sqlite.exec(`CREATE TEMP TRIGGER bound_recursive_fixture BEFORE INSERT ON pipeline_runs
+      WHEN (SELECT COUNT(*) FROM pipeline_runs) >= 4
+      BEGIN SELECT RAISE(ABORT, 'recursive fixture limit'); END`);
+  }
+
+  function gate(): CreatePipelineInput["steps"][number] {
+    return {
+      id: "gate",
+      name: "Continue?",
+      type: "approval",
+      config: {
+        type: "approval",
+        config: { approvers: ["operator"], message: "Continue?" },
+      },
+    };
+  }
+
+  function approve(runId: string): void {
+    expect(
+      submitApproval(runId, "gate", {
+        userId: "operator",
+        decision: "approved",
+        timestamp: new Date(),
+      }),
+    ).toBe(true);
+  }
+
+  function childIds(pipelineId: string): string[] {
+    return (
+      sqlite
+        .query("SELECT id FROM pipeline_runs WHERE pipeline_id = ?")
+        .all(pipelineId) as Array<{ id: string }>
+    ).map((row) => row.id);
+  }
+
+  function admittedRuns(runId: string): number {
+    return (
+      sqlite
+        .query(
+          "SELECT json_extract(value_json, '$.admittedRuns') AS count FROM gateway_kv_store WHERE namespace = 'pipeline_run_admission' AND key = ?",
+        )
+        .get(runId) as { count: number }
+    ).count;
+  }
+
+  function remainingAdmission(runId: string): void {
+    // Model an existing root whose earlier, completed descendants were deleted.
+    // Its durable counter still has only one remaining admission.
+    sqlite
+      .query(
+        "UPDATE gateway_kv_store SET value_json = json_set(value_json, '$.admittedRuns', 255) WHERE namespace = 'pipeline_run_admission' AND key = ?",
+      )
+      .run(runId);
+  }
+
+  test("rejects direct recursion before admitting a second run", async () => {
+    const pipeline = createPipeline(
+      executionPipeline([markerStep("placeholder")]),
+    );
+    updatePipeline(pipeline.id, { steps: [invoke(pipeline.id)] });
+    guardFixtureRecursion();
+    try {
+      const run = await runPipeline(pipeline.id);
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      expect(
+        sqlite.query("SELECT COUNT(*) AS count FROM pipeline_runs").get(),
+      ).toEqual({ count: 1 });
+      expect(run.status).toBe("failed");
+      expect(run.error?.code).toBe("RECURSIVE_PIPELINE");
+    } finally {
+      sqlite.exec("DROP TRIGGER bound_recursive_fixture");
+    }
+  });
+
+  test("rejects an indirect cycle even when its final invocation is detached", async () => {
+    const first = createPipeline(
+      executionPipeline([markerStep("placeholder")]),
+    );
+    const second = createPipeline(
+      executionPipeline([invoke(first.id, "back", true)]),
+    );
+    updatePipeline(first.id, { steps: [invoke(second.id)] });
+    guardFixtureRecursion();
+    try {
+      const run = await runPipeline(first.id);
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      const children = sqlite
+        .query("SELECT id FROM pipeline_runs WHERE pipeline_id = ?")
+        .all(second.id) as Array<{ id: string }>;
+      expect(
+        sqlite.query("SELECT COUNT(*) AS count FROM pipeline_runs").get(),
+      ).toEqual({ count: 2 });
+      expect(children).toHaveLength(1);
+      expect(getRun(children[0]!.id)?.error?.code).toBe("RECURSIVE_PIPELINE");
+      expect(run.status).toBe("failed");
+    } finally {
+      sqlite.exec("DROP TRIGGER bound_recursive_fixture");
+    }
+  });
+
+  test("allows repeated sibling invocations while charging each admission once", async () => {
+    const child = createPipeline(executionPipeline([markerStep("finished")]));
+    const parent = createPipeline(
+      executionPipeline([
+        invoke(child.id, "first"),
+        invoke(child.id, "second"),
+      ]),
+    );
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(
+      () => storedTaskState(run.id).executionSettled === true,
+    );
+    expect(run.status).toBe("completed");
+    expect(childIds(child.id)).toHaveLength(2);
+    expect(admittedRuns(run.id)).toBe(3);
+  });
+
+  test("caps a real nested workflow at 32 runs before launching its deepest child", async () => {
+    const leaf = createPipeline(
+      executionPipeline([markerStep("must_not_run")]),
+    );
+    let root = leaf;
+    for (let index = 0; index < 32; index += 1) {
+      root = createPipeline(executionPipeline([invoke(root.id)]));
+    }
+    const run = await runPipeline(root.id);
+    const deadline = Date.now() + 8000;
+    while (storedTaskState(run.id).executionSettled !== true) {
+      if (Date.now() >= deadline)
+        throw new Error("Nested workflow did not settle");
+      await Bun.sleep(5);
+    }
+    expect(
+      sqlite.query("SELECT COUNT(*) AS count FROM pipeline_runs").get(),
+    ).toEqual({ count: 32 });
+    expect(childIds(leaf.id)).toEqual([]);
+    expect(
+      sqlite
+        .query(
+          "SELECT COUNT(*) AS count FROM pipeline_runs WHERE error_code = 'PIPELINE_DEPTH_LIMIT'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
+    expect(admittedRuns(run.id)).toBe(32);
+    expect(run.status).toBe("failed");
+  }, 10000);
+
+  test("shares the durable remaining admission across parallel branches after cache reload", async () => {
+    const child = createPipeline(executionPipeline([markerStep("finished")]));
+    const parent = createPipeline(
+      executionPipeline([
+        gate(),
+        {
+          id: "both",
+          name: "Both children",
+          type: "parallel",
+          config: { type: "parallel", config: { steps: ["first", "second"] } },
+        },
+        invoke(child.id, "first"),
+        invoke(child.id, "second"),
+      ]),
+    );
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(() => run.steps[0]?.approvals !== undefined);
+    expect(pauseRun(run.id)?.status).toBe("paused");
+    await waitForPipeline(
+      () => storedTaskState(run.id).executionSettled === true,
+    );
+    remainingAdmission(run.id);
+    _evictPipelineCacheForTesting();
+    const resumed = (await resumeRun(run.id))!;
+    await waitForPipeline(() => resumed.steps[0]?.status === "running");
+    approve(run.id);
+    await waitForPipeline(
+      () => storedTaskState(run.id).executionSettled === true,
+    );
+    expect(childIds(child.id)).toHaveLength(1);
+    expect(admittedRuns(run.id)).toBe(256);
+    expect(resumed.status).toBe("failed");
+    expect(resumed.error?.code).toBe("PIPELINE_TREE_LIMIT");
+  });
+
+  test("retains the admission budget after a completed detached root is deleted", async () => {
+    const grandchild = createPipeline(
+      executionPipeline([markerStep("finished")]),
+    );
+    const child = createPipeline(
+      executionPipeline([
+        gate(),
+        invoke(grandchild.id, "first"),
+        invoke(grandchild.id, "second"),
+      ]),
+    );
+    const root = createPipeline(
+      executionPipeline([invoke(child.id, "detached", true)]),
+    );
+    const run = await runPipeline(root.id);
+    await waitForPipeline(
+      () =>
+        storedTaskState(run.id).executionSettled === true &&
+        childIds(child.id).length === 1,
+    );
+    const childId = childIds(child.id)[0]!;
+    await waitForPipeline(
+      () => getRun(childId)?.steps[0]?.approvals !== undefined,
+    );
+    remainingAdmission(run.id);
+    const response = await app.request(`/pipelines/${root.id}`, {
+      method: "DELETE",
+    });
+    expect(response.status).toBe(200);
+    expect(getRun(run.id)).toBeUndefined();
+    approve(childId);
+    await waitForPipeline(
+      () => storedTaskState(childId).executionSettled === true,
+    );
+    expect(childIds(grandchild.id)).toHaveLength(1);
+    expect(admittedRuns(run.id)).toBe(256);
+    expect(getRun(childId)?.error?.code).toBe("PIPELINE_TREE_LIMIT");
+  });
+
+  test("resumes an already admitted legacy child without fabricating a new budget", async () => {
+    const child = createPipeline(
+      executionPipeline([gate(), markerStep("finished")]),
+    );
+    const parent = createPipeline(executionPipeline([invoke(child.id)]));
+    const run = await runPipeline(parent.id);
+    await waitForPipeline(
+      () =>
+        childIds(child.id).length === 1 &&
+        getRun(childIds(child.id)[0]!)?.steps[0]?.approvals !== undefined,
+    );
+    const childId = childIds(child.id)[0]!;
+    expect(pauseRun(run.id)?.status).toBe("paused");
+    await waitForPipeline(
+      () => storedTaskState(run.id).executionSettled === true,
+    );
+    // This is the receipt shape written before admission ancestry existed.
+    for (const id of [run.id, childId]) {
+      const row = sqlite
+        .query(
+          "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+        )
+        .get(id) as { execution_state: string };
+      const state = JSON.parse(row.execution_state);
+      delete state.tree;
+      if (state.parentInvocation) delete state.parentInvocation.tree;
+      for (const receipt of Object.values(state.subPipelines ?? {}))
+        delete (receipt as { tree?: unknown }).tree;
+      sqlite
+        .query(
+          "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+        )
+        .run(JSON.stringify(state), id);
+    }
+    sqlite
+      .query(
+        "DELETE FROM gateway_kv_store WHERE namespace = 'pipeline_run_admission' AND key = ?",
+      )
+      .run(run.id);
+    _evictPipelineCacheForTesting();
+    const resumed = (await resumeRun(run.id))!;
+    await waitForPipeline(
+      () => getRun(childId)?.steps[0]?.status === "running",
+    );
+    approve(childId);
+    await waitForPipeline(
+      () => storedTaskState(run.id).executionSettled === true,
+    );
+    expect(resumed.status).toBe("completed");
+    expect(childIds(child.id)).toEqual([childId]);
+    expect(
+      sqlite
+        .query(
+          "SELECT key FROM gateway_kv_store WHERE namespace = 'pipeline_run_admission' AND key = ?",
+        )
+        .get(run.id),
+    ).toBeNull();
+  });
+
+  for (const problem of [
+    "missing",
+    "malformed",
+    "wrong root",
+    "invalid ancestry",
+    "missing ancestry",
+  ] as const) {
+    test(`refuses new child work with ${problem} admission evidence`, async () => {
+      const child = createPipeline(
+        executionPipeline([markerStep("must_not_run")]),
+      );
+      const parent = createPipeline(
+        executionPipeline([gate(), invoke(child.id)]),
+      );
+      const run = await runPipeline(parent.id);
+      await waitForPipeline(() => run.steps[0]?.approvals !== undefined);
+      expect(pauseRun(run.id)?.status).toBe("paused");
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      if (problem === "missing") {
+        sqlite
+          .query(
+            "DELETE FROM gateway_kv_store WHERE namespace = 'pipeline_run_admission' AND key = ?",
+          )
+          .run(run.id);
+      } else if (problem === "malformed") {
+        sqlite
+          .query(
+            "UPDATE gateway_kv_store SET value_json = '{invalid' WHERE namespace = 'pipeline_run_admission' AND key = ?",
+          )
+          .run(run.id);
+      } else if (problem === "wrong root") {
+        sqlite
+          .query(
+            "UPDATE gateway_kv_store SET value_json = json_set(value_json, '$.rootPipelineId', 'another-root') WHERE namespace = 'pipeline_run_admission' AND key = ?",
+          )
+          .run(run.id);
+      } else if (problem === "invalid ancestry") {
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET execution_state = json_set(execution_state, '$.tree.ancestry', 'corrupt') WHERE run_id = ?",
+          )
+          .run(run.id);
+      } else {
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET execution_state = json_remove(execution_state, '$.tree') WHERE run_id = ?",
+          )
+          .run(run.id);
+      }
+      _evictPipelineCacheForTesting();
+      const resumed = (await resumeRun(run.id))!;
+      await waitForPipeline(() => resumed.steps[0]?.status === "running");
+      approve(run.id);
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      expect(childIds(child.id)).toEqual([]);
+      expect(resumed.status).toBe("failed");
+      expect(resumed.error?.code).toBe("PIPELINE_TREE_UNAVAILABLE");
+    });
+  }
 });
 
 describe("Owned sub-pipeline cancellation", () => {

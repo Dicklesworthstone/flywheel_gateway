@@ -75,6 +75,7 @@ import {
   saveContextPack,
 } from "./context.service";
 import { createStrategy } from "./context-budget.service";
+import { kvClearNamespace, kvGet, kvSet } from "./kv-persistence.service";
 import { getMaintenanceState } from "./maintenance.service";
 import {
   ensurePipelineEventTables,
@@ -88,6 +89,9 @@ import {
 const UNSAFE_CONTEXT_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const MAX_PARALLEL_LOOP_CONCURRENCY = 64;
 const MAX_STEP_TIMEOUT_MS = 2_147_483_647;
+const MAX_PIPELINE_TREE_DEPTH = 32;
+const MAX_PIPELINE_TREE_RUNS = 256;
+const PIPELINE_ADMISSION_NAMESPACE = "pipeline_run_admission";
 
 export const TRANSFORM_MAP_ALLOWED_IDENTIFIERS = ["$item", "$index"] as const;
 export const TRANSFORM_REDUCE_ALLOWED_IDENTIFIERS = [
@@ -187,6 +191,23 @@ interface LoopExecutionFrame {
   bindings: Array<{ key: string; present: boolean; value?: unknown }>;
 }
 
+interface PipelineRunTree {
+  version: 1;
+  rootRunId: string;
+  ancestry: Array<{
+    runId: string;
+    pipelineId: string;
+    pipelineVersion: number;
+  }>;
+}
+
+interface PipelineTreeBudget {
+  version: 1;
+  rootPipelineId: string;
+  rootPipelineVersion: number;
+  admittedRuns: number;
+}
+
 /** Both runs save the same admission before the child can execute any work. */
 interface SubPipelineInvocation {
   version: 1;
@@ -205,6 +226,8 @@ interface SubPipelineInvocation {
   startedAt: number;
   /** Includes any shorter enclosing deadline and never resets on Resume. */
   deadline: number;
+  /** Immutable admission ancestry remains available after a detached root is deleted. */
+  tree?: PipelineRunTree;
 }
 
 type AgentTaskAttemptStatus =
@@ -267,6 +290,7 @@ type ExecuteSteps = (
 
 interface RunExecutionState {
   approvals: Record<string, { records: ApprovalRecord[]; deadline?: number }>;
+  tree?: PipelineRunTree;
   agentTasks?: Record<string, AgentTaskJournal>;
   parallelFrames?: Record<string, ParallelExecutionFrame>;
   conditionalFrames?: Record<string, ConditionalExecutionFrame>;
@@ -749,6 +773,31 @@ function persistRunToDb(
       .transaction(() => {
         const previous = readPersistedRunState(run.id);
         assertRunMutationOwnership(previous?.executionState?.owner);
+        const tree = snapshot?.executionState.tree;
+        if (!previous && tree?.rootRunId === run.id) {
+          // Keep this independent of definition/run cascades. A detached child
+          // must retain the same consumed budget after its root is deleted.
+          if (
+            kvGet(PIPELINE_ADMISSION_NAMESPACE, run.id, { required: true }) !==
+            undefined
+          ) {
+            throw new PipelineExecutionError(
+              "PIPELINE_TREE_UNAVAILABLE",
+              "The root admission budget already exists; it cannot be reset.",
+            );
+          }
+          kvSet<PipelineTreeBudget>(
+            PIPELINE_ADMISSION_NAMESPACE,
+            run.id,
+            {
+              version: 1,
+              rootPipelineId: run.pipelineId,
+              rootPipelineVersion: run.pipelineVersion,
+              admittedRuns: 1,
+            },
+            { required: true },
+          );
+        }
         sqlite
           .query(
             `INSERT INTO pipeline_runs (
@@ -2420,6 +2469,131 @@ function subPipelineRecoveryError(message: string): PipelineResumeError {
   return new PipelineResumeError("UNSAFE_SUB_PIPELINE_RESUME", message);
 }
 
+function isPipelineRunTree(value: unknown): value is PipelineRunTree {
+  if (!isLoopContext(value)) return false;
+  const tree = value as unknown as PipelineRunTree;
+  if (
+    tree.version !== 1 ||
+    typeof tree.rootRunId !== "string" ||
+    !tree.rootRunId ||
+    !Array.isArray(tree.ancestry) ||
+    tree.ancestry.length === 0 ||
+    tree.ancestry.length > MAX_PIPELINE_TREE_DEPTH
+  )
+    return false;
+  return (
+    tree.ancestry.every(
+      (entry) =>
+        isLoopContext(entry) &&
+        typeof entry.runId === "string" &&
+        entry.runId.length > 0 &&
+        typeof entry.pipelineId === "string" &&
+        entry.pipelineId.length > 0 &&
+        Number.isSafeInteger(entry.pipelineVersion) &&
+        entry.pipelineVersion > 0,
+    ) &&
+    tree.ancestry[0]?.runId === tree.rootRunId &&
+    new Set(tree.ancestry.map((entry) => entry.runId)).size ===
+      tree.ancestry.length &&
+    new Set(tree.ancestry.map((entry) => entry.pipelineId)).size ===
+      tree.ancestry.length
+  );
+}
+
+/** Called under the child admission write transaction, before any child work. */
+function admitPipelineChildTree(
+  parentRun: PipelineRun,
+  state: RunExecutionState,
+  child: PipelineRun,
+): PipelineRunTree {
+  const tree = state.tree;
+  const current = Array.isArray(tree?.ancestry)
+    ? tree.ancestry.at(-1)
+    : undefined;
+  if (
+    !isPipelineRunTree(tree) ||
+    current?.runId !== parentRun.id ||
+    current.pipelineId !== parentRun.pipelineId ||
+    current.pipelineVersion !== parentRun.pipelineVersion ||
+    (state.parentInvocation !== undefined
+      ? !isSubPipelineInvocation(state.parentInvocation) ||
+        !isDeepStrictEqual(state.parentInvocation.tree, tree)
+      : tree.ancestry.length !== 1)
+  ) {
+    throw new PipelineExecutionError(
+      "PIPELINE_TREE_UNAVAILABLE",
+      "The saved run has no verified admission ancestry. Resume may reuse an admitted child but cannot launch new child work.",
+    );
+  }
+  if (tree.ancestry.some((entry) => entry.pipelineId === child.pipelineId)) {
+    throw new PipelineExecutionError(
+      "RECURSIVE_PIPELINE",
+      `Pipeline ${child.pipelineId} already appears in this run's ancestry. Recursive child admission is not allowed.`,
+    );
+  }
+  if (tree.ancestry.length >= MAX_PIPELINE_TREE_DEPTH) {
+    throw new PipelineExecutionError(
+      "PIPELINE_DEPTH_LIMIT",
+      `This workflow reached the ${MAX_PIPELINE_TREE_DEPTH}-run nesting limit. No additional child was admitted.`,
+    );
+  }
+  const root = tree.ancestry[0]!;
+  let budget: PipelineTreeBudget | undefined;
+  try {
+    budget = kvGet<PipelineTreeBudget>(
+      PIPELINE_ADMISSION_NAMESPACE,
+      tree.rootRunId,
+      { required: true },
+    );
+  } catch {
+    throw new PipelineExecutionError(
+      "PIPELINE_TREE_UNAVAILABLE",
+      "The workflow's durable admission budget could not be read. No additional child was admitted.",
+    );
+  }
+  if (
+    !budget ||
+    budget.version !== 1 ||
+    budget.rootPipelineId !== root.pipelineId ||
+    budget.rootPipelineVersion !== root.pipelineVersion ||
+    !Number.isSafeInteger(budget.admittedRuns) ||
+    budget.admittedRuns < tree.ancestry.length ||
+    budget.admittedRuns > MAX_PIPELINE_TREE_RUNS
+  ) {
+    throw new PipelineExecutionError(
+      "PIPELINE_TREE_UNAVAILABLE",
+      "The workflow's durable admission budget is missing or invalid. It cannot be replaced with a fresh budget.",
+    );
+  }
+  if (budget.admittedRuns >= MAX_PIPELINE_TREE_RUNS) {
+    throw new PipelineExecutionError(
+      "PIPELINE_TREE_LIMIT",
+      `This workflow already admitted its maximum of ${MAX_PIPELINE_TREE_RUNS} runs. No additional child was admitted.`,
+    );
+  }
+  kvSet(
+    PIPELINE_ADMISSION_NAMESPACE,
+    tree.rootRunId,
+    {
+      ...budget,
+      admittedRuns: budget.admittedRuns + 1,
+    },
+    { required: true },
+  );
+  return {
+    version: 1,
+    rootRunId: tree.rootRunId,
+    ancestry: [
+      ...structuredClone(tree.ancestry),
+      {
+        runId: child.id,
+        pipelineId: child.pipelineId,
+        pipelineVersion: child.pipelineVersion,
+      },
+    ],
+  };
+}
+
 function resolveSubPipelineInputs(
   config: SubPipelineConfig,
   context: Record<string, unknown>,
@@ -2502,6 +2676,8 @@ function readSubPipelineChild(invocation: SubPipelineInvocation): {
     child.run.triggeredBy.id !== invocation.parentRunId ||
     !isDeepStrictEqual(child.run.triggerParams, invocation.inputs) ||
     !isDeepStrictEqual(child.executionState.parentInvocation, invocation) ||
+    (invocation.tree !== undefined &&
+      !isDeepStrictEqual(child.executionState.tree, invocation.tree)) ||
     ["workspaceId", "workingDirectory"].some(
       (key) =>
         !isDeepStrictEqual(
@@ -5928,6 +6104,12 @@ async function executeSubPipeline(
           { params: inputs, triggeredBy: { type: "api", id: parentRun.id } },
           now,
         );
+        const tree = admitPipelineChildTree(
+          parentRun,
+          saved.executionState,
+          prepared.run,
+        );
+        prepared.executionState.tree = tree;
         const receipt: SubPipelineInvocation = {
           version: 1,
           parentRunId: parentRun.id,
@@ -5950,6 +6132,7 @@ async function executeSubPipeline(
               (config.waitForCompletion === false ? 300000 : timeout),
             scope.deadline ?? Infinity,
           ),
+          tree: structuredClone(tree),
         };
         prepared.executionState.parentInvocation = structuredClone(receipt);
         const subPipelines = { ...state.subPipelines, [key]: receipt };
@@ -7996,6 +8179,17 @@ function preparePipelineRun(
     definition,
     executionState: {
       approvals: {},
+      tree: {
+        version: 1,
+        rootRunId: run.id,
+        ancestry: [
+          {
+            runId: run.id,
+            pipelineId: run.pipelineId,
+            pipelineVersion: run.pipelineVersion,
+          },
+        ],
+      },
       owner: createPipelineRunOwner(),
       executionSettled: false,
     },
@@ -8631,6 +8825,7 @@ export function submitWebhook(
 export async function clearAll(): Promise<void> {
   for (const controller of activeRunControllers.values()) controller.abort();
   await Promise.allSettled(activeRunExecutions.values());
+  kvClearNamespace(PIPELINE_ADMISSION_NAMESPACE);
   pipelines.clear();
   runs.clear();
   runDefinitions.clear();
