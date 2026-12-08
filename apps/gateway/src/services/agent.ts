@@ -72,6 +72,12 @@ import {
   recordAgentErrorEvent,
 } from "./agent-health-score.events";
 import {
+  type AgentIncidentKind,
+  beginAgentIncidentRuntime,
+  recordAgentIncident,
+  resolveAgentIncident,
+} from "./agent-incidents.service";
+import {
   getAgentState,
   hydrateAgentState,
   initializeAgentState,
@@ -221,6 +227,8 @@ const MAX_PREPARED_CONTEXT_ITEM_BYTES = 2 * 1024 * 1024;
 
 interface AgentRecord {
   agent: Agent;
+  /** Private lifecycle identity, never supplied by a spawn request. */
+  runtimeId: string;
   /** Private identity snapshot; a renamed profile must not inherit old failures. */
   accountProfileName?: string;
   createdAt: Date;
@@ -242,6 +250,7 @@ interface AgentRecord {
 const AgentInventorySnapshotSchema = z.object({
   version: z.literal(1),
   agentId: z.string(),
+  runtimeId: z.string().uuid().optional(),
   driver: z.enum(["sdk", "claude_code_ws", "acp", "tmux", "ntm", "mock"]),
   createdAt: z.string().datetime(),
   lastActivityAt: z.string().datetime(),
@@ -409,6 +418,7 @@ function saveAgentInventory(record: AgentRecord, required = false): void {
   const parsed = AgentInventorySnapshotSchema.safeParse({
     version: 1,
     agentId: detail.agentId,
+    runtimeId: record.runtimeId,
     driver: detail.driver,
     createdAt: detail.createdAt,
     lastActivityAt: detail.lastActivityAt,
@@ -428,6 +438,52 @@ function saveAgentInventory(record: AgentRecord, required = false): void {
     return;
   }
   kvSet(AGENT_INVENTORY_NAMESPACE, detail.agentId, parsed.data, { required });
+}
+
+/** Already-owned sessions must survive optional notification-storage failures.
+ * Initial spawn registration stays required and uses the existing rollback. */
+function retainManagedAgentIncidentRuntime(record: AgentRecord): void {
+  try {
+    beginAgentIncidentRuntime(record.agent.id, record.runtimeId);
+  } catch {
+    getLogger().error(
+      { agentId: record.agent.id },
+      "Failed to register agent attention state; retained the owning runtime",
+    );
+  }
+}
+
+function recordManagedAgentIncident(
+  record: AgentRecord,
+  kind: AgentIncidentKind,
+): void {
+  try {
+    recordAgentIncident(record.agent.id, record.runtimeId, kind, {
+      ...(record.recoveryCheckpointId && {
+        recoveryCheckpointId: record.recoveryCheckpointId,
+      }),
+    });
+  } catch {
+    getLogger().error(
+      { agentId: record.agent.id, kind },
+      "Failed to persist agent attention episode",
+    );
+  }
+}
+
+function resolveManagedAgentIncident(
+  record: AgentRecord,
+  reason: "operator_stop" | "recovered",
+  onlyKind?: AgentIncidentKind,
+): void {
+  try {
+    resolveAgentIncident(record.agent.id, record.runtimeId, reason, onlyKind);
+  } catch {
+    getLogger().error(
+      { agentId: record.agent.id },
+      "Failed to persist agent incident resolution",
+    );
+  }
 }
 
 function readAgentInventory(
@@ -964,6 +1020,8 @@ async function handleAgentEvents(
         if (["working", "thinking", "tool_calling"].includes(newState)) {
           try {
             markAgentExecuting(agentId);
+            if (owner && agents.get(agentId) === owner)
+              resolveManagedAgentIncident(owner, "recovered", "stalled");
           } catch (err) {
             // Ignore invalid transitions (e.g. if already executing) but log
             log.warn({ err, agentId }, "Failed to mark agent executing");
@@ -971,6 +1029,8 @@ async function handleAgentEvents(
         } else if (["idle", "waiting_input"].includes(newState)) {
           try {
             markAgentIdle(agentId);
+            if (owner && agents.get(agentId) === owner)
+              resolveManagedAgentIncident(owner, "recovered", "stalled");
           } catch (err) {
             // Ignore invalid transitions
             log.warn({ err, agentId }, "Failed to mark agent idle");
@@ -979,6 +1039,8 @@ async function handleAgentEvents(
         } else if (newState === "stalled") {
           try {
             markAgentPaused(agentId, "timeout");
+            if (owner && agents.get(agentId) === owner)
+              recordManagedAgentIncident(owner, "stalled");
           } catch (err) {
             // Ignore invalid transitions (e.g. already paused/terminated)
             log.warn({ err, agentId }, "Failed to mark agent paused");
@@ -1016,6 +1078,7 @@ async function handleAgentEvents(
                 details: { recoveryCheckpointId },
               }),
             });
+            recordManagedAgentIncident(owner, "failed");
           } catch (err) {
             // Ignore invalid transitions (e.g. already failed/terminated)
             log.warn({ err, agentId }, "Failed to mark agent failed");
@@ -1044,6 +1107,16 @@ async function handleAgentEvents(
 
       // 3. Handle Termination
       else if (event.type === "terminated") {
+        if (
+          event.reason === "error" &&
+          owner &&
+          agents.get(agentId) === owner &&
+          agentDrivers.get(agentId) === drv &&
+          activeMonitors.get(agentId) === abortController
+        ) {
+          // Cleanup of a crashed adapter does not resolve its failed work.
+          recordManagedAgentIncident(owner, "failed");
+        }
         // Driver reported termination
         try {
           const state = getAgentState(agentId);
@@ -1110,6 +1183,11 @@ async function handleAgentEvents(
           agentId,
           event.recoverable ? "driver_error_recoverable" : "driver_error",
         );
+        // A recoverable provider warning may accompany a normal stop (for
+        // example ACP max_tokens/refusal). The authoritative driver state was
+        // refreshed above; warning text alone is not a failed runtime.
+        if (event.recoverable && record.agent.activityState !== "error")
+          continue;
         const stateRecord = getAgentState(agentId);
         if (stateRecord && isTerminalState(stateRecord.currentState)) {
           continue;
@@ -1192,6 +1270,7 @@ async function handleAgentEvents(
 
         try {
           markAgentFailed(agentId, "driver_error", failure);
+          recordManagedAgentIncident(record, "failed");
         } catch (err) {
           log.warn({ err, agentId }, "Failed to mark agent failed");
         }
@@ -3526,6 +3605,7 @@ export async function spawnAgent(config: {
 
     const record: AgentRecord = {
       agent,
+      runtimeId: crypto.randomUUID(),
       ...(accountProfileName !== undefined && { accountProfileName }),
       createdAt: new Date(),
       timeout: config.timeout ?? 3600000, // Default 1 hour
@@ -3541,6 +3621,7 @@ export async function spawnAgent(config: {
     };
 
     saveAgentInventory(record, true);
+    beginAgentIncidentRuntime(agentId, record.runtimeId);
     agents.set(agentId, record);
 
     recordManagedAgentTimeline(agentId, {
@@ -3664,6 +3745,7 @@ export async function spawnAgent(config: {
           }
           agents.set(agentId, {
             agent: survivor,
+            runtimeId: agents.get(agentId)?.runtimeId ?? crypto.randomUUID(),
             ...(accountProfileName !== undefined && { accountProfileName }),
             createdAt: survivor.startedAt,
             timeout: config.timeout ?? 3600000,
@@ -3671,6 +3753,7 @@ export async function spawnAgent(config: {
             messagesSent: 0,
             toolCalls: 0,
           });
+          retainManagedAgentIncidentRuntime(agents.get(agentId)!);
           saveAgentInventory(agents.get(agentId)!);
           pausedAgents.add(agentId);
           const lifecycle = getAgentState(agentId)?.currentState;
@@ -3948,6 +4031,8 @@ export async function terminateAgent(
   graceful = true,
   /** Internal lifecycle admission fence; explicit user termination stays available. */
   beforeTerminate?: () => void,
+  /** Automatic cleanup must retain the incident that caused it. */
+  options: { resolveIncident?: boolean } = {},
 ): Promise<{
   agentId: string;
   state: "terminating";
@@ -4072,6 +4157,8 @@ export async function terminateAgent(
     // Preserve ownership when termination fails so the process remains visible
     // and an operator can retry. Forgetting it would orphan a still-live agent.
     if (terminated) {
+      if (record && options.resolveIncident)
+        resolveManagedAgentIncident(record, "operator_stop");
       if (record) saveAgentInventory(record);
       stopAgentHistory(agentId, record, "agent_terminated", true);
       agents.delete(agentId);
@@ -4683,6 +4770,7 @@ async function releaseAgentPause(
   if (getAgentState(agentId)?.currentState === LifecycleState.PAUSED) {
     markAgentIdle(agentId);
   }
+  resolveManagedAgentIncident(record, "recovered", "stalled");
 }
 
 /** Re-open prompt admission without replaying the interrupted prompt. */
@@ -5001,6 +5089,7 @@ export async function recoverAgent(
     // activeRecoveries still closes prompt admission while this final receipt
     // settles, including after the durable ready status was written.
     await reportProgress("replacement_activated");
+    resolveManagedAgentIncident(record, "recovered");
     return result;
   } catch (error) {
     if (
@@ -5292,6 +5381,7 @@ export async function initializeAgentService(): Promise<void> {
           config: state.config,
           startedAt: state.startedAt,
         },
+        runtimeId: savedInventory?.runtimeId ?? crypto.randomUUID(),
         createdAt: row.createdAt,
         timeout: savedInventory?.config.timeout ?? 3600000,
         messagesReceived: savedInventory?.stats.messagesReceived ?? 0,
@@ -5303,6 +5393,7 @@ export async function initializeAgentService(): Promise<void> {
       };
 
       recoveryOwner = record;
+      retainManagedAgentIncidentRuntime(record);
       // The backend already owns a live session. Optional display metadata
       // must not make us abandon that owner when storage is unavailable.
       saveAgentInventory(record);
@@ -5331,6 +5422,12 @@ export async function initializeAgentService(): Promise<void> {
       }
 
       hydrateAgentState(row.id, lifecycleState);
+      if (state.activityState === "error")
+        recordManagedAgentIncident(record, "failed");
+      else if (state.activityState === "stalled")
+        recordManagedAgentIncident(record, "stalled");
+      else if (lifecycleState === LifecycleState.READY)
+        resolveManagedAgentIncident(record, "recovered", "stalled");
 
       // Initialize auto-checkpointing
       configureAgentAutoCheckpoints(row.id);
@@ -5358,7 +5455,25 @@ export async function initializeAgentService(): Promise<void> {
         .update(agentsTable)
         .set({ status: "failed", updatedAt: new Date() })
         .where(eq(agentsTable.id, row.id));
+      // The database update yielded; another initializer may now own this ID.
+      // Never let a stale recovery attempt hydrate or supersede that runtime.
+      if (agents.has(row.id)) continue;
       hydrateAgentState(row.id, LifecycleState.FAILED);
+      const saved = readAgentInventory(row.id);
+      const runtimeId = saved?.runtimeId ?? crypto.randomUUID();
+      try {
+        beginAgentIncidentRuntime(row.id, runtimeId);
+        recordAgentIncident(row.id, runtimeId, "failed", {
+          ...(saved?.recoveryCheckpointId && {
+            recoveryCheckpointId: saved.recoveryCheckpointId,
+          }),
+        });
+      } catch {
+        log.error(
+          { agentId: row.id },
+          "Failed to persist saved-agent recovery attention episode",
+        );
+      }
       recordAgentErrorEvent(row.id, "recovery_failed");
 
       failed++;
@@ -5412,6 +5527,7 @@ export function _registerAgentForTest(input: {
   const createdAt = input.createdAt;
 
   const record: AgentRecord = {
+    runtimeId: crypto.randomUUID(),
     agent: {
       id: input.id,
       driverId: input.driver?.driverId ?? input.driverId ?? "test-driver",

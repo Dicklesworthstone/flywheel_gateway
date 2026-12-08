@@ -5,6 +5,10 @@ import type {
   CreateNotificationRequest,
   Notification,
 } from "../models/notification";
+import {
+  agentNotificationIsActionable,
+  listPendingAgentNotifications,
+} from "./agent-incidents.service";
 import { logger } from "./logger";
 import type { SloEvaluationStatus } from "./slo.service";
 
@@ -262,8 +266,7 @@ function operationalSourceIsActionable(
         .get(sourceId, sourceState, now.toISOString()),
     );
   }
-  // Agent incidents are admitted only once their authoritative producer is wired.
-  return false;
+  return agentNotificationIsActionable(sourceId, sourceState, now);
 }
 
 let invalidConfiguration: string | undefined;
@@ -359,8 +362,8 @@ function budgetNotification(
 /** Select and persist each notification together with its source receipt under
  * the same write lock. A crash, second worker, inbox deletion or restart cannot
  * lose the event between an in-memory callback and outbox creation, or send a
- * second copy. Current approvals, budgets, conflicts and handoffs are recovered
- * even when their producers ran while notification delivery was down. */
+ * second copy. Current approvals, budgets, coordination and agent incidents
+ * are recovered even when their producers ran while delivery was down. */
 export function generateOperatorNotifications(options: {
   now: Date;
   persist: (request: CreateNotificationRequest, now: Date) => Notification;
@@ -543,6 +546,18 @@ export function generateOperatorNotifications(options: {
               row.phase,
               handoffNotification(row, recipientId),
             );
+          for (const incident of listPendingAgentNotifications(
+            recipientId,
+            options.now,
+            limit,
+          )) {
+            recordOperational(
+              "agent",
+              incident.sourceId,
+              incident.sourceState,
+              incident.request,
+            );
+          }
           return result;
         })
         .immediate();

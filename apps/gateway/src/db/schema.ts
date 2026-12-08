@@ -2302,6 +2302,32 @@ export const gatewayOperationalNotificationReceipts = sqliteTable(
   ],
 );
 
+/** One current runtime and attention episode per managed agent. */
+export const gatewayAgentIncidents = sqliteTable(
+  "gateway_agent_incidents",
+  {
+    agentId: text("agent_id")
+      .primaryKey()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    runtimeId: text("runtime_id").notNull(),
+    episodeId: text("episode_id"),
+    kind: text("kind"),
+    active: integer("active", { mode: "boolean" }).notNull().default(false),
+    recoveryCheckpointId: text("recovery_checkpoint_id"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    resolvedAt: integer("resolved_at"),
+    resolution: text("resolution"),
+  },
+  (table) => [
+    uniqueIndex("gateway_agent_incidents_episode_idx").on(table.episodeId),
+    index("gateway_agent_incidents_active_idx").on(
+      table.active,
+      table.createdAt,
+    ),
+  ],
+);
+
 /** Written before invoking the external CLI; unresolved commands are never replayed automatically. */
 export const brMutationIntents = sqliteTable(
   "br_mutation_intents",

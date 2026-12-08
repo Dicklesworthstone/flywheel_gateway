@@ -9,7 +9,7 @@ import { type Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import { AccountOperationError } from "../caam/account.service";
-import { requireAdminMiddleware } from "../middleware/auth";
+import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import { isAlive } from "../models/agent-state";
 import {
@@ -29,6 +29,10 @@ import {
 } from "../services/agent";
 import { getAgentDetectionService } from "../services/agent-detection.service";
 import { getAgentHealthScoreService } from "../services/agent-health-score.service";
+import {
+  acknowledgeAgentIncident,
+  getCurrentAgentIncident,
+} from "../services/agent-incidents.service";
 import {
   getAgentState,
   getAgentStateHistory,
@@ -497,6 +501,30 @@ agents.get("/:agentId/status", async (c) => {
   }
 });
 
+agents.get("/:agentId/incidents/current", (c) => {
+  return sendResource(c, "agent_incident", {
+    incident: getCurrentAgentIncident(c.req.param("agentId")) ?? null,
+  });
+});
+
+agents.post("/:agentId/incidents/:episodeId/acknowledge", (c) => {
+  const auth = c.get("auth") as AuthContext | undefined;
+  const incident = acknowledgeAgentIncident(
+    c.req.param("agentId"),
+    c.req.param("episodeId"),
+    auth?.userId ?? (auth ? "admin" : "local-operator"),
+  );
+  if (!incident) {
+    return sendError(
+      c,
+      "AGENT_RECOVERY_CONFLICT",
+      "This incident is no longer the current attention episode; refresh the agent.",
+      409,
+    );
+  }
+  return sendResource(c, "agent_incident", { incident });
+});
+
 /**
  * DELETE /agents/:agentId - Terminate agent
  */
@@ -504,7 +532,9 @@ agents.delete("/:agentId", async (c) => {
   try {
     const agentId = c.req.param("agentId");
     const graceful = c.req.query("graceful") !== "false";
-    const result = await terminateAgent(agentId, graceful);
+    const result = await terminateAgent(agentId, graceful, undefined, {
+      resolveIncident: true,
+    });
 
     return sendResource(c, "agent_termination", result, 202);
   } catch (error) {
