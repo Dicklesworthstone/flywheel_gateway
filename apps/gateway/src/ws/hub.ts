@@ -10,6 +10,7 @@
  */
 
 import type { ServerWebSocket } from "bun";
+import { sqlite } from "../db";
 import { WEBSOCKET_DELIVERY_FAILURE_TYPE } from "../models/notification";
 import {
   captureGatewayStreamEvent,
@@ -469,7 +470,19 @@ export class WebSocketHub {
     type: MessageType,
     payload: unknown,
     metadata?: MessageMetadata,
+    options: {
+      /** An alternate channel copy may opt out of global SSE/webhook capture. */
+      captureToStream?: boolean;
+      /** The source receipt commits atomically with durable replay/capture.
+       * This callback may write to SQLite only; it must not perform delivery. */
+      durable?: { id: string; acknowledge: () => void };
+    } = {},
   ): HubMessage {
+    if (options.durable && sqlite.inTransaction) {
+      throw new Error(
+        "Durable source publication requires a committed source transaction",
+      );
+    }
     const channelStr = channelToString(channel);
     const requiresAck = channelRequiresAck(channel);
     const safePayload = redactWsPayload(payload);
@@ -481,9 +494,12 @@ export class WebSocketHub {
       safePayload,
       metadata,
     ) as HubMessage;
+    if (options.durable) message.id = options.durable.id;
 
     const buffer = this.getOrCreateBuffer(channelStr);
-    const captureToStream = shouldCaptureGatewayStreamEvent(message);
+    const captureToStream =
+      options.captureToStream !== false &&
+      shouldCaptureGatewayStreamEvent(message);
     message.cursor = buffer.push(message, (cursor) => {
       const cursorData = decodeCursor(cursor);
       const persisted = persistEvent(
@@ -497,9 +513,15 @@ export class WebSocketHub {
           timestamp: message.timestamp,
           ...(message.metadata !== undefined && { metadata: message.metadata }),
         },
-        { captureToStream },
+        {
+          captureToStream,
+          ...(options.durable && {
+            requirePersistence: true,
+            acknowledgeSource: options.durable.acknowledge,
+          }),
+        },
       );
-      if (captureToStream && !persisted)
+      if ((captureToStream || options.durable) && !persisted)
         throw new Error(
           "Gateway control event was not durably accepted; inspect event capture storage and capacity",
         );

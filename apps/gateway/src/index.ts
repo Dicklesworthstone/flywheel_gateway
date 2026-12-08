@@ -87,6 +87,10 @@ import {
   recoverInterruptedPipelineRuns,
 } from "./services/pipeline.service";
 import {
+  startPipelineEventWorker,
+  stopPipelineEventWorker,
+} from "./services/pipeline-events.service";
+import {
   startPipelineScheduler,
   stopPipelineScheduler,
 } from "./services/pipeline-scheduler.service";
@@ -193,6 +197,7 @@ export async function startGateway() {
   startHandoffCleanupJob();
   startWsEventLogCleanupJob();
   startEventDeliveryWorker();
+  startPipelineEventWorker();
   startSloMonitor();
   startNotificationWorker();
   startAlertDeliveryWorker();
@@ -426,6 +431,7 @@ export async function startGateway() {
     const contextAutomationStopped = stopContextAutomationScheduler();
     const pipelineSchedulerStopped = stopPipelineScheduler();
     const pipelineTriggersStopped = stopPipelineTriggers();
+    stopPipelineEventWorker();
     const eventDeliveryStopped = stopEventDeliveryWorker({
       preserveGatewayCapture: true,
     });

@@ -1276,6 +1276,47 @@ export const pipelineRunSnapshots = sqliteTable("pipeline_run_snapshots", {
   executionState: blob("execution_state", { mode: "json" }).notNull(),
 });
 
+/** Public transition comparison and delivery are committed with run state. */
+export const pipelineEventProjections = sqliteTable(
+  "pipeline_event_projections",
+  {
+    runId: text("run_id")
+      .primaryKey()
+      .references(() => pipelineRuns.id, { onDelete: "cascade" }),
+    projectionJson: text("projection_json").notNull(),
+  },
+);
+
+/** No run FK: deleting a run must not discard an already accepted event. */
+export const pipelineEventOutbox = sqliteTable(
+  "pipeline_event_outbox",
+  {
+    sequence: integer("sequence").primaryKey({ autoIncrement: true }),
+    eventId: text("event_id").notNull().unique(),
+    pipelineId: text("pipeline_id").notNull(),
+    runId: text("run_id").notNull(),
+    messageType: text("message_type").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    allMessageId: text("all_message_id"),
+    runMessageId: text("run_message_id"),
+    attempts: integer("attempts").notNull().default(0),
+    availableAt: integer("available_at").notNull(),
+    leaseToken: text("lease_token"),
+    leaseUntil: integer("lease_until"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    index("pipeline_event_outbox_run_sequence_idx").on(
+      table.runId,
+      table.sequence,
+    ),
+    index("pipeline_event_outbox_available_idx").on(
+      table.availableAt,
+      table.sequence,
+    ),
+  ],
+);
+
 /** One durable admission per pipeline, trigger kind and external delivery ID. */
 export const pipelineTriggerReceipts = sqliteTable(
   "pipeline_trigger_receipts",

@@ -77,6 +77,10 @@ import {
 import { createStrategy } from "./context-budget.service";
 import { getMaintenanceState } from "./maintenance.service";
 import {
+  ensurePipelineEventTables,
+  recordPipelineEvents,
+} from "./pipeline-events.service";
+import {
   nextPipelineSchedule,
   validatePipelineTrigger as validateScheduleTrigger,
 } from "./pipeline-scheduler.service";
@@ -525,6 +529,7 @@ function ensurePipelineTables(): void {
       CREATE INDEX IF NOT EXISTS pipeline_schedules_next_run_idx ON pipeline_schedules(next_run_at);
       CREATE INDEX IF NOT EXISTS pipeline_runs_pipeline_status_idx ON pipeline_runs(pipeline_id, status);
     `);
+  ensurePipelineEventTables();
   pipelineTablesReady = true;
 }
 
@@ -742,9 +747,8 @@ function persistRunToDb(
     ensurePipelineTables();
     sqlite
       .transaction(() => {
-        assertRunMutationOwnership(
-          readPersistedRunState(run.id)?.executionState?.owner,
-        );
+        const previous = readPersistedRunState(run.id);
+        assertRunMutationOwnership(previous?.executionState?.owner);
         sqlite
           .query(
             `INSERT INTO pipeline_runs (
@@ -841,6 +845,13 @@ function persistRunToDb(
               ),
             );
         }
+        recordPipelineEvents(
+          run,
+          snapshot?.executionState.approvals ??
+            runExecutionStates.get(run.id)?.approvals ??
+            {},
+          previous?.status,
+        );
       })
       .immediate();
   } catch (error) {
@@ -1179,6 +1190,25 @@ function recoverOrphanedRuns(): number {
           .query(`UPDATE pipeline_step_results SET status = 'pending'
           WHERE run_id = ? AND status = 'running'`)
           .run(run.id);
+        const recoveredRow = sqlite
+          .query("SELECT * FROM pipeline_runs WHERE id = ?")
+          .get(run.id) as Record<string, unknown>;
+        const recoveredSteps = sqlite
+          .query("SELECT * FROM pipeline_step_results WHERE run_id = ?")
+          .all(run.id) as Array<Record<string, unknown>>;
+        const snapshot = sqlite
+          .query("SELECT * FROM pipeline_run_snapshots WHERE run_id = ?")
+          .get(run.id) as Record<string, unknown> | null;
+        const recovered = decodeStoredRun(
+          recoveredRow,
+          recoveredSteps,
+          snapshot ?? undefined,
+        );
+        recordPipelineEvents(
+          recovered.run,
+          recovered.executionState.approvals,
+          saved.status,
+        );
         recoveredIds.push(run.id);
         getLogger().warn(
           { runId: run.id },
@@ -6988,20 +7018,48 @@ async function executePipeline(
         }
       }
 
-      // Update step status
-      step.status = "running";
-      step.startedAt = new Date();
-      if (scope.concurrentIterations) {
-        activeIterations.set(stepId, (activeIterations.get(stepId) ?? 0) + 1);
-        summaryStep.startedAt ??= step.startedAt;
-        summaryStep.status = iterationFailures.has(stepId)
-          ? "failed"
-          : "running";
-        summaryStep.completedAt = undefined;
+      // Admission can fail before the executor is called (for example when
+      // event delivery is backlogged). Preserve the prior visible state so
+      // terminal persistence cannot invent a start for rejected work.
+      const previous = {
+        status: step.status,
+        startedAt: step.startedAt,
+        completedAt: step.completedAt,
+        summaryStatus: summaryStep.status,
+        summaryStartedAt: summaryStep.startedAt,
+        summaryCompletedAt: summaryStep.completedAt,
+        currentStepIndex: run.currentStepIndex,
+        activeIterations: activeIterations.get(stepId),
+      };
+      try {
+        step.status = "running";
+        step.startedAt = new Date();
+        if (scope.concurrentIterations) {
+          activeIterations.set(stepId, (activeIterations.get(stepId) ?? 0) + 1);
+          summaryStep.startedAt ??= step.startedAt;
+          summaryStep.status = iterationFailures.has(stepId)
+            ? "failed"
+            : "running";
+          summaryStep.completedAt = undefined;
+        }
+        run.currentStepIndex = run.steps.indexOf(summaryStep);
+        scope.checkpoint?.(stepId);
+        persistRunToDb(run);
+      } catch (error) {
+        step.status = previous.status;
+        step.startedAt = previous.startedAt;
+        step.completedAt = previous.completedAt;
+        if (scope.concurrentIterations) {
+          summaryStep.status = previous.summaryStatus;
+          summaryStep.startedAt = previous.summaryStartedAt;
+          summaryStep.completedAt = previous.summaryCompletedAt;
+          if (previous.activeIterations === undefined)
+            activeIterations.delete(stepId);
+          else activeIterations.set(stepId, previous.activeIterations);
+        }
+        run.currentStepIndex = previous.currentStepIndex;
+        throw error;
       }
-      run.currentStepIndex = run.steps.indexOf(summaryStep);
-      scope.checkpoint?.(stepId);
-      persistRunToDb(run);
 
       // Execute the step
       const result = await executeStep(
@@ -8492,6 +8550,8 @@ export async function clearAll(): Promise<void> {
   pipelinesHydrated = true;
   ensurePipelineTables();
   sqlite.transaction(() => {
+    sqlite.query(`DELETE FROM pipeline_event_outbox`).run();
+    sqlite.query(`DELETE FROM pipeline_event_projections`).run();
     sqlite.query(`DELETE FROM pipeline_trigger_receipts`).run();
     sqlite.query(`DELETE FROM pipeline_run_snapshots`).run();
     sqlite.query(`DELETE FROM pipeline_step_results`).run();

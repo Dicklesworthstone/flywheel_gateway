@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createRequire } from "node:module";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import type { CreatePipelineInput } from "../../../../gateway/src/models/pipeline";
 import { pipelines } from "../../../../gateway/src/routes/pipelines";
 import {
@@ -16,10 +16,16 @@ import {
   updatePipeline,
 } from "../../../../gateway/src/services/pipeline.service";
 import { parsePipelineDefinition } from "../../components/pipelines/PipelineEditor";
+import { useWebSocket, WebSocketProvider } from "../../lib/websocket-context";
 import { PipelinesPage } from "../../pages/Pipelines";
 import { useUiStore } from "../../stores/ui";
 import type { AccountProfile } from "../useCAAM";
-import { usePipelineRuns, usePipelines, useRunPipeline } from "../usePipelines";
+import {
+  usePipelineRun,
+  usePipelineRuns,
+  usePipelines,
+  useRunPipeline,
+} from "../usePipelines";
 
 try {
   GlobalRegistrator.register();
@@ -143,7 +149,196 @@ function gate(id: string, name: string): CreatePipelineInput["steps"][number] {
   };
 }
 
+class PipelineSocket {
+  readyState = 0;
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  send(data: string) {
+    this.sent.push(data);
+  }
+
+  close() {
+    this.readyState = 3;
+  }
+
+  open() {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+
+  receive(frame: unknown) {
+    this.onmessage?.({ data: JSON.stringify(frame) });
+  }
+
+  deliver(channel: string, payload: unknown) {
+    this.receive({
+      type: "message",
+      message: { id: crypto.randomUUID(), channel, payload },
+    });
+  }
+}
+
+function livePipelineConnection() {
+  const sockets: PipelineSocket[] = [];
+  let connection: ReturnType<typeof useWebSocket> | undefined;
+  const createSocket = () => {
+    const socket = new PipelineSocket();
+    sockets.push(socket);
+    return socket as unknown as WebSocket;
+  };
+  function Probe() {
+    connection = useWebSocket();
+    return null;
+  }
+  function Wrapper({ children }: { children: ReactNode }) {
+    return (
+      <WebSocketProvider
+        url="ws://pipeline.test/ws"
+        __testCreateWebSocket={createSocket}
+      >
+        <Probe />
+        {children}
+      </WebSocketProvider>
+    );
+  }
+  return { sockets, Wrapper, reconnect: () => connection?.reconnect() };
+}
+
 describe("pipeline query lifecycle", () => {
+  test("live events immediately refresh matching pipelines and ignore unrelated or malformed payloads", async () => {
+    let status = "running";
+    const fetch = replaceFetch(async () =>
+      Response.json({ data: [{ id: "run", status }] }),
+    );
+    const live = livePipelineConnection();
+    const { result } = renderHook(() => usePipelineRuns("tracked"), {
+      wrapper: live.Wrapper,
+    });
+    await act(async () => live.sockets[0]!.open());
+    await waitFor(() =>
+      expect(result.current.data?.[0]?.status).toBe("running"),
+    );
+    const baseline = fetch.mock.calls.length;
+    await act(async () => {
+      live.sockets[0]!.deliver("pipeline:all", null);
+      live.sockets[0]!.deliver("pipeline:all", { pipelineId: "tracked" });
+      live.sockets[0]!.deliver("pipeline:all", {
+        pipelineId: "another-pipeline",
+        runId: "run",
+      });
+    });
+    expect(fetch).toHaveBeenCalledTimes(baseline);
+    status = "completed";
+    await act(async () => {
+      live.sockets[0]!.deliver("pipeline:all", {
+        pipelineId: "tracked",
+        runId: "run",
+        // Fetch the authoritative response, not values carried in the event.
+        status: "failed",
+      });
+    });
+    expect(result.current.data?.[0]?.status).toBe("completed");
+    expect(fetch).toHaveBeenCalledTimes(baseline + 1);
+  });
+
+  test("coalesces live bursts without aborting an in-flight read or losing a newer transition", async () => {
+    let hold = false;
+    let status = "running";
+    let resolveRead!: (response: Response) => void;
+    let pendingSignal: AbortSignal | null | undefined;
+    const fetch = replaceFetch(async (_input, init) => {
+      if (hold) {
+        pendingSignal = init?.signal;
+        return new Promise((resolve) => {
+          resolveRead = resolve;
+        });
+      }
+      return Response.json({ data: { id: "run", status } });
+    });
+    const live = livePipelineConnection();
+    const { result } = renderHook(() => usePipelineRun("tracked", "run"), {
+      wrapper: live.Wrapper,
+    });
+    await act(async () => live.sockets[0]!.open());
+    await waitFor(() => expect(result.current.data?.status).toBe("running"));
+    const baseline = fetch.mock.calls.length;
+    hold = true;
+    await act(async () => {
+      for (let index = 0; index < 20; index++) {
+        live.sockets[0]!.deliver("pipeline:run:tracked:run", {
+          pipelineId: "tracked",
+          runId: "run",
+        });
+      }
+    });
+    expect(fetch).toHaveBeenCalledTimes(baseline + 1);
+    expect(pendingSignal?.aborted).toBe(false);
+    expect(result.current.data?.status).toBe("running");
+    expect(result.current.isLoading).toBe(false);
+    hold = false;
+    status = "completed";
+    await act(async () => {
+      resolveRead(Response.json({ data: { id: "run", status: "running" } }));
+    });
+    await waitFor(() => expect(result.current.data?.status).toBe("completed"));
+    expect(fetch).toHaveBeenCalledTimes(baseline + 2);
+  });
+
+  test("reconciles replay gaps and reconnects while releasing obsolete run subscriptions", async () => {
+    let status = "running";
+    const fetch = replaceFetch(async (input) =>
+      Response.json({ data: { id: String(input).split("/").at(-1), status } }),
+    );
+    const live = livePipelineConnection();
+    const { result, rerender, unmount } = renderHook(
+      ({ runId }) => usePipelineRun("tracked", runId),
+      { initialProps: { runId: "old" }, wrapper: live.Wrapper },
+    );
+    const socket = live.sockets[0]!;
+    await act(async () => socket.open());
+    await waitFor(() => expect(result.current.data?.id).toBe("old"));
+    rerender({ runId: "current" });
+    await waitFor(() => expect(result.current.data?.id).toBe("current"));
+    const baseline = fetch.mock.calls.length;
+    await act(async () => {
+      socket.deliver("pipeline:run:tracked:old", {
+        pipelineId: "tracked",
+        runId: "old",
+      });
+    });
+    expect(fetch).toHaveBeenCalledTimes(baseline);
+    expect(socket.sent.map((frame) => JSON.parse(frame))).toContainEqual({
+      type: "unsubscribe",
+      channel: "pipeline:run:tracked:old",
+    });
+    status = "paused";
+    await act(async () => {
+      socket.receive({
+        type: "subscribed",
+        channel: "pipeline:run:tracked:current",
+        cursor: "42",
+        cursorExpired: true,
+      });
+    });
+    expect(result.current.data?.status).toBe("paused");
+    status = "completed";
+    await act(async () => live.reconnect());
+    expect(live.sockets).toHaveLength(2);
+    await act(async () => live.sockets[1]!.open());
+    await waitFor(() => expect(result.current.data?.status).toBe("completed"));
+    const beforeUnmount = fetch.mock.calls.length;
+    unmount();
+    live.sockets[1]!.deliver("pipeline:run:tracked:current", {
+      pipelineId: "tracked",
+      runId: "current",
+    });
+    expect(fetch).toHaveBeenCalledTimes(beforeUnmount);
+  });
+
   test("inline filters and newly allocated fallback arrays do not cause fetch loops", async () => {
     const fetch = replaceFetch(async () => Response.json({ data: [] }));
     const { result, rerender } = renderHook(() => ({
@@ -251,7 +446,7 @@ describe("pipeline UI with real gateway routes", () => {
     ) as HTMLInputElement;
     expect(enable.checked).toBe(false);
     expect(enable.disabled).toBe(true);
-    await view.findByText("primary · release (verified)");
+    await view.findByText("primary · claude · release (verified)");
     fireEvent.change(view.getByLabelText("Agent account"), {
       target: { value: "primary" },
     });
@@ -351,7 +546,7 @@ describe("pipeline UI with real gateway routes", () => {
       await view.findByRole("button", { name: /Review release/ }),
     );
     fireEvent.click(view.getByRole("button", { name: "Edit" }));
-    await view.findByText("foreign · other (verified)");
+    await view.findByText("foreign · claude · other (verified)");
     expect(
       (view.getByLabelText("Fallback account 1") as HTMLSelectElement).value,
     ).toBe("missing-account");

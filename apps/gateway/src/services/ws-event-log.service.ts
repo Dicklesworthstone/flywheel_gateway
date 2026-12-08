@@ -201,12 +201,21 @@ function toHubMessage(row: typeof wsEventLog.$inferSelect): HubMessage | null {
 
 export function persistEvent(
   event: PersistableEvent,
-  options: { captureToStream?: boolean } = {},
+  options: {
+    captureToStream?: boolean;
+    requirePersistence?: boolean;
+    acknowledgeSource?: () => void;
+  } = {},
 ): boolean {
-  if (!isEnabled() && !options.captureToStream) return false;
+  if (!isEnabled() && !options.captureToStream && !options.requirePersistence)
+    return false;
   const config = resolveChannelConfig(event.channel);
   // Webhook/SSE control capture is independent of optional WebSocket replay.
-  if ((!isEnabled() || !config.persistEvents) && !options.captureToStream)
+  if (
+    (!isEnabled() || !config.persistEvents) &&
+    !options.captureToStream &&
+    !options.requirePersistence
+  )
     return false;
 
   const cursorData = decodeCursor(event.cursor);
@@ -234,6 +243,9 @@ export function persistEvent(
             id: wsEventLog.id,
             state: wsEventLog.streamCaptureState,
             capture: wsEventLog.streamCaptureJson,
+            channel: wsEventLog.channel,
+            messageType: wsEventLog.messageType,
+            payload: wsEventLog.payload,
           })
           .from(wsEventLog)
           .where(eq(wsEventLog.id, event.id))
@@ -253,6 +265,16 @@ export function persistEvent(
             throw new Error(
               "Existing WebSocket source was not admitted for event capture",
             );
+          if (
+            options.acknowledgeSource &&
+            (existing.channel !== event.channel ||
+              existing.messageType !== event.messageType ||
+              existing.payload !== JSON.stringify(event.payload))
+          )
+            throw new Error(
+              "Durable WebSocket source identity conflicts with a saved event",
+            );
+          options.acknowledgeSource?.();
           return;
         }
         const capture = options.captureToStream
@@ -290,6 +312,7 @@ export function persistEvent(
             ...(expiresAt !== null && { expiresAt }),
           })
           .run();
+        options.acknowledgeSource?.();
       },
       { behavior: "immediate" },
     );

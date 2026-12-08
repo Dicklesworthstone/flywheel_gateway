@@ -225,6 +225,13 @@
       "when": 1796710100000,
       "tag": "0031_agent_incident_notifications",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1796710200000,
+      "tag": "0032_pipeline_event_outbox",
+      "breakpoints": true
     }
   ]
 }

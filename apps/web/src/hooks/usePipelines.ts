@@ -7,6 +7,7 @@
 
 import type { AgentRoutingOptions } from "@flywheel/shared/schemas";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useWebSocket } from "../lib/websocket-context";
 import { useUiStore } from "../stores/ui";
 import { useAllowMockFallback } from "./useMockFallback";
 
@@ -522,12 +523,18 @@ interface UseQueryResult<T> {
 function useQuery<T>(
   endpoint: string,
   mockData: T,
-  options: { pollIntervalMs?: number; refreshKey?: number } = {},
+  options: {
+    pollIntervalMs?: number;
+    refreshKey?: number;
+    pipelineId?: string;
+    runId?: string;
+  } = {},
 ): UseQueryResult<T> {
   "use no memo";
 
   const mockMode = useUiStore((state) => state.mockMode);
   const allowMockFallback = useAllowMockFallback();
+  const { subscribe, status: connection } = useWebSocket();
   const queryKey = `${mockMode}:${endpoint}:${options.refreshKey ?? 0}`;
   const [state, setState] = useState<{
     queryKey: string;
@@ -547,70 +554,135 @@ function useQuery<T>(
   const requestRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
   const activeRef = useRef(false);
   const currentKeyRef = useRef(queryKey);
   currentKeyRef.current = queryKey;
 
-  const refetch = useCallback(async () => {
-    if (!activeRef.current || currentKeyRef.current !== queryKey) return;
-    const requestId = ++requestRef.current;
-    controllerRef.current?.abort();
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    inFlightRef.current = true;
-    setState((previous) => ({
-      queryKey,
-      data: previous.queryKey === queryKey ? previous.data : null,
-      isLoading: previous.queryKey !== queryKey || previous.data === null,
-      error: null,
-      usingMockData: previous.queryKey === queryKey && previous.usingMockData,
-    }));
-
-    try {
-      const data = mockMode
-        ? mockDataRef.current
-        : await fetchAPI<T>(endpoint, { signal: controller.signal });
-      if (controller.signal.aborted || requestId !== requestRef.current) return;
-      setState({
+  const refetch = useCallback(
+    async function fetchCurrent(): Promise<void> {
+      if (!activeRef.current || currentKeyRef.current !== queryKey) return;
+      refreshQueuedRef.current = false;
+      const requestId = ++requestRef.current;
+      controllerRef.current?.abort();
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      inFlightRef.current = true;
+      setState((previous) => ({
         queryKey,
-        data,
-        isLoading: false,
+        data: previous.queryKey === queryKey ? previous.data : null,
+        isLoading: previous.queryKey !== queryKey || previous.data === null,
         error: null,
-        usingMockData: mockMode,
-      });
-    } catch (e) {
-      if (controller.signal.aborted || requestId !== requestRef.current) return;
-      setState({
-        queryKey,
-        data: allowMockFallback ? mockDataRef.current : null,
-        isLoading: false,
-        error: e instanceof Error ? e : new Error("Unknown error"),
-        usingMockData: allowMockFallback,
-      });
-    } finally {
-      if (requestId === requestRef.current) inFlightRef.current = false;
-    }
-  }, [endpoint, queryKey, mockMode, allowMockFallback]);
+        usingMockData: previous.queryKey === queryKey && previous.usingMockData,
+      }));
+
+      try {
+        const data = mockMode
+          ? mockDataRef.current
+          : await fetchAPI<T>(endpoint, { signal: controller.signal });
+        if (controller.signal.aborted || requestId !== requestRef.current)
+          return;
+        setState({
+          queryKey,
+          data,
+          isLoading: false,
+          error: null,
+          usingMockData: mockMode,
+        });
+      } catch (e) {
+        if (controller.signal.aborted || requestId !== requestRef.current)
+          return;
+        setState({
+          queryKey,
+          data: allowMockFallback ? mockDataRef.current : null,
+          isLoading: false,
+          error: e instanceof Error ? e : new Error("Unknown error"),
+          usingMockData: allowMockFallback,
+        });
+      } finally {
+        if (requestId === requestRef.current) {
+          inFlightRef.current = false;
+          // Events arriving during a read may describe newer state. Keep one
+          // follow-up read instead of aborting the response for every event.
+          if (refreshQueuedRef.current) void fetchCurrent();
+        }
+      }
+    },
+    [endpoint, queryKey, mockMode, allowMockFallback],
+  );
 
   useEffect(() => {
     activeRef.current = true;
     void refetch();
-    // The engine does not publish pipeline events. Poll at a bounded rate,
-    // without overlapping requests or blanking an already loaded run list.
-    const timer =
-      !mockMode && options.pollIntervalMs
-        ? setInterval(() => {
-            if (!inFlightRef.current) void refetch();
-          }, options.pollIntervalMs)
-        : undefined;
     return () => {
       activeRef.current = false;
       requestRef.current++;
       controllerRef.current?.abort();
       inFlightRef.current = false;
+      refreshQueuedRef.current = false;
+    };
+  }, [refetch]);
+
+  const refreshFromEvent = useCallback(() => {
+    if (mockMode || !activeRef.current || currentKeyRef.current !== queryKey)
+      return;
+    if (inFlightRef.current) refreshQueuedRef.current = true;
+    else void refetch();
+  }, [mockMode, queryKey, refetch]);
+
+  const { pipelineId, runId } = options;
+  useEffect(() => {
+    if (mockMode) return;
+    const channel =
+      pipelineId && runId
+        ? `pipeline:run:${pipelineId}:${runId}`
+        : "pipeline:all";
+    return subscribe(
+      channel,
+      (payload) => {
+        if (!payload || typeof payload !== "object" || Array.isArray(payload))
+          return;
+        const event = payload as { pipelineId?: unknown; runId?: unknown };
+        if (
+          typeof event.pipelineId !== "string" ||
+          typeof event.runId !== "string" ||
+          (pipelineId !== undefined && event.pipelineId !== pipelineId) ||
+          (runId !== undefined && event.runId !== runId)
+        )
+          return;
+        refreshFromEvent();
+      },
+      refreshFromEvent,
+    );
+  }, [mockMode, pipelineId, runId, subscribe, refreshFromEvent]);
+
+  const lastConnectionRef = useRef(connection.lastConnectedAt);
+  useEffect(() => {
+    const reconnected =
+      connection.lastConnectedAt !== null &&
+      connection.lastConnectedAt !== lastConnectionRef.current;
+    lastConnectionRef.current = connection.lastConnectedAt;
+    if (reconnected) refreshFromEvent();
+  }, [connection.lastConnectedAt, refreshFromEvent]);
+
+  // Live events give immediate updates. Periodic reads still reconcile missed
+  // events, with faster polling when the shared connection is unavailable.
+  const pollIntervalMs = options.pollIntervalMs
+    ? connection.state === "connected"
+      ? Math.max(options.pollIntervalMs, 15_000)
+      : options.pollIntervalMs
+    : undefined;
+  useEffect(() => {
+    const timer =
+      !mockMode && pollIntervalMs
+        ? setInterval(() => {
+            if (!inFlightRef.current) void refetch();
+          }, pollIntervalMs)
+        : undefined;
+    return () => {
       if (timer !== undefined) clearInterval(timer);
     };
-  }, [refetch, mockMode, options.pollIntervalMs]);
+  }, [refetch, mockMode, pollIntervalMs]);
 
   return state.queryKey === queryKey
     ? { ...state, refetch }
@@ -665,7 +737,7 @@ export function usePipelines(options?: {
 export function usePipeline(pipelineId: string): UseQueryResult<Pipeline> {
   const found = mockPipelines.find((p) => p.id === pipelineId);
   const mock = found ?? mockPipelines[0]!;
-  return useQuery(`/${encodeURIComponent(pipelineId)}`, mock);
+  return useQuery(`/${encodeURIComponent(pipelineId)}`, mock, { pipelineId });
 }
 
 /**
@@ -692,6 +764,7 @@ export function usePipelineRuns(
 
   return useQuery(`/${encodeURIComponent(pipelineId)}/runs${query}`, filtered, {
     pollIntervalMs: 2_000,
+    pipelineId,
     ...(options?.refreshKey !== undefined && {
       refreshKey: options.refreshKey,
     }),
@@ -710,7 +783,7 @@ export function usePipelineRun(
   return useQuery(
     `/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}`,
     mock,
-    { pollIntervalMs: 2_000 },
+    { pollIntervalMs: 2_000, pipelineId, runId },
   );
 }
 
