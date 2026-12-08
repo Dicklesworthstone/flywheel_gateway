@@ -551,7 +551,7 @@ describe("Idempotency Middleware", () => {
       expect(callCount).toBe(1);
     });
 
-    test("does not cache 5xx responses", async () => {
+    test("replays a failed operation and requires a new key to execute again", async () => {
       let callCount = 0;
       const app = new Hono();
       app.use("*", idempotencyMiddleware());
@@ -575,11 +575,57 @@ describe("Idempotency Middleware", () => {
       });
 
       expect(res1.status).toBe(500);
-      expect(res2.status).toBe(200); // Retry succeeded
+      expect(res2.status).toBe(500);
+      expect(res2.headers.get("X-Idempotent-Replayed")).toBe("true");
+      expect(await res2.json()).toEqual({ error: "server error" });
+      expect(callCount).toBe(1);
+
+      // A new key represents an explicitly requested new operation.
+      const res3 = await app.request("/test", {
+        method: "POST",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+      });
+      expect(res3.status).toBe(200);
       expect(callCount).toBe(2);
     });
 
-    test("concurrent duplicate does not hang when first response is not cached", async () => {
+    test.each([303, 408, 425, 429, 502, 503, 504])(
+      "HTTP %s does not permit repeating an admitted side effect",
+      async (status) => {
+        const effects: string[] = [];
+        const app = new Hono();
+        app.use("*", idempotencyMiddleware());
+        app.post("/jobs", () => {
+          const id = crypto.randomUUID();
+          effects.push(id);
+          return new Response(JSON.stringify({ id }), {
+            status,
+            headers: {
+              "Content-Type": "application/json",
+              Location: `/jobs/${id}`,
+            },
+          });
+        });
+        const request = {
+          method: "POST",
+          headers: { "Idempotency-Key": crypto.randomUUID() },
+        };
+
+        const first = await app.request("/jobs", request);
+        const replay = await app.request("/jobs", request);
+
+        expect(first.status).toBe(status);
+        expect(replay.status).toBe(status);
+        expect(replay.headers.get("X-Idempotent-Replayed")).toBe("true");
+        expect(replay.headers.get("Location")).toBe(
+          first.headers.get("Location"),
+        );
+        expect(await replay.text()).toBe(await first.text());
+        expect(effects).toHaveLength(1);
+      },
+    );
+
+    test("concurrent duplicates receive the same failed result without redispatch", async () => {
       let callCount = 0;
       const app = new Hono();
       app.use("*", idempotencyMiddleware());
@@ -614,11 +660,13 @@ describe("Idempotency Middleware", () => {
       const [res1, res2] = await Promise.all([first, second]);
 
       expect(res1.status).toBe(500);
-      expect(res2.status).toBe(200);
-      expect(callCount).toBe(2);
+      expect(res2.status).toBe(500);
+      expect(await res2.json()).toEqual({ error: "server error" });
+      expect(res2.headers.get("X-Idempotent-Replayed")).toBe("true");
+      expect(callCount).toBe(1);
     });
 
-    test("a burst of retries elects just one new owner after a transient failure", async () => {
+    test("a burst of retries preserves the original failed operation", async () => {
       const app = new Hono();
       let calls = 0;
       let running = 0;
@@ -638,12 +686,16 @@ describe("Idempotency Middleware", () => {
       const responses = await Promise.all(
         Array.from({ length: 8 }, () => app.request("/jobs", request)),
       );
-      expect(responses.filter((res) => res.status === 503)).toHaveLength(1);
-      expect(responses.filter((res) => res.status === 201)).toHaveLength(7);
-      expect(calls).toBe(2);
+      expect(responses.filter((res) => res.status === 503)).toHaveLength(8);
+      expect(
+        responses.filter(
+          (res) => res.headers.get("X-Idempotent-Replayed") === "true",
+        ),
+      ).toHaveLength(7);
+      expect(calls).toBe(1);
       expect(peak).toBe(1);
-      for (const res of responses.filter((r) => r.status === 201)) {
-        expect(await res.json()).toEqual({ attempt: 2 });
+      for (const res of responses) {
+        expect(await res.json()).toEqual({ attempt: 1 });
       }
     });
 

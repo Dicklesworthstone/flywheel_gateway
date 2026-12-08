@@ -3,9 +3,13 @@
  *
  * Clients include an `Idempotency-Key` header with a unique identifier.
  * The middleware:
- * 1. On first request: Execute handler, cache response with key
+ * 1. On first request: Execute handler, cache its response, including failures
  * 2. On duplicate request: Return cached response without re-execution
  * 3. On concurrent duplicate: Block until first completes, return same result
+ *
+ * A failed HTTP response does not prove that the handler had no side effects.
+ * Authentication, rate limiting and other pre-admission checks belong before
+ * this middleware; an admitted operation keeps its key for the receipt TTL.
  */
 
 import { createHash } from "node:crypto";
@@ -436,15 +440,10 @@ export function idempotencyMiddleware(
       await next();
       const response = c.res;
       const { status } = response;
-      const cacheable =
-        (status >= 200 && status < 300) ||
-        (status >= 400 && status < 500 && ![408, 425, 429].includes(status));
-      if (!cacheable) {
-        // Preserve explicit retryable HTTP failures. If the worker disappears
-        // before receiving a response, the durable owner is intentionally kept.
-        store.release(scopedKey, token);
-        return;
-      }
+      // The handler may have dispatched a prompt or committed another effect
+      // before returning an error, timeout, throttle or redirect. Preserve its
+      // result instead of interpreting an HTTP status as permission to retry.
+      // If next() throws without a response, the durable owner remains pending.
       const body = await responseBody(response);
       const createdAt = new Date();
       const expiresAt = new Date(createdAt.getTime() + settings.ttlMs);

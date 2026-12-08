@@ -139,6 +139,67 @@ test("workers sharing a database coalesce requests and an aborted waiter cannot 
   }
 });
 
+test("a failed response cannot repeat a committed operation after restart", async () => {
+  const file = join(
+    mkdtempSync(join(tmpdir(), "flywheel-failed-operation-")),
+    "gateway.db",
+  );
+  const key = crypto.randomUUID();
+  const first = openDatabase(file);
+  const failure = {
+    error: "Provider accepted the job before the connection failed",
+  };
+  try {
+    first.exec("CREATE TABLE accepted_jobs (id INTEGER PRIMARY KEY)");
+    const app = new Hono();
+    app.use("*", idempotencyMiddleware({}, new SqliteIdempotencyStore(first)));
+    app.post("/jobs", (c) => {
+      first.run("INSERT INTO accepted_jobs DEFAULT VALUES");
+      return c.json(failure, 502);
+    });
+    expect((await post(app, key)).status).toBe(502);
+  } finally {
+    first.close();
+  }
+
+  const restarted = openDatabase(file);
+  try {
+    const app = new Hono();
+    app.use(
+      "*",
+      idempotencyMiddleware({}, new SqliteIdempotencyStore(restarted)),
+    );
+    app.post("/jobs", (c) => {
+      restarted.run("INSERT INTO accepted_jobs DEFAULT VALUES");
+      return c.json({ accepted: true }, 201);
+    });
+
+    const replay = await post(app, key);
+    expect(replay.status).toBe(502);
+    expect(replay.headers.get("X-Idempotent-Replayed")).toBe("true");
+    expect(await replay.json()).toEqual(failure);
+    expect(
+      restarted
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM accepted_jobs",
+        )
+        .get()?.count,
+    ).toBe(1);
+
+    // Only a caller's explicit new operation may dispatch another job.
+    expect((await post(app, crypto.randomUUID())).status).toBe(201);
+    expect(
+      restarted
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM accepted_jobs",
+        )
+        .get()?.count,
+    ).toBe(2);
+  } finally {
+    restarted.close();
+  }
+});
+
 test("ownership fences survive worker loss, time passing and cleanup", () => {
   const file = join(
     mkdtempSync(join(tmpdir(), "flywheel-owner-")),
