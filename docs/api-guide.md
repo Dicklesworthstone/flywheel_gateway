@@ -686,6 +686,45 @@ DELETE /setup/registry/cache
 
 Clears the tool registry cache.
 
+## Retained Agent Output Search
+
+`GET /search/outputs/stream` searches actual retained output across all agents.
+Pass `agentId` to restrict results to one agent. When authentication is enabled,
+this endpoint requires an administrator credential, like the other search routes.
+The web application accesses it through the `/api` proxy.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `q` | string, required | Literal text, 1–160 characters after trimming; ASCII case insensitive. `%` and `_` are literal characters. |
+| `agentId` | string | Exact agent ID; omit to search all agents. |
+| `errorsOnly` | `true` or `false` | Include only error output or stderr; defaults to `false`. |
+| `from`, `to` | ISO datetime | Inclusive bounds on the retained event timestamp; include `Z` or a timezone offset. `from` must not be after `to`. |
+| `limit` | integer | Page size, 1–100; defaults to 25. |
+| `cursor` | string | Opaque `nextCursor` from the previous page, with the same search and filters. |
+
+Results include `id`, `agentId`, `snippet`, `timestamp`, `isError`, and the output
+`type` and `streamType` when available. The agent ID comes from the stored output
+channel. Excerpts are at most 240 characters and centered near the first match;
+they are plain text, including any markup present in the original output. Render
+them as text. Pagination uses the standard list envelope with `data`, `hasMore`,
+and optional `nextCursor` at the top level.
+
+Pages run from newer to older retained events and keep the first page's database
+position boundary. New output does not move existing pages; start a new search
+to see it. Changing the query or filters requires a new search without a cursor.
+Page size may change between requests. Cursors also work after a gateway restart
+while their snapshot boundary remains retained; expired or mismatched cursors,
+including a boundary removed by retention, return HTTP 400. Refresh the search
+to establish a new boundary.
+
+The search reads the WebSocket event log directly. It does not retain a second
+copy of output or recover content after the configured event retention expires.
+Disabled persistence, including current per-channel policies, suppresses those
+results even if old rows are still present. It searches the output body, including
+structured tool output serialized as text; it does not search unrelated agent
+state events. This endpoint has no dependency on the separate manual indexing,
+tagging, or saved-search API.
+
 ## Health & Metrics
 
 ### Health Check

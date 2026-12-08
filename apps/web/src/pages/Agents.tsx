@@ -1211,6 +1211,13 @@ export function AgentsPage() {
         )}
       </div>
 
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="card__header">
+          <h3>Search across agents</h3>
+        </div>
+        <AgentOutputSearch />
+      </div>
+
       {/* Wave 9 Live Agent Output Stream (VirtualizedOutput + useLogParser) & Interactive Controls */}
       <div className="card" style={{ marginTop: 16 }}>
         <div className="card__header">

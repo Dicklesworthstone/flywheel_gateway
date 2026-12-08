@@ -2,6 +2,7 @@
  * Agent Output Search and Tagging Routes (bd-39chi)
  *
  * Endpoints:
+ * - GET /search/outputs/stream - Search retained live output across agents, or one agent
  * - GET /search/outputs - Full-text search across agent outputs with highlights & cursor pagination
  * - POST /search/outputs - Index an agent output chunk
  * - GET /search/health - Index health metrics (size, rebuild time, last update)

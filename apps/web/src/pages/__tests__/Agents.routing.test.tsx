@@ -250,6 +250,41 @@ afterEach(() => {
 });
 
 describe("Agent inventory", () => {
+  test("searches retained output globally when no sessions are loaded", async () => {
+    const searchRequests: URL[] = [];
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = new URL(String(input), "http://gateway.test");
+      if (url.pathname === "/api/search/outputs/stream") {
+        searchRequests.push(url);
+        return Response.json({
+          data: [
+            {
+              id: "retained-outside-inventory",
+              agentId: "retired-agent",
+              snippet: "deployment failed",
+              timestamp: "2026-01-01T12:34:00Z",
+              isError: true,
+            },
+          ],
+          hasMore: false,
+        });
+      }
+      return Response.json({ data: [], hasMore: false, total: 0 });
+    }) as unknown as typeof fetch;
+    const view = renderAgents();
+    fireEvent.input(
+      view.getByRole("searchbox", { name: "Search all agent output" }),
+      { target: { value: "deployment" } },
+    );
+    fireEvent.submit(
+      view.getByRole("button", { name: "Search All Output" }).closest("form")!,
+    );
+    await view.findByText("deployment failed");
+    expect(view.getByText("retired-agent")).toBeTruthy();
+    expect(searchRequests).toHaveLength(1);
+    expect(searchRequests[0]?.searchParams.has("agentId")).toBe(false);
+  });
+
   test("pages through saved sessions, inspects retained output, and enables runtime controls only for live owners", async () => {
     const requests: string[] = [];
     const mutations: string[] = [];
