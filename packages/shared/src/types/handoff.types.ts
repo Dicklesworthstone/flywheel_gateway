@@ -295,10 +295,22 @@ export interface HandoffDeliveryReceipt {
   targetPaused: boolean;
 }
 
+/** The durable decision after an offer fails. An automatic replacement still
+ * requires receiver acceptance and may never create another replacement. */
+export interface HandoffFallbackOutcome {
+  behavior: HandoffFallbackBehavior;
+  status: "offered" | "escalated" | "aborted" | "resolved";
+  decidedAt: string;
+  handoffId?: string;
+  reason?: string;
+}
+
 export interface HandoffRecord {
   id: string;
   phase: HandoffPhase;
   request: HandoffRequest;
+  fallbackOf?: string;
+  fallback?: HandoffFallbackOutcome;
   acknowledgment?: HandoffAcknowledgment;
   deliveryReceipt?: HandoffDeliveryReceipt;
   transferReceipts?: ResourceTransferReceipt[];
@@ -348,6 +360,7 @@ export interface RespondHandoffResult {
   handoffId: string;
   phase: HandoffPhase;
   error?: string;
+  fallback?: HandoffFallbackOutcome;
 }
 
 /**

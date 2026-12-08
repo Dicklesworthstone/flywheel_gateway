@@ -92,7 +92,8 @@ interface ConflictRow {
 
 interface HandoffRow {
   id: string;
-  phase: "pending" | "failed";
+  phase: "pending" | "failed" | "rejected" | "cancelled";
+  source_state: "pending" | "failed" | "escalated";
   source_agent_id: string;
   target_agent_id: string | null;
   project_id: string;
@@ -134,15 +135,21 @@ const HANDOFF_SOURCES = `
   WITH handoffs AS (
     SELECT id, phase, source_agent_id, target_agent_id, project_id, created_at,
       CASE WHEN json_valid(record_json) THEN record_json ELSE '{}' END AS payload
-    FROM handoff_records WHERE phase IN ('pending', 'failed')
-  )
+    FROM handoff_records WHERE phase IN ('pending', 'failed', 'rejected', 'cancelled')
+  ), sources AS (
   SELECT id, phase, source_agent_id, target_agent_id, project_id, created_at,
+    CASE WHEN phase IN ('rejected', 'cancelled') THEN 'escalated' ELSE phase END AS source_state,
+    json_extract(payload, '$.fallback.status') AS fallback_status,
+    json_extract(payload, '$.fallback.decidedAt') AS fallback_at,
     json_extract(payload, '$.request.urgency') AS urgency,
     json_extract(payload, '$.request.expiresAt') AS expires_at,
     json_extract(payload, '$.deliveryReceipt.status') AS delivery_status
   FROM handoffs
   WHERE json_extract(payload, '$.id') = id AND json_extract(payload, '$.phase') = phase
-    AND json_extract(payload, '$.request.urgency') IN ('low', 'normal', 'high', 'critical')`;
+    AND json_extract(payload, '$.request.urgency') IN ('low', 'normal', 'high', 'critical')
+  ) SELECT * FROM sources WHERE
+    (phase = 'pending' OR (phase = 'failed' AND COALESCE(fallback_status, '') NOT IN ('offered', 'resolved', 'aborted')))
+    OR (phase IN ('rejected', 'cancelled') AND fallback_status = 'escalated' AND julianday(fallback_at) IS NOT NULL)`;
 
 function conflictMinimumSeverity(): number {
   const configuration = sqlite
@@ -207,32 +214,42 @@ function handoffNotification(
   recipientId: string,
 ): CreateNotificationRequest {
   const failed = row.phase === "failed";
+  const escalated = row.source_state === "escalated";
+  const attention = failed || escalated;
   return {
-    type: failed ? "handoff.failed" : "handoff.requested",
+    type: failed
+      ? "handoff.failed"
+      : escalated
+        ? "handoff.escalated"
+        : "handoff.requested",
     category: "coordination",
-    priority: failed
+    priority: attention
       ? row.delivery_status === "uncertain" || row.urgency === "critical"
         ? "urgent"
         : "high"
       : row.urgency === "critical"
         ? "urgent"
         : row.urgency,
-    title: failed
-      ? "A handoff needs recovery"
-      : "A handoff is awaiting acceptance",
-    body: failed
-      ? "A work handoff did not complete. Review its delivery receipt and both agents before retrying; the previous transfer may already have applied changes."
-      : `A work handoff is waiting for acceptance. Review it before ${row.expires_at}.`,
+    title: escalated
+      ? "A handoff needs operator review"
+      : failed
+        ? "A handoff needs recovery"
+        : "A handoff is awaiting acceptance",
+    body: escalated
+      ? "A work handoff could not continue through its configured fallback. Review the original offer and its replacement history before deciding how to continue."
+      : failed
+        ? "A work handoff did not complete. Review its delivery receipt and both agents before retrying; the previous transfer may already have applied changes."
+        : `A work handoff is waiting for acceptance. Review it before ${row.expires_at}.`,
     recipientId,
     source: { type: "agent", id: row.source_agent_id },
-    link: "/agents",
+    link: `/agents?agentId=${encodeURIComponent(row.source_agent_id)}`,
     metadata: {
       handoffId: row.id,
       phase: row.phase,
       projectId: row.project_id,
       sourceAgentId: row.source_agent_id,
       ...(row.target_agent_id && { targetAgentId: row.target_agent_id }),
-      ...(!failed && { expiresAt: row.expires_at }),
+      ...(!attention && { expiresAt: row.expires_at }),
     },
   };
 }
@@ -261,7 +278,7 @@ function operationalSourceIsActionable(
     return Boolean(
       sqlite
         .query(`SELECT 1 FROM (${HANDOFF_SOURCES}) h
-          WHERE h.id = ? AND h.phase = ? AND (h.phase = 'failed' OR
+          WHERE h.id = ? AND h.source_state = ? AND (h.source_state IN ('failed', 'escalated') OR
             (typeof(h.expires_at) = 'text' AND julianday(h.expires_at) > julianday(?)))`)
         .get(sourceId, sourceState, now.toISOString()),
     );
@@ -529,12 +546,12 @@ export function generateOperatorNotifications(options: {
           const handoffs = sqlite
             .query<HandoffRow, [string, string, number]>(
               `SELECT h.* FROM (${HANDOFF_SOURCES}) h
-              WHERE (h.phase = 'failed' OR
+              WHERE (h.source_state IN ('failed', 'escalated') OR
                   (typeof(h.expires_at) = 'text' AND julianday(h.expires_at) > julianday(?)))
                 AND NOT EXISTS (
                   SELECT 1 FROM gateway_operational_notification_receipts r
                   WHERE r.source_kind = 'handoff' AND r.source_id = h.id
-                    AND r.source_state = h.phase AND r.recipient_id = ?
+                    AND r.source_state = h.source_state AND r.recipient_id = ?
                 )
               ORDER BY h.created_at, h.id LIMIT ?`,
             )
@@ -543,7 +560,7 @@ export function generateOperatorNotifications(options: {
             recordOperational(
               "handoff",
               row.id,
-              row.phase,
+              row.source_state,
               handoffNotification(row, recipientId),
             );
           for (const incident of listPendingAgentNotifications(

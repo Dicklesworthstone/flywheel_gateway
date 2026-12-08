@@ -450,6 +450,8 @@ handoffs.get("/:handoffId", async (c) => {
     transferReceipts: handoff.transferReceipts,
     transferProgress: handoff.transferProgress,
     error: handoff.error,
+    fallbackOf: handoff.fallbackOf,
+    fallback: handoff.fallback,
     auditTrailCount: handoff.auditTrail.length,
   });
 });
@@ -600,6 +602,7 @@ handoffs.post("/:handoffId/reject", async (c) => {
       handoffId,
       phase: result.phase,
       rejected: true,
+      fallback: result.fallback,
     });
   } catch (error) {
     if (error instanceof z.ZodError) {
@@ -645,6 +648,7 @@ handoffs.post("/:handoffId/cancel", async (c) => {
       handoffId,
       phase: result.phase,
       cancelled: true,
+      fallback: getHandoff(handoffId)?.fallback,
     });
   } catch (error) {
     if (error instanceof z.ZodError) {
@@ -681,6 +685,8 @@ handoffs.get("/source/:agentId", async (c) => {
       phase: h.phase,
       deliveryReceipt: h.deliveryReceipt,
       targetAgentId: h.request.targetAgentId,
+      fallbackOf: h.fallbackOf,
+      fallback: h.fallback,
       projectId: h.request.projectId,
       reason: h.request.reason,
       urgency: h.request.urgency,
@@ -716,6 +722,8 @@ handoffs.get("/target/:agentId", async (c) => {
       phase: h.phase,
       deliveryReceipt: h.deliveryReceipt,
       sourceAgentId: h.request.sourceAgentId,
+      fallbackOf: h.fallbackOf,
+      fallback: h.fallback,
       projectId: h.request.projectId,
       reason: h.request.reason,
       urgency: h.request.urgency,
@@ -742,6 +750,8 @@ handoffs.get("/broadcast/:projectId", async (c) => {
       deliveryReceipt: h.deliveryReceipt,
       sourceAgentId: h.request.sourceAgentId,
       beadId: h.request.beadId,
+      fallbackOf: h.fallbackOf,
+      fallback: h.fallback,
       reason: h.request.reason,
       urgency: h.request.urgency,
       taskDescription: h.request.context.taskDescription,

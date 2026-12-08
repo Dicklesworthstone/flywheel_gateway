@@ -3,6 +3,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   HandoffContext,
   HandoffReason,
@@ -12,6 +15,7 @@ import type {
 } from "@flywheel/shared/types";
 import { agents, db, sqlite } from "../db";
 import { handoffs } from "../routes/handoffs";
+import { _clearAgentsForTest, _registerAgentForTest } from "../services/agent";
 import { createCheckpoint, getCheckpoint } from "../services/checkpoint";
 import {
   _clearAllHandoffs,
@@ -26,7 +30,10 @@ import {
   listBroadcastHandoffs,
   listHandoffsForSource,
   listHandoffsForTarget,
+  reconcileHandoffFallbacks,
   rejectHandoff,
+  startCleanupJob,
+  stopCleanupJob,
 } from "../services/handoff.service";
 import {
   buildResourceManifest,
@@ -946,6 +953,386 @@ describe("Handoff Service", () => {
       expect(events).toContain("handoff_completed");
     });
   });
+});
+
+describe("Durable handoff fallback", () => {
+  beforeEach(() => {
+    _clearAllHandoffs();
+    _clearAgentsForTest();
+    for (const id of [
+      "fallback-source",
+      "fallback-target",
+      "fallback-alternate",
+    ]) {
+      _registerAgentForTest({
+        id,
+        createdAt: new Date(),
+        workingDirectory: "fallback-project",
+      });
+    }
+  });
+  afterEach(() => {
+    stopCleanupJob();
+    _clearAllHandoffs();
+    _clearAgentsForTest();
+  });
+
+  async function offer(
+    behavior: "retry" | "broadcast" | "escalate" | "abort" = "broadcast",
+  ) {
+    const result = await initiateHandoff({
+      sourceAgentId: "fallback-source",
+      targetAgentId: "fallback-target",
+      projectId: "fallback-project",
+      reason: "load_balancing",
+      context: createMockContext(),
+      resourceManifest: createMockResourceManifest(),
+      preferences: { fallbackBehavior: behavior },
+    });
+    expect(result.success).toBe(true);
+    return result.handoffId!;
+  }
+  const reject = (id: string) =>
+    rejectHandoff({
+      handoffId: id,
+      receivingAgentId: "fallback-target",
+      reason: "At capacity",
+    });
+
+  test("rejection creates one broadcast offer, retains history, and waits for a different receiver", async () => {
+    const id = await offer();
+    const response = await handoffs.request(`/${id}/reject`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        receivingAgentId: "fallback-target",
+        reason: "At capacity",
+      }),
+    });
+    expect(response.status).toBe(200);
+    const result = (await response.json()).data;
+    expect(result.fallback.status).toBe("offered");
+    const parent = getHandoff(id)!;
+    const child = getHandoff(result.fallback.handoffId)!;
+    expect(parent.phase).toBe("rejected");
+    expect(parent.acknowledgment?.rejectionReason).toBe("At capacity");
+    expect(child.phase).toBe("pending");
+    expect(child.acknowledgment).toBeUndefined();
+    expect(child.fallbackOf).toBe(id);
+    expect(child.request.targetAgentId).toBeNull();
+    expect(child.request.preferences.fallbackBehavior).toBe("escalate");
+    expect(child.request.context).toEqual(parent.request.context);
+    expect(
+      listBroadcastHandoffs("fallback-project").map((item) => item.id),
+    ).toEqual([child.id]);
+    const detail = await handoffs.request(`/${id}`);
+    expect((await detail.json()).data.fallback.handoffId).toBe(child.id);
+    const broadcast = await handoffs.request("/broadcast/fallback-project");
+    expect((await broadcast.json()).data[0].fallbackOf).toBe(id);
+    const outgoing = await handoffs.request("/source/fallback-source");
+    expect(
+      (await outgoing.json()).data.find(
+        (item: { id: string }) => item.id === id,
+      ).fallback.handoffId,
+    ).toBe(child.id);
+    await Promise.all([
+      reconcileHandoffFallbacks(),
+      reconcileHandoffFallbacks(),
+      reject(id),
+    ]);
+    expect(listHandoffsForSource("fallback-source")).toHaveLength(2);
+    expect(
+      (
+        await acceptHandoff({
+          handoffId: child.id,
+          receivingAgentId: "fallback-alternate",
+        })
+      ).success,
+    ).toBe(true);
+    expect(getHandoff(child.id)?.acknowledgment?.receivingAgentId).toBe(
+      "fallback-alternate",
+    );
+  });
+
+  test("retry targets the original receiver once and escalates a rejected replacement", async () => {
+    const id = await offer("retry");
+    const result = await reject(id);
+    const child = getHandoff(result.fallback!.handoffId!)!;
+    expect(child.request.targetAgentId).toBe("fallback-target");
+    expect(child.request.preferences.requireAcknowledgment).toBe(true);
+    const second = await reject(child.id);
+    expect(second.fallback?.status).toBe("escalated");
+    await reconcileHandoffFallbacks();
+    expect(listHandoffsForSource("fallback-source")).toHaveLength(2);
+    expect(
+      listHandoffsForSource("fallback-source", { phase: "pending" }),
+    ).toHaveLength(0);
+  });
+
+  test.each([
+    "wrong-workspace",
+    "thinking",
+    "missing",
+  ])("unavailable retry targets escalate instead of offering to an invalid runtime: %s", async (condition) => {
+    const id = await offer("retry");
+    if (condition === "missing") _clearAgentsForTest();
+    else
+      _registerAgentForTest({
+        id: "fallback-target",
+        createdAt: new Date(),
+        workingDirectory:
+          condition === "wrong-workspace"
+            ? "another-project"
+            : "fallback-project",
+        activityState: condition === "thinking" ? "thinking" : "idle",
+      });
+    const result = await reject(id);
+    expect(result.fallback?.status).toBe("escalated");
+    expect(listHandoffsForSource("fallback-source")).toHaveLength(1);
+  });
+
+  test("only eligible receivers can reject and trigger automatic offers", async () => {
+    const id = await offer();
+    for (const receivingAgentId of ["fallback-source", "fallback-alternate"]) {
+      expect(
+        (
+          await rejectHandoff({
+            handoffId: id,
+            receivingAgentId,
+            reason: "Reject someone else's offer",
+          })
+        ).success,
+      ).toBe(false);
+    }
+    expect(getHandoff(id)?.phase).toBe("pending");
+    expect(getHandoff(id)?.fallback).toBeUndefined();
+  });
+
+  test("expiration triggers fallback, while explicit cancellation never recreates work", async () => {
+    const id = await offer();
+    getHandoff(id)!.request.expiresAt = new Date(Date.now() - 1);
+    expect(
+      (
+        await acceptHandoff({
+          handoffId: id,
+          receivingAgentId: "fallback-target",
+        })
+      ).success,
+    ).toBe(false);
+    const childId = getHandoff(id)!.fallback!.handoffId!;
+    expect(getHandoff(childId)?.phase).toBe("pending");
+    const cancelled = await offer();
+    await cancelHandoff({
+      handoffId: cancelled,
+      agentId: "fallback-source",
+      reason: "timeout",
+    });
+    await reconcileHandoffFallbacks();
+    expect(getHandoff(cancelled)?.fallback).toBeUndefined();
+    expect(
+      listHandoffsForSource("fallback-source", { phase: "pending" }).map(
+        (item) => item.id,
+      ),
+    ).toEqual([childId]);
+  });
+
+  test("a known non-delivery can offer again only after all transfers and pauses are restored", async () => {
+    const id = await offer("retry");
+    await acceptHandoff({ handoffId: id, receivingAgentId: "fallback-target" });
+    const record = getHandoff(id)!;
+    record.deliveryReceipt = {
+      handoffId: id,
+      sourceAgentId: "fallback-source",
+      targetAgentId: "fallback-target",
+      contextDigest: "a".repeat(64),
+      status: "not_applied",
+      sourcePaused: false,
+      targetPaused: false,
+    };
+    record.transferReceipts = [
+      {
+        resourceType: "reservation",
+        resourceId: "returned-file",
+        success: true,
+        rolledBack: true,
+      },
+    ];
+    const result = await failHandoff({
+      handoffId: id,
+      errorCode: "IMPORT_NOT_STARTED",
+      errorMessage: "Resources restored",
+      recoverable: true,
+    });
+    expect(result.fallback?.status).toBe("offered");
+    expect(getHandoff(result.fallback!.handoffId!)?.phase).toBe("pending");
+    expect(getHandoff(id)?.deliveryReceipt?.status).toBe("not_applied");
+  });
+
+  test.each([
+    "uncertain",
+    "verified",
+    "paused",
+    "resource",
+    "unknown",
+  ])("does not replay a failed transfer with unresolved evidence: %s", async (condition) => {
+    const id = await offer();
+    await acceptHandoff({ handoffId: id, receivingAgentId: "fallback-target" });
+    const record = getHandoff(id)!;
+    if (condition !== "unknown")
+      record.deliveryReceipt = {
+        handoffId: id,
+        sourceAgentId: "fallback-source",
+        targetAgentId: "fallback-target",
+        contextDigest: "a".repeat(64),
+        status:
+          condition === "uncertain" || condition === "verified"
+            ? condition
+            : "not_applied",
+        sourcePaused: condition === "paused",
+        targetPaused: false,
+      };
+    if (condition === "resource")
+      record.transferReceipts = [
+        {
+          resourceType: "reservation",
+          resourceId: "still-owned",
+          success: true,
+        },
+      ];
+    const result = await failHandoff({
+      handoffId: id,
+      errorCode: "FAILED",
+      errorMessage: "Review evidence",
+      recoverable: true,
+    });
+    expect(result.fallback?.status).toBe("escalated");
+    expect(listHandoffsForSource("fallback-source")).toHaveLength(1);
+    expect(getHandoff(id)?.phase).toBe("failed");
+  });
+
+  test("parent receipt and child admission roll back together and reconciliation recovers exactly once", async () => {
+    const id = await offer();
+    const trigger = `refuse_fallback_${id}`;
+    sqlite.exec(`CREATE TEMP TRIGGER ${trigger} BEFORE UPDATE ON handoff_records
+      WHEN NEW.id = '${id}' AND json_extract(NEW.record_json, '$.fallback.status') = 'offered'
+      BEGIN SELECT RAISE(ABORT, 'test fallback admission failure'); END;`);
+    try {
+      await expect(reject(id)).rejects.toThrow(
+        "test fallback admission failure",
+      );
+      expect(getHandoff(id)?.fallback).toBeUndefined();
+      expect(listHandoffsForSource("fallback-source")).toHaveLength(1);
+    } finally {
+      sqlite.exec(`DROP TRIGGER ${trigger}`);
+    }
+    await Promise.all([
+      reconcileHandoffFallbacks(),
+      reconcileHandoffFallbacks(),
+    ]);
+    expect(getHandoff(id)?.fallback?.status).toBe("offered");
+    expect(listHandoffsForSource("fallback-source")).toHaveLength(2);
+  });
+
+  test("the production maintenance worker retains unresolved fallback history and later retires a resolved family", async () => {
+    const parentId = await offer();
+    const replacementId = (await reject(parentId)).fallback!.handoffId!;
+    await rejectHandoff({
+      handoffId: replacementId,
+      receivingAgentId: "fallback-alternate",
+    });
+    const cancelledId = await offer();
+    await cancelHandoff({ handoffId: cancelledId, agentId: "fallback-source" });
+    const age = (id: string) => {
+      const record = getHandoff(id)!;
+      record.completedAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      sqlite
+        .query(
+          "UPDATE handoff_records SET record_json = ?, revision = revision + 1 WHERE id = ?",
+        )
+        .run(JSON.stringify(record), id);
+    };
+    for (const id of [parentId, replacementId, cancelledId]) age(id);
+    const originalSetInterval = globalThis.setInterval;
+    let cleanup: (() => unknown) | undefined;
+    const timer = spyOn(globalThis, "setInterval").mockImplementation(((
+      callback: () => unknown,
+      delay?: number,
+    ) => {
+      cleanup = callback;
+      return originalSetInterval(callback, delay);
+    }) as typeof setInterval);
+    try {
+      startCleanupJob();
+      expect(cleanup).toBeDefined();
+      await cleanup!();
+      expect(getHandoff(parentId)?.fallback?.handoffId).toBe(replacementId);
+      expect(getHandoff(replacementId)?.fallback?.status).toBe("escalated");
+      expect(getHandoff(cancelledId)).toBeNull();
+      await cancelHandoff({
+        handoffId: replacementId,
+        agentId: "fallback-source",
+      });
+      age(replacementId);
+      await cleanup!();
+      expect(getHandoff(replacementId)).toBeNull();
+      await cleanup!();
+      expect(getHandoff(parentId)).toBeNull();
+    } finally {
+      stopCleanupJob();
+      timer.mockRestore();
+    }
+  });
+
+  test("fresh workers reconcile a crash before fallback admission without duplicate child offers", async () => {
+    const dbPath = join(
+      mkdtempSync(join(tmpdir(), "handoff-fallback-")),
+      "test.sqlite",
+    );
+    const serviceUrl = new URL(
+      "../services/handoff.service.ts",
+      import.meta.url,
+    ).href;
+    const agentUrl = new URL("../services/agent.ts", import.meta.url).href;
+    const dbUrl = new URL("../db/connection.ts", import.meta.url).href;
+    const run = async (source: string) => {
+      const child = Bun.spawn([process.execPath, "--smol", "--eval", source], {
+        env: { ...process.env, DB_FILE_NAME: dbPath, NODE_ENV: "test" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [out, err, status] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect({ status, err }).toEqual({ status: 0, err: "" });
+      return JSON.parse(out.trim().split("\n").at(-1)!);
+    };
+    const original = await run(`
+      const service = await import(${JSON.stringify(serviceUrl)});
+      const { sqlite } = await import(${JSON.stringify(dbUrl)});
+      const context = ${JSON.stringify(createMockContext())}; context.startedAt = new Date(context.startedAt);
+      const result = await service.initiateHandoff({sourceAgentId:'fallback-source', targetAgentId:'fallback-target', projectId:'fallback-project',
+        reason:'load_balancing', context, resourceManifest:${JSON.stringify(createMockResourceManifest())}, preferences:{fallbackBehavior:'broadcast'}});
+      const record = service.getHandoff(result.handoffId); record.phase='rejected'; record.completedAt=new Date();
+      record.acknowledgment={handoffId:record.id, receivingAgentId:'fallback-target', status:'rejected', rejectedAt:new Date(), rejectionReason:'Busy'};
+      sqlite.query("UPDATE handoff_records SET phase='rejected', record_json=?, revision=revision+1 WHERE id=?").run(JSON.stringify(record),record.id);
+      console.log(JSON.stringify({id:record.id}));
+    `);
+    const worker = `
+      const service = await import(${JSON.stringify(serviceUrl)});
+      const agents = await import(${JSON.stringify(agentUrl)});
+      agents._registerAgentForTest({id:'fallback-source',createdAt:new Date(),workingDirectory:'fallback-project'});
+      await service.reconcileHandoffFallbacks();
+      const parent=service.getHandoff(${JSON.stringify(original.id)});
+      console.log(JSON.stringify({fallback:parent.fallback, count:service.listHandoffsForSource('fallback-source').length}));
+    `;
+    const results = await Promise.all([run(worker), run(worker)]);
+    expect(results[0]).toEqual(results[1]);
+    expect(results[0].count).toBe(2);
+    expect(results[0].fallback.status).toBe("offered");
+    expect(await run(worker)).toEqual(results[0]);
+  }, 15000);
 });
 
 describe("Handoff resource transfer integration", () => {

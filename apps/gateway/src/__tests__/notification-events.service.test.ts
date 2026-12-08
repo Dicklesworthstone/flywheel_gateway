@@ -11,9 +11,13 @@ import {
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HandoffContext } from "@flywheel/shared/types";
+import type {
+  HandoffContext,
+  HandoffFallbackBehavior,
+} from "@flywheel/shared/types";
 import nodemailer from "nodemailer";
 import { sqlite } from "../db/connection";
+import { _clearAgentsForTest, _registerAgentForTest } from "../services/agent";
 import { recordAgentUsage } from "../services/agent-cost.service";
 import { encryptChannelConfig } from "../services/alert-channel.service";
 import {
@@ -43,7 +47,9 @@ import {
   acceptHandoff,
   cancelHandoff,
   failHandoff,
+  getHandoff,
   initiateHandoff,
+  rejectHandoff,
 } from "../services/handoff.service";
 import {
   clearNotifications,
@@ -60,7 +66,10 @@ import {
   stopNotificationWorker,
   updatePreferences,
 } from "../services/notification.service";
-import { getOperatorNotificationRecipients } from "../services/notification-events.service";
+import {
+  getOperatorNotificationRecipients,
+  operatorNotificationIsActionable,
+} from "../services/notification-events.service";
 import type { SafetyRule } from "../services/safety-rules.engine";
 
 const rule: SafetyRule = {
@@ -186,7 +195,7 @@ function handoffContext(): HandoffContext {
   };
 }
 
-async function handoff() {
+async function handoff(fallbackBehavior: HandoffFallbackBehavior = "escalate") {
   const result = await initiateHandoff({
     sourceAgentId: "source-agent",
     targetAgentId: "target-agent",
@@ -200,6 +209,7 @@ async function handoff() {
       pendingMessages: [],
       activeSubscriptions: [],
     },
+    preferences: { fallbackBehavior },
   });
   expect(result.success).toBe(true);
   return { id: result.handoffId!, expiresAt: result.expiresAt! };
@@ -227,6 +237,7 @@ beforeEach(async () => {
   clearPreferences();
   clearConflictState();
   _clearAllHandoffs();
+  _clearAgentsForTest();
   sqlite
     .query(`INSERT INTO agents (id, repo_url, task, model, status, created_at, updated_at)
     VALUES ('notification-event-agent', 'https://example.com/test', 'Operator event test', 'notification-event-model', 'idle', unixepoch(), unixepoch())
@@ -256,6 +267,7 @@ afterEach(async () => {
   clearPreferences();
   clearConflictState();
   _clearAllHandoffs();
+  _clearAgentsForTest();
   for (const key of envKeys) {
     const value = saved.get(key);
     if (value === undefined) delete process.env[key];
@@ -346,7 +358,7 @@ describe("Production operator notification sources", () => {
         .notifications[0]!;
       expect(notification.type).toBe("handoff.requested");
       expect(notification.metadata?.["handoffId"]).toBe(source.id);
-      expect(notification.link).toBe("/agents");
+      expect(notification.link).toBe("/agents?agentId=source-agent");
       expect(notification.deliveries?.email?.status).toBe("sent");
       expect(JSON.stringify(notification)).not.toContain("secret-");
       expect(JSON.stringify(send.mock.calls)).not.toContain("secret-");
@@ -428,6 +440,136 @@ describe("Production operator notification sources", () => {
       (await processNotificationWork({ now })).operatorNotificationsGenerated,
     ).toBe(0);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    "rejected",
+    "expired",
+  ] as const)("a %s handoff escalates durably and explicit source resolution cancels queued delivery", async (condition) => {
+    const source = await handoff();
+    webhookPreferences();
+    const pending = processOperatorNotifications()[0]!;
+    if (condition === "rejected") {
+      const rejected = await rejectHandoff({
+        handoffId: source.id,
+        receivingAgentId: "target-agent",
+        reason: "secret-rejection-reason",
+      });
+      expect(rejected.fallback?.status).toBe("escalated");
+    } else {
+      getHandoff(source.id)!.request.expiresAt = new Date(Date.now() - 1);
+      expect(
+        (
+          await acceptHandoff({
+            handoffId: source.id,
+            receivingAgentId: "target-agent",
+          })
+        ).success,
+      ).toBe(false);
+    }
+    const [escalation] = processOperatorNotifications();
+    expect(escalation?.type).toBe("handoff.escalated");
+    expect(escalation?.metadata?.["handoffId"]).toBe(source.id);
+    expect(escalation?.metadata?.["phase"]).toBe(
+      condition === "rejected" ? "rejected" : "cancelled",
+    );
+    expect(escalation?.priority).toBe("high");
+    expect(JSON.stringify(escalation)).not.toContain("secret-");
+    expect(operatorNotificationIsActionable(pending.id, new Date())).toBe(
+      false,
+    );
+    expect(
+      operatorNotificationIsActionable(
+        escalation!.id,
+        new Date(source.expiresAt.getTime() + 1),
+      ),
+    ).toBe(true);
+    expect(processOperatorNotifications()).toEqual([]);
+    expect(
+      (await cancelHandoff({ handoffId: source.id, agentId: "other-agent" }))
+        .success,
+    ).toBe(false);
+    expect(
+      (
+        await cancelHandoff({
+          handoffId: source.id,
+          agentId: "source-agent",
+          reason: "Operator reviewed the failed offer",
+        })
+      ).success,
+    ).toBe(true);
+    expect(getHandoff(source.id)?.fallback?.status).toBe("resolved");
+    const send = mock(async () => new Response("unexpected"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    const work = await processNotificationWork();
+    expect(work.operatorNotificationsGenerated).toBe(0);
+    expect(work.cancelled).toBe(2);
+    expect(send).not.toHaveBeenCalled();
+    expect(operatorNotificationIsActionable(escalation!.id, new Date())).toBe(
+      false,
+    );
+  });
+
+  test("unresolved escalation is delivered once and retains its receipt after inbox deletion", async () => {
+    const source = await handoff();
+    await rejectHandoff({
+      handoffId: source.id,
+      receivingAgentId: "target-agent",
+      reason: "secret-rejection-reason",
+    });
+    webhookPreferences();
+    const send = mock(async () => new Response("accepted"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    const now = new Date(source.expiresAt.getTime() + 1);
+    const work = await processNotificationWork({ now });
+    expect(work.operatorNotificationsGenerated).toBe(1);
+    expect(work.sent).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(send.mock.calls)).not.toContain("secret-");
+    const notification = getNotifications({ recipientId: "operator" })
+      .notifications[0]!;
+    expect(notification.type).toBe("handoff.escalated");
+    expect(deleteNotification("operator", notification.id)).toBe(true);
+    expect(
+      (await processNotificationWork({ now })).operatorNotificationsGenerated,
+    ).toBe(0);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  test("an automatic replacement suppresses the obsolete parent request and announces only the new offer", async () => {
+    _registerAgentForTest({
+      id: "source-agent",
+      createdAt: new Date(),
+      workingDirectory: "notification-handoff-project",
+    });
+    const source = await handoff("broadcast");
+    webhookPreferences();
+    const pending = processOperatorNotifications()[0]!;
+    const rejected = await rejectHandoff({
+      handoffId: source.id,
+      receivingAgentId: "target-agent",
+    });
+    expect(rejected.fallback?.status).toBe("offered");
+    const send = mock(async () => new Response("accepted"));
+    globalThis.fetch = send as unknown as typeof fetch;
+    const work = await processNotificationWork();
+    expect(work.operatorNotificationsGenerated).toBe(1);
+    expect(work.sent).toBe(1);
+    expect(work.cancelled).toBe(1);
+    expect(
+      getNotification("operator", pending.id)?.deliveries?.webhook?.status,
+    ).toBe("cancelled");
+    const replacement = getNotifications({
+      recipientId: "operator",
+    }).notifications.find((item) => item.id !== pending.id)!;
+    expect(replacement.type).toBe("handoff.requested");
+    expect(replacement.metadata?.["handoffId"]).toBe(
+      rejected.fallback?.handoffId,
+    );
+    expect(JSON.stringify(send.mock.calls)).not.toContain("secret-");
+    expect(
+      (await processNotificationWork()).operatorNotificationsGenerated,
+    ).toBe(0);
   });
 
   test("coordination sources require the configured operator audience and its category preferences", async () => {

@@ -83,6 +83,18 @@ async function runContextScenario(
         ...initial, ...snapshot,
       });
       const checkpointCount = () => sqlite.query("SELECT COUNT(*) AS count FROM checkpoints WHERE agent_id = ?").get("source").count;
+      const assertOnlyAutomaticSourceCheckpoint = async () => {
+        // Initialization samples the source's 100,000 billed tokens. That may
+        // create its normal threshold backup, independently of handoff admission.
+        const rows = sqlite.query("SELECT id FROM checkpoints").all();
+        assert.ok(rows.length <= 1);
+        for (const row of rows) {
+          const saved = await getCheckpoint(row.id);
+          assert.equal(saved.agentId, "source");
+          assert.deepEqual(saved.tags, ["auto", "token_threshold"]);
+          assert.deepEqual(saved.tokenUsage, billing);
+        }
+      };
       const createHandoffTarget = async (overrides = {}) => {
         const targetConfig = { ...config, id: "receiver", model: "receiver-model",
           systemPrompt: "Keep receiving-agent instructions.",
@@ -611,7 +623,7 @@ test("handoff rejects unknown, mismatched, busy, and unsupported agents before t
     await assert.rejects(withManagedHandoff(handoffParams(), transfer),
       error => error.code === "HANDOFF_WORKSPACE_MISMATCH");
     assert.equal(transfers, 0);
-    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints").get().count, 0);
+    await assertOnlyAutomaticSourceCheckpoint();
     assert.equal((await getAgent("source")).state, "idle");
     assert.equal((await getAgent("receiver")).state, "idle");
   `);
@@ -626,7 +638,7 @@ test("handoff rejects unknown, mismatched, busy, and unsupported agents before t
     driver.applyCheckpoint = undefined;
     await assert.rejects(withManagedHandoff(handoffParams(), transfer), error => error.code === "HANDOFF_CONTEXT_UNSUPPORTED");
     assert.equal(transfers, 0);
-    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints").get().count, 0);
+    await assertOnlyAutomaticSourceCheckpoint();
   `);
 });
 
@@ -834,10 +846,67 @@ test("handoff HTTP acceptance verifies real context, transfers resources, and su
         assert.match(body.data.deliveryReceipt.contextDigest, /^[a-f0-9]{64}$/);
         assert.ok(body.data.auditTrailCount >= 4);
         assert.equal(sqlite.query("SELECT agent_id FROM file_reservations").get().agent_id, "receiver");
-        assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints WHERE agent_id = 'receiver'").get().count, 2);
+        const persisted = JSON.parse(sqlite.query("SELECT record_json FROM handoff_records WHERE id = ?").get(rows[0].id).record_json);
+        const expectedCheckpointIds = [...persisted.request.resourceManifest.checkpoints.map(item => item.checkpointId),
+          body.data.deliveryReceipt.safetyCheckpointId].sort();
+        assert.deepEqual(sqlite.query("SELECT id FROM checkpoints WHERE agent_id = 'receiver'").all().map(row => row.id).sort(), expectedCheckpointIds);
       `,
     },
   );
+});
+
+test("handoff HTTP rejection offers a broadcast replacement that delivers verified context only after a different receiver accepts", async () => {
+  await runContextScenario(`
+    const originalReceiver = await createHandoffTarget();
+    const alternateConfig = { ...config, id: "alternate", systemPrompt: "Keep alternate receiving instructions.",
+      providerOptions: { conversationHistory: [{ role: "user", content: "Alternate receiver instruction", timestamp }] } };
+    await driver.spawn(alternateConfig);
+    await db.insert(agents).values({ id: "alternate", status: "ready", repoUrl: "/tmp", task: "Alternate receiver",
+      model: "test-model", createdAt: timestamp, updatedAt: timestamp });
+    await initializeAgentService();
+    driver.onUsage("alternate", () => { billableEvents++; });
+    const before = await captureAgentCheckpointState("alternate", { requireDriverCheckpoint: true });
+    const fixture = await createHttpHandoffFixture();
+    const originalId = await fixture.create({ preferences: { fallbackBehavior: "broadcast" } });
+    const rejected = await fixture.handoffs.request("/" + originalId + "/reject", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ receivingAgentId: "receiver", reason: "At capacity" }),
+    });
+    const rejection = await rejected.json();
+    assert.equal(rejected.status, 200, JSON.stringify(rejection));
+    assert.equal(rejection.data.fallback.status, "offered");
+    const replacementId = rejection.data.fallback.handoffId;
+    const pending = await fixture.inspect(replacementId);
+    assert.equal(pending.phase, "pending");
+    assert.equal(pending.targetAgentId, null);
+    assert.equal(pending.fallbackOf, originalId);
+    assert.equal((await fixture.getReservation(fixture.reservation.id)).agentId, "source");
+    assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "source");
+    assert.deepEqual(await captureAgentCheckpointState("alternate", { requireDriverCheckpoint: true }), before);
+    assert.equal((await getAgent("source")).state, "idle");
+    const accepted = await fixture.accept(replacementId, "alternate");
+    const body = await accepted.json();
+    assert.equal(accepted.status, 200, JSON.stringify(body));
+    assert.equal(body.data.phase, "complete");
+    assert.equal(body.data.deliveryReceipt.status, "verified");
+    assert.equal(body.data.deliveryReceipt.handoffId, replacementId);
+    assert.equal(body.data.deliveryReceipt.targetAgentId, "alternate");
+    const after = await captureAgentCheckpointState("alternate", { requireDriverCheckpoint: true });
+    assert.deepEqual(after.conversationHistory.slice(0, -1), before.conversationHistory);
+    assert.ok(after.conversationHistory.at(-1).content.includes("Finish the schema migration"));
+    assert.ok(after.conversationHistory.at(-1).content.includes("Never delete production data"));
+    assert.equal((await fixture.getReservation(fixture.reservation.id)).agentId, "alternate");
+    assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "alternate");
+    assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), originalReceiver);
+    assert.equal((await getManagedAgent("alternate")).config.systemPrompt, alternateConfig.systemPrompt);
+    const original = await fixture.inspect(originalId);
+    assert.equal(original.phase, "rejected");
+    assert.equal(original.acknowledgment.rejectionReason, "At capacity");
+    assert.equal(original.fallback.handoffId, replacementId);
+    assert.equal((await fixture.accept(replacementId, "alternate")).status, 409);
+    assert.deepEqual(await captureAgentCheckpointState("alternate", { requireDriverCheckpoint: true }), after);
+    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM handoff_records").get().count, 2);
+  `);
 });
 
 test.each([

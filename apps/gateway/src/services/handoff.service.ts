@@ -14,6 +14,7 @@ import type {
   CompleteHandoffResult,
   HandoffContext,
   HandoffDeliveryReceipt,
+  HandoffFallbackOutcome,
   HandoffPhase,
   HandoffPreferences,
   HandoffReason,
@@ -31,6 +32,7 @@ import { getHub } from "../ws/hub";
 import type { MessageType } from "../ws/messages";
 import {
   AgentError,
+  getAgent,
   ManagedHandoffDeliveryError,
   withManagedHandoff,
 } from "./agent";
@@ -684,6 +686,7 @@ export async function acceptHandoff(params: {
   // Check if expired
   if (new Date() > record.request.expiresAt) {
     await transitionPhase(params.handoffId, "cancelled", { reason: "expired" });
+    await handleFallback(record);
     return {
       success: false,
       handoffId: params.handoffId,
@@ -1023,6 +1026,19 @@ export async function rejectHandoff(params: {
     };
   }
 
+  if (
+    record.request.sourceAgentId === params.receivingAgentId ||
+    (record.request.targetAgentId !== null &&
+      record.request.targetAgentId !== params.receivingAgentId)
+  ) {
+    return {
+      success: false,
+      handoffId: params.handoffId,
+      phase: record.phase,
+      error: "Agent is not an eligible receiver for this handoff",
+    };
+  }
+
   // Create rejection acknowledgment
   const now = new Date();
   record.acknowledgment = {
@@ -1060,57 +1076,311 @@ export async function rejectHandoff(params: {
   });
 
   // Handle fallback behavior
-  await handleFallback(record);
+  const fallback = await handleFallback(record);
 
   return {
     success: true,
     handoffId: params.handoffId,
-    phase: "rejected",
+    phase: getHandoff(record.id)?.phase ?? "rejected",
+    ...(fallback && { fallback }),
   };
 }
 
 /**
- * Handle fallback behavior after rejection or failure.
+ * An explicit cancellation never creates another offer. Expired offers are
+ * distinguishable from operator cancellation in the durable transition audit.
  */
-async function handleFallback(record: HandoffRecord): Promise<void> {
-  const fallback = record.request.preferences.fallbackBehavior;
+function needsFallback(record: HandoffRecord): boolean {
+  if (record.auditTrail.some((entry) => entry.event === "handoff_cancelled"))
+    return false;
+  return (
+    !record.fallback &&
+    (record.phase === "rejected" ||
+      record.phase === "failed" ||
+      (record.phase === "cancelled" &&
+        record.auditTrail.some(
+          (entry) =>
+            entry.event === "phase_transition" &&
+            entry.details["from"] === "pending" &&
+            ["expired", "timeout"].includes(String(entry.details["reason"])),
+        )))
+  );
+}
 
-  addAuditEntry(record, "fallback_triggered", { behavior: fallback });
+function unsafeFallbackReason(record: HandoffRecord): string | undefined {
+  if (record.fallbackOf)
+    return "The automatic replacement was unsuccessful; operator review is required";
+  const receipt = record.deliveryReceipt;
+  if (
+    receipt &&
+    (receipt.status !== "not_applied" ||
+      receipt.sourcePaused ||
+      receipt.targetPaused)
+  ) {
+    return "Context delivery or retained runtime pauses require operator review";
+  }
+  if (
+    record.transferReceipts?.some((item) => item.success && !item.rolledBack) ||
+    (record.transferProgress?.transferredResources ?? 0) > 0
+  ) {
+    return "Resource ownership has not been fully restored to the source";
+  }
+  if (
+    record.phase === "failed" &&
+    (!record.error?.recoverable ||
+      !receipt ||
+      receipt.handoffId !== record.id ||
+      receipt.sourceAgentId !== record.request.sourceAgentId ||
+      receipt.targetAgentId !== record.acknowledgment?.receivingAgentId)
+  ) {
+    return "A failed transfer needs verified non-delivery and compensation before another offer";
+  }
+  return undefined;
+}
 
-  switch (fallback) {
-    case "broadcast":
-      // Re-initiate as broadcast (implementation would create new handoff)
-      logger.info(
-        { handoffId: record.id },
-        "Fallback: would broadcast to available agents",
-      );
-      break;
+async function fallbackAvailability(
+  record: HandoffRecord,
+): Promise<string | undefined> {
+  const ids = [record.request.sourceAgentId];
+  if (record.request.preferences.fallbackBehavior === "retry") {
+    if (!record.request.targetAgentId)
+      return "Retry requires an original target agent";
+    ids.push(record.request.targetAgentId);
+  }
+  for (const agentId of ids) {
+    try {
+      const agent = await getAgent(agentId);
+      if (
+        !agent.runtimeAvailable ||
+        agent.config.workspaceId !== record.request.projectId ||
+        !["idle", "ready"].includes(agent.state.toLowerCase())
+      ) {
+        return "The source or retry target is unavailable in the handoff workspace";
+      }
+    } catch {
+      return "The source or retry target could not be verified";
+    }
+  }
+  return undefined;
+}
 
-    case "retry":
-      // Retry same target
-      logger.info(
-        { handoffId: record.id },
-        "Fallback: would retry same target",
-      );
-      break;
-
-    case "escalate":
-      // Notify user
-      publishHandoffEvent(record.request.projectId, "handoff.escalated", {
-        handoffId: record.id,
-        reason: "fallback_escalation",
-        sourceAgentId: record.request.sourceAgentId,
-        originalTarget: record.request.targetAgentId,
-        escalatedAt: new Date().toISOString(),
+/** Commit the decision and its sole replacement together. Publishing and cache
+ * updates happen afterward; a restart can neither lose nor duplicate admission. */
+async function handleFallback(
+  record: HandoffRecord,
+): Promise<HandoffFallbackOutcome | undefined> {
+  const observed = getHandoff(record.id);
+  if (!observed || !needsFallback(observed)) return observed?.fallback;
+  const behavior = observed.request.preferences.fallbackBehavior;
+  const automatic = behavior === "retry" || behavior === "broadcast";
+  const unavailable =
+    automatic && !unsafeFallbackReason(observed)
+      ? await fallbackAvailability(observed)
+      : undefined;
+  const committed = sqlite
+    .transaction(() => {
+      const row = sqlite
+        .query<HandoffRow, [string]>(
+          "SELECT * FROM handoff_records WHERE id = ?",
+        )
+        .get(record.id);
+      if (!row) return undefined;
+      const parent = decodeHandoff(row);
+      if (!needsFallback(parent)) return undefined;
+      // Recheck durable delivery evidence after every asynchronous availability read.
+      let reason = unsafeFallbackReason(parent) ?? unavailable;
+      if (automatic && !reason) {
+        const pending = sqlite
+          .query<{ count: number }, [string]>(
+            "SELECT COUNT(*) AS count FROM handoff_records WHERE source_agent_id = ? AND phase IN ('initiate', 'pending', 'transfer')",
+          )
+          .get(parent.request.sourceAgentId)!.count;
+        const total = sqlite
+          .query<{ count: number }, []>(
+            "SELECT COUNT(*) AS count FROM handoff_records",
+          )
+          .get()!.count;
+        if (pending >= MAX_PENDING_PER_AGENT || total >= MAX_TOTAL_HANDOFFS) {
+          reason =
+            "The handoff queue has no capacity for an automatic replacement";
+        }
+      }
+      const now = new Date();
+      const previousPhase = parent.phase;
+      let child: HandoffRecord | undefined;
+      if (automatic && !reason) {
+        const id = generateHandoffId();
+        const request = structuredClone(parent.request);
+        request.handoffId = id;
+        request.targetAgentId =
+          behavior === "broadcast" ? null : request.targetAgentId;
+        request.createdAt = now;
+        request.expiresAt = new Date(
+          now.getTime() +
+            Math.min(request.preferences.timeoutMs, MAX_TIMEOUT_MS),
+        );
+        // One new offer is the entire automatic budget. A receiver still has to
+        // explicitly accept; unsuccessful replacement offers escalate.
+        request.preferences.fallbackBehavior = "escalate";
+        request.preferences.requireAcknowledgment = true;
+        child = {
+          id,
+          phase: "pending",
+          request,
+          fallbackOf: parent.id,
+          createdAt: now,
+          updatedAt: now,
+          auditTrail: [
+            {
+              timestamp: now,
+              event: "handoff_fallback_offered",
+              details: {
+                parentHandoffId: parent.id,
+                behavior,
+                correlationId: getCorrelationId(),
+              },
+            },
+          ],
+        };
+        parent.fallback = {
+          behavior,
+          status: "offered",
+          handoffId: id,
+          decidedAt: now.toISOString(),
+        };
+        sqlite
+          .query(`INSERT INTO handoff_records
+        (id, phase, source_agent_id, target_agent_id, project_id, record_json, created_at, updated_at, revision)
+        VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, 1)`)
+          .run(
+            id,
+            request.sourceAgentId,
+            request.targetAgentId,
+            request.projectId,
+            JSON.stringify(child),
+            now.getTime(),
+            now.getTime(),
+          );
+      } else if (behavior === "abort" && !reason) {
+        parent.phase = "cancelled";
+        parent.completedAt = now;
+        parent.fallback = {
+          behavior,
+          status: "aborted",
+          decidedAt: now.toISOString(),
+        };
+      } else {
+        parent.fallback = {
+          behavior,
+          status: "escalated",
+          decidedAt: now.toISOString(),
+          reason: reason ?? "Operator review was requested",
+        };
+      }
+      parent.updatedAt = now;
+      parent.auditTrail.push({
+        timestamp: now,
+        event: "fallback_triggered",
+        details: {
+          ...parent.fallback,
+          correlationId: getCorrelationId(),
+        },
       });
-      break;
+      const saved = sqlite
+        .query(`UPDATE handoff_records SET phase = ?, record_json = ?, updated_at = ?, revision = revision + 1
+      WHERE id = ? AND revision = ?`)
+        .run(
+          parent.phase,
+          JSON.stringify(parent),
+          now.getTime(),
+          parent.id,
+          row.revision,
+        );
+      if (saved.changes !== 1)
+        throw new AgentError(
+          "HANDOFF_STATE_CONFLICT",
+          "The handoff changed before fallback admission",
+        );
+      return { parent, child, previousPhase };
+    })
+    .immediate();
+  if (!committed) return getHandoff(record.id)?.fallback;
+  const { parent, child, previousPhase } = committed;
+  // Do not leave a stale cached predecessor after the direct transactional write.
+  handoffRevisions.delete(parent.id);
+  getHandoff(parent.id);
+  if (child) {
+    getHandoff(child.id);
+    addToIndex(sourceAgentIndex, child.request.sourceAgentId, child.id);
+    if (child.request.targetAgentId)
+      addToIndex(targetAgentIndex, child.request.targetAgentId, child.id);
+    stats.totalHandoffs++;
+    stats.byReason[child.request.reason] =
+      (stats.byReason[child.request.reason] ?? 0) + 1;
+    stats.byUrgency[child.request.urgency] =
+      (stats.byUrgency[child.request.urgency] ?? 0) + 1;
+    publishHandoffEvent(child.request.projectId, "handoff.initiated", {
+      handoffId: child.id,
+      fallbackOf: parent.id,
+      sourceAgentId: child.request.sourceAgentId,
+      targetAgentId: child.request.targetAgentId,
+      reason: child.request.reason,
+      urgency: child.request.urgency,
+      expiresAt: child.request.expiresAt.toISOString(),
+      initiatedAt: child.createdAt.toISOString(),
+    });
+  } else if (parent.fallback?.status === "escalated") {
+    publishHandoffEvent(parent.request.projectId, "handoff.escalated", {
+      handoffId: parent.id,
+      reason: parent.fallback.reason,
+      sourceAgentId: parent.request.sourceAgentId,
+      originalTarget: parent.request.targetAgentId,
+      escalatedAt: parent.fallback.decidedAt,
+    });
+  } else if (previousPhase !== parent.phase) {
+    stats.cancelledHandoffs++;
+    publishHandoffEvent(parent.request.projectId, "handoff.phase_changed", {
+      handoffId: parent.id,
+      previousPhase,
+      newPhase: parent.phase,
+      reason: "abort_fallback",
+      timestamp: parent.updatedAt.toISOString(),
+    });
+  }
+  return parent.fallback;
+}
 
-    case "abort":
-      // Just cancel
-      await transitionPhase(record.id, "cancelled", {
-        reason: "abort_fallback",
-      });
-      break;
+/** Recover a decision interrupted between terminal-state persistence and fallback.
+ * The same queue is drained on startup and during normal expiration maintenance. */
+export async function reconcileHandoffFallbacks(): Promise<void> {
+  ensureHandoffStorage();
+  const rows = sqlite
+    .query<{ id: string }, []>(`SELECT id FROM handoff_records
+    WHERE phase IN ('rejected', 'failed', 'cancelled') AND json_valid(record_json)
+      AND json_extract(record_json, '$.fallback') IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(record_json, '$.auditTrail') entry
+        WHERE json_extract(entry.value, '$.event') = 'handoff_cancelled'
+      )
+      AND (phase <> 'cancelled' OR EXISTS (
+        SELECT 1 FROM json_each(record_json, '$.auditTrail') entry
+        WHERE json_extract(entry.value, '$.event') = 'phase_transition'
+          AND json_extract(entry.value, '$.details.from') = 'pending'
+          AND json_extract(entry.value, '$.details.reason') IN ('expired', 'timeout')
+      ))
+    ORDER BY updated_at, id LIMIT 100`)
+    .all();
+  for (const { id } of rows) {
+    const record = getHandoff(id);
+    if (!record || !needsFallback(record)) continue;
+    try {
+      await handleFallback(record);
+    } catch (error) {
+      logger.error(
+        { handoffId: id, error },
+        "Handoff fallback reconciliation failed",
+      );
+    }
   }
 }
 
@@ -1149,7 +1419,10 @@ export async function cancelHandoff(params: {
   }
 
   // Check if already in terminal state
-  if (record.phase === "complete" || record.phase === "cancelled") {
+  if (
+    record.phase === "complete" ||
+    (record.phase === "cancelled" && record.fallback?.status !== "escalated")
+  ) {
     return {
       success: false,
       handoffId: params.handoffId,
@@ -1158,14 +1431,19 @@ export async function cancelHandoff(params: {
     };
   }
 
+  if (record.fallback?.status === "escalated") {
+    record.fallback = { ...record.fallback, status: "resolved" };
+  }
   addAuditEntry(record, "handoff_cancelled", {
     cancelledBy: params.agentId,
     reason: params.reason,
   });
 
-  await transitionPhase(params.handoffId, "cancelled", {
-    reason: params.reason,
-  });
+  if (record.phase !== "cancelled") {
+    await transitionPhase(params.handoffId, "cancelled", {
+      reason: params.reason,
+    });
+  }
 
   log.info({ reason: params.reason }, "Handoff cancelled");
 
@@ -1370,12 +1648,13 @@ export async function failHandoff(params: {
   });
 
   // Handle fallback
-  await handleFallback(record);
+  const fallback = await handleFallback(record);
 
   return {
     success: true,
     handoffId: params.handoffId,
-    phase: "failed",
+    phase: getHandoff(record.id)?.phase ?? "failed",
+    ...(fallback && { fallback }),
   };
 }
 
@@ -1528,9 +1807,11 @@ async function cleanupExpiredHandoffs(): Promise<number> {
   let removedCount = 0;
 
   // Collect IDs to avoid modifying map during iteration
-  const toRemove: string[] = [];
+  const toRemove: Array<{ id: string; revision: number }> = [];
 
-  for (const [id, record] of handoffStore) {
+  for (const id of handoffStore.keys()) {
+    const record = getHandoff(id);
+    if (!record) continue;
     // Clean up non-terminal handoffs that have expired
     // Note: rejected is excluded because fallback was already triggered
     if (
@@ -1550,6 +1831,7 @@ async function cleanupExpiredHandoffs(): Promise<number> {
         record.phase === "transfer" ? "failed" : "cancelled",
         { reason: "timeout" },
       );
+      await handleFallback(record);
       expiredCount++;
 
       logger.debug(
@@ -1570,6 +1852,10 @@ async function cleanupExpiredHandoffs(): Promise<number> {
         record.phase === "failed" ||
         record.phase === "rejected") &&
       now.getTime() - record.completedAt.getTime() > COMPLETED_RETENTION_MS &&
+      !needsFallback(record) &&
+      record.fallback?.status !== "escalated" &&
+      // Keep the original audit while its replacement is still retained.
+      !(record.fallback?.handoffId && getHandoff(record.fallback.handoffId)) &&
       record.deliveryReceipt?.status !== "uncertain" &&
       !(
         record.phase !== "complete" &&
@@ -1577,13 +1863,16 @@ async function cleanupExpiredHandoffs(): Promise<number> {
           record.deliveryReceipt?.targetPaused)
       )
     ) {
-      toRemove.push(id);
+      toRemove.push({ id, revision: handoffRevisions.get(id)! });
     }
   }
 
   // Remove old terminal handoffs
-  for (const id of toRemove) {
-    sqlite.query("DELETE FROM handoff_records WHERE id = ?").run(id);
+  for (const { id, revision } of toRemove) {
+    const removed = sqlite
+      .query("DELETE FROM handoff_records WHERE id = ? AND revision = ?")
+      .run(id, revision);
+    if (removed.changes !== 1) continue;
     handoffStore.delete(id);
     handoffRevisions.delete(id);
     handoffOwners.delete(id);
@@ -1593,6 +1882,8 @@ async function cleanupExpiredHandoffs(): Promise<number> {
   if (expiredCount > 0 || removedCount > 0) {
     logger.info({ expiredCount, removedCount }, "Handoff cleanup completed");
   }
+
+  await reconcileHandoffFallbacks();
 
   return expiredCount + removedCount;
 }
@@ -1606,8 +1897,12 @@ export function startCleanupJob(): void {
     return;
   }
 
+  void reconcileHandoffFallbacks().catch((error) => {
+    logger.error({ error }, "Initial handoff fallback reconciliation failed");
+  });
+
   cleanupInterval = setInterval(() => {
-    cleanupExpiredHandoffs().catch((err) => {
+    return cleanupExpiredHandoffs().catch((err) => {
       logger.error({ error: err }, "Error in handoff cleanup job");
     });
   }, CLEANUP_INTERVAL_MS);
