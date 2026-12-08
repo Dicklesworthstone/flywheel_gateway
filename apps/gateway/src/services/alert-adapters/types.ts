@@ -76,7 +76,11 @@ export interface ChannelAdapter<TConfig extends ChannelConfig = ChannelConfig> {
   /**
    * Send an alert to the channel.
    */
-  send(alert: AlertPayload, config: TConfig): Promise<DeliveryResult>;
+  send(
+    alert: AlertPayload,
+    config: TConfig,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeliveryResult>;
 
   /**
    * Validate channel configuration.

@@ -119,6 +119,7 @@ export const webhookAdapter: ChannelAdapter<WebhookConfig> = {
   async send(
     alert: AlertPayload,
     config: WebhookConfig,
+    options?: { signal?: AbortSignal },
   ): Promise<DeliveryResult> {
     const log = getLogger();
     const startTime = Date.now();
@@ -180,7 +181,9 @@ export const webhookAdapter: ChannelAdapter<WebhookConfig> = {
           method: config.method ?? "POST",
           headers,
           body: payloadJson,
-          signal: controller.signal,
+          signal: options?.signal
+            ? AbortSignal.any([controller.signal, options.signal])
+            : controller.signal,
         });
 
         const durationMs = Date.now() - startTime;

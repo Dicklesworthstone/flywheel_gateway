@@ -35,6 +35,10 @@ import {
   startStateCleanupJob,
   stopStateCleanupJob,
 } from "./services/agent-state-machine";
+import {
+  startAlertDeliveryWorker,
+  stopAlertDeliveryWorker,
+} from "./services/alert-channel.service";
 import { initCassService } from "./services/cass.service";
 import { initCMService } from "./services/cm.service";
 import { getConfig, loadConfig } from "./services/config.service";
@@ -183,6 +187,7 @@ export async function startGateway() {
   startWsEventLogCleanupJob();
   startEventDeliveryWorker();
   startNotificationWorker();
+  startAlertDeliveryWorker();
   startHeartbeat();
   const agentEvents = startAgentEvents(getHub());
   await initializeAgentService();
@@ -417,6 +422,7 @@ export async function startGateway() {
       preserveGatewayCapture: true,
     });
     const notificationsStopped = stopNotificationWorker();
+    const alertDeliveriesStopped = stopAlertDeliveryWorker();
     // Attach settlement handlers immediately, and keep waiting for every owner
     // if one cleanup fails while another still owns a subprocess.
     const backgroundStopped = Promise.allSettled([
@@ -427,6 +433,7 @@ export async function startGateway() {
       pipelineTriggersStopped,
       eventDeliveryStopped,
       notificationsStopped,
+      alertDeliveriesStopped,
       fleetSyncsStopped,
       fleetSweepsStopped,
     ]);

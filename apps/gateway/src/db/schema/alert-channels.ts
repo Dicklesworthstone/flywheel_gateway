@@ -179,6 +179,12 @@ export const alertDeliveries = sqliteTable(
     maxAttempts: integer("max_attempts").notNull().default(3),
     nextRetryAt: integer("next_retry_at", { mode: "timestamp" }),
 
+    // Durable transport work; scheduling and leases use milliseconds.
+    payload: text("payload"),
+    availableAt: integer("available_at").notNull().default(0),
+    leaseToken: text("lease_token"),
+    leaseExpiresAt: integer("lease_expires_at"),
+
     // Error info
     lastError: text("last_error"),
     lastErrorCode: text("last_error_code"),
@@ -198,6 +204,11 @@ export const alertDeliveries = sqliteTable(
     index("alert_deliveries_status_idx").on(table.status),
     index("alert_deliveries_created_at_idx").on(table.createdAt),
     index("alert_deliveries_next_retry_idx").on(table.nextRetryAt),
+    index("alert_deliveries_work_idx").on(
+      table.status,
+      table.availableAt,
+      table.leaseExpiresAt,
+    ),
   ],
 );
 

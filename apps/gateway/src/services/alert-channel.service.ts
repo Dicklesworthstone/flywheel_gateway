@@ -16,7 +16,7 @@ import {
   createHash,
   randomBytes,
 } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { db, sqlite } from "../db/connection";
 import {
   alertChannels as alertChannelsTable,
@@ -195,15 +195,14 @@ export function decryptChannelConfig(stored: string): Record<string, unknown> {
 
 const channels = new Map<string, AlertChannel>();
 const rules = new Map<string, AlertRoutingRule>();
-const deliveries = new Map<string, AlertDeliveryRecord>();
 
 let tablesEnsured = false;
-let hydratedFromDb = false;
 
 function ensureAlertChannelTables(): void {
   if (tablesEnsured) return;
-  try {
-    sqlite.exec(`
+  sqlite
+    .transaction(() => {
+      sqlite.exec(`
       CREATE TABLE IF NOT EXISTS alert_channels (
         id TEXT PRIMARY KEY NOT NULL,
         name TEXT NOT NULL,
@@ -259,23 +258,45 @@ function ensureAlertChannelTables(): void {
         sent_at INTEGER,
         duration_ms INTEGER,
         response_status INTEGER,
-        response_body TEXT
+        response_body TEXT,
+        payload TEXT,
+        available_at INTEGER NOT NULL DEFAULT 0,
+        lease_token TEXT,
+        lease_expires_at INTEGER
       );
     `);
-    tablesEnsured = true;
-  } catch {
-    // Fallback to in-memory if sqlite is unavailable
-  }
+      const columns = new Set(
+        sqlite
+          .query<{ name: string }, []>("PRAGMA table_info(alert_deliveries)")
+          .all()
+          .map((column) => column.name),
+      );
+      if (!columns.has("payload"))
+        sqlite.exec("ALTER TABLE alert_deliveries ADD COLUMN payload TEXT");
+      if (!columns.has("available_at"))
+        sqlite.exec(
+          "ALTER TABLE alert_deliveries ADD COLUMN available_at INTEGER NOT NULL DEFAULT 0",
+        );
+      if (!columns.has("lease_token"))
+        sqlite.exec("ALTER TABLE alert_deliveries ADD COLUMN lease_token TEXT");
+      if (!columns.has("lease_expires_at"))
+        sqlite.exec(
+          "ALTER TABLE alert_deliveries ADD COLUMN lease_expires_at INTEGER",
+        );
+      sqlite.exec(
+        "CREATE INDEX IF NOT EXISTS alert_deliveries_work_idx ON alert_deliveries (status, available_at, lease_expires_at)",
+      );
+    })
+    .immediate();
+  tablesEnsured = true;
 }
 
 function hydrateFromDbIfNeeded(): void {
-  if (hydratedFromDb) return;
   ensureAlertChannelTables();
-  hydratedFromDb = true;
-  try {
+  {
     const dbChannels = db.select().from(alertChannelsTable).all();
+    channels.clear();
     for (const row of dbChannels) {
-      if (channels.has(row.id)) continue;
       const channel: AlertChannel = {
         id: row.id,
         name: row.name,
@@ -300,8 +321,8 @@ function hydrateFromDbIfNeeded(): void {
     }
 
     const dbRules = db.select().from(alertRoutingRulesTable).all();
+    rules.clear();
     for (const row of dbRules) {
-      if (rules.has(row.id)) continue;
       const rule: AlertRoutingRule = {
         id: row.id,
         name: row.name,
@@ -326,63 +347,70 @@ function hydrateFromDbIfNeeded(): void {
       };
       rules.set(rule.id, rule);
     }
-  } catch {
-    // Non-fatal if DB read fails
   }
 }
 
 function persistChannel(channel: AlertChannel): void {
   ensureAlertChannelTables();
-  try {
-    db.insert(alertChannelsTable)
-      .values({
-        id: channel.id,
+  db.insert(alertChannelsTable)
+    .values({
+      id: channel.id,
+      name: channel.name,
+      description: channel.description ?? null,
+      type: channel.type,
+      config: encryptChannelConfig(channel.config),
+      enabled: channel.enabled,
+      lastSuccessAt: channel.lastSuccessAt ?? null,
+      lastErrorAt: channel.lastErrorAt ?? null,
+      lastError: channel.lastError ?? null,
+      errorCount: channel.errorCount,
+      successCount: channel.successCount,
+      rateLimitPerMinute: channel.rateLimitPerMinute,
+      lastRateLimitResetAt: channel.lastRateLimitResetAt ?? null,
+      currentMinuteCount: channel.currentMinuteCount,
+      createdAt: channel.createdAt,
+      updatedAt: channel.updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: alertChannelsTable.id,
+      set: {
         name: channel.name,
         description: channel.description ?? null,
-        type: channel.type,
         config: encryptChannelConfig(channel.config),
         enabled: channel.enabled,
-        lastSuccessAt: channel.lastSuccessAt ?? null,
-        lastErrorAt: channel.lastErrorAt ?? null,
-        lastError: channel.lastError ?? null,
-        errorCount: channel.errorCount,
-        successCount: channel.successCount,
         rateLimitPerMinute: channel.rateLimitPerMinute,
-        lastRateLimitResetAt: channel.lastRateLimitResetAt ?? null,
-        currentMinuteCount: channel.currentMinuteCount,
-        createdAt: channel.createdAt,
         updatedAt: channel.updatedAt,
-      })
-      .onConflictDoUpdate({
-        target: alertChannelsTable.id,
-        set: {
-          name: channel.name,
-          description: channel.description ?? null,
-          config: encryptChannelConfig(channel.config),
-          enabled: channel.enabled,
-          lastSuccessAt: channel.lastSuccessAt ?? null,
-          lastErrorAt: channel.lastErrorAt ?? null,
-          lastError: channel.lastError ?? null,
-          errorCount: channel.errorCount,
-          successCount: channel.successCount,
-          rateLimitPerMinute: channel.rateLimitPerMinute,
-          lastRateLimitResetAt: channel.lastRateLimitResetAt ?? null,
-          currentMinuteCount: channel.currentMinuteCount,
-          updatedAt: channel.updatedAt,
-        },
-      })
-      .run();
-  } catch {
-    // Non-fatal
-  }
+      },
+    })
+    .run();
 }
 
 function persistRule(rule: AlertRoutingRule): void {
   ensureAlertChannelTables();
-  try {
-    db.insert(alertRoutingRulesTable)
-      .values({
-        id: rule.id,
+  db.insert(alertRoutingRulesTable)
+    .values({
+      id: rule.id,
+      name: rule.name,
+      description: rule.description ?? null,
+      priority: rule.priority,
+      condition: JSON.stringify(rule.condition),
+      channelIds: JSON.stringify(rule.channelIds),
+      throttleWindowSeconds: rule.throttleWindowSeconds,
+      throttleMaxAlerts: rule.throttleMaxAlerts,
+      currentThrottleCount: rule.currentThrottleCount,
+      throttleWindowStart: rule.throttleWindowStart ?? null,
+      aggregateEnabled: rule.aggregateEnabled,
+      aggregateWindowSeconds: rule.aggregateWindowSeconds,
+      aggregateMaxAlerts: rule.aggregateMaxAlerts,
+      enabled: rule.enabled,
+      matchCount: rule.matchCount,
+      lastMatchAt: rule.lastMatchAt ?? null,
+      createdAt: rule.createdAt,
+      updatedAt: rule.updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: alertRoutingRulesTable.id,
+      set: {
         name: rule.name,
         description: rule.description ?? null,
         priority: rule.priority,
@@ -390,82 +418,42 @@ function persistRule(rule: AlertRoutingRule): void {
         channelIds: JSON.stringify(rule.channelIds),
         throttleWindowSeconds: rule.throttleWindowSeconds,
         throttleMaxAlerts: rule.throttleMaxAlerts,
-        currentThrottleCount: rule.currentThrottleCount,
-        throttleWindowStart: rule.throttleWindowStart ?? null,
         aggregateEnabled: rule.aggregateEnabled,
         aggregateWindowSeconds: rule.aggregateWindowSeconds,
         aggregateMaxAlerts: rule.aggregateMaxAlerts,
         enabled: rule.enabled,
-        matchCount: rule.matchCount,
-        lastMatchAt: rule.lastMatchAt ?? null,
-        createdAt: rule.createdAt,
         updatedAt: rule.updatedAt,
-      })
-      .onConflictDoUpdate({
-        target: alertRoutingRulesTable.id,
-        set: {
-          name: rule.name,
-          description: rule.description ?? null,
-          priority: rule.priority,
-          condition: JSON.stringify(rule.condition),
-          channelIds: JSON.stringify(rule.channelIds),
-          throttleWindowSeconds: rule.throttleWindowSeconds,
-          throttleMaxAlerts: rule.throttleMaxAlerts,
-          currentThrottleCount: rule.currentThrottleCount,
-          throttleWindowStart: rule.throttleWindowStart ?? null,
-          aggregateEnabled: rule.aggregateEnabled,
-          aggregateWindowSeconds: rule.aggregateWindowSeconds,
-          aggregateMaxAlerts: rule.aggregateMaxAlerts,
-          enabled: rule.enabled,
-          matchCount: rule.matchCount,
-          lastMatchAt: rule.lastMatchAt ?? null,
-          updatedAt: rule.updatedAt,
-        },
-      })
-      .run();
-  } catch {
-    // Non-fatal
-  }
+      },
+    })
+    .run();
 }
 
-function persistDelivery(record: AlertDeliveryRecord): void {
+function persistDelivery(
+  record: AlertDeliveryRecord,
+  alert: AlertPayload,
+): void {
   ensureAlertChannelTables();
-  try {
-    db.insert(alertDeliveriesTable)
-      .values({
-        id: record.id,
-        alertId: record.alertId,
-        channelId: record.channelId,
-        ruleId: record.ruleId ?? null,
-        status: record.status,
-        attempts: record.attempts,
-        maxAttempts: record.maxAttempts,
-        nextRetryAt: record.nextRetryAt ?? null,
-        lastError: record.lastError ?? null,
-        lastErrorCode: record.lastErrorCode ?? null,
-        createdAt: record.createdAt,
-        sentAt: record.sentAt ?? null,
-        durationMs: record.durationMs ?? null,
-        responseStatus: record.responseStatus ?? null,
-        responseBody: null,
-      })
-      .onConflictDoUpdate({
-        target: alertDeliveriesTable.id,
-        set: {
-          status: record.status,
-          attempts: record.attempts,
-          nextRetryAt: record.nextRetryAt ?? null,
-          lastError: record.lastError ?? null,
-          lastErrorCode: record.lastErrorCode ?? null,
-          sentAt: record.sentAt ?? null,
-          durationMs: record.durationMs ?? null,
-          responseStatus: record.responseStatus ?? null,
-        },
-      })
-      .run();
-  } catch {
-    // Non-fatal
-  }
+  db.insert(alertDeliveriesTable)
+    .values({
+      id: record.id,
+      alertId: record.alertId,
+      channelId: record.channelId,
+      ruleId: record.ruleId ?? null,
+      status: record.status,
+      attempts: record.attempts,
+      maxAttempts: record.maxAttempts,
+      nextRetryAt: record.nextRetryAt ?? null,
+      payload: JSON.stringify(alert),
+      availableAt: Date.now(),
+      lastError: record.lastError ?? null,
+      lastErrorCode: record.lastErrorCode ?? null,
+      createdAt: record.createdAt,
+      sentAt: record.sentAt ?? null,
+      durationMs: record.durationMs ?? null,
+      responseStatus: record.responseStatus ?? null,
+      responseBody: null,
+    })
+    .run();
 }
 
 // Severity order for comparison
@@ -676,50 +664,57 @@ export function updateChannel(
   id: string,
   update: UpdateChannelRequest,
 ): AlertChannel | undefined {
-  hydrateFromDbIfNeeded();
-  const channel = channels.get(id);
-  if (!channel) return undefined;
+  ensureAlertChannelTables();
+  return sqlite
+    .transaction(() => {
+      hydrateFromDbIfNeeded();
+      const channel = channels.get(id);
+      if (!channel) return undefined;
 
-  const log = getLogger();
+      const log = getLogger();
 
-  if (update.name !== undefined) {
-    // Check for duplicate name
-    for (const c of channels.values()) {
-      if (c.id !== id && c.name === update.name) {
-        throw new Error(`Channel with name "${update.name}" already exists`);
+      if (update.name !== undefined) {
+        // Check for duplicate name
+        for (const c of channels.values()) {
+          if (c.id !== id && c.name === update.name) {
+            throw new Error(
+              `Channel with name "${update.name}" already exists`,
+            );
+          }
+        }
+        channel.name = update.name;
       }
-    }
-    channel.name = update.name;
-  }
 
-  if (update.description !== undefined) {
-    channel.description = update.description;
-  }
+      if (update.description !== undefined) {
+        channel.description = update.description;
+      }
 
-  if (update.config !== undefined) {
-    const adapter = getAdapter(channel.type);
-    if (!adapter?.validateConfig(update.config)) {
-      throw new Error(
-        `Invalid configuration for channel type: ${channel.type}`,
-      );
-    }
-    channel.config = update.config;
-  }
+      if (update.config !== undefined) {
+        const adapter = getAdapter(channel.type);
+        if (!adapter?.validateConfig(update.config)) {
+          throw new Error(
+            `Invalid configuration for channel type: ${channel.type}`,
+          );
+        }
+        channel.config = update.config;
+      }
 
-  if (update.enabled !== undefined) {
-    channel.enabled = update.enabled;
-  }
+      if (update.enabled !== undefined) {
+        channel.enabled = update.enabled;
+      }
 
-  if (update.rateLimitPerMinute !== undefined) {
-    channel.rateLimitPerMinute = update.rateLimitPerMinute;
-  }
+      if (update.rateLimitPerMinute !== undefined) {
+        channel.rateLimitPerMinute = update.rateLimitPerMinute;
+      }
 
-  channel.updatedAt = new Date();
-  persistChannel(channel);
+      channel.updatedAt = new Date();
+      persistChannel(channel);
 
-  log.info({ channelId: id, update }, "[ALERT_CHANNEL] Channel updated");
+      log.info({ channelId: id, update }, "[ALERT_CHANNEL] Channel updated");
 
-  return channel;
+      return channel;
+    })
+    .immediate();
 }
 
 export function deleteChannel(id: string): boolean {
@@ -843,50 +838,56 @@ export function updateRule(
     channelIds?: string[];
   },
 ): AlertRoutingRule | undefined {
-  hydrateFromDbIfNeeded();
-  const rule = rules.get(id);
-  if (!rule) return undefined;
+  ensureAlertChannelTables();
+  return sqlite
+    .transaction(() => {
+      hydrateFromDbIfNeeded();
+      const rule = rules.get(id);
+      if (!rule) return undefined;
 
-  const log = getLogger();
+      const log = getLogger();
 
-  if (update.name !== undefined) {
-    for (const r of rules.values()) {
-      if (r.id !== id && r.name === update.name) {
-        throw new Error(`Rule with name "${update.name}" already exists`);
+      if (update.name !== undefined) {
+        for (const r of rules.values()) {
+          if (r.id !== id && r.name === update.name) {
+            throw new Error(`Rule with name "${update.name}" already exists`);
+          }
+        }
+        rule.name = update.name;
       }
-    }
-    rule.name = update.name;
-  }
 
-  if (update.description !== undefined) rule.description = update.description;
-  if (update.priority !== undefined) rule.priority = update.priority;
-  if (update.condition !== undefined) rule.condition = update.condition;
-  if (update.channelIds !== undefined) {
-    for (const channelId of update.channelIds) {
-      if (!channels.has(channelId)) {
-        throw new Error(`Channel not found: ${channelId}`);
+      if (update.description !== undefined)
+        rule.description = update.description;
+      if (update.priority !== undefined) rule.priority = update.priority;
+      if (update.condition !== undefined) rule.condition = update.condition;
+      if (update.channelIds !== undefined) {
+        for (const channelId of update.channelIds) {
+          if (!channels.has(channelId)) {
+            throw new Error(`Channel not found: ${channelId}`);
+          }
+        }
+        rule.channelIds = update.channelIds;
       }
-    }
-    rule.channelIds = update.channelIds;
-  }
-  if (update.throttleWindowSeconds !== undefined)
-    rule.throttleWindowSeconds = update.throttleWindowSeconds;
-  if (update.throttleMaxAlerts !== undefined)
-    rule.throttleMaxAlerts = update.throttleMaxAlerts;
-  if (update.aggregateEnabled !== undefined)
-    rule.aggregateEnabled = update.aggregateEnabled;
-  if (update.aggregateWindowSeconds !== undefined)
-    rule.aggregateWindowSeconds = update.aggregateWindowSeconds;
-  if (update.aggregateMaxAlerts !== undefined)
-    rule.aggregateMaxAlerts = update.aggregateMaxAlerts;
-  if (update.enabled !== undefined) rule.enabled = update.enabled;
+      if (update.throttleWindowSeconds !== undefined)
+        rule.throttleWindowSeconds = update.throttleWindowSeconds;
+      if (update.throttleMaxAlerts !== undefined)
+        rule.throttleMaxAlerts = update.throttleMaxAlerts;
+      if (update.aggregateEnabled !== undefined)
+        rule.aggregateEnabled = update.aggregateEnabled;
+      if (update.aggregateWindowSeconds !== undefined)
+        rule.aggregateWindowSeconds = update.aggregateWindowSeconds;
+      if (update.aggregateMaxAlerts !== undefined)
+        rule.aggregateMaxAlerts = update.aggregateMaxAlerts;
+      if (update.enabled !== undefined) rule.enabled = update.enabled;
 
-  rule.updatedAt = new Date();
-  persistRule(rule);
+      rule.updatedAt = new Date();
+      persistRule(rule);
 
-  log.info({ ruleId: id }, "[ALERT_CHANNEL] Routing rule updated");
+      log.info({ ruleId: id }, "[ALERT_CHANNEL] Routing rule updated");
 
-  return rule;
+      return rule;
+    })
+    .immediate();
 }
 
 export function deleteRule(id: string): boolean {
@@ -920,6 +921,24 @@ export function deleteRule(id: string): boolean {
 export async function routeAlert(
   alert: AlertPayload,
 ): Promise<AlertDeliveryRecord[]> {
+  ensureAlertChannelTables();
+  const records = sqlite
+    .transaction(() =>
+      enqueueAlert({
+        ...alert,
+        timestamp: alert.timestamp ?? new Date().toISOString(),
+      }),
+    )
+    .immediate();
+  await Promise.all(records.map((record) => waitForAlertDelivery(record.id)));
+  return records.flatMap((record) => {
+    const current = readDelivery(record.id);
+    return current ? [deliveryReceipt(current)] : [];
+  });
+}
+
+/** Commit every selected destination before beginning any transport. */
+function enqueueAlert(alert: AlertPayload): AlertDeliveryRecord[] {
   hydrateFromDbIfNeeded();
   const log = getLogger();
   const records: AlertDeliveryRecord[] = [];
@@ -961,7 +980,17 @@ export async function routeAlert(
     rule.matchCount++;
     rule.lastMatchAt = new Date();
     rule.currentThrottleCount++;
-    persistRule(rule);
+    sqlite
+      .query(`UPDATE alert_routing_rules SET match_count = match_count + 1,
+      last_match_at = ?, current_throttle_count = ?, throttle_window_start = ? WHERE id = ?`)
+      .run(
+        Math.floor(rule.lastMatchAt.getTime() / 1000),
+        rule.currentThrottleCount,
+        rule.throttleWindowStart
+          ? Math.floor(rule.throttleWindowStart.getTime() / 1000)
+          : null,
+        rule.id,
+      );
 
     for (const channelId of rule.channelIds) {
       channelIdsToDeliver.add(channelId);
@@ -970,9 +999,6 @@ export async function routeAlert(
       }
     }
   }
-
-  // Deliver to each channel
-  const deliveryPromises: Promise<void>[] = [];
 
   for (const channelId of channelIdsToDeliver) {
     const channel = channels.get(channelId);
@@ -1002,8 +1028,7 @@ export async function routeAlert(
         maxAttempts: 3,
         createdAt: new Date(),
       };
-      deliveries.set(record.id, record);
-      persistDelivery(record);
+      persistDelivery(record, alert);
       records.push(record);
       continue;
     }
@@ -1020,20 +1045,21 @@ export async function routeAlert(
       maxAttempts: 3,
       createdAt: new Date(),
     };
-    deliveries.set(record.id, record);
-    persistDelivery(record);
+    persistDelivery(record, alert);
     records.push(record);
-
-    // Send asynchronously
-    deliveryPromises.push(
-      (async () => {
-        await deliverToChannel(record, channel, alert);
-      })(),
-    );
+    // Reserve quota atomically with enqueueing, including while transport waits.
+    channel.currentMinuteCount++;
+    sqlite
+      .query(`UPDATE alert_channels SET current_minute_count = ?,
+      last_rate_limit_reset_at = ? WHERE id = ?`)
+      .run(
+        channel.currentMinuteCount,
+        channel.lastRateLimitResetAt
+          ? Math.floor(channel.lastRateLimitResetAt.getTime() / 1000)
+          : null,
+        channel.id,
+      );
   }
-
-  // Wait for all deliveries (don't block main flow on failure)
-  await Promise.allSettled(deliveryPromises);
 
   log.info(
     {
@@ -1050,119 +1076,376 @@ export async function routeAlert(
 const isTestEnv =
   process.env["BUN_TEST"] === "1" || process.env["NODE_ENV"] === "test";
 
-/**
- * Deliver an alert to a specific channel with exponential backoff retries.
- */
-async function deliverToChannel(
-  record: AlertDeliveryRecord,
-  channel: AlertChannel,
-  alert: AlertPayload,
-): Promise<void> {
-  const log = getLogger();
-  const adapter = getAdapter(channel.type);
+type DeliveryRow = typeof alertDeliveriesTable.$inferSelect;
+interface ClaimedDelivery {
+  row: DeliveryRow;
+  token: string;
+  exhausted: boolean;
+}
 
-  if (!adapter) {
-    record.status = "failed";
-    record.lastError = `No adapter for channel type: ${channel.type}`;
-    record.lastErrorCode = "NO_ADAPTER";
-    persistDelivery(record);
+const DELIVERY_LEASE_MS = 30_000;
+const DELIVERY_CONCURRENCY = 4;
+const activeDeliveryAttempts = new Map<
+  string,
+  {
+    controller: AbortController;
+    promise: Promise<void>;
+  }
+>();
+let deliveryStopping = false;
+let deliveryTimer: ReturnType<typeof setInterval> | undefined;
+let deliveryPass: Promise<void> | undefined;
+
+function readDelivery(id: string): DeliveryRow | undefined {
+  return db
+    .select()
+    .from(alertDeliveriesTable)
+    .where(eq(alertDeliveriesTable.id, id))
+    .get();
+}
+
+/** Never expose stored payloads or ownership tokens through the history API. */
+function deliveryReceipt(row: DeliveryRow): AlertDeliveryRecord {
+  return {
+    id: row.id,
+    alertId: row.alertId,
+    channelId: row.channelId,
+    ...(row.ruleId !== null && { ruleId: row.ruleId }),
+    status: row.status as AlertDeliveryRecord["status"],
+    attempts: row.attempts,
+    maxAttempts: row.maxAttempts,
+    ...(row.nextRetryAt !== null && { nextRetryAt: row.nextRetryAt }),
+    ...(row.lastError !== null && { lastError: row.lastError }),
+    ...(row.lastErrorCode !== null && { lastErrorCode: row.lastErrorCode }),
+    createdAt: row.createdAt,
+    ...(row.sentAt !== null && { sentAt: row.sentAt }),
+    ...(row.durationMs !== null && { durationMs: row.durationMs }),
+    ...(row.responseStatus !== null && { responseStatus: row.responseStatus }),
+  };
+}
+
+function claimDelivery(id: string, now: number): ClaimedDelivery | undefined {
+  return sqlite
+    .transaction(() => {
+      // A pass may span several transport deadlines. Lease time always starts
+      // at the actual claim, never at the beginning of the worker batch.
+      const claimedAt = Date.now();
+      const row = readDelivery(id);
+      if (
+        !row ||
+        row.status !== "pending" ||
+        row.availableAt > now ||
+        (row.leaseExpiresAt !== null && row.leaseExpiresAt > claimedAt)
+      )
+        return;
+      const token = crypto.randomUUID();
+      const exhausted = row.attempts >= row.maxAttempts;
+      sqlite
+        .query(`UPDATE alert_deliveries SET attempts = attempts + ?,
+      lease_token = ?, lease_expires_at = ? WHERE id = ?`)
+        .run(exhausted ? 0 : 1, token, claimedAt + DELIVERY_LEASE_MS, id);
+      return { row: readDelivery(id)!, token, exhausted };
+    })
+    .immediate();
+}
+
+function finishDelivery(
+  claim: ClaimedDelivery,
+  result: DeliveryResult,
+  retryable = true,
+): void {
+  const now = Date.now();
+  const status = result.success
+    ? "sent"
+    : retryable && claim.row.attempts < claim.row.maxAttempts
+      ? "pending"
+      : "failed";
+  const availableAt =
+    now + (isTestEnv ? 5 : 200) * 2 ** Math.max(0, claim.row.attempts - 1);
+  const error = result.success
+    ? null
+    : (result.error ?? "Delivery failed").slice(0, 500);
+  sqlite
+    .transaction(() => {
+      const changed = sqlite
+        .query(`UPDATE alert_deliveries SET status = ?,
+      available_at = ?, next_retry_at = ?, lease_token = NULL, lease_expires_at = NULL,
+      last_error = ?, last_error_code = ?, sent_at = ?, duration_ms = ?, response_status = ?
+      WHERE id = ? AND status = 'pending' AND lease_token = ?`)
+        .run(
+          status,
+          availableAt,
+          status === "pending" ? Math.floor(availableAt / 1000) : null,
+          error,
+          result.success
+            ? null
+            : (result.errorCode ?? "DELIVERY_FAILED").slice(0, 100),
+          result.success ? Math.floor(now / 1000) : null,
+          result.durationMs,
+          result.responseStatus ?? null,
+          claim.row.id,
+          claim.token,
+        );
+      if (changed.changes !== 1) return;
+      if (status === "sent") {
+        sqlite
+          .query(`UPDATE alert_channels SET success_count = success_count + 1,
+        last_success_at = ? WHERE id = ?`)
+          .run(Math.floor(now / 1000), claim.row.channelId);
+      } else if (status === "failed") {
+        sqlite
+          .query(`UPDATE alert_channels SET error_count = error_count + 1,
+        last_error_at = ?, last_error = ? WHERE id = ?`)
+          .run(Math.floor(now / 1000), error, claim.row.channelId);
+      }
+    })
+    .immediate();
+}
+
+function restoreAlert(row: DeliveryRow): AlertPayload | undefined {
+  if (!row.payload) return;
+  try {
+    const value: unknown = JSON.parse(row.payload);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const alert = value as Record<string, unknown>;
+    if (
+      alert["id"] !== row.alertId ||
+      ["type", "title", "body"].some((key) => typeof alert[key] !== "string") ||
+      !["critical", "error", "warning", "info", "low"].includes(
+        String(alert["severity"]),
+      )
+    )
+      return;
+    return value as AlertPayload;
+  } catch {
     return;
   }
+}
 
-  const baseDelayMs = isTestEnv ? 5 : 200;
-
-  while (record.attempts < record.maxAttempts) {
-    record.attempts++;
-
+async function sendClaimedDelivery(
+  claim: ClaimedDelivery,
+  controller: AbortController,
+): Promise<void> {
+  const heartbeat = setInterval(() => {
     try {
-      const result = await adapter.send(
-        alert,
-        channel.config as Parameters<typeof adapter.send>[1],
-      );
-
-      record.durationMs = result.durationMs;
-      if (result.responseStatus !== undefined) {
-        record.responseStatus = result.responseStatus;
-      }
-
-      if (result.success) {
-        record.status = "sent";
-        record.sentAt = new Date();
-        delete record.nextRetryAt;
-        channel.successCount++;
-        channel.lastSuccessAt = new Date();
-        channel.currentMinuteCount++;
-        persistChannel(channel);
-        persistDelivery(record);
-        return;
-      }
-
-      if (result.error !== undefined) record.lastError = result.error;
-      if (result.errorCode !== undefined)
-        record.lastErrorCode = result.errorCode;
-
-      if (record.attempts < record.maxAttempts) {
-        record.status = "pending";
-        const backoffMs = baseDelayMs * 2 ** (record.attempts - 1);
-        record.nextRetryAt = new Date(Date.now() + backoffMs);
-        persistDelivery(record);
-
-        log.warn(
-          {
-            alertId: alert.id,
-            channelId: channel.id,
-            attempt: record.attempts,
-            nextRetryAt: record.nextRetryAt,
-          },
-          "[ALERT_CHANNEL] Delivery failed, retrying with backoff",
-        );
-
-        await Bun.sleep(backoffMs);
-      } else {
-        record.status = "failed";
-        delete record.nextRetryAt;
-        channel.errorCount++;
-        channel.lastErrorAt = new Date();
-        if (result.error !== undefined) channel.lastError = result.error;
-        persistChannel(channel);
-        persistDelivery(record);
-
-        log.error(
-          {
-            alertId: alert.id,
-            channelId: channel.id,
-            attempts: record.attempts,
-            error: result.error,
-          },
-          "[ALERT_CHANNEL] Delivery failed after max retries",
-        );
-      }
+      const renewed = sqlite
+        .query(`UPDATE alert_deliveries SET lease_expires_at = ?
+        WHERE id = ? AND status = 'pending' AND lease_token = ?`)
+        .run(Date.now() + DELIVERY_LEASE_MS, claim.row.id, claim.token);
+      if (renewed.changes !== 1) controller.abort();
     } catch (error) {
-      record.lastError = String(error);
-      record.lastErrorCode = "EXCEPTION";
+      controller.abort();
+      getLogger().error(
+        { deliveryId: claim.row.id, error: String(error) },
+        "[ALERT_CHANNEL] Delivery lease renewal failed",
+      );
+    }
+  }, 5_000);
+  heartbeat.unref();
+  const failed = (error: string, errorCode: string): DeliveryResult => ({
+    success: false,
+    error,
+    errorCode,
+    durationMs: 0,
+  });
+  try {
+    if (claim.exhausted) {
+      finishDelivery(
+        claim,
+        failed(
+          "The previous owner stopped before confirming its final delivery attempt",
+          "DELIVERY_UNCONFIRMED",
+        ),
+        false,
+      );
+      return;
+    }
+    const alert = restoreAlert(claim.row);
+    if (!alert) {
+      finishDelivery(
+        claim,
+        failed(
+          "The stored alert payload is missing or invalid; delivery requires review",
+          "PAYLOAD_UNAVAILABLE",
+        ),
+        false,
+      );
+      return;
+    }
+    const channel = db
+      .select()
+      .from(alertChannelsTable)
+      .where(eq(alertChannelsTable.id, claim.row.channelId))
+      .get();
+    if (!channel?.enabled) {
+      finishDelivery(
+        claim,
+        failed(
+          "The destination channel is disabled or no longer exists",
+          "CHANNEL_UNAVAILABLE",
+        ),
+        false,
+      );
+      return;
+    }
+    const adapter = getAdapter(channel.type);
+    if (!adapter) {
+      finishDelivery(
+        claim,
+        failed("No adapter is available for this channel", "NO_ADAPTER"),
+        false,
+      );
+      return;
+    }
+    let config: Record<string, unknown>;
+    try {
+      config = decryptChannelConfig(channel.config);
+      if (!adapter.validateConfig(config))
+        throw new Error("Invalid channel configuration");
+    } catch {
+      finishDelivery(
+        claim,
+        failed(
+          "The destination configuration cannot be read or validated",
+          "INVALID_CONFIG",
+        ),
+        false,
+      );
+      return;
+    }
+    if (controller.signal.aborted) {
+      finishDelivery(
+        claim,
+        failed("Delivery stopped before transport began", "SHUTDOWN"),
+      );
+      return;
+    }
+    let result: DeliveryResult;
+    try {
+      result = await adapter.send(alert, config, { signal: controller.signal });
+    } catch (error) {
+      result = failed(
+        String(error),
+        controller.signal.aborted ? "SHUTDOWN" : "EXCEPTION",
+      );
+    }
+    const permanent =
+      ["SSRF_BLOCKED", "MISSING_CONFIG"].includes(result.errorCode ?? "") ||
+      (result.responseStatus !== undefined &&
+        result.responseStatus >= 400 &&
+        result.responseStatus < 500 &&
+        ![408, 429].includes(result.responseStatus));
+    finishDelivery(claim, result, !permanent);
+  } finally {
+    // Ownership is retained until the real adapter settles, including on abort.
+    clearInterval(heartbeat);
+  }
+}
 
-      if (record.attempts < record.maxAttempts) {
-        record.status = "pending";
-        const backoffMs = baseDelayMs * 2 ** (record.attempts - 1);
-        record.nextRetryAt = new Date(Date.now() + backoffMs);
-        persistDelivery(record);
-        await Bun.sleep(backoffMs);
-      } else {
-        record.status = "failed";
-        delete record.nextRetryAt;
-        channel.errorCount++;
-        channel.lastErrorAt = new Date();
-        channel.lastError = String(error);
-        persistChannel(channel);
-        persistDelivery(record);
+async function executeDelivery(id: string, now = Date.now()): Promise<boolean> {
+  if (
+    deliveryStopping ||
+    activeDeliveryAttempts.has(id) ||
+    activeDeliveryAttempts.size >= DELIVERY_CONCURRENCY
+  )
+    return false;
+  const claim = claimDelivery(id, now);
+  if (!claim) return false;
+  const controller = new AbortController();
+  const promise = Promise.resolve().then(() =>
+    sendClaimedDelivery(claim, controller),
+  );
+  activeDeliveryAttempts.set(id, { controller, promise });
+  try {
+    await promise;
+    return true;
+  } finally {
+    activeDeliveryAttempts.delete(id);
+  }
+}
 
-        log.error(
-          { alertId: alert.id, channelId: channel.id, error: String(error) },
-          "[ALERT_CHANNEL] Delivery exception",
-        );
-      }
+async function waitForAlertDelivery(id: string): Promise<void> {
+  // Callers such as runbook recovery require a final receipt, including retries
+  // queued behind other deliveries. Queue wait is not a delivery failure.
+  while (!deliveryStopping) {
+    const row = readDelivery(id);
+    if (!row || row.status !== "pending") return;
+    const active = activeDeliveryAttempts.get(id);
+    if (active) await active.promise;
+    else if (!(await executeDelivery(id))) {
+      await Bun.sleep(
+        Math.max(5, Math.min(200, row.availableAt - Date.now() || 25)),
+      );
     }
   }
+}
+
+/** Process due work without repeating routing rules or consuming another quota. */
+export async function processAlertDeliveryWork(
+  options: { now?: number; limit?: number } = {},
+): Promise<number> {
+  ensureAlertChannelTables();
+  if (deliveryStopping) return 0;
+  const now = options.now ?? Date.now();
+  const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 20)));
+  const ids = sqlite
+    .query<
+      { id: string },
+      [number, number, number]
+    >(`SELECT id FROM alert_deliveries
+    WHERE status = 'pending' AND available_at <= ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+    ORDER BY available_at, created_at, id LIMIT ?`)
+    .all(now, now, limit);
+  let cursor = 0;
+  let processed = 0;
+  await Promise.all(
+    Array.from(
+      { length: Math.min(DELIVERY_CONCURRENCY, ids.length) },
+      async () => {
+        while (cursor < ids.length && !deliveryStopping) {
+          const id = ids[cursor++]!.id;
+          if (await executeDelivery(id, now)) processed++;
+        }
+      },
+    ),
+  );
+  return processed;
+}
+
+function wakeAlertDeliveryWorker(): void {
+  if (deliveryStopping || deliveryPass) return;
+  deliveryPass = processAlertDeliveryWork()
+    .then(() => undefined)
+    .catch((error: unknown) => {
+      getLogger().error(
+        { error: String(error) },
+        "[ALERT_CHANNEL] Delivery worker failed",
+      );
+    })
+    .finally(() => {
+      deliveryPass = undefined;
+    });
+}
+
+export function startAlertDeliveryWorker(): void {
+  if (deliveryTimer) return;
+  ensureAlertChannelTables();
+  deliveryStopping = false;
+  deliveryTimer = setInterval(wakeAlertDeliveryWorker, 1_000);
+  deliveryTimer.unref();
+  wakeAlertDeliveryWorker();
+}
+
+export async function stopAlertDeliveryWorker(): Promise<void> {
+  deliveryStopping = true;
+  if (deliveryTimer) clearInterval(deliveryTimer);
+  deliveryTimer = undefined;
+  for (const active of activeDeliveryAttempts.values())
+    active.controller.abort();
+  await Promise.allSettled([
+    ...(deliveryPass ? [deliveryPass] : []),
+    ...Array.from(activeDeliveryAttempts.values(), (active) => active.promise),
+  ]);
 }
 
 // ============================================================================
@@ -1230,23 +1513,31 @@ export function getDeliveries(filter?: {
   status?: AlertDeliveryRecord["status"];
   limit?: number;
 }): AlertDeliveryRecord[] {
-  let result = Array.from(deliveries.values());
-
-  if (filter?.alertId) {
-    result = result.filter((d) => d.alertId === filter.alertId);
-  }
-  if (filter?.channelId) {
-    result = result.filter((d) => d.channelId === filter.channelId);
-  }
-  if (filter?.status) {
-    result = result.filter((d) => d.status === filter.status);
-  }
-
-  // Sort by createdAt descending
-  result.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-
-  const limit = filter?.limit ?? 100;
-  return result.slice(0, limit);
+  ensureAlertChannelTables();
+  const limit = Math.max(0, Math.min(1000, Math.floor(filter?.limit ?? 100)));
+  return db
+    .select()
+    .from(alertDeliveriesTable)
+    .where(
+      and(
+        filter?.alertId
+          ? eq(alertDeliveriesTable.alertId, filter.alertId)
+          : undefined,
+        filter?.channelId
+          ? eq(alertDeliveriesTable.channelId, filter.channelId)
+          : undefined,
+        filter?.status
+          ? eq(alertDeliveriesTable.status, filter.status)
+          : undefined,
+      ),
+    )
+    .orderBy(
+      desc(alertDeliveriesTable.createdAt),
+      desc(alertDeliveriesTable.id),
+    )
+    .limit(limit)
+    .all()
+    .map(deliveryReceipt);
 }
 
 // ============================================================================
@@ -1274,7 +1565,6 @@ export function clearAllRules(): void {
 }
 
 export function clearAllDeliveries(): void {
-  deliveries.clear();
   try {
     ensureAlertChannelTables();
     db.delete(alertDeliveriesTable).run();

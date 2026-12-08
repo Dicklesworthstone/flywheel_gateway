@@ -192,6 +192,7 @@ export const slackAdapter: ChannelAdapter<SlackConfig> = {
   async send(
     alert: AlertPayload,
     config: SlackConfig,
+    options?: { signal?: AbortSignal },
   ): Promise<DeliveryResult> {
     const log = getLogger();
     const startTime = Date.now();
@@ -237,7 +238,9 @@ export const slackAdapter: ChannelAdapter<SlackConfig> = {
             "Content-Type": "application/json",
           },
           body: JSON.stringify(payload),
-          signal: controller.signal,
+          signal: options?.signal
+            ? AbortSignal.any([controller.signal, options.signal])
+            : controller.signal,
         });
 
         const durationMs = Date.now() - startTime;

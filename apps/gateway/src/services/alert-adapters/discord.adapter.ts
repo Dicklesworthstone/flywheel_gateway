@@ -183,6 +183,7 @@ export const discordAdapter: ChannelAdapter<DiscordConfig> = {
   async send(
     alert: AlertPayload,
     config: DiscordConfig,
+    options?: { signal?: AbortSignal },
   ): Promise<DeliveryResult> {
     const log = getLogger();
     const startTime = Date.now();
@@ -235,7 +236,9 @@ export const discordAdapter: ChannelAdapter<DiscordConfig> = {
             "Content-Type": "application/json",
           },
           body: JSON.stringify(payload),
-          signal: controller.signal,
+          signal: options?.signal
+            ? AbortSignal.any([controller.signal, options.signal])
+            : controller.signal,
         });
 
         const durationMs = Date.now() - startTime;

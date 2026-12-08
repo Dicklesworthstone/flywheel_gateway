@@ -2,6 +2,47 @@
 
 The admin-only `/events` API keeps subscriptions, ordered event history, delivery attempts, receipts, and the dead-letter queue in SQLite. Apply migrations `0021_durable_event_delivery` and `0022_durable_gateway_capture` when upgrading an existing database.
 
+## Operational alerts to Slack, Discord, and webhooks
+
+Configured alert channels receive cost thresholds, health warnings, SLO breaches,
+and recovery notifications through the routing rules in `/alert-channels/rules`.
+The gateway now commits each selected destination and the complete alert payload
+to SQLite before sending. Routing quotas are reserved in that same transaction.
+If queue persistence fails, the routing call fails without contacting a receiver.
+The additional queue columns are installed automatically on existing alert tables.
+
+The gateway starts a recovery worker on startup. It processes up to four deliveries
+concurrently per process, claims each attempt with a renewable lease, and saves its
+attempt count before transport begins. After a gateway crash, another worker can
+recover an expired claim. A late result from the old owner cannot replace a newer
+receipt or increment channel health twice. Every attempt reads the channel's current
+configuration; a disabled or deleted channel prevents subsequent sends.
+
+Transient failures retry with exponential backoff, with a total budget of three
+attempts. Ordinary permanent HTTP client errors and rejected destinations terminate
+without consuming further attempts; HTTP 408, 429, and server failures remain
+retryable. Existing callers such as runbook notifications still await their delivery
+attempts, including a successful retry. Shutdown stops new claims, cancels active
+transport, and waits for the owning attempt to settle. Any retained pending work is
+eligible after the next startup.
+
+Use `GET /alert-channels/deliveries` to inspect durable receipts, with optional
+`alertId`, `channelId`, `status`, and `limit` filters. History is read from SQLite, so
+another gateway or a restarted process sees the same outcomes. Payloads and lease
+tokens are internal and are not returned in receipt responses. Pending receipts
+created by older versions without a stored payload become failed with
+`PAYLOAD_UNAVAILABLE`; the gateway cannot reconstruct their original message.
+An expired final attempt with no saved outcome becomes `DELIVERY_UNCONFIRMED`.
+
+External delivery remains at least once within the attempt budget: a receiver may
+accept a message just before the gateway crashes, and an expired attempt may then
+be retried. Generic webhooks retain the original `X-Flywheel-Alert-Id` for receiver
+deduplication. Slack and Discord may display a duplicate in this case. Activating
+a database backup continues to disable restored channels and routing rules and
+fail unfinished alert receipts with `SNAPSHOT_RECOVERY_REVIEW_REQUIRED`; it does
+not automatically replay historical messages. The durable guarantee begins when
+alert routing commits its queue, rather than at an earlier producer operation.
+
 ## Register and verify a receiver
 
 Create a subscription with `POST /events/subscriptions`:
