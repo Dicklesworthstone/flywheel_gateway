@@ -10,26 +10,26 @@
  * Persists data to SQLite via Drizzle ORM.
  */
 
-import type {
-  CreateDashboardInput,
-  Dashboard,
-  DashboardLayout,
-  DashboardPermission,
-  DashboardPermissionEntry,
-  DashboardSharing,
-  DashboardSummary,
-  DashboardVisibility,
-  RefreshInterval,
-  UpdateDashboardInput,
-  Widget,
-  WidgetData,
+import {
+  type CreateDashboardInput,
+  DASHBOARD_DATA_SOURCES,
+  type Dashboard,
+  type DashboardLayout,
+  type DashboardPermission,
+  type DashboardPermissionEntry,
+  type DashboardSharing,
+  type DashboardSummary,
+  type DashboardVisibility,
+  type DataSourceConfig,
+  type RefreshInterval,
+  type UpdateDashboardInput,
+  type Widget,
+  type WidgetData,
 } from "@flywheel/shared";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { ulid } from "ulid";
 import { db } from "../db";
 import {
-  agents as agentsTable,
-  auditLogs,
   dashboardFavorites,
   dashboardPermissions,
   dashboards,
@@ -983,12 +983,17 @@ export async function updateSharing(
 // Widget Data Fetching
 // ============================================================================
 
+export type WidgetSourceReader = (path: string) => Promise<Response>;
+
+class WidgetSourceError extends Error {}
+
 /**
  * Fetch data for a widget.
  */
 export async function fetchWidgetData(
   dashboardId: string,
   widgetId: string,
+  readSource?: WidgetSourceReader,
 ): Promise<WidgetData> {
   const dashboard = await getDashboard(dashboardId);
 
@@ -1012,343 +1017,451 @@ export async function fetchWidgetData(
     };
   }
 
-  const resolvedData = await resolveWidgetData(widget);
-
-  return {
-    widgetId,
-    data: resolvedData,
-    fetchedAt: new Date().toISOString(),
-  };
+  try {
+    return {
+      widgetId,
+      data: await resolveWidgetData(widget, readSource),
+      fetchedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    if (!(error instanceof WidgetSourceError)) {
+      getLogger().warn(
+        { err: error, dashboardId, widgetId },
+        "Widget source failed",
+      );
+    }
+    return {
+      widgetId,
+      data: null,
+      fetchedAt: new Date().toISOString(),
+      error:
+        error instanceof WidgetSourceError
+          ? error.message
+          : "The widget data source is unavailable. Try refreshing it.",
+    };
+  }
 }
 
-async function resolveWidgetData(widget: Widget): Promise<unknown> {
-  const baseData = getMockDataForWidget(widget);
-  if (!baseData || typeof baseData !== "object") {
-    return baseData;
+function sourceObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new WidgetSourceError(
+      "The data source returned an invalid response.",
+    );
   }
+  return value as Record<string, unknown>;
+}
 
-  const dataSource = widget.config?.dataSource;
-  if (!dataSource) {
-    return baseData;
+function sourceRows(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) {
+    throw new WidgetSourceError("The data source returned an invalid list.");
   }
+  return value.map(sourceObject);
+}
 
-  if (dataSource.type === "static") {
-    const staticOverride =
+function sourceNumber(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new WidgetSourceError("The data source returned an invalid metric.");
+  }
+  return value;
+}
+
+function sourceString(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new WidgetSourceError("The data source returned an invalid record.");
+  }
+  return value;
+}
+
+function widgetSourceUrl(widget: Widget): URL {
+  const config = widget.config.dataSource;
+  const endpoint = config.endpoint ?? "";
+  if (config.type !== "api" || !endpoint.startsWith("/api/")) {
+    throw new WidgetSourceError(
+      "Choose a supported live data source in the widget settings.",
+    );
+  }
+  const url = new URL(endpoint, "http://dashboard.local");
+  if (
+    url.origin !== "http://dashboard.local" ||
+    url.hash ||
+    !DASHBOARD_DATA_SOURCES.some(
+      (source) =>
+        source.endpoint === url.pathname &&
+        source.widgetTypes.includes(widget.type),
+    )
+  ) {
+    throw new WidgetSourceError(
+      "This source is not supported for this widget type.",
+    );
+  }
+  for (const [key, value] of Object.entries(config.filters ?? {})) {
+    if (value === undefined || value === null) continue;
+    if (!["string", "number", "boolean"].includes(typeof value)) {
+      throw new WidgetSourceError(`The ${key} filter must be a single value.`);
+    }
+    url.searchParams.set(key, String(value));
+  }
+  applyWidgetTimeRange(url, config.timeRange);
+  const path = url.pathname;
+  const allowed = path.startsWith("/api/cost-analytics/")
+    ? path.endsWith("/budget-statuses")
+      ? []
+      : [
+          "organizationId",
+          "projectId",
+          "since",
+          "until",
+          ...(path.endsWith("/summary") ? ["agentId"] : []),
+          ...(path.endsWith("/hourly") ? ["hours"] : []),
+          ...(path.endsWith("/daily") ? ["days"] : []),
+        ]
+    : path.startsWith("/api/analytics/")
+      ? ["period"]
+      : path === "/api/notifications"
+        ? [
+            "recipient_id",
+            "category",
+            "priority",
+            "status",
+            "since",
+            "until",
+            "limit",
+            "starting_after",
+            "ending_before",
+          ]
+        : path === "/api/audit"
+          ? [
+              "actorId",
+              "action",
+              "resourceType",
+              "resourceId",
+              "status",
+              "startDate",
+              "endDate",
+              "limit",
+              "offset",
+              "sort",
+              "correlationId",
+            ]
+          : path === "/api/beads"
+            ? [
+                "status",
+                "type",
+                "assignee",
+                "unassigned",
+                "priority",
+                "label",
+                "all",
+                "limit",
+                "sort",
+                "reverse",
+                "titleContains",
+              ]
+            : path === "/api/agents"
+              ? [
+                  "state",
+                  "driver",
+                  "runtimeAvailable",
+                  "createdAfter",
+                  "createdBefore",
+                  "limit",
+                  "cursor",
+                ]
+              : [];
+  for (const key of url.searchParams.keys()) {
+    if (!allowed.includes(key))
+      throw new WidgetSourceError(
+        `The ${key} filter is not supported by this source.`,
+      );
+  }
+  for (const [key, max, fallback] of [
+    ["limit", 200, 50],
+    ["hours", 744, 24],
+    ["days", 366, 30],
+  ] as const) {
+    if (!allowed.includes(key)) continue;
+    const value = Number(url.searchParams.get(key) ?? fallback);
+    if (!Number.isInteger(value) || value < 1 || value > max) {
+      throw new WidgetSourceError(`${key} must be between 1 and ${max}.`);
+    }
+    url.searchParams.set(key, String(value));
+  }
+  for (const key of ["since", "until", "startDate", "endDate"]) {
+    const value = url.searchParams.get(key);
+    if (value !== null && Number.isNaN(Date.parse(value)))
+      throw new WidgetSourceError(`The ${key} date is invalid.`);
+  }
+  const start =
+    url.searchParams.get("since") ?? url.searchParams.get("startDate");
+  const end = url.searchParams.get("until") ?? url.searchParams.get("endDate");
+  if (start && end && Date.parse(start) > Date.parse(end))
+    throw new WidgetSourceError("The time range ends before it starts.");
+  if (path.includes("/trends/")) {
+    const hourly = path.endsWith("/hourly");
+    const unit = hourly ? 3_600_000 : 86_400_000;
+    const max = hourly ? 744 : 366;
+    const now = Date.now();
+    const effectiveStart = start
+      ? Date.parse(start)
+      : now - Number(url.searchParams.get(hourly ? "hours" : "days")) * unit;
+    const effectiveEnd = end ? Date.parse(end) : now;
+    if (
+      effectiveEnd < effectiveStart ||
+      effectiveEnd - effectiveStart > max * unit
+    ) {
+      throw new WidgetSourceError(
+        `Choose a time range of at most ${max} ${hourly ? "hours" : "days"}.`,
+      );
+    }
+  }
+  return url;
+}
+
+function applyWidgetTimeRange(
+  url: URL,
+  range: DataSourceConfig["timeRange"],
+): void {
+  if (!range) return;
+  if (url.pathname.startsWith("/api/analytics/")) {
+    if (!["1h", "24h", "7d", "30d"].includes(range.preset))
+      throw new WidgetSourceError(
+        "This source supports 1h, 24h, 7d and 30d time ranges.",
+      );
+    url.searchParams.set("period", range.preset);
+    return;
+  }
+  const durations = {
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "6h": 21_600_000,
+    "24h": 86_400_000,
+    "7d": 604_800_000,
+    "30d": 2_592_000_000,
+  };
+  const end = range.preset === "custom" ? range.end : new Date().toISOString();
+  const duration =
+    range.preset === "custom" ? undefined : durations[range.preset];
+  const start =
+    range.preset === "custom"
+      ? range.start
+      : duration
+        ? new Date(Date.now() - duration).toISOString()
+        : undefined;
+  if (!start || !end)
+    throw new WidgetSourceError(
+      "Choose a valid start and end for this time range.",
+    );
+  url.searchParams.set(
+    url.pathname === "/api/audit" ? "startDate" : "since",
+    start,
+  );
+  url.searchParams.set(
+    url.pathname === "/api/audit" ? "endDate" : "until",
+    end,
+  );
+  if (url.pathname.endsWith("/hourly"))
+    url.searchParams.set(
+      "hours",
+      String(Math.ceil((Date.parse(end) - Date.parse(start)) / 3_600_000)),
+    );
+  if (url.pathname.endsWith("/daily"))
+    url.searchParams.set(
+      "days",
+      String(Math.ceil((Date.parse(end) - Date.parse(start)) / 86_400_000)),
+    );
+}
+
+async function resolveWidgetData(
+  widget: Widget,
+  readSource?: WidgetSourceReader,
+): Promise<unknown> {
+  if (widget.type === "text")
+    return { content: widget.config.customOptions?.["content"] ?? "" };
+  if (widget.type === "iframe")
+    return { url: widget.config.customOptions?.["url"] ?? "" };
+  if (widget.config.dataSource.type === "static") {
+    return (
       widget.config.customOptions?.["staticData"] ??
-      dataSource.filters?.["data"];
-    if (staticOverride && typeof staticOverride === "object") {
+      widget.config.dataSource.filters?.["data"] ??
+      null
+    );
+  }
+  const url = widgetSourceUrl(widget);
+  if (!readSource)
+    throw new WidgetSourceError("The live data source is not connected.");
+  const response = await readSource(`${url.pathname}${url.search}`);
+  if (!response.ok)
+    throw new WidgetSourceError(
+      `The data source returned HTTP ${response.status}. Check your access and source availability.`,
+    );
+  const envelope = sourceObject(await response.json());
+  const data = Object.hasOwn(envelope, "data") ? envelope["data"] : envelope;
+  const path = url.pathname;
+  if (path === "/api/analytics/fleet")
+    return {
+      value: sourceNumber(sourceObject(data)["totalAgents"]),
+      label: "Total agents",
+    };
+  if (path === "/api/cost-analytics/summary")
+    return {
+      value: sourceNumber(sourceObject(data)["totalCostUnits"]) / 100_000,
+      label: "Recorded spend",
+      unit: "USD",
+    };
+  if (path === "/api/agents/health-scores") {
+    const scores = sourceRows(data);
+    if (!scores.length) return null;
+    return {
+      value:
+        scores.reduce((sum, row) => sum + sourceNumber(row["score"]), 0) /
+        scores.length,
+      label:
+        envelope["hasMore"] === true
+          ? `Average health (${scores.length} reported agents)`
+          : "Average agent health",
+      unit: "/100",
+    };
+  }
+  if (path.includes("/trends/")) {
+    const points = sourceRows(data).map((row) => ({
+      x: sourceString(row["hour"] ?? row["date"]),
+      y: sourceNumber(row["costUnits"]) / 100_000,
+    }));
+    if (widget.type === "heatmap") {
+      // One cell per reported hour; no invented zeroes outside the source range.
       return {
-        ...(baseData as Record<string, unknown>),
-        ...(staticOverride as Record<string, unknown>),
-        source: "static",
+        columnLabels: ["Spend (USD)"],
+        rows: points.map((point) => ({
+          label: point.x,
+          cells: [{ value: point.y }],
+        })),
+        showValues: true,
       };
     }
     return {
-      ...(baseData as Record<string, unknown>),
-      source: "static",
+      series: [{ name: "Spend (USD)", data: points }],
+      xAxisLabel: "Time (UTC)",
+      yAxisLabel: "USD",
     };
   }
-
-  const endpoint = dataSource.endpoint ?? "";
-  try {
-    if (
-      widget.type === "agent-list" ||
-      (widget.type === "metric-card" &&
-        (endpoint.includes("/agents") || endpoint.includes("/fleet")))
-    ) {
-      const rows = await db.select().from(agentsTable).limit(25);
-      if (rows.length > 0) {
-        if (widget.type === "metric-card") {
-          return {
-            ...(baseData as Record<string, unknown>),
-            value: rows.length,
-            label: widget.title || "Total Fleet Agents",
-            source: "api",
-            endpoint,
-          };
-        }
-        return {
-          ...(baseData as Record<string, unknown>),
-          agents: rows.map((r) => ({
-            id: r.id,
-            name: `${r.model} (${r.id.slice(0, 8)})`,
-            status:
-              r.status === "working" || r.status === "running"
-                ? ("active" as const)
-                : r.status === "error" || r.status === "failed"
-                  ? ("error" as const)
-                  : ("idle" as const),
-            sessions: 1,
-            currentTask: r.task,
-            metrics: { requests: 1, tokens: 0 },
-          })),
-          source: "api",
-          endpoint,
-        };
-      }
-    }
-
-    if (widget.type === "activity-feed" && endpoint.includes("/audit")) {
-      const rows = await db
-        .select()
-        .from(auditLogs)
-        .orderBy(desc(auditLogs.createdAt))
-        .limit(15);
-      if (rows.length > 0) {
-        return {
-          ...(baseData as Record<string, unknown>),
-          events: rows.map((r) => ({
-            id: r.id,
-            type: r.action,
-            title: `${r.action} on ${r.resourceType}`,
-            description: r.resource,
-            message: `${r.action}: ${r.resource}`,
-            severity:
-              r.outcome === "failure" ? ("error" as const) : ("info" as const),
-            timestamp: r.createdAt.toISOString(),
-          })),
-          source: "api",
-          endpoint,
-        };
-      }
-    }
-  } catch {
-    // Fall back to baseData if DB table is not migrated in isolated unit test
+  if (path === "/api/analytics/models")
+    return {
+      items: sourceRows(sourceObject(data)["models"]).map((row) => ({
+        label: sourceString(row["model"]),
+        value: sourceNumber(row["tasksCompleted"]),
+      })),
+    };
+  if (path.includes("/breakdown/"))
+    return {
+      items: sourceRows(sourceObject(data)["items"]).map((row) => ({
+        label: sourceString(row["label"]),
+        value: sourceNumber(row["totalCostUnits"]) / 100_000,
+      })),
+      horizontal: widget.type === "cost-breakdown",
+    };
+  if (path === "/api/cost-analytics/budget-statuses") {
+    const budgets = sourceRows(data).map((row) => ({
+      value: sourceNumber(row["usedPercent"]),
+      label: sourceString(row["budgetName"]),
+    }));
+    budgets.sort((a, b) => b.value - a.value);
+    return budgets[0] ? { ...budgets[0], min: 0, max: 100, unit: "%" } : null;
   }
-
-  return {
-    ...(baseData as Record<string, unknown>),
-    source: dataSource.type,
-    ...(endpoint ? { endpoint } : {}),
-  };
-}
-
-function getMockDataForWidget(widget: Widget): unknown {
-  switch (widget.type) {
-    case "metric-card":
-      return {
-        value: 142,
-        label: widget.title || "Active Metric",
-        unit: "",
-        trend: {
-          direction: "up" as const,
-          value: 12.5,
-          period: "vs last 24h",
-        },
-        comparison: {
-          label: "Previous period",
-          value: 126,
-        },
-        previousValue: 126,
-        trendPercent: 12.5,
-      };
-
-    case "line-chart":
-      return {
-        series: [
-          {
-            name: widget.title || "Usage",
-            color: "#6366f1",
-            data: [
-              { x: "Mon", y: 42 },
-              { x: "Tue", y: 58 },
-              { x: "Wed", y: 65 },
-              { x: "Thu", y: 51 },
-              { x: "Fri", y: 79 },
-              { x: "Sat", y: 63 },
-              { x: "Sun", y: 88 },
-            ],
-          },
-        ],
-        xAxisLabel: "Day",
-        yAxisLabel: "Value",
-        labels: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-        datasets: [
-          {
-            label: "Usage",
-            data: [42, 58, 65, 51, 79, 63, 88],
-          },
-        ],
-      };
-
-    case "bar-chart":
-    case "cost-breakdown":
-      return {
-        items: [
-          { label: "Claude Sonnet 4", value: 420, color: "#6366f1" },
-          { label: "Codex CLI", value: 280, color: "#10b981" },
-          { label: "Gemini 2.5 Pro", value: 190, color: "#f59e0b" },
-          { label: "Claude Haiku 3.5", value: 95, color: "#8b5cf6" },
-        ],
-        horizontal: widget.type === "cost-breakdown",
-        labels: [
-          "Claude Sonnet 4",
-          "Codex CLI",
-          "Gemini 2.5 Pro",
-          "Claude Haiku 3.5",
-        ],
-        datasets: [
-          {
-            label: "Requests",
-            data: [420, 280, 190, 95],
-          },
-        ],
-      };
-
-    case "pie-chart":
-      return {
-        items: [
-          { label: "Claude", value: 45, color: "#6366f1" },
-          { label: "Codex", value: 30, color: "#10b981" },
-          { label: "Gemini", value: 20, color: "#f59e0b" },
-          { label: "Other", value: 5, color: "#8b5cf6" },
-        ],
-        donut: true,
-        centerLabel: "100%",
-        labels: ["Claude", "Codex", "Gemini", "Other"],
-        data: [45, 30, 20, 5],
-      };
-
-    case "table":
+  if (path === "/api/agents") {
+    const agents = sourceRows(data).slice(0, 200);
+    if (widget.type === "table")
       return {
         columns: [
-          { key: "name", label: "Name", align: "left" as const },
-          { key: "status", label: "Status", align: "left" as const },
-          {
-            key: "requests",
-            label: "Requests",
-            align: "right" as const,
-            format: "number" as const,
-          },
-          { key: "latency", label: "Latency", align: "right" as const },
+          { key: "name", label: "Agent" },
+          { key: "state", label: "State" },
+          { key: "driver", label: "Driver" },
+          { key: "lastActivityAt", label: "Last activity" },
         ],
-        rows: [
-          {
-            name: "Agent Alpha",
-            status: "Active",
-            requests: 1234,
-            latency: "45ms",
-          },
-          {
-            name: "Agent Beta",
-            status: "Idle",
-            requests: 567,
-            latency: "32ms",
-          },
-          {
-            name: "Agent Gamma",
-            status: "Error",
-            requests: 89,
-            latency: "N/A",
-          },
-        ],
+        rows: agents.map((row) => ({
+          name: row["name"] ?? sourceString(row["agentId"]),
+          state: sourceString(row["state"]),
+          driver: row["driver"],
+          lastActivityAt: row["lastActivityAt"],
+        })),
         sortable: true,
       };
-
-    case "agent-list":
-      return {
-        agents: [
-          {
-            id: "1",
-            name: "Agent Alpha",
-            status: "active" as const,
-            sessions: 5,
-            currentTask: "Executing verification suite",
-            metrics: { requests: 142, tokens: 48200 },
-          },
-          {
-            id: "2",
-            name: "Agent Beta",
-            status: "idle" as const,
-            sessions: 0,
-            currentTask: "Awaiting assignment",
-            metrics: { requests: 64, tokens: 19400 },
-          },
-          {
-            id: "3",
-            name: "Agent Gamma",
-            status: "error" as const,
-            sessions: 0,
-            currentTask: "Rate limit cooldown",
-            metrics: { requests: 18, tokens: 5100 },
-          },
-        ],
-      };
-
-    case "activity-feed":
-      return {
-        events: [
-          {
-            id: "1",
-            type: "session_start",
-            title: "Agent Alpha started session",
-            description: "Spawned SDK driver session",
-            message: "Agent Alpha started session",
-            severity: "info" as const,
-            timestamp: new Date().toISOString(),
-          },
-          {
-            id: "2",
-            type: "task_complete",
-            title: "Task completed successfully",
-            description: "All verification checks passed",
-            message: "Task completed successfully",
-            severity: "success" as const,
-            timestamp: new Date().toISOString(),
-          },
-          {
-            id: "3",
-            type: "error",
-            title: "Rate limit warning",
-            description: "Rotated provider pool automatically",
-            message: "Rate limit exceeded",
-            severity: "warning" as const,
-            timestamp: new Date().toISOString(),
-          },
-        ],
-      };
-
-    case "gauge":
-      return {
-        value: 64,
-        min: 0,
-        max: 100,
-        label: widget.title || "Budget Utilization",
-        unit: "%",
-        segments: [
-          { from: 0, to: 60, color: "#10b981" },
-          { from: 60, to: 80, color: "#f59e0b" },
-          { from: 80, to: 100, color: "#ef4444" },
-        ],
-        thresholds: [
-          { value: 70, color: "yellow" },
-          { value: 90, color: "red" },
-        ],
-      };
-
-    case "heatmap":
-      return {
-        columnLabels: ["00:00", "06:00", "12:00", "18:00"],
-        rows: [
-          {
-            label: "Mon",
-            cells: [{ value: 12 }, { value: 45 }, { value: 88 }, { value: 64 }],
-          },
-          {
-            label: "Tue",
-            cells: [{ value: 18 }, { value: 52 }, { value: 94 }, { value: 71 }],
-          },
-          {
-            label: "Wed",
-            cells: [{ value: 15 }, { value: 61 }, { value: 82 }, { value: 59 }],
-          },
-        ],
-        showValues: true,
-      };
-
-    default:
-      return null;
+    return {
+      agents: agents.map((row) => {
+        const state = sourceString(row["state"]);
+        return {
+          id: sourceString(row["agentId"]),
+          name: row["name"] ?? row["agentId"],
+          status:
+            row["runtimeAvailable"] === false
+              ? "offline"
+              : ["error", "failed", "stalled"].includes(state)
+                ? "error"
+                : ["working", "running", "thinking", "tool_calling"].includes(
+                      state,
+                    )
+                  ? "active"
+                  : ["idle", "waiting_input"].includes(state)
+                    ? "idle"
+                    : "offline",
+          ...(typeof row["lastActivityAt"] === "string"
+            ? { lastActivity: row["lastActivityAt"] }
+            : {}),
+        };
+      }),
+    };
   }
+  if (path === "/api/beads")
+    return {
+      columns: [
+        { key: "id", label: "ID" },
+        { key: "title", label: "Title" },
+        { key: "status", label: "Status" },
+        { key: "priority", label: "Priority" },
+      ],
+      rows: sourceRows(sourceObject(data)["beads"])
+        .slice(0, 200)
+        .map((row) => ({
+          id: sourceString(row["id"]),
+          title: sourceString(row["title"]),
+          status: sourceString(row["status"]),
+          priority: row["priority"],
+        })),
+      sortable: true,
+    };
+  if (path === "/api/audit")
+    return {
+      events: sourceRows(sourceObject(data)["events"])
+        .slice(0, 200)
+        .map((row) => ({
+          id: sourceString(row["id"]),
+          type: sourceString(row["action"]),
+          title: `${sourceString(row["action"])} on ${sourceString(row["resourceType"])}`,
+          description: row["resource"],
+          timestamp: sourceString(row["createdAt"]),
+          severity: row["outcome"] === "failure" ? "error" : "info",
+        })),
+    };
+  if (path === "/api/notifications")
+    return {
+      events: sourceRows(data)
+        .slice(0, 200)
+        .map((row) => ({
+          id: sourceString(row["id"]),
+          type: sourceString(row["type"]),
+          title: sourceString(row["title"]),
+          description: row["body"],
+          timestamp: sourceString(row["createdAt"]),
+          severity:
+            row["priority"] === "urgent"
+              ? "error"
+              : row["priority"] === "high"
+                ? "warning"
+                : "info",
+        })),
+    };
+  throw new WidgetSourceError(
+    "This data source has no compatible widget adapter.",
+  );
 }
 
 // ============================================================================

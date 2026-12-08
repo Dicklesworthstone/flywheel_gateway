@@ -46,11 +46,22 @@ async function fetchJSON<T>(url: string, options?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.message || `Request failed: ${response.statusText}`);
+    throw new Error(
+      error.error?.message ||
+        error.message ||
+        `Request failed: ${response.statusText}`,
+    );
   }
 
+  if (response.status === 204) return undefined as T;
   const data = await response.json();
-  return data.data ?? data;
+  return data && typeof data === "object" && Object.hasOwn(data, "data")
+    ? data.data
+    : data;
+}
+
+function widgetDataKey(dashboardId: string, widget: Widget): string {
+  return JSON.stringify([dashboardId, widget.id, widget.type, widget.config]);
 }
 
 export function useDashboard(
@@ -74,6 +85,32 @@ export function useDashboard(
   const widgetTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(
     new Map(),
   );
+  const selectionRef = useRef(0);
+  const listRequestRef = useRef(0);
+  const dashboardRequestRef = useRef<AbortController | null>(null);
+  const widgetRequestsRef = useRef(new Map<string, AbortController>());
+  const loadedWidgetKeysRef = useRef(new Map<string, string>());
+  const pendingWidgetWritesRef = useRef(new Map<string, symbol>());
+  const pendingDashboardWriteRef = useRef<symbol | null>(null);
+
+  const cancelWidgetRequests = useCallback(() => {
+    widgetRequestsRef.current.forEach((request) => {
+      request.abort();
+    });
+    widgetRequestsRef.current.clear();
+  }, []);
+
+  useEffect(
+    () => () => {
+      selectionRef.current++;
+      listRequestRef.current++;
+      dashboardRequestRef.current?.abort();
+      cancelWidgetRequests();
+      pendingWidgetWritesRef.current.clear();
+      pendingDashboardWriteRef.current = null;
+    },
+    [cancelWidgetRequests],
+  );
 
   // Keep a ref to current dashboard to avoid resetting timers on state changes
   const dashboardRef = useRef<Dashboard | null>(null);
@@ -83,16 +120,21 @@ export function useDashboard(
 
   // List all dashboards
   const listDashboards = useCallback(async () => {
+    const request = ++listRequestRef.current;
     setState((s) => ({ ...s, loading: true, error: null }));
 
     try {
-      const data = await fetchJSON<{ items: DashboardSummary[] }>(API_BASE);
+      const data = await fetchJSON<DashboardSummary[]>(API_BASE);
+      if (request !== listRequestRef.current) return;
+      if (!Array.isArray(data))
+        throw new Error("The gateway returned an invalid dashboard list.");
       setState((s) => ({
         ...s,
-        dashboards: data.items ?? [],
+        dashboards: data,
         loading: false,
       }));
     } catch (err) {
+      if (request !== listRequestRef.current) return;
       setState((s) => ({
         ...s,
         loading: false,
@@ -102,71 +144,120 @@ export function useDashboard(
   }, []);
 
   // Get a specific dashboard
-  const getDashboard = useCallback(async (id: string) => {
-    setState((s) => ({ ...s, loading: true, error: null }));
+  const getDashboard = useCallback(
+    async (id: string) => {
+      const selection = ++selectionRef.current;
+      dashboardRequestRef.current?.abort();
+      const request = new AbortController();
+      dashboardRequestRef.current = request;
+      cancelWidgetRequests();
+      loadedWidgetKeysRef.current.clear();
+      pendingWidgetWritesRef.current.clear();
+      pendingDashboardWriteRef.current = null;
+      dashboardRef.current = null;
+      setState((s) => ({
+        ...s,
+        currentDashboard: null,
+        widgetData: new Map(),
+        loading: true,
+        saving: false,
+        error: null,
+      }));
 
-    try {
-      const dashboard = await fetchJSON<Dashboard>(`${API_BASE}/${id}`);
-      setState((s) => ({
-        ...s,
-        currentDashboard: dashboard,
-        loading: false,
-      }));
-      return dashboard;
-    } catch (err) {
-      setState((s) => ({
-        ...s,
-        loading: false,
-        error: err instanceof Error ? err.message : "Failed to load dashboard",
-      }));
-      return null;
-    }
-  }, []);
+      try {
+        const dashboard = await fetchJSON<Dashboard>(
+          `${API_BASE}/${encodeURIComponent(id)}`,
+          { signal: request.signal },
+        );
+        if (selection !== selectionRef.current || request.signal.aborted)
+          return null;
+        dashboardRef.current = dashboard;
+        setState((s) => ({
+          ...s,
+          currentDashboard: dashboard,
+          loading: false,
+        }));
+        return dashboard;
+      } catch (err) {
+        if (selection !== selectionRef.current || request.signal.aborted)
+          return null;
+        setState((s) => ({
+          ...s,
+          loading: false,
+          error:
+            err instanceof Error ? err.message : "Failed to load dashboard",
+        }));
+        return null;
+      }
+    },
+    [cancelWidgetRequests],
+  );
 
   // Create a new dashboard
-  const createDashboard = useCallback(async (input: CreateDashboardInput) => {
-    setState((s) => ({ ...s, saving: true, error: null }));
+  const createDashboard = useCallback(
+    async (input: CreateDashboardInput) => {
+      const selection = ++selectionRef.current;
+      dashboardRequestRef.current?.abort();
+      cancelWidgetRequests();
+      pendingWidgetWritesRef.current.clear();
+      pendingDashboardWriteRef.current = null;
+      loadedWidgetKeysRef.current.clear();
+      setState((s) => ({ ...s, saving: true, error: null }));
 
-    try {
-      const dashboard = await fetchJSON<Dashboard>(API_BASE, {
-        method: "POST",
-        body: JSON.stringify(input),
-      });
+      try {
+        const dashboard = await fetchJSON<Dashboard>(API_BASE, {
+          method: "POST",
+          body: JSON.stringify(input),
+        });
 
-      setState((s) => ({
-        ...s,
-        dashboards: [
-          {
-            id: dashboard.id,
-            name: dashboard.name,
-            description: dashboard.description ?? "",
-            ownerId: dashboard.ownerId,
-            visibility: dashboard.sharing.visibility,
-            widgetCount: dashboard.widgets.length,
-            createdAt: dashboard.createdAt,
-            updatedAt: dashboard.updatedAt,
-          },
-          ...s.dashboards,
-        ],
-        currentDashboard: dashboard,
-        saving: false,
-      }));
+        setState((s) => ({
+          ...s,
+          dashboards: [
+            {
+              id: dashboard.id,
+              name: dashboard.name,
+              description: dashboard.description ?? "",
+              ownerId: dashboard.ownerId,
+              visibility: dashboard.sharing.visibility,
+              widgetCount: dashboard.widgets.length,
+              createdAt: dashboard.createdAt,
+              updatedAt: dashboard.updatedAt,
+            },
+            ...s.dashboards,
+          ],
+          currentDashboard:
+            selection === selectionRef.current ? dashboard : s.currentDashboard,
+          widgetData:
+            selection === selectionRef.current ? new Map() : s.widgetData,
+          saving: false,
+        }));
 
-      return dashboard;
-    } catch (err) {
-      setState((s) => ({
-        ...s,
-        saving: false,
-        error:
-          err instanceof Error ? err.message : "Failed to create dashboard",
-      }));
-      return null;
-    }
-  }, []);
+        return dashboard;
+      } catch (err) {
+        setState((s) => ({
+          ...s,
+          saving: false,
+          error:
+            err instanceof Error ? err.message : "Failed to create dashboard",
+        }));
+        return null;
+      }
+    },
+    [cancelWidgetRequests],
+  );
 
   // Update a dashboard
   const updateDashboard = useCallback(
     async (id: string, input: UpdateDashboardInput) => {
+      const selection = selectionRef.current;
+      const write =
+        input.widgets !== undefined && state.currentDashboard?.id === id
+          ? Symbol(id)
+          : null;
+      if (write) {
+        pendingDashboardWriteRef.current = write;
+        cancelWidgetRequests();
+      }
       setState((s) => ({ ...s, saving: true, error: null }));
 
       // Optimistic update
@@ -195,10 +286,22 @@ export function useDashboard(
           method: "PUT",
           body: JSON.stringify(input),
         });
+        if (
+          selection !== selectionRef.current ||
+          (write && pendingDashboardWriteRef.current !== write)
+        )
+          return dashboard;
+        if (write) {
+          pendingDashboardWriteRef.current = null;
+          loadedWidgetKeysRef.current.clear();
+        }
 
         setState((s) => ({
           ...s,
-          currentDashboard: dashboard,
+          currentDashboard:
+            selection === selectionRef.current && s.currentDashboard?.id === id
+              ? dashboard
+              : s.currentDashboard,
           dashboards: s.dashboards.map((d) =>
             d.id === id
               ? {
@@ -216,10 +319,22 @@ export function useDashboard(
 
         return dashboard;
       } catch (err) {
+        if (
+          selection !== selectionRef.current ||
+          (write && pendingDashboardWriteRef.current !== write)
+        )
+          return null;
+        if (write) {
+          pendingDashboardWriteRef.current = null;
+          loadedWidgetKeysRef.current.clear();
+        }
         // Revert optimistic update
         setState((s) => ({
           ...s,
-          currentDashboard: previousDashboard,
+          currentDashboard:
+            selection === selectionRef.current && s.currentDashboard?.id === id
+              ? previousDashboard
+              : s.currentDashboard,
           saving: false,
           error:
             err instanceof Error ? err.message : "Failed to update dashboard",
@@ -227,7 +342,7 @@ export function useDashboard(
         return null;
       }
     },
-    [state.currentDashboard],
+    [state.currentDashboard, cancelWidgetRequests],
   );
 
   // Delete a dashboard
@@ -303,6 +418,8 @@ export function useDashboard(
   const addWidget = useCallback(
     async (widget: Omit<Widget, "id">) => {
       if (!state.currentDashboard) return null;
+      const selection = selectionRef.current;
+      const dashboardId = state.currentDashboard.id;
 
       setState((s) => ({ ...s, saving: true, error: null }));
 
@@ -319,15 +436,21 @@ export function useDashboard(
         // Find the newly added widget (it will be the last one)
         const newWidget =
           updatedDashboard.widgets[updatedDashboard.widgets.length - 1];
+        if (selection !== selectionRef.current) return newWidget;
 
         setState((s) => ({
           ...s,
-          currentDashboard: updatedDashboard,
+          currentDashboard:
+            selection === selectionRef.current &&
+            s.currentDashboard?.id === dashboardId
+              ? updatedDashboard
+              : s.currentDashboard,
           saving: false,
         }));
 
         return newWidget;
       } catch (err) {
+        if (selection !== selectionRef.current) return null;
         setState((s) => ({
           ...s,
           saving: false,
@@ -343,6 +466,12 @@ export function useDashboard(
   const updateWidget = useCallback(
     async (widgetId: string, updates: Partial<Widget>) => {
       if (!state.currentDashboard) return null;
+      const selection = selectionRef.current;
+      const dashboardId = state.currentDashboard.id;
+      const write = Symbol(widgetId);
+      pendingWidgetWritesRef.current.set(widgetId, write);
+      widgetRequestsRef.current.get(widgetId)?.abort();
+      widgetRequestsRef.current.delete(widgetId);
 
       setState((s) => ({ ...s, saving: true, error: null }));
 
@@ -374,19 +503,39 @@ export function useDashboard(
         const updatedWidget = updatedDashboard.widgets.find(
           (w) => w.id === widgetId,
         );
+        if (
+          selection !== selectionRef.current ||
+          pendingWidgetWritesRef.current.get(widgetId) !== write
+        )
+          return updatedWidget ?? null;
+        pendingWidgetWritesRef.current.delete(widgetId);
+        loadedWidgetKeysRef.current.delete(widgetId);
 
         setState((s) => ({
           ...s,
-          currentDashboard: updatedDashboard,
+          currentDashboard:
+            s.currentDashboard?.id === dashboardId
+              ? updatedDashboard
+              : s.currentDashboard,
           saving: false,
         }));
 
         return updatedWidget ?? null;
       } catch (err) {
+        if (
+          selection !== selectionRef.current ||
+          pendingWidgetWritesRef.current.get(widgetId) !== write
+        )
+          return null;
+        pendingWidgetWritesRef.current.delete(widgetId);
+        loadedWidgetKeysRef.current.delete(widgetId);
         // Revert optimistic update
         setState((s) => ({
           ...s,
-          currentDashboard: previousDashboard,
+          currentDashboard:
+            s.currentDashboard?.id === dashboardId
+              ? previousDashboard
+              : s.currentDashboard,
           saving: false,
           error: err instanceof Error ? err.message : "Failed to update widget",
         }));
@@ -400,6 +549,8 @@ export function useDashboard(
   const removeWidget = useCallback(
     async (widgetId: string) => {
       if (!state.currentDashboard) return false;
+      const selection = selectionRef.current;
+      const dashboardId = state.currentDashboard.id;
 
       setState((s) => ({ ...s, saving: true, error: null }));
 
@@ -424,9 +575,15 @@ export function useDashboard(
             method: "DELETE",
           },
         );
+        if (selection !== selectionRef.current) return true;
 
         // Clear widget data
         setState((s) => {
+          if (
+            selection !== selectionRef.current ||
+            s.currentDashboard?.id !== dashboardId
+          )
+            return s;
           const newWidgetData = new Map(s.widgetData);
           newWidgetData.delete(widgetId);
           return { ...s, widgetData: newWidgetData, saving: false };
@@ -434,12 +591,15 @@ export function useDashboard(
 
         return true;
       } catch (err) {
+        if (selection !== selectionRef.current) return false;
         // Revert optimistic update
         setState((s) => ({
           ...s,
-          currentDashboard: s.currentDashboard
-            ? { ...s.currentDashboard, widgets: previousWidgets }
-            : null,
+          currentDashboard:
+            selection === selectionRef.current &&
+            s.currentDashboard?.id === dashboardId
+              ? { ...s.currentDashboard, widgets: previousWidgets }
+              : s.currentDashboard,
           saving: false,
           error: err instanceof Error ? err.message : "Failed to remove widget",
         }));
@@ -452,14 +612,44 @@ export function useDashboard(
   // Fetch widget data
   const fetchWidgetData = useCallback(async (widgetId: string) => {
     const dashboard = dashboardRef.current;
-    if (!dashboard) return null;
+    if (
+      !dashboard ||
+      pendingDashboardWriteRef.current ||
+      pendingWidgetWritesRef.current.has(widgetId)
+    )
+      return null;
+    const widget = dashboard.widgets.find((item) => item.id === widgetId);
+    if (!widget) return null;
+    const selection = selectionRef.current;
+    const key = widgetDataKey(dashboard.id, widget);
+    widgetRequestsRef.current.get(widgetId)?.abort();
+    const request = new AbortController();
+    widgetRequestsRef.current.set(widgetId, request);
+    const isCurrent = (current: Dashboard | null) => {
+      const currentWidget = current?.widgets.find(
+        (item) => item.id === widgetId,
+      );
+      return (
+        selection === selectionRef.current &&
+        !pendingDashboardWriteRef.current &&
+        !pendingWidgetWritesRef.current.has(widgetId) &&
+        widgetRequestsRef.current.get(widgetId) === request &&
+        !request.signal.aborted &&
+        current?.id === dashboard.id &&
+        currentWidget !== undefined &&
+        widgetDataKey(current.id, currentWidget) === key
+      );
+    };
 
     try {
       const data = await fetchJSON<WidgetData>(
-        `${API_BASE}/${dashboard.id}/widgets/${widgetId}/data`,
+        `${API_BASE}/${encodeURIComponent(dashboard.id)}/widgets/${encodeURIComponent(widgetId)}/data`,
+        { signal: request.signal },
       );
+      if (!isCurrent(dashboardRef.current)) return null;
 
       setState((s) => {
+        if (!isCurrent(s.currentDashboard)) return s;
         const newWidgetData = new Map(s.widgetData);
         newWidgetData.set(widgetId, data);
         return { ...s, widgetData: newWidgetData };
@@ -467,6 +657,7 @@ export function useDashboard(
 
       return data;
     } catch (err) {
+      if (!isCurrent(dashboardRef.current)) return null;
       const errorData: WidgetData = {
         widgetId,
         data: null,
@@ -476,6 +667,7 @@ export function useDashboard(
       };
 
       setState((s) => {
+        if (!isCurrent(s.currentDashboard)) return s;
         const newWidgetData = new Map(s.widgetData);
         newWidgetData.set(widgetId, errorData);
         return { ...s, widgetData: newWidgetData };
@@ -591,14 +783,13 @@ export function useDashboard(
 
   // Set up individual widget refresh timers
   useEffect(() => {
-    const dashboard = dashboardRef.current;
-    if (!dashboard) return;
-
     // Clear existing timers
     widgetTimersRef.current.forEach((timer) => {
       clearInterval(timer);
     });
     widgetTimersRef.current.clear();
+    const dashboard = state.currentDashboard;
+    if (!autoRefresh || !dashboard) return;
 
     // Set up per-widget timers for widgets with custom intervals
     dashboard.widgets.forEach((widget) => {
@@ -616,7 +807,7 @@ export function useDashboard(
         clearInterval(timer);
       });
     };
-  }, [fetchWidgetData]);
+  }, [autoRefresh, state.currentDashboard, fetchWidgetData]);
 
   // Load dashboard on mount if ID provided
   useEffect(() => {
@@ -625,19 +816,39 @@ export function useDashboard(
     }
   }, [dashboardId, getDashboard]);
 
-  // Fetch initial widget data when dashboard is loaded
-  const prevDashboardIdRef = useRef<string | null>(null);
+  // Reload new or reconfigured widgets, and discard data from removed sources.
   useEffect(() => {
-    if (
-      state.currentDashboard &&
-      state.currentDashboard.id !== prevDashboardIdRef.current
-    ) {
-      prevDashboardIdRef.current = state.currentDashboard.id;
-      // Fetch initial widget data
-      state.currentDashboard.widgets.forEach((widget) => {
-        fetchWidgetData(widget.id);
-      });
+    const dashboard = state.currentDashboard;
+    const previous = loadedWidgetKeysRef.current;
+    const current = new Map(
+      dashboard?.widgets.map((widget) => [
+        widget.id,
+        widgetDataKey(dashboard.id, widget),
+      ]) ?? [],
+    );
+    loadedWidgetKeysRef.current = current;
+    for (const [widgetId, request] of widgetRequestsRef.current) {
+      if (!current.has(widgetId)) {
+        request.abort();
+        widgetRequestsRef.current.delete(widgetId);
+      }
     }
+    setState((s) => {
+      if (s.currentDashboard !== dashboard) return s;
+      const widgetData = new Map(s.widgetData);
+      for (const widgetId of widgetData.keys()) {
+        if (
+          !current.has(widgetId) ||
+          previous.get(widgetId) !== current.get(widgetId)
+        )
+          widgetData.delete(widgetId);
+      }
+      return widgetData.size === s.widgetData.size ? s : { ...s, widgetData };
+    });
+    dashboard?.widgets.forEach((widget) => {
+      if (previous.get(widget.id) !== current.get(widget.id))
+        void fetchWidgetData(widget.id);
+    });
   }, [state.currentDashboard, fetchWidgetData]);
 
   // Clear error

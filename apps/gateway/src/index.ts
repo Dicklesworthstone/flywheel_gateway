@@ -26,6 +26,7 @@ import { gatewayRateLimitMiddleware } from "./middleware/rate-limit";
 import { apiSecurityHeaders } from "./middleware/security-headers";
 import { sloMetricsMiddleware } from "./middleware/slo-metrics";
 import { routes } from "./routes";
+import { dashboardDataSourceMiddleware } from "./routes/dashboards";
 import { initializeAgentService } from "./services/agent";
 import { startAgentEvents } from "./services/agent-events";
 import {
@@ -158,6 +159,7 @@ app.use(
 app.onError(globalErrorHandler);
 
 // Mount all routes
+app.use("/dashboards/*", dashboardDataSourceMiddleware(app));
 app.route("/", routes);
 
 export default app;

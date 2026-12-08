@@ -10,6 +10,7 @@ import type {
   Widget,
   WidgetConfig,
 } from "@flywheel/shared";
+import { DASHBOARD_DATA_SOURCES } from "@flywheel/shared";
 import { useState } from "react";
 import "./WidgetConfigPanel.css";
 
@@ -27,51 +28,6 @@ const REFRESH_OPTIONS: { value: RefreshInterval; label: string }[] = [
   { value: 300, label: "5 minutes" },
   { value: 900, label: "15 minutes" },
 ];
-
-const DATA_SOURCE_PRESETS: Record<
-  string,
-  { endpoint: string; label: string }[]
-> = {
-  "metric-card": [
-    { endpoint: "/api/analytics/fleet", label: "Fleet Analytics Summary" },
-    { endpoint: "/api/cost-analytics/summary", label: "Cost Summary" },
-    { endpoint: "/api/agents/health-scores", label: "Agent Health Scores" },
-  ],
-  "line-chart": [
-    { endpoint: "/api/velocity/trends", label: "Velocity Trends" },
-    { endpoint: "/api/cost-analytics/trends", label: "Cost Trends" },
-  ],
-  "bar-chart": [
-    { endpoint: "/api/analytics/models", label: "Model Comparison" },
-    { endpoint: "/api/cost-analytics/breakdown/model", label: "Cost by Model" },
-  ],
-  "pie-chart": [
-    { endpoint: "/api/cost-analytics/breakdown/model", label: "Cost by Model" },
-    {
-      endpoint: "/api/cost-analytics/breakdown/provider",
-      label: "Cost by Provider",
-    },
-  ],
-  table: [
-    { endpoint: "/api/agents", label: "Agents List" },
-    { endpoint: "/api/beads", label: "Beads List" },
-  ],
-  "agent-list": [{ endpoint: "/api/agents", label: "Agents" }],
-  "activity-feed": [
-    { endpoint: "/api/audit", label: "Audit Events" },
-    { endpoint: "/api/notifications", label: "Notifications" },
-  ],
-  gauge: [
-    { endpoint: "/api/cost-analytics/budget-statuses", label: "Budget Status" },
-  ],
-  "cost-breakdown": [
-    { endpoint: "/api/cost-analytics/breakdown/model", label: "By Model" },
-    { endpoint: "/api/cost-analytics/breakdown/agent", label: "By Agent" },
-  ],
-  text: [],
-  heatmap: [],
-  iframe: [],
-};
 
 export function WidgetConfigPanel({
   widget,
@@ -99,7 +55,9 @@ export function WidgetConfigPanel({
     (widget.config.customOptions?.["url"] as string) || "",
   );
 
-  const presets = DATA_SOURCE_PRESETS[widget.type] || [];
+  const presets = DASHBOARD_DATA_SOURCES.filter((source) =>
+    source.widgetTypes.includes(widget.type),
+  );
 
   const handleSave = () => {
     const customOptions: Record<string, unknown> = {

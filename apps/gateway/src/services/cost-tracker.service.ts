@@ -844,14 +844,18 @@ export async function getHourlyCostTrend(
 
   const result = await db
     .select({
-      hour: sql<string>`strftime('%Y-%m-%d %H:00:00', ${costRecords.timestamp})`,
+      hour: sql<string>`strftime('%Y-%m-%dT%H:00:00Z', ${costRecords.timestamp}, 'unixepoch')`,
       costUnits: sql<number>`sum(${costRecords.totalCostUnits})`,
       requestCount: sql<number>`count(*)`,
     })
     .from(costRecords)
     .where(and(...conditions))
-    .groupBy(sql`strftime('%Y-%m-%d %H:00:00', ${costRecords.timestamp})`)
-    .orderBy(sql`strftime('%Y-%m-%d %H:00:00', ${costRecords.timestamp})`);
+    .groupBy(
+      sql`strftime('%Y-%m-%dT%H:00:00Z', ${costRecords.timestamp}, 'unixepoch')`,
+    )
+    .orderBy(
+      sql`strftime('%Y-%m-%dT%H:00:00Z', ${costRecords.timestamp}, 'unixepoch')`,
+    );
 
   return result.map((row) => ({
     hour: new Date(row.hour),
@@ -885,14 +889,14 @@ export async function getDailyCostTrend(
 
   const result = await db
     .select({
-      date: sql<string>`date(${costRecords.timestamp})`,
+      date: sql<string>`date(${costRecords.timestamp}, 'unixepoch')`,
       costUnits: sql<number>`sum(${costRecords.totalCostUnits})`,
       requestCount: sql<number>`count(*)`,
     })
     .from(costRecords)
     .where(and(...conditions))
-    .groupBy(sql`date(${costRecords.timestamp})`)
-    .orderBy(sql`date(${costRecords.timestamp})`);
+    .groupBy(sql`date(${costRecords.timestamp}, 'unixepoch')`)
+    .orderBy(sql`date(${costRecords.timestamp}, 'unixepoch')`);
 
   return result.map((row) => ({
     date: new Date(row.date),

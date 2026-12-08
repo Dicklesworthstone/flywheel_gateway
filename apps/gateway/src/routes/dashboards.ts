@@ -17,7 +17,7 @@ import type {
   UpdateDashboardInput,
   Widget,
 } from "@flywheel/shared";
-import { type Context, Hono } from "hono";
+import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
 import {
@@ -42,6 +42,7 @@ import {
   updateDashboard,
   updateSharing,
   updateWidget,
+  type WidgetSourceReader,
 } from "../services/dashboard.service";
 import {
   sendError,
@@ -55,6 +56,43 @@ import type { AuthContext } from "../ws/hub";
 
 const dashboards = new Hono();
 const DEFAULT_DASHBOARD_USER_ID = "default";
+
+/** Dispatch only the resolver's allowlisted GETs through the real application.
+ * Reuse authentication, authorization, filtering and error handling of each
+ * source API; a shared dashboard never grants access to its owner's data. */
+export function dashboardDataSourceMiddleware(
+  application: Hono,
+): MiddlewareHandler {
+  return async (c, next) => {
+    const readSource: WidgetSourceReader = async (path) => {
+      const source = new URL(path, c.req.url);
+      if (
+        source.pathname === "/api/notifications" &&
+        !source.searchParams.has("recipient_id") &&
+        (c.get("auth")?.isAdmin === true ||
+          (!process.env["JWT_SECRET"]?.trim() &&
+            !process.env["GATEWAY_ADMIN_KEY"]?.trim()))
+      ) {
+        source.searchParams.set("recipient_id", getRequestUserId(c));
+      }
+      source.pathname = source.pathname.slice("/api".length);
+      const headers = new Headers(c.req.raw.headers);
+      headers.delete("content-length");
+      headers.delete("content-type");
+      headers.delete("idempotency-key");
+      return application.fetch(
+        new Request(source, {
+          method: "GET",
+          headers,
+          signal: c.req.raw.signal,
+        }),
+        c.env,
+      );
+    };
+    c.set("dashboardReadSource", readSource);
+    await next();
+  };
+}
 
 function getRequestUserId(c: Context): string {
   const adminKey = process.env["GATEWAY_ADMIN_KEY"]?.trim();
@@ -726,7 +764,11 @@ dashboards.get("/:id/widgets/:widgetId/data", async (c) => {
       );
     }
 
-    const data = await fetchWidgetData(id, widgetId);
+    const data = await fetchWidgetData(
+      id,
+      widgetId,
+      c.get("dashboardReadSource"),
+    );
 
     return sendResource(c, "widgetData", data);
   } catch (error) {

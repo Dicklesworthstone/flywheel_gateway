@@ -22,6 +22,7 @@ import {
   getReservationStats,
   listConflicts,
   listReservations,
+  reconcileReservationConflicts,
 } from "../services/reservation.service";
 import {
   sendInternalError,
@@ -535,6 +536,10 @@ async function buildCollabGraphData(
       : undefined;
   } while (agentCursor);
 
+  // Reconcile durable lease conflicts before taking the graph snapshot. The
+  // reservation list already omits expired leases; their conflict records must
+  // not reintroduce blocked agents through the general conflict projection.
+  reconcileReservationConflicts(projectId);
   const activeConflicts: Conflict[] = [];
   let conflictCursor: string | undefined;
   do {

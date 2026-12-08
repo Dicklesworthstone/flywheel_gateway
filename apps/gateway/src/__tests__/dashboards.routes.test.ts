@@ -4,11 +4,18 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHmac } from "node:crypto";
+import type { Widget, WidgetData, WidgetType } from "@flywheel/shared";
 import { Hono } from "hono";
-import { sqlite } from "../db";
+import { costRecords, db, sqlite } from "../db";
 import { authMiddleware } from "../middleware/auth";
+import { agents as agentsRoutes } from "../routes/agents";
 import { collaboration as collaborationRoutes } from "../routes/collaboration";
-import { dashboards as dashboardsRoutes } from "../routes/dashboards";
+import { costAnalytics } from "../routes/cost-analytics";
+import {
+  dashboardDataSourceMiddleware,
+  dashboards as dashboardsRoutes,
+} from "../routes/dashboards";
+import { notifications } from "../routes/notifications";
 import { velocity as velocityRoutes } from "../routes/velocity";
 import { _clearAgentsForTest, _registerAgentForTest } from "../services/agent";
 import {
@@ -16,12 +23,17 @@ import {
   detectResourceContention,
   recordResourceAccess,
 } from "../services/conflict.service";
+import { clearCostData } from "../services/cost-tracker.service";
 import {
   clearDashboardStore,
   createDashboard,
   getDashboard,
   listPermissions,
 } from "../services/dashboard.service";
+import {
+  clearNotifications,
+  createNotification,
+} from "../services/notification.service";
 import {
   _clearAllReservations,
   _getReservationStore,
@@ -45,6 +57,10 @@ function createJwt(payload: Record<string, unknown>, secret: string) {
 function createApp() {
   const app = new Hono();
   app.use("*", authMiddleware());
+  app.use("/dashboards/*", dashboardDataSourceMiddleware(app));
+  app.route("/cost-analytics", costAnalytics);
+  app.route("/agents", agentsRoutes);
+  app.route("/notifications", notifications);
   app.route("/dashboards", dashboardsRoutes);
   app.route("/velocity", velocityRoutes);
   app.route("/collaboration", collaborationRoutes);
@@ -57,6 +73,257 @@ function dashboardUserHeaders(userId: string) {
     "Content-Type": "application/json",
   };
 }
+
+describe("Live dashboard widget routes", () => {
+  beforeEach(async () => {
+    delete process.env["JWT_SECRET"];
+    delete process.env["GATEWAY_ADMIN_KEY"];
+    await clearDashboardStore();
+    await clearCostData();
+    clearNotifications();
+  });
+  afterEach(() => {
+    delete process.env["JWT_SECRET"];
+    delete process.env["GATEWAY_ADMIN_KEY"];
+    clearNotifications();
+  });
+
+  function liveWidget(
+    type: WidgetType,
+    endpoint: string,
+    filters?: Record<string, unknown>,
+  ): Widget {
+    return {
+      id: crypto.randomUUID(),
+      title: "Live operations",
+      type,
+      position: { x: 0, y: 0, w: 4, h: 3 },
+      config: {
+        dataSource: { type: "api", endpoint, ...(filters ? { filters } : {}) },
+      },
+    };
+  }
+  async function load(
+    app: ReturnType<typeof createApp>,
+    dashboardId: string,
+    widgetId: string,
+    userId?: string,
+  ): Promise<WidgetData> {
+    const response = await app.request(
+      `/dashboards/${dashboardId}/widgets/${widgetId}/data`,
+      { headers: userId ? dashboardUserHeaders(userId) : {} },
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()).data as WidgetData;
+  }
+
+  it("returns real zero spend for an empty database and live filtered spend after recording usage", async () => {
+    const filters = {
+      projectId: "widget-project",
+      since: "2026-01-01T00:00:00Z",
+      until: "2026-01-02T00:00:00Z",
+    };
+    const widgets = [
+      liveWidget("metric-card", "/api/cost-analytics/summary", filters),
+      liveWidget("line-chart", "/api/cost-analytics/trends/hourly", filters),
+      liveWidget("line-chart", "/api/cost-analytics/trends/daily", filters),
+      liveWidget(
+        "cost-breakdown",
+        "/api/cost-analytics/breakdown/model",
+        filters,
+      ),
+      liveWidget(
+        "pie-chart",
+        "/api/cost-analytics/breakdown/provider",
+        filters,
+      ),
+      liveWidget("heatmap", "/api/cost-analytics/trends/hourly", filters),
+    ];
+    const dashboard = await createDashboard(
+      { name: "Real cost widgets", widgets },
+      "default",
+    );
+    const app = createApp();
+    expect((await load(app, dashboard.id, widgets[0]!.id)).data).toEqual({
+      value: 0,
+      label: "Recorded spend",
+      unit: "USD",
+    });
+    const usage = (
+      id: string,
+      timestamp: string,
+      totalCostUnits: number,
+      projectId = "widget-project",
+    ) => ({
+      id,
+      timestamp: new Date(timestamp),
+      projectId,
+      model: "test-model",
+      provider: "openai",
+      promptTokens: 100,
+      completionTokens: 20,
+      promptCostUnits: totalCostUnits,
+      completionCostUnits: 0,
+      totalCostUnits,
+      success: true,
+    });
+    await db
+      .insert(costRecords)
+      .values([
+        usage("widget-cost-1", "2026-01-01T01:10:00Z", 125_000),
+        usage("widget-cost-2", "2026-01-01T01:20:00Z", 12_500),
+        usage(
+          "widget-cost-other-project",
+          "2026-01-01T01:10:00Z",
+          900_000,
+          "other-project",
+        ),
+        usage("widget-cost-other-date", "2026-01-03T01:10:00Z", 500_000),
+      ]);
+    const results = await Promise.all(
+      widgets.map((widget) => load(app, dashboard.id, widget.id)),
+    );
+    for (const result of results) expect(result.error).toBeUndefined();
+    expect(results[0]!.data).toEqual({
+      value: 1.375,
+      label: "Recorded spend",
+      unit: "USD",
+    });
+    expect(results[1]!.data).toMatchObject({
+      series: [{ data: [{ x: "2026-01-01T01:00:00.000Z", y: 1.375 }] }],
+    });
+    expect(results[2]!.data).toMatchObject({
+      series: [{ data: [{ x: "2026-01-01T00:00:00.000Z", y: 1.375 }] }],
+    });
+    expect(results[3]!.data).toEqual({
+      items: [{ label: "test-model", value: 1.375 }],
+      horizontal: true,
+    });
+    expect(results[4]!.data).toMatchObject({
+      items: [{ label: "openai", value: 1.375 }],
+    });
+    expect(results[5]!.data).toMatchObject({
+      rows: [{ label: "2026-01-01T01:00:00.000Z", cells: [{ value: 1.375 }] }],
+    });
+  });
+
+  it("uses the viewer's notification identity on a shared dashboard and rejects another recipient", async () => {
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    for (const recipientId of ["owner", "viewer"]) {
+      await createNotification({
+        type: "system.notice",
+        category: "system",
+        priority: "normal",
+        title: `${recipientId} private notice`,
+        body: "Private details",
+        recipientId,
+        source: { type: "system" },
+      });
+    }
+    const personal = liveWidget("activity-feed", "/api/notifications");
+    const forged = liveWidget("activity-feed", "/api/notifications", {
+      recipient_id: "owner",
+    });
+    const dashboard = await createDashboard(
+      {
+        name: "Shared",
+        widgets: [personal, forged],
+        sharing: { viewers: ["viewer"] },
+      },
+      "owner",
+    );
+    const app = createApp();
+    const result = await load(app, dashboard.id, personal.id, "viewer");
+    expect(result.error).toBeUndefined();
+    expect(result.data).toMatchObject({
+      events: [{ title: "viewer private notice" }],
+    });
+    expect(JSON.stringify(result.data)).not.toContain("owner private notice");
+    const denied = await load(app, dashboard.id, forged.id, "viewer");
+    expect(denied.data).toBeNull();
+    expect(denied.error).toContain("403");
+    const forbiddenDashboard = await app.request(
+      `/dashboards/${dashboard.id}/widgets/${personal.id}/data`,
+      { headers: dashboardUserHeaders("outsider") },
+    );
+    expect(forbiddenDashboard.status).toBe(403);
+  });
+
+  it("keeps admin-only source restrictions even for the dashboard owner", async () => {
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    const widget = liveWidget("agent-list", "/api/agents");
+    const dashboard = await createDashboard(
+      { name: "Private fleet", widgets: [widget] },
+      "ordinary-user",
+    );
+    const result = await load(
+      createApp(),
+      dashboard.id,
+      widget.id,
+      "ordinary-user",
+    );
+    expect(result.data).toBeNull();
+    expect(result.error).toContain("403");
+  });
+
+  it("uses the selected dashboard identity for admin-key notification widgets", async () => {
+    process.env["GATEWAY_ADMIN_KEY"] = "dashboard-admin-fixture";
+    const app = createApp();
+    for (const userId of ["default", "selected-operator"]) {
+      await createNotification({
+        type: "system.notice",
+        category: "system",
+        priority: "normal",
+        title: `${userId} notification`,
+        body: "Details",
+        recipientId: userId,
+        source: { type: "system" },
+      });
+      const widget = liveWidget("activity-feed", "/api/notifications");
+      const dashboard = await createDashboard(
+        { name: "Admin notifications", widgets: [widget] },
+        userId,
+      );
+      const response = await app.request(
+        `/dashboards/${dashboard.id}/widgets/${widget.id}/data`,
+        {
+          headers: {
+            Authorization: "Bearer dashboard-admin-fixture",
+            ...(userId !== "default" ? { "X-User-Id": userId } : {}),
+          },
+        },
+      );
+      expect(response.status).toBe(200);
+      const result = (await response.json()).data as WidgetData;
+      expect(result.error).toBeUndefined();
+      expect(result.data).toMatchObject({
+        events: [{ title: `${userId} notification` }],
+      });
+    }
+  });
+
+  it("uses the local dashboard identity for notifications when authentication is disabled", async () => {
+    await createNotification({
+      type: "system.notice",
+      category: "system",
+      priority: "normal",
+      title: "Local operator notice",
+      body: "Details",
+      recipientId: "default",
+      source: { type: "system" },
+    });
+    const widget = liveWidget("activity-feed", "/api/notifications");
+    const dashboard = await createDashboard(
+      { name: "Local", widgets: [widget] },
+      "default",
+    );
+    const result = await load(createApp(), dashboard.id, widget.id);
+    expect(result.error).toBeUndefined();
+    expect(result.data).toMatchObject({
+      events: [{ title: "Local operator notice" }],
+    });
+  });
+});
 
 describe("Dashboard Routes", () => {
   beforeEach(async () => {

@@ -17,6 +17,85 @@ export type WidgetType =
   | "text" // Markdown content
   | "iframe"; // External embeds
 
+/** Supported live sources, shared by the editor and server-side adapters. */
+export const DASHBOARD_DATA_SOURCES: ReadonlyArray<{
+  endpoint: string;
+  label: string;
+  widgetTypes: readonly WidgetType[];
+}> = [
+  {
+    endpoint: "/api/analytics/fleet",
+    label: "Fleet agent count",
+    widgetTypes: ["metric-card"],
+  },
+  {
+    endpoint: "/api/cost-analytics/summary",
+    label: "Recorded spend (USD)",
+    widgetTypes: ["metric-card"],
+  },
+  {
+    endpoint: "/api/agents/health-scores",
+    label: "Average agent health",
+    widgetTypes: ["metric-card"],
+  },
+  {
+    endpoint: "/api/cost-analytics/trends/hourly",
+    label: "Hourly spend (USD)",
+    widgetTypes: ["line-chart", "heatmap"],
+  },
+  {
+    endpoint: "/api/cost-analytics/trends/daily",
+    label: "Daily spend (USD)",
+    widgetTypes: ["line-chart"],
+  },
+  {
+    endpoint: "/api/analytics/models",
+    label: "Completed tasks by model",
+    widgetTypes: ["bar-chart"],
+  },
+  {
+    endpoint: "/api/cost-analytics/breakdown/model",
+    label: "Spend by model (USD)",
+    widgetTypes: ["bar-chart", "pie-chart", "cost-breakdown"],
+  },
+  {
+    endpoint: "/api/cost-analytics/breakdown/provider",
+    label: "Spend by provider (USD)",
+    widgetTypes: ["bar-chart", "pie-chart", "cost-breakdown"],
+  },
+  {
+    endpoint: "/api/cost-analytics/breakdown/agent",
+    label: "Spend by agent (USD)",
+    widgetTypes: ["bar-chart", "pie-chart", "cost-breakdown"],
+  },
+  {
+    endpoint: "/api/cost-analytics/breakdown/project",
+    label: "Spend by project (USD)",
+    widgetTypes: ["bar-chart", "pie-chart", "cost-breakdown"],
+  },
+  {
+    endpoint: "/api/agents",
+    label: "Agent sessions",
+    widgetTypes: ["agent-list", "table"],
+  },
+  { endpoint: "/api/beads", label: "Beads", widgetTypes: ["table"] },
+  {
+    endpoint: "/api/audit",
+    label: "Audit events",
+    widgetTypes: ["activity-feed"],
+  },
+  {
+    endpoint: "/api/notifications",
+    label: "Your notifications",
+    widgetTypes: ["activity-feed"],
+  },
+  {
+    endpoint: "/api/cost-analytics/budget-statuses",
+    label: "Highest budget utilization",
+    widgetTypes: ["gauge"],
+  },
+];
+
 /**
  * Dashboard visibility levels
  */

@@ -14,6 +14,7 @@ import {
   createDashboard,
   deleteDashboard,
   duplicateDashboard,
+  fetchWidgetData,
   getDashboard,
   grantPermission,
   listDashboards,
@@ -28,6 +29,236 @@ import {
 describe("Dashboard Service", () => {
   beforeEach(async () => {
     await clearDashboardStore();
+  });
+
+  describe("live widget sources", () => {
+    async function readWidget(
+      type: WidgetType,
+      endpoint: string,
+      payload: unknown,
+      config: Partial<Widget["config"]> = {},
+    ) {
+      const widget: Widget = {
+        id: "live",
+        title: "Live",
+        type,
+        position: { x: 0, y: 0, w: 4, h: 3 },
+        config: { dataSource: { type: "api", endpoint }, ...config },
+      };
+      const dashboard = await createDashboard(
+        { name: "Live", widgets: [widget] },
+        "viewer",
+      );
+      const requested: string[] = [];
+      const result = await fetchWidgetData(
+        dashboard.id,
+        widget.id,
+        async (path) => {
+          requested.push(path);
+          return payload instanceof Response ? payload : Response.json(payload);
+        },
+      );
+      return { result, requested };
+    }
+
+    it("uses aggregate totals and honest empty metrics, never sample numbers", async () => {
+      expect(
+        (
+          await readWidget("metric-card", "/api/analytics/fleet", {
+            data: { totalAgents: 73 },
+          })
+        ).result.data,
+      ).toEqual({ value: 73, label: "Total agents" });
+      expect(
+        (
+          await readWidget("metric-card", "/api/cost-analytics/summary", {
+            data: { totalCostUnits: 0 },
+          })
+        ).result.data,
+      ).toEqual({ value: 0, label: "Recorded spend", unit: "USD" });
+      expect(
+        (await readWidget("agent-list", "/api/agents", { data: [] })).result
+          .data,
+      ).toEqual({ agents: [] });
+      expect(
+        (
+          await readWidget("metric-card", "/api/agents/health-scores", {
+            data: [],
+          })
+        ).result.data,
+      ).toBeNull();
+      expect(
+        (
+          await readWidget("gauge", "/api/cost-analytics/budget-statuses", {
+            data: [],
+          })
+        ).result.data,
+      ).toBeNull();
+    });
+
+    it("adapts health, model tasks, offline agents, beads and budget overages", async () => {
+      expect(
+        (
+          await readWidget("metric-card", "/api/agents/health-scores", {
+            data: [{ score: 60 }, { score: 90 }],
+            hasMore: true,
+          })
+        ).result.data,
+      ).toMatchObject({
+        value: 75,
+        label: "Average health (2 reported agents)",
+      });
+      expect(
+        (
+          await readWidget("bar-chart", "/api/analytics/models", {
+            data: { models: [{ model: "model-a", tasksCompleted: 7 }] },
+          })
+        ).result.data,
+      ).toEqual({ items: [{ label: "model-a", value: 7 }] });
+      expect(
+        (
+          await readWidget("agent-list", "/api/agents", {
+            data: [
+              { agentId: "agent-1", state: "working", runtimeAvailable: false },
+              {
+                agentId: "agent-2",
+                state: "waiting_input",
+                runtimeAvailable: true,
+              },
+            ],
+          })
+        ).result.data,
+      ).toEqual({
+        agents: [
+          { id: "agent-1", name: "agent-1", status: "offline" },
+          { id: "agent-2", name: "agent-2", status: "idle" },
+        ],
+      });
+      expect(
+        (
+          await readWidget("table", "/api/beads", {
+            data: {
+              beads: [
+                {
+                  id: "bd-1",
+                  title: "Finish integration",
+                  status: "open",
+                  priority: 0,
+                },
+              ],
+            },
+          })
+        ).result.data,
+      ).toMatchObject({
+        rows: [
+          {
+            id: "bd-1",
+            title: "Finish integration",
+            status: "open",
+            priority: 0,
+          },
+        ],
+      });
+      expect(
+        (
+          await readWidget("gauge", "/api/cost-analytics/budget-statuses", {
+            data: [
+              { budgetName: "Monthly", usedPercent: 20 },
+              { budgetName: "Daily", usedPercent: 135 },
+            ],
+          })
+        ).result.data,
+      ).toEqual({ label: "Daily", value: 135, min: 0, max: 100, unit: "%" });
+    });
+
+    it("rejects unsupported sources, unbounded queries and malformed responses", async () => {
+      for (const endpoint of [
+        "https://example.com/api/analytics/fleet",
+        "/api/dashboards/another/widgets/live/data",
+        "/api/agents/agent-1/context",
+        "/api/velocity/trends",
+        "/api/analytics/fleet?recipient_id=owner",
+      ]) {
+        const { result, requested } = await readWidget(
+          "metric-card",
+          endpoint,
+          { data: { totalAgents: 12 } },
+        );
+        expect(result.data).toBeNull();
+        expect(result.error).toBeDefined();
+        expect(requested).toHaveLength(0);
+      }
+      for (const [type, endpoint] of [
+        ["agent-list", "/api/agents?limit=0"],
+        ["line-chart", "/api/cost-analytics/trends/hourly?hours=999999"],
+        ["line-chart", "/api/cost-analytics/trends/daily?days=Infinity"],
+        [
+          "line-chart",
+          "/api/cost-analytics/trends/hourly?since=1970-01-01&hours=24",
+        ],
+        [
+          "line-chart",
+          "/api/cost-analytics/trends/daily?since=2020-01-01&until=2023-01-01&days=30",
+        ],
+      ] as const) {
+        const { result, requested } = await readWidget(type, endpoint, {
+          data: [],
+        });
+        expect(result.error).toBeDefined();
+        expect(requested).toHaveLength(0);
+      }
+      for (const payload of [
+        { data: { totalCostUnits: "142" } },
+        { data: {} },
+        new Response("Denied", { status: 403 }),
+        new Response("Offline", { status: 503 }),
+      ]) {
+        const { result } = await readWidget(
+          "metric-card",
+          "/api/cost-analytics/summary",
+          payload,
+        );
+        expect(result.data).toBeNull();
+        expect(result.error).toBeDefined();
+      }
+    });
+
+    it("forwards supported filters and time windows and preserves configured static data", async () => {
+      const { result, requested } = await readWidget(
+        "line-chart",
+        "/api/cost-analytics/trends/hourly",
+        { data: [] },
+        {
+          dataSource: {
+            type: "api",
+            endpoint: "/api/cost-analytics/trends/hourly",
+            filters: { projectId: "workspace-a" },
+            timeRange: {
+              preset: "custom",
+              start: "2026-01-01T00:00:00Z",
+              end: "2026-01-02T00:00:00Z",
+            },
+          },
+        },
+      );
+      expect(result.error).toBeUndefined();
+      const params = new URL(requested[0]!, "http://gateway.test").searchParams;
+      expect(params.get("projectId")).toBe("workspace-a");
+      expect(params.get("hours")).toBe("24");
+      expect(params.get("since")).toBe("2026-01-01T00:00:00Z");
+      expect(params.get("until")).toBe("2026-01-02T00:00:00Z");
+      const staticResult = await readWidget("metric-card", "", null, {
+        dataSource: { type: "static" },
+        customOptions: {
+          staticData: { value: 9, label: "Configured constant" },
+        },
+      });
+      expect(staticResult.result.data).toEqual({
+        value: 9,
+        label: "Configured constant",
+      });
+      expect(staticResult.requested).toHaveLength(0);
+    });
   });
 
   describe("createDashboard", () => {
