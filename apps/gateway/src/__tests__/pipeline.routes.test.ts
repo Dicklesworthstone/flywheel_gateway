@@ -5111,94 +5111,189 @@ describe("Pipeline agent tasks", () => {
     });
   });
 
-  for (const dispatched of [false, true]) {
-    test(`sequential loop Resume ${dispatched ? "rejects the dispatched current task" : "retries only a stopped pre-dispatch current task"} after an earlier completed iteration`, async () => {
-      let finishSpawn: ((value: typeof spawnResult) => void) | undefined;
-      if (!dispatched) {
-        spawn.mockResolvedValueOnce(spawnResult).mockImplementationOnce(
-          () =>
-            new Promise((resolve) => {
-              finishSpawn = resolve;
-            }),
-        );
-      }
-      const pipeline = createPipeline(
-        executionPipeline([
-          {
-            id: "loop",
-            name: "Sequential tasks",
-            type: "loop",
+  test("Resume passes an explicitly consumed conditional task failure without dispatching it again", async () => {
+    const pipeline = createPipeline(
+      executionPipeline([
+        {
+          id: "choose",
+          name: "Continue after a task failure",
+          type: "conditional",
+          continueOnFailure: true,
+          config: {
+            type: "conditional",
+            config: { condition: "true", thenSteps: ["task"] },
+          },
+        },
+        {
+          id: "task",
+          name: "Task",
+          type: "agent_task",
+          config: {
+            type: "agent_task",
+            config: { prompt: "Perform the task", timeout: 1000 },
+          },
+        },
+        {
+          id: "gate",
+          name: "Later gate",
+          type: "approval",
+          config: {
+            type: "approval",
             config: {
+              approvers: ["alice"],
+              minApprovals: 1,
+              message: "Continue?",
+            },
+          },
+        },
+        markerStep("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitUntil(() => send.mock.calls.length === 1);
+    state("idle", "thinking");
+    state("thinking", "error");
+    await waitUntil(() => run.steps[2]?.approvals !== undefined);
+    expect(run.steps[1]?.status).toBe("failed");
+    const key = JSON.stringify(["choose", "task"]);
+    expect(storedTaskState(run.id).agentTasks?.[key]?.attempts).toMatchObject([
+      { dispatched: true, stopped: true },
+    ]);
+    pauseRun(run.id);
+    await resumeRun(run.id);
+    await waitUntil(() => run.steps[2]?.status === "running");
+    expect(
+      submitApproval(run.id, "gate", {
+        userId: "alice",
+        decision: "approved",
+        timestamp: new Date(),
+      }),
+    ).toBe(true);
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    expect(run.context["done"]).toBe(true);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  for (const conditional of [false, true]) {
+    for (const dispatched of [false, true]) {
+      test(`sequential loop${conditional ? " with a conditional" : ""} Resume ${dispatched ? "rejects the dispatched current task" : "retries only a stopped pre-dispatch current task"} after an earlier completed iteration`, async () => {
+        let finishSpawn: ((value: typeof spawnResult) => void) | undefined;
+        if (!dispatched) {
+          spawn.mockResolvedValueOnce(spawnResult).mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                finishSpawn = resolve;
+              }),
+          );
+        }
+        const pipeline = createPipeline(
+          executionPipeline([
+            {
+              id: "loop",
+              name: "Sequential tasks",
               type: "loop",
               config: {
-                mode: "times",
-                count: 2,
-                maxIterations: 2,
-                itemVariable: "item",
-                indexVariable: "index",
-                outputVariable: "results",
-                steps: ["task"],
+                type: "loop",
+                config: {
+                  mode: "times",
+                  count: 2,
+                  maxIterations: 2,
+                  itemVariable: "item",
+                  indexVariable: "index",
+                  outputVariable: "results",
+                  steps: [conditional ? "choose" : "task"],
+                },
               },
             },
-          },
-          {
-            id: "task",
-            name: "Current task",
-            type: "agent_task",
-            config: {
+            ...(conditional
+              ? [
+                  {
+                    id: "choose",
+                    name: "Iteration decision",
+                    type: "conditional" as const,
+                    config: {
+                      type: "conditional" as const,
+                      config: {
+                        condition: "${context.index} == 0",
+                        thenSteps: ["task"],
+                        elseSteps: ["task"],
+                      },
+                    },
+                  },
+                ]
+              : []),
+            {
+              id: "task",
+              name: "Current task",
               type: "agent_task",
-              config: { prompt: "Process ${context.index}", timeout: 1000 },
+              config: {
+                type: "agent_task",
+                config: { prompt: "Process ${context.index}", timeout: 1000 },
+              },
             },
-          },
-        ]),
-      );
-      const run = await runPipeline(pipeline.id);
-      await waitUntil(() => send.mock.calls.length === 1);
-      state("idle", "thinking");
-      output("First iteration complete");
-      state("working", "idle");
-      await waitUntil(() =>
-        dispatched
-          ? send.mock.calls.length === 2
-          : spawn.mock.calls.length === 2,
-      );
-      expect(run.executedStepIds).toContain("task");
-      pauseRun(run.id);
-      finishSpawn?.(spawnResult);
-      await waitUntil(() => storedTaskState(run.id).executionSettled === true);
-      const key = JSON.stringify(["loop", "1", "task"]);
-      expect(storedTaskState(run.id).agentTasks?.[key]?.attempts).toMatchObject(
-        [{ dispatched, stopped: true }],
-      );
-      if (dispatched) {
-        await expect(resumeRun(run.id)).rejects.toMatchObject({
-          code: "UNSAFE_LOOP_RESUME",
-        });
-        _evictPipelineCacheForTesting();
-        await expect(resumeRun(run.id)).rejects.toMatchObject({
-          code: "UNSAFE_LOOP_RESUME",
-        });
-        expect(spawn).toHaveBeenCalledTimes(2);
-        expect(send).toHaveBeenCalledTimes(2);
-      } else {
-        expect(await resumeRun(run.id)).toBe(run);
-        await waitUntil(() => send.mock.calls.length === 2);
+          ]),
+        );
+        const run = await runPipeline(pipeline.id);
+        await waitUntil(() => send.mock.calls.length === 1);
         state("idle", "thinking");
-        output("Second iteration complete");
+        output("First iteration complete");
         state("working", "idle");
-        await waitUntil(() => run.status !== "running");
-        expect(run.status).toBe("completed");
-        expect(run.context["results"]).toHaveLength(2);
-        expect(spawn).toHaveBeenCalledTimes(3);
-        expect(send).toHaveBeenCalledTimes(2);
+        await waitUntil(() =>
+          dispatched
+            ? send.mock.calls.length === 2
+            : spawn.mock.calls.length === 2,
+        );
+        expect(run.executedStepIds).toContain("task");
+        pauseRun(run.id);
+        finishSpawn?.(spawnResult);
+        await waitUntil(
+          () => storedTaskState(run.id).executionSettled === true,
+        );
+        const key = JSON.stringify([
+          "loop",
+          "1",
+          ...(conditional ? ["choose"] : []),
+          "task",
+        ]);
         expect(
           storedTaskState(run.id).agentTasks?.[key]?.attempts,
-        ).toMatchObject([
-          { dispatched: false, stopped: true },
-          { dispatched: true, stopped: true, status: "completed" },
-        ]);
-      }
-    });
+        ).toMatchObject([{ dispatched, stopped: true }]);
+        if (dispatched) {
+          await expect(resumeRun(run.id)).rejects.toMatchObject({
+            code: conditional
+              ? "UNSAFE_CONDITIONAL_RESUME"
+              : "UNSAFE_LOOP_RESUME",
+          });
+          _evictPipelineCacheForTesting();
+          await expect(resumeRun(run.id)).rejects.toMatchObject({
+            code: conditional
+              ? "UNSAFE_CONDITIONAL_RESUME"
+              : "UNSAFE_LOOP_RESUME",
+          });
+          expect(spawn).toHaveBeenCalledTimes(2);
+          expect(send).toHaveBeenCalledTimes(2);
+        } else {
+          expect(await resumeRun(run.id)).toBe(run);
+          await waitUntil(() => send.mock.calls.length === 2);
+          state("idle", "thinking");
+          output("Second iteration complete");
+          state("working", "idle");
+          await waitUntil(() => run.status !== "running");
+          expect(run.status).toBe("completed");
+          expect(run.context["results"]).toHaveLength(2);
+          expect(spawn).toHaveBeenCalledTimes(3);
+          expect(send).toHaveBeenCalledTimes(2);
+          expect(
+            storedTaskState(run.id).agentTasks?.[key]?.attempts,
+          ).toMatchObject([
+            { dispatched: false, stopped: true },
+            { dispatched: true, stopped: true, status: "completed" },
+          ]);
+        }
+      });
+    }
   }
 
   test("concurrent loop invocations keep separate durable agent attempt traces", async () => {

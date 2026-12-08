@@ -3,8 +3,13 @@ import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sqlite } from "../db";
-import type { CreatePipelineInput, PipelineRun } from "../models/pipeline";
+import type {
+  CreatePipelineInput,
+  LoopConfig,
+  PipelineRun,
+} from "../models/pipeline";
 import {
+  _evictPipelineCacheForTesting,
   clearAll,
   createPipeline,
   getRun,
@@ -110,6 +115,30 @@ function parallel(id: string, steps: string[]): Step {
   };
 }
 
+function sequentialLoop(
+  steps: string[],
+  options: Partial<LoopConfig> = {},
+): Step {
+  return {
+    id: "loop",
+    name: "loop",
+    type: "loop",
+    config: {
+      type: "loop",
+      config: {
+        mode: "times",
+        count: 2,
+        maxIterations: 3,
+        itemVariable: "item",
+        indexVariable: "index",
+        outputVariable: "results",
+        steps,
+        ...options,
+      },
+    },
+  };
+}
+
 function childStep(
   id: string,
   pipelineId: string,
@@ -187,6 +216,429 @@ async function finish(runId: string, stepId = "gate"): Promise<PipelineRun> {
 }
 
 describe("Durable conditional branch recovery", () => {
+  test("Resume retains the original conditional deadline and cannot dispatch children after it expires", async () => {
+    const pipeline = createPipeline(
+      definition([
+        { ...choice("choose", ["gate", "done"]), timeout: 80 },
+        gate(),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id, {
+      params: { selected: "original" },
+    });
+    await atGate(run.id);
+    await paused(run.id);
+    const deadline = state(run.id)["conditionalFrames"]['["choose"]'].deadline;
+    expect(Number.isSafeInteger(deadline)).toBe(true);
+    await Bun.sleep(Math.max(0, deadline - Date.now()) + 5);
+    await resumeRun(run.id);
+    // Resume must enforce the original budget before recreating the gate.
+    await Bun.sleep(5);
+    expect(getRun(run.id)?.status).toBe("failed");
+    expect(getRun(run.id)?.error?.code).toBe("STEP_TIMEOUT");
+    expect(getRun(run.id)?.context["done"]).toBeUndefined();
+  });
+
+  test("a conditional retains its shorter enclosing budget across repeated Resume", async () => {
+    const pipeline = createPipeline(
+      definition([
+        { ...parallel("both", ["choose"]), timeout: 400 },
+        { ...choice("choose", ["gate", "done"]), timeout: 60_000 },
+        gate(),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id, {
+      params: { selected: "original" },
+    });
+    await atGate(run.id);
+    const key = JSON.stringify(["both", "choose", "choose"]);
+    const deadline = state(run.id)["conditionalFrames"][key].deadline;
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 400);
+    await paused(run.id);
+    await resumeRun(run.id);
+    await atGate(run.id);
+    expect(state(run.id)["conditionalFrames"][key].deadline).toBe(deadline);
+    await paused(run.id);
+    await Bun.sleep(Math.max(0, deadline - Date.now()) + 5);
+    _evictPipelineCacheForTesting();
+    await resumeRun(run.id);
+    await waitFor(() => getRun(run.id)?.status !== "running");
+    expect(getRun(run.id)?.status).toBe("failed");
+    expect(getRun(run.id)?.error?.code).toBe("STEP_TIMEOUT");
+    expect(getRun(run.id)?.context["done"]).toBeUndefined();
+  });
+
+  for (const timed of [false, true]) {
+    test(`legacy branch decisions ${timed ? "reject an unknown original execution budget" : "still resume when no execution budget was configured"}`, async () => {
+      const pipeline = createPipeline(
+        definition([
+          {
+            ...choice("choose", ["gate", "done"]),
+            ...(timed && { timeout: 60_000 }),
+          },
+          gate(),
+          mark("done"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id, {
+        params: { selected: "original" },
+      });
+      await atGate(run.id);
+      await paused(run.id);
+      const saved = state(run.id);
+      const frame = saved["conditionalFrames"]['["choose"]'];
+      frame.version = 1;
+      delete frame.deadline;
+      delete frame.context;
+      delete frame.completed;
+      saveState(run.id, saved);
+      _evictPipelineCacheForTesting();
+      if (timed) {
+        await expect(resumeRun(run.id)).rejects.toMatchObject({
+          code: "UNSAFE_CONDITIONAL_RESUME",
+        });
+        expect(getRun(run.id)?.status).toBe("paused");
+      } else {
+        await resumeRun(run.id);
+        const completed = await finish(run.id);
+        expect(completed.context["done"]).toBe(true);
+      }
+    });
+  }
+
+  test("sequential iterations retain nested branch context, completed effects and the current quorum", async () => {
+    const marker = join(
+      mkdtempSync(join(tmpdir(), "conditional-loop-quorum-")),
+      "effects.txt",
+    );
+    const inner = choice("inner", ["gate"], ["gate"]);
+    if (inner.config.type === "conditional")
+      inner.config.config.condition = "${context.index} == 0";
+    const pipeline = createPipeline(
+      definition([
+        sequentialLoop(["reset", "choose"]),
+        mark("reset", "selected", "original"),
+        choice("choose", ["write", "mutate", "inner"], ["wrong"]),
+        script("write", 'printf "%s|" "$PIPELINE_INDEX" >> "$MARKER"', {
+          MARKER: marker,
+        }),
+        mark("mutate", "selected", "changed"),
+        inner,
+        gate(),
+        mark("wrong"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id, {
+      params: { item: "outer", index: 42 },
+    });
+    await atGate(run.id);
+    expect(approve(run.id, "gate", "alice")).toBe(true);
+    expect(approve(run.id)).toBe(true);
+    await waitFor(
+      () =>
+        getRun(run.id)?.context["index"] === 1 &&
+        getRun(run.id)?.steps.find((step) => step.id === "gate")?.approvals
+          ?.length === 0,
+    );
+    expect(approve(run.id, "gate", "alice")).toBe(true);
+    await paused(run.id);
+    const saved = state(run.id);
+    expect(saved["loopFrames"]['["loop"]'].activeStepId).toBe("choose");
+    expect(Object.keys(saved["conditionalFrames"]).sort()).toEqual(
+      ['["loop","1","choose","inner"]', '["loop","1","choose"]'].sort(),
+    );
+    expect(saved["conditionalFrames"]['["loop","1","choose"]']).toMatchObject({
+      branch: "then",
+      completedChildren: ["write", "mutate"],
+      activeStepId: "inner",
+      context: { index: 1, selected: "changed" },
+    });
+    expect(
+      saved["conditionalFrames"]['["loop","1","choose","inner"]'].branch,
+    ).toBe("else");
+    _evictPipelineCacheForTesting();
+    await resumeRun(run.id);
+    await atGate(run.id);
+    expect(approve(run.id, "gate", "alice")).toBe(false);
+    expect(approve(run.id)).toBe(true);
+    await waitFor(() => getRun(run.id)?.status !== "running");
+    expect(getRun(run.id)?.status).toBe("completed");
+    expect(getRun(run.id)?.context).toMatchObject({ item: "outer", index: 42 });
+    expect(getRun(run.id)?.context["results"]).toHaveLength(2);
+    expect(getRun(run.id)?.context["wrong"]).toBeUndefined();
+    expect(readFileSync(marker, "utf8")).toBe("0|1|");
+  });
+
+  test("a resumed loop keeps its original budget after the interrupted conditional completes", async () => {
+    const pipeline = createPipeline(
+      definition([
+        { ...sequentialLoop(["choose"]), timeout: 400 },
+        choice("choose", ["gate"]),
+        gate(),
+        mark("after"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id, {
+      params: { selected: "original" },
+    });
+    await atGate(run.id);
+    const deadline = state(run.id)["loopFrames"]['["loop"]'].deadline;
+    expect(Number.isSafeInteger(deadline)).toBe(true);
+    await paused(run.id);
+    await Bun.sleep(150);
+    await resumeRun(run.id);
+    await atGate(run.id);
+    expect(approve(run.id, "gate", "alice")).toBe(true);
+    expect(approve(run.id)).toBe(true);
+    await waitFor(
+      () =>
+        getRun(run.id)?.context["index"] === 1 &&
+        getRun(run.id)?.steps.find((step) => step.id === "gate")?.approvals
+          ?.length === 0,
+    );
+    expect(state(run.id)["loopFrames"]['["loop"]'].deadline).toBe(deadline);
+    expect(
+      state(run.id)["conditionalFrames"]['["loop","1","choose"]'].deadline,
+    ).toBe(deadline);
+    await Bun.sleep(Math.max(0, deadline - Date.now()) + 10);
+    await waitFor(() => getRun(run.id)?.status !== "running");
+    expect(getRun(run.id)?.status).toBe("failed");
+    expect(getRun(run.id)?.error?.code).toBe("STEP_TIMEOUT");
+    expect(getRun(run.id)?.context["results"]).toHaveLength(1);
+    expect(getRun(run.id)?.context["after"]).toBeUndefined();
+  });
+
+  for (const timed of [false, true]) {
+    test(`a legacy loop checkpoint ${timed ? "cannot reset its missing original budget" : "can retain an untimed current conditional invocation"}`, async () => {
+      const pipeline = createPipeline(
+        definition([
+          {
+            ...sequentialLoop(["choose"], { count: 1 }),
+            ...(timed && { timeout: 60_000 }),
+          },
+          choice("choose", ["gate"]),
+          gate(),
+          mark("done"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id, {
+        params: { selected: "original" },
+      });
+      await atGate(run.id);
+      await paused(run.id);
+      const saved = state(run.id);
+      saved["loopFrames"]['["loop"]'].version = 1;
+      delete saved["loopFrames"]['["loop"]'].deadline;
+      saveState(run.id, saved);
+      _evictPipelineCacheForTesting();
+      if (timed) {
+        await expect(resumeRun(run.id)).rejects.toMatchObject({
+          code: "UNSAFE_LOOP_RESUME",
+        });
+        expect(getRun(run.id)?.status).toBe("paused");
+      } else {
+        await resumeRun(run.id);
+        expect((await finish(run.id)).context["done"]).toBe(true);
+      }
+    });
+  }
+
+  test("a conditional in a parallel-owned loop reattaches its current child without repeating earlier child effects", async () => {
+    const marker = join(
+      mkdtempSync(join(tmpdir(), "conditional-loop-child-")),
+      "effects.txt",
+    );
+    const child = createPipeline(
+      definition([
+        script("write", 'printf "%s|" "$PIPELINE_VALUE" >> "$MARKER"', {
+          MARKER: marker,
+        }),
+        gate(),
+        mark("childDone"),
+      ]),
+    );
+    const task = childStep("child", child.id);
+    if (task.config.type === "sub_pipeline")
+      task.config.config.inputs = { value: "${context.item}" };
+    const select = choice("choose", ["child"], ["child"]);
+    if (select.config.type === "conditional")
+      select.config.config.condition = "${context.index} == 0";
+    const parent = createPipeline(
+      definition([
+        parallel("both", ["outer", "other"]),
+        choice("outer", ["mutate", "loop"], ["wrong"]),
+        mark("mutate", "selected", "changed"),
+        sequentialLoop(["choose"], {
+          mode: "for_each",
+          collection: "${context.items}",
+        }),
+        select,
+        task,
+        mark("other"),
+        mark("wrong"),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(parent.id, {
+      params: {
+        selected: "original",
+        items: ["first", "second"],
+        item: "outer",
+        index: 42,
+      },
+    });
+    const receipts = () => state(run.id)["subPipelines"] ?? {};
+    await waitFor(() => Object.keys(receipts()).length === 1);
+    const firstKey = JSON.stringify([
+      "both",
+      "outer",
+      "outer",
+      "loop",
+      "0",
+      "choose",
+      "child",
+    ]);
+    const firstId = receipts()[firstKey].childRunId;
+    await finish(firstId);
+    await waitFor(() => Object.keys(receipts()).length === 2);
+    const secondKey = JSON.stringify([
+      "both",
+      "outer",
+      "outer",
+      "loop",
+      "1",
+      "choose",
+      "child",
+    ]);
+    const secondId = receipts()[secondKey].childRunId;
+    expect(secondId).not.toBe(firstId);
+    await atGate(secondId);
+    expect(approve(secondId, "gate", "alice")).toBe(true);
+    await paused(run.id);
+    expect(getRun(secondId)?.status).toBe("paused");
+    const admitted = structuredClone(receipts());
+    _evictPipelineCacheForTesting();
+    await resumeRun(run.id);
+    await atGate(secondId);
+    expect(approve(secondId, "gate", "alice")).toBe(false);
+    expect(approve(secondId)).toBe(true);
+    await waitFor(() => getRun(run.id)?.status !== "running");
+    expect(getRun(run.id)?.status).toBe("completed");
+    expect(receipts()).toEqual(admitted);
+    expect(getRun(run.id)?.context).toMatchObject({
+      done: true,
+      item: "outer",
+      index: 42,
+    });
+    expect(getRun(run.id)?.context["results"]).toHaveLength(2);
+    expect(getRun(run.id)?.context["wrong"]).toBeUndefined();
+    expect(readFileSync(marker, "utf8")).toBe("first|second|");
+  });
+
+  test("a loop rejects missing or foreign current branch receipts even after an earlier iteration completed", async () => {
+    const pipeline = createPipeline(
+      definition([
+        sequentialLoop(["choose"]),
+        choice("choose", ["gate"]),
+        gate(),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id, {
+      params: { selected: "original" },
+    });
+    await atGate(run.id);
+    expect(approve(run.id, "gate", "alice")).toBe(true);
+    expect(approve(run.id)).toBe(true);
+    await waitFor(
+      () =>
+        getRun(run.id)?.context["index"] === 1 &&
+        getRun(run.id)?.steps.find((step) => step.id === "gate")?.approvals
+          ?.length === 0,
+    );
+    await paused(run.id);
+    expect(getRun(run.id)?.executedStepIds).toContain("choose");
+    const saved = state(run.id);
+    const key = '["loop","1","choose"]';
+    const frame = saved["conditionalFrames"][key];
+    for (const conditionalFrames of [
+      {},
+      { [key]: { ...frame, context: undefined } },
+      { [key]: { ...frame, completed: undefined } },
+      { '["loop","0","choose"]': frame },
+    ]) {
+      saveState(run.id, { ...saved, conditionalFrames });
+      _evictPipelineCacheForTesting();
+      await expect(resumeRun(run.id)).rejects.toMatchObject({
+        code: "UNSAFE_CONDITIONAL_RESUME",
+      });
+      expect(getRun(run.id)?.status).toBe("paused");
+    }
+  });
+
+  test("a conditional loop cannot replay its unfinished current script despite an earlier completed invocation", async () => {
+    const marker = join(
+      mkdtempSync(join(tmpdir(), "conditional-loop-effects-")),
+      "effects.txt",
+    );
+    const pipeline = createPipeline(
+      definition([
+        sequentialLoop(["choose"]),
+        choice("choose", ["write"]),
+        script(
+          "write",
+          'printf "%s|" "$PIPELINE_INDEX" >> "$MARKER"; if [ "$PIPELINE_INDEX" = 1 ]; then while [ ! -f "$MARKER.release" ]; do sleep 0.01; done; fi',
+          { MARKER: marker },
+        ),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id, {
+      params: { selected: "original" },
+    });
+    await waitFor(
+      () => existsSync(marker) && readFileSync(marker, "utf8") === "0|1|",
+    );
+    expect(getRun(run.id)?.executedStepIds).toContain("write");
+    await paused(run.id);
+    await expect(resumeRun(run.id)).rejects.toMatchObject({
+      code: "UNSAFE_CONDITIONAL_RESUME",
+    });
+    expect(readFileSync(marker, "utf8")).toBe("0|1|");
+  });
+
+  test("a failed conditional admission transaction starts no child effects", async () => {
+    const marker = join(
+      mkdtempSync(join(tmpdir(), "conditional-admission-")),
+      "effects.txt",
+    );
+    const pipeline = createPipeline(
+      definition([
+        sequentialLoop(["choose"]),
+        choice("choose", ["write"]),
+        script("write", 'printf x >> "$MARKER"', { MARKER: marker }),
+      ]),
+    );
+    sqlite.exec(`CREATE TEMP TRIGGER reject_conditional_admission BEFORE UPDATE ON pipeline_run_snapshots
+      WHEN (SELECT pipeline_id FROM pipeline_runs WHERE id = NEW.run_id) = '${pipeline.id}'
+        AND EXISTS (SELECT 1 FROM json_each(NEW.execution_state, '$.conditionalFrames'))
+      BEGIN SELECT RAISE(ABORT, 'branch receipt unavailable'); END`);
+    try {
+      const run = await runPipeline(pipeline.id, {
+        params: { selected: "original" },
+      });
+      await waitFor(() => state(run.id)["executionSettled"] === true);
+      expect(getRun(run.id)?.status).toBe("failed");
+      expect(getRun(run.id)?.error?.message).toContain(
+        "branch receipt unavailable",
+      );
+      expect(existsSync(marker)).toBe(false);
+      expect(state(run.id)["conditionalFrames"]).toEqual({});
+    } finally {
+      sqlite.exec("DROP TRIGGER reject_conditional_admission");
+    }
+  });
+
   test("retains the chosen branch, original definition, guard, completed effects and quorum", async () => {
     const marker = join(
       mkdtempSync(join(tmpdir(), "conditional-effect-")),
@@ -716,39 +1168,41 @@ describe("Durable conditional branch recovery", () => {
     ).toEqual({ n: 1 });
   });
 
-  for (const completedChild of [false, true]) {
-    test(`a killed owner preserves nested choices with its child ${completedChild ? "completed before the parent receipt" : "waiting for its remaining vote"}`, async () => {
-      const directory = mkdtempSync(
-        join(tmpdir(), "conditional-child-restart-"),
-      );
-      const database = join(directory, "gateway.db");
-      const marker = join(directory, "effects.txt");
-      const ready = join(directory, "ready.json");
-      const modulePath = new URL(
-        "../services/pipeline.service.ts",
-        import.meta.url,
-      ).pathname;
-      const databaseModule = new URL("../db/index.ts", import.meta.url)
-        .pathname;
-      const childDefinition = definition([
-        script("write", 'printf once >> "$MARKER"', { MARKER: marker }),
-        gate(),
-        mark("childDone"),
-      ]);
-      const parentDefinition = definition([
-        {
-          ...choice("outer", ["inner"], ["outerWrong"]),
-          condition: "${context.allowed}",
-        },
-        choice("inner", ["mutate", "guard", "child", "done"], ["innerWrong"]),
-        mark("mutate", "selected", "changed"),
-        mark("guard", "allowed", false),
-        childStep("child", "pending"),
-        mark("done"),
-        mark("outerWrong"),
-        mark("innerWrong"),
-      ]);
-      const prelude = `
+  for (const looped of [false, true]) {
+    for (const completedChild of [false, true]) {
+      test(`a killed owner preserves nested choices${looped ? " in a sequential loop" : ""} with its child ${completedChild ? "completed before the parent receipt" : "waiting for its remaining vote"}`, async () => {
+        const directory = mkdtempSync(
+          join(tmpdir(), "conditional-child-restart-"),
+        );
+        const database = join(directory, "gateway.db");
+        const marker = join(directory, "effects.txt");
+        const ready = join(directory, "ready.json");
+        const modulePath = new URL(
+          "../services/pipeline.service.ts",
+          import.meta.url,
+        ).pathname;
+        const databaseModule = new URL("../db/index.ts", import.meta.url)
+          .pathname;
+        const childDefinition = definition([
+          script("write", 'printf once >> "$MARKER"', { MARKER: marker }),
+          gate(),
+          mark("childDone"),
+        ]);
+        const parentDefinition = definition([
+          ...(looped ? [sequentialLoop(["outer"], { count: 1 })] : []),
+          {
+            ...choice("outer", ["inner"], ["outerWrong"]),
+            condition: "${context.allowed}",
+          },
+          choice("inner", ["mutate", "guard", "child", "done"], ["innerWrong"]),
+          mark("mutate", "selected", "changed"),
+          mark("guard", "allowed", false),
+          childStep("child", "pending"),
+          mark("done"),
+          mark("outerWrong"),
+          mark("innerWrong"),
+        ]);
+        const prelude = `
         import assert from "node:assert/strict";
         import * as p from ${JSON.stringify(modulePath)};
         import { sqlite } from ${JSON.stringify(databaseModule)};
@@ -757,19 +1211,19 @@ describe("Durable conditional branch recovery", () => {
           while (!check()) { if (Date.now() > deadline) throw new Error("Child recovery timeout"); await Bun.sleep(2); }
         };
       `;
-      const env = {
-        ...process.env,
-        DB_FILE_NAME: database,
-        NODE_ENV: "test",
-        LOG_LEVEL: "silent",
-      };
-      const owner = Bun.spawn(
-        [
-          process.execPath,
-          "--smol",
-          "-e",
-          prelude +
-            `
+        const env = {
+          ...process.env,
+          DB_FILE_NAME: database,
+          NODE_ENV: "test",
+          LOG_LEVEL: "silent",
+        };
+        const owner = Bun.spawn(
+          [
+            process.execPath,
+            "--smol",
+            "-e",
+            prelude +
+              `
         const child = p.createPipeline(${JSON.stringify(childDefinition)});
         const definition = ${JSON.stringify(parentDefinition)};
         definition.steps.find(step => step.id === "child").config.config.pipelineId = child.id;
@@ -793,25 +1247,25 @@ describe("Durable conditional branch recovery", () => {
         await Bun.write(${JSON.stringify(ready)}, JSON.stringify({ runId: run.id, childId, childPipelineId: child.id }));
         setInterval(() => {}, 1000); await new Promise(() => {});
       `,
-        ],
-        { env, stdout: "ignore", stderr: "pipe" },
-      );
-      const errors = new Response(owner.stderr).text();
-      let recovered: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
-      try {
-        await waitFor(() => existsSync(ready) || owner.exitCode !== null);
-        if (!existsSync(ready)) throw new Error(await errors);
-        const saved = JSON.parse(readFileSync(ready, "utf8"));
-        expect(readFileSync(marker, "utf8")).toBe("once");
-        owner.kill("SIGKILL");
-        await owner.exited;
-        recovered = Bun.spawn(
-          [
-            process.execPath,
-            "--smol",
-            "-e",
-            prelude +
-              `
+          ],
+          { env, stdout: "ignore", stderr: "pipe" },
+        );
+        const errors = new Response(owner.stderr).text();
+        let recovered: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+        try {
+          await waitFor(() => existsSync(ready) || owner.exitCode !== null);
+          if (!existsSync(ready)) throw new Error(await errors);
+          const saved = JSON.parse(readFileSync(ready, "utf8"));
+          expect(readFileSync(marker, "utf8")).toBe("once");
+          owner.kill("SIGKILL");
+          await owner.exited;
+          recovered = Bun.spawn(
+            [
+              process.execPath,
+              "--smol",
+              "-e",
+              prelude +
+                `
           const saved = ${JSON.stringify(saved)};
           const run = p.getRun(saved.runId);
           assert.equal(run.status, "paused");
@@ -837,25 +1291,26 @@ describe("Durable conditional branch recovery", () => {
           assert.equal(sqlite.query("SELECT COUNT(*) AS n FROM pipeline_runs WHERE pipeline_id = ?").get(saved.childPipelineId).n, 1);
           console.log("recovered"); process.exit(0);
         `,
-          ],
-          { env, stdout: "pipe", stderr: "pipe" },
-        );
-        const [code, stdout, stderr] = await Promise.all([
-          recovered.exited,
-          new Response(recovered.stdout).text(),
-          new Response(recovered.stderr).text(),
-        ]);
-        expect({ code, stdout, stderr }).toEqual({
-          code: 0,
-          stdout: "recovered\n",
-          stderr: "",
-        });
-        expect(readFileSync(marker, "utf8")).toBe("once");
-      } finally {
-        if (owner.exitCode === null) owner.kill("SIGTERM");
-        if (recovered?.exitCode === null) recovered.kill("SIGTERM");
-        await Promise.all([owner.exited, recovered?.exited, errors]);
-      }
-    }, 30_000);
+            ],
+            { env, stdout: "pipe", stderr: "pipe" },
+          );
+          const [code, stdout, stderr] = await Promise.all([
+            recovered.exited,
+            new Response(recovered.stdout).text(),
+            new Response(recovered.stderr).text(),
+          ]);
+          expect({ code, stdout, stderr }).toEqual({
+            code: 0,
+            stdout: "recovered\n",
+            stderr: "",
+          });
+          expect(readFileSync(marker, "utf8")).toBe("once");
+        } finally {
+          if (owner.exitCode === null) owner.kill("SIGTERM");
+          if (recovered?.exitCode === null) recovered.kill("SIGTERM");
+          await Promise.all([owner.exited, recovered?.exited, errors]);
+        }
+      }, 30_000);
+    }
   }
 });

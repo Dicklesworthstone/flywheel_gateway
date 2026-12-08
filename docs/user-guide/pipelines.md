@@ -168,8 +168,9 @@ unfinished operation has an uncertain outcome.
 ### Resume sequential loops
 
 Explicit **Resume** can continue a sequential `times` or `for_each` loop whose body
-contains only agent tasks, scripts, outbound webhooks, transforms, waits, approval
-gates, or sub-pipelines. This applies to top-level loops and loops inside parallel
+contains agent tasks, scripts, outbound webhooks, transforms, waits, approval
+gates, or sub-pipelines, including conditional branches composed of these steps
+and nested conditionals. This applies to top-level loops and loops inside parallel
 branches or conditional branches with a saved decision. The Gateway saves each
 completed child with its context and the current iteration cursor. Resume
 skips completed children and iterations, including their external effects. A `for_each`
@@ -183,17 +184,26 @@ contexts and reject conflicting writes. Admission conditions on an already start
 loop or parallel container are preserved, rather than checked again against values
 changed by its children.
 
+Each iteration owns its conditional decisions, context, completed children, and
+agent or child-pipeline invocation receipts. Resuming a later iteration cannot use
+an earlier iteration's completion to replay dispatched work or reuse its approval
+votes. A conditional that changed its own predicate continues along the saved branch.
+The original loop and conditional execution deadlines include time spent paused;
+Resume does not grant a new budget to the current branch or to later iterations.
+
 An unfinished script or outbound webhook may already have applied external changes.
 Resume rejects that invocation with `UNSAFE_LOOP_RESUME`. An unfinished agent task
 can resume only when its exact attempt journal proves no prompt was dispatched and
 all owned agents were stopped. Completed agent tasks are skipped. Incoming-webhook
 waits may restart with a new callback identity, and duration waits start a new wait.
 
-Nested loop bodies, concurrent iterations, `while`/`until` loops, and loop bodies
-containing conditional containers still require review and a new run after
-interruption. The Gateway also rejects missing, inconsistent, or older iteration
-checkpoints. It never
-starts replacement work merely because an earlier process stopped responding.
+Loop bodies containing another loop or a parallel container, concurrent iterations,
+and `while`/`until` loops still require review and a new run after interruption. The
+Gateway also rejects missing or inconsistent iteration checkpoints. Older timed
+loop checkpoints that did not save the original execution deadline require review;
+untimed checkpoints can still resume when their invocation receipts are valid.
+The Gateway never starts replacement work merely because an earlier process stopped
+responding.
 
 ### Resume conditional branches
 
@@ -206,7 +216,9 @@ editing a pipeline does not change the branch already admitted by an existing ru
 Nested conditionals and conditionals inside parallel branches retain their own
 decisions and completion receipts. Parallel branches keep their separate contexts
 and still reject conflicting output writes. Approval gates retain their votes and
-original deadlines. A waited sub-pipeline keeps its original child identity and
+original deadlines. A conditional's execution timeout and any shorter enclosing
+budget also retain their original deadline across a pause or Gateway restart.
+A waited sub-pipeline keeps its original child identity and
 continues through the same selected branch, including when the child finished
 before the parent could save its result.
 
@@ -216,9 +228,11 @@ applied external changes, so Resume requires review instead of replaying it.
 Other unfinished children retain their own recovery requirements. Completed
 conditional branches need no active decision checkpoint when resuming later steps.
 An explicitly continued failure consumes that branch; recovery does not retry its
-abandoned descendants. Each newly executed loop iteration still makes a fresh
-conditional decision, though interrupted loop bodies containing conditionals require
-review as described above.
+abandoned descendants, including a failed agent task that already stopped. A timed
+legacy branch without its original deadline cannot safely resume. Untimed legacy
+decisions remain supported. Each newly executed loop iteration makes a fresh
+conditional decision, while a supported interrupted iteration retains its saved
+branch and current approval quorum as described above.
 
 ### Resume sub-pipelines
 
