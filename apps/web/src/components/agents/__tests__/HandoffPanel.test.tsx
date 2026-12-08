@@ -15,7 +15,7 @@ try {
 } catch {
   // Another DOM test may already have registered the environment.
 }
-const { cleanup, fireEvent, render, waitFor } = await import(
+const { cleanup, fireEvent, render, waitFor, within } = await import(
   "@testing-library/react"
 );
 const originalFetch = globalThis.fetch;
@@ -211,9 +211,12 @@ function server(
             : record,
         );
       if (match?.[2] === "accept") {
-        record.deliveryReceipt = receipt(
-          options.uncertain ? "uncertain" : "verified",
-        );
+        record.deliveryReceipt = {
+          ...receipt(options.uncertain ? "uncertain" : "verified"),
+          handoffId: record.id,
+          sourceAgentId: record.sourceAgentId,
+          targetAgentId: String(body?.["receivingAgentId"]),
+        };
         record.phase = options.uncertain ? "failed" : "complete";
         if (options.uncertain) {
           record.error = {
@@ -245,8 +248,16 @@ function server(
           status: "rejected",
           rejectionReason: String(body?.["reason"]),
         };
-      } else if (match?.[2] === "cancel") record.phase = "cancelled";
-      return response({ handoffId: record.id, phase: record.phase });
+      } else if (match?.[2] === "cancel") {
+        record.phase = "cancelled";
+        if (record.fallback?.status === "escalated")
+          record.fallback = { ...record.fallback, status: "resolved" };
+      }
+      return response({
+        handoffId: record.id,
+        phase: record.phase,
+        fallback: record.fallback,
+      });
     },
   );
   globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
@@ -378,11 +389,225 @@ describe("Agent handoff workflow", () => {
         requireAcknowledgment: true,
         allowPartialTransfer: false,
         timeoutMs: 300_000,
+        fallbackBehavior: "escalate",
       },
     });
     expect(
       api.requests.filter((request) => request.method === "POST"),
     ).toHaveLength(1);
+  });
+
+  test.each([
+    "retry",
+    "broadcast",
+  ] as const)("the operator can opt into one %s replacement with mandatory receiver acceptance", async (behavior) => {
+    const api = server();
+    const view = renderPanel(api.participants);
+    await waitFor(() =>
+      expect(
+        view.getByRole("option", { name: "receiver (sdk, idle)" }),
+      ).toBeDefined(),
+    );
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Task to continue"), {
+      target: { value: "Continue the schema migration" },
+    });
+    fireEvent.change(view.getByLabelText("If the handoff cannot continue"), {
+      target: { value: behavior },
+    });
+    expect(view.getByText(/Allow one replacement offer/)).toBeDefined();
+    expect(
+      view.getByText(/A receiver must accept the new offer/),
+    ).toBeDefined();
+    fireEvent.click(view.getByRole("button", { name: "Request handoff" }));
+    await waitFor(() =>
+      expect(view.getByText(/Handoff requested\./)).toBeDefined(),
+    );
+    const writes = api.requests.filter((request) => request.method === "POST");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.body?.["preferences"]).toMatchObject({
+      fallbackBehavior: behavior,
+      requireAcknowledgment: true,
+      allowPartialTransfer: false,
+    });
+  });
+
+  test("replacement history links both offers and waits for an explicit acceptance", async () => {
+    const parent = handoff({
+      phase: "rejected",
+      createdAt: "2026-01-01T00:00:00Z",
+      fallback: {
+        behavior: "broadcast",
+        status: "offered",
+        handoffId: "replacement-offer",
+        decidedAt: "2026-01-01T00:01:00Z",
+      },
+      acknowledgment: {
+        receivingAgentId: "receiver",
+        status: "rejected",
+        rejectionReason: "At capacity",
+      },
+    });
+    const replacement = handoff({
+      id: "replacement-offer",
+      targetAgentId: null,
+      fallbackOf: parent.id,
+      createdAt: "2026-01-01T00:01:00Z",
+    });
+    const api = server({ records: [parent, replacement] });
+    const view = renderPanel(api.participants, "receiver");
+    await waitFor(() =>
+      expect(
+        view.getByRole("button", { name: "View original handoff" }),
+      ).toBeDefined(),
+    );
+    expect(view.getByText(/sole automatic replacement/)).toBeDefined();
+    expect(
+      api.requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(0);
+    fireEvent.click(
+      view.getByRole("button", { name: "View original handoff" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.getByRole("button", { name: "View replacement offer" }),
+      ).toBeDefined(),
+    );
+    expect(view.getByText(/Rejection reason: At capacity/)).toBeDefined();
+    fireEvent.click(
+      view.getByRole("button", { name: "View replacement offer" }),
+    );
+    await waitFor(() =>
+      expect(
+        (
+          view.getByRole("button", {
+            name: "Accept handoff",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
+    expect(
+      api.requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(0);
+    fireEvent.click(view.getByRole("button", { name: "Accept handoff" }));
+    await waitFor(() =>
+      expect(view.getByText("Context delivery verified")).toBeDefined(),
+    );
+    expect(api.requests.filter((request) => request.method === "POST")).toEqual(
+      [
+        {
+          path: "/api/handoffs/replacement-offer/accept",
+          method: "POST",
+          body: { receivingAgentId: "receiver", receiverNotes: "" },
+        },
+      ],
+    );
+    expect(parent.phase).toBe("rejected");
+    expect(parent.fallback?.handoffId).toBe(replacement.id);
+    expect(replacement.phase).toBe("complete");
+  });
+
+  test("the source can mark an expired escalation reviewed while uncertain delivery evidence remains visible", async () => {
+    const delivery = receipt("uncertain");
+    const record = handoff({
+      phase: "cancelled",
+      expiresAt: "2026-01-01T00:00:00Z",
+      deliveryReceipt: delivery,
+      fallback: {
+        behavior: "retry",
+        status: "escalated",
+        reason:
+          "Context delivery or retained runtime pauses require operator review",
+        decidedAt: "2026-01-01T00:01:00Z",
+      },
+    });
+    const api = server({
+      records: [record],
+      participants: [
+        participant("source", {
+          state: "paused",
+          handoffCapabilities: {
+            capture: true,
+            receive: true,
+            ready: false,
+            reason: "Session is paused",
+          },
+        }),
+        participant("receiver"),
+      ],
+    });
+    const view = renderPanel(api.participants);
+    await waitFor(() =>
+      expect(
+        view.getByRole("button", { name: "Mark escalation reviewed" }),
+      ).toBeDefined(),
+    );
+    expect(view.getByText("Context delivery is uncertain")).toBeDefined();
+    expect(view.queryByRole("button", { name: "Accept handoff" })).toBeNull();
+    fireEvent.click(
+      view.getByRole("button", { name: "Mark escalation reviewed" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.queryByRole("button", { name: "Mark escalation reviewed" }) ===
+          null,
+      ).toBe(true),
+    );
+    expect(
+      view.getByText(/Escalation marked reviewed\. Check the agents/),
+    ).toBeDefined();
+    expect(
+      within(
+        view.getByRole("region", { name: "Handoff fallback history" }),
+      ).getByText(/Escalation marked reviewed/),
+    ).toBeDefined();
+    expect(view.getByText("Context delivery is uncertain")).toBeDefined();
+    expect(record.deliveryReceipt).toEqual(delivery);
+    expect(record.fallback?.status).toBe("resolved");
+    expect(api.requests.filter((request) => request.method === "POST")).toEqual(
+      [
+        {
+          path: "/api/handoffs/handoff-1/cancel",
+          method: "POST",
+          body: {
+            agentId: "source",
+            reason: "Escalation reviewed by the source agent's operator",
+          },
+        },
+      ],
+    );
+  });
+
+  test("a receiving agent can inspect escalation but cannot resolve it for the source", async () => {
+    const api = server({
+      records: [
+        handoff({
+          phase: "rejected",
+          fallback: {
+            behavior: "escalate",
+            status: "escalated",
+            decidedAt: new Date().toISOString(),
+          },
+        }),
+      ],
+    });
+    const view = renderPanel(api.participants, "receiver");
+    await waitFor(() =>
+      expect(
+        view.getByText(
+          "Operator review needed. Automatic fallback has stopped.",
+        ),
+      ).toBeDefined(),
+    );
+    expect(
+      view.queryByRole("button", { name: "Mark escalation reviewed" }),
+    ).toBeNull();
+    expect(view.getByRole("button", { name: "Inspect source" })).toBeDefined();
+    expect(
+      api.requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(0);
   });
 
   test("uses the working directory as the workspace for agent eligibility and handoff requests", async () => {

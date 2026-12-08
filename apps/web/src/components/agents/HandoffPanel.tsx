@@ -1,4 +1,5 @@
 import type {
+  HandoffFallbackBehavior,
   HandoffReason,
   HandoffUrgency,
   TaskPhase,
@@ -136,6 +137,8 @@ export function HandoffPanel({
   const [phase, setPhase] = useState<TaskPhase>("implementing");
   const [progress, setProgress] = useState("0");
   const [expiresMinutes, setExpiresMinutes] = useState("5");
+  const [fallbackBehavior, setFallbackBehavior] =
+    useState<HandoffFallbackBehavior>("escalate");
   const [responseNote, setResponseNote] = useState("");
   const [actionError, setActionError] = useState<Error | null>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
@@ -233,9 +236,15 @@ export function HandoffPanel({
         );
       } else {
         setOutcome(
-          input.action === "reject"
-            ? "Handoff rejected."
-            : "Handoff cancelled.",
+          result.fallback?.status === "offered"
+            ? "A replacement offer was created. Its receiver must accept before context or resources transfer."
+            : result.fallback?.status === "escalated"
+              ? "Automatic fallback has stopped. This handoff needs operator review."
+              : result.fallback?.status === "resolved"
+                ? "Escalation marked reviewed. Check the agents before continuing their work."
+                : input.action === "reject"
+                  ? "Handoff rejected."
+                  : "Handoff cancelled.",
         );
       }
     } catch (error) {
@@ -319,7 +328,7 @@ export function HandoffPanel({
           requireAcknowledgment: true,
           allowPartialTransfer: false,
           timeoutMs: Math.round(minutes * 60_000),
-          fallbackBehavior: "escalate",
+          fallbackBehavior,
         },
       },
     });
@@ -531,7 +540,31 @@ export function HandoffPanel({
                   required
                 />
               </label>
+              <label style={fieldStyle}>
+                If the handoff cannot continue
+                <select
+                  value={fallbackBehavior}
+                  onChange={(event) =>
+                    setFallbackBehavior(
+                      event.target.value as HandoffFallbackBehavior,
+                    )
+                  }
+                  aria-describedby="handoff-fallback-explanation"
+                >
+                  <option value="escalate">Ask for operator review</option>
+                  <option value="retry">Offer to the same receiver once</option>
+                  <option value="broadcast">
+                    Offer to available workspace agents once
+                  </option>
+                </select>
+              </label>
             </div>
+            <p id="handoff-fallback-explanation" className="muted">
+              {fallbackBehavior === "escalate"
+                ? "A rejected, expired, or failed handoff will ask for operator review."
+                : "Allow one replacement offer after rejection, expiry, or a fully reversed failed transfer. A receiver must accept the new offer. If it cannot complete, the gateway asks for operator review."}{" "}
+              Uncertain delivery always requires review before continuing.
+            </p>
             <p className="muted">
               The gateway includes the source agent’s reservations and
               checkpoints. The receiver must accept, and all requested resources
@@ -590,6 +623,10 @@ export function HandoffPanel({
                     </StatusPill>{" "}
                     {reasons[handoff.reason]} · {time(handoff.createdAt)}
                   </span>
+                  {handoff.fallback?.status === "escalated" && (
+                    <span>Operator review needed</span>
+                  )}
+                  {handoff.fallbackOf && <span>Replacement offer</span>}
                 </button>
               </li>
             ))}
@@ -621,6 +658,99 @@ export function HandoffPanel({
                   Requested {time(detail.createdAt)} ·{" "}
                   {expired ? "Expired" : "Expires"} {time(detail.expiresAt)}
                 </p>
+                {(detail.fallbackOf || detail.fallback) && (
+                  <section
+                    aria-label="Handoff fallback history"
+                    style={{
+                      padding: 12,
+                      border: "1px solid var(--border)",
+                      borderRadius: 8,
+                    }}
+                  >
+                    <h5>Fallback history</h5>
+                    {detail.fallbackOf && (
+                      <p>
+                        This is the sole automatic replacement for{" "}
+                        <code>{detail.fallbackOf}</code>.{" "}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => selectHandoff(detail.fallbackOf!)}
+                        >
+                          View original handoff
+                        </button>
+                      </p>
+                    )}
+                    {detail.fallback?.status === "offered" && (
+                      <>
+                        <p>
+                          One replacement was offered{" "}
+                          {time(detail.fallback.decidedAt)}. The replacement
+                          requires receiver acceptance before work transfers.
+                        </p>
+                        {detail.fallback.handoffId && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              selectHandoff(detail.fallback!.handoffId!)
+                            }
+                          >
+                            View replacement offer
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {detail.fallback?.status === "escalated" && (
+                      <>
+                        <output style={{ display: "block" }}>
+                          Operator review needed. Automatic fallback has
+                          stopped.
+                        </output>
+                        {detail.fallback.reason && (
+                          <p>{detail.fallback.reason}</p>
+                        )}
+                        <p>
+                          Review the delivery evidence and both agents before
+                          deciding how to continue.
+                        </p>
+                        {detail.sourceAgentId === agentId && (
+                          <button
+                            type="button"
+                            disabled={busy || handoffs.mockMode}
+                            onClick={() => {
+                              void perform({
+                                action: "cancel",
+                                handoffId: detail.id,
+                                agentId,
+                                reason:
+                                  "Escalation reviewed by the source agent's operator",
+                              });
+                            }}
+                          >
+                            Mark escalation reviewed
+                          </button>
+                        )}
+                        <p className="muted">
+                          Marking this reviewed dismisses the escalation. Paused
+                          agents still need an explicit decision to resume.
+                        </p>
+                      </>
+                    )}
+                    {detail.fallback?.status === "resolved" && (
+                      <p>
+                        Escalation marked reviewed. The delivery evidence below
+                        remains available.
+                      </p>
+                    )}
+                    {detail.fallback?.status === "aborted" && (
+                      <p>
+                        The configured fallback cancelled this handoff without a
+                        replacement.
+                      </p>
+                    )}
+                  </section>
+                )}
                 {context && (
                   <>
                     <strong>{context.taskDescription}</strong>

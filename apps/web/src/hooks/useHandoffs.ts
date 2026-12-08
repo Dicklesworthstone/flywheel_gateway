@@ -1,5 +1,7 @@
 import type {
   HandoffContext,
+  HandoffFallbackBehavior,
+  HandoffFallbackOutcome,
   HandoffPhase,
   HandoffReason,
   HandoffUrgency,
@@ -50,6 +52,8 @@ export interface HandoffSummary {
   createdAt: string;
   expiresAt: string;
   taskDescription?: string;
+  fallbackOf?: string;
+  fallback?: HandoffFallbackOutcome;
 }
 
 export interface HandoffDetail extends HandoffSummary {
@@ -91,7 +95,7 @@ export interface CreateHandoffInput {
     requireAcknowledgment: true;
     allowPartialTransfer: false;
     timeoutMs: number;
-    fallbackBehavior: "escalate";
+    fallbackBehavior: HandoffFallbackBehavior;
   };
 }
 
@@ -115,6 +119,7 @@ export interface HandoffActionResult {
   handoffId: string;
   phase: HandoffPhase;
   deliveryReceipt?: HandoffDeliveryReceipt;
+  fallback?: HandoffFallbackOutcome;
 }
 
 export class HandoffRequestError extends Error {
