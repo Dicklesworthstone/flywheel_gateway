@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Hono } from "hono";
 import { sqlite } from "../db";
 import type {
   CreatePipelineInput,
   LoopConfig,
   PipelineRun,
 } from "../models/pipeline";
+import { pipelines } from "../routes/pipelines";
 import {
   _evictPipelineCacheForTesting,
   clearAll,
@@ -214,6 +216,303 @@ async function finish(runId: string, stepId = "gate"): Promise<PipelineRun> {
   await waitFor(() => getRun(runId)?.status === "completed");
   return getRun(runId)!;
 }
+
+describe("Durable external step recovery", () => {
+  test("refuses an interrupted root script before claiming the run or repeating its effects", async () => {
+    const marker = join(
+      mkdtempSync(join(tmpdir(), "root-script-uncertain-")),
+      "effect.txt",
+    );
+    const pipeline = createPipeline(
+      definition([
+        script("write", 'printf x >> "$MARKER"; sleep 10', { MARKER: marker }),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitFor(
+      () => existsSync(marker) && readFileSync(marker, "utf8") === "x",
+    );
+    await paused(run.id);
+    const checkpoint = state(run.id);
+    _evictPipelineCacheForTesting();
+    await expect(resumeRun(run.id)).rejects.toMatchObject({
+      code: "UNSAFE_EXTERNAL_STEP_RESUME",
+    });
+    const app = new Hono().route("/pipelines", pipelines);
+    for (const path of [
+      `/pipelines/${pipeline.id}/resume?run_id=${run.id}`,
+      `/pipelines/${pipeline.id}/runs/${run.id}/resume`,
+    ]) {
+      const response = await app.request(path, { method: "POST" });
+      expect(response.status).toBe(409);
+      expect((await response.json()).error.code).toBe(
+        "UNSAFE_EXTERNAL_STEP_RESUME",
+      );
+    }
+    expect(getRun(run.id)?.status).toBe("paused");
+    expect(getRun(run.id)?.context["done"]).toBeUndefined();
+    expect(state(run.id)).toEqual(checkpoint);
+    expect(readFileSync(marker, "utf8")).toBe("x");
+  });
+
+  test("retains explicitly consumed failed root script effects when later work resumes", async () => {
+    const marker = join(
+      mkdtempSync(join(tmpdir(), "root-script-consumed-")),
+      "effect.txt",
+    );
+    const pipeline = createPipeline(
+      definition([
+        {
+          ...script("write", 'printf once >> "$MARKER"; exit 1', {
+            MARKER: marker,
+          }),
+          continueOnFailure: true,
+        },
+        gate(),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await atGate(run.id);
+    expect(
+      getRun(run.id)?.steps.find((step) => step.id === "write")?.status,
+    ).toBe("failed");
+    await paused(run.id);
+    _evictPipelineCacheForTesting();
+    await resumeRun(run.id);
+    expect((await finish(run.id)).context["done"]).toBe(true);
+    expect(readFileSync(marker, "utf8")).toBe("once");
+  });
+});
+
+describe("Durable parallel branch recovery", () => {
+  test("Resume retains the original parallel deadline before dispatching any child", async () => {
+    const pipeline = createPipeline(
+      definition([
+        { ...parallel("both", ["gate", "other"]), timeout: 250 },
+        gate(),
+        mark("other"),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await atGate(run.id);
+    await paused(run.id);
+    const deadline = state(run.id)["parallelFrames"]['["both"]'].deadline;
+    expect(Number.isSafeInteger(deadline)).toBe(true);
+    await Bun.sleep(Math.max(0, deadline - Date.now()) + 5);
+    _evictPipelineCacheForTesting();
+    await resumeRun(run.id);
+    await waitFor(() => getRun(run.id)?.status !== "running");
+    expect(getRun(run.id)?.status).toBe("failed");
+    expect(getRun(run.id)?.error?.code).toBe("STEP_TIMEOUT");
+    expect(getRun(run.id)?.context["done"]).toBeUndefined();
+  });
+
+  test("nested parallel branches retain the shorter enclosing budget across repeated Resume", async () => {
+    const pipeline = createPipeline(
+      definition([
+        { ...parallel("outer", ["inner"]), timeout: 400 },
+        { ...parallel("inner", ["gate"]), timeout: 60_000 },
+        gate(),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await atGate(run.id);
+    const key = '["outer","inner","inner"]';
+    const deadline = state(run.id)["parallelFrames"][key].deadline;
+    expect(deadline).toBe(
+      state(run.id)["parallelFrames"]['["outer"]'].deadline,
+    );
+    await paused(run.id);
+    await resumeRun(run.id);
+    await atGate(run.id);
+    expect(state(run.id)["parallelFrames"][key].deadline).toBe(deadline);
+    await paused(run.id);
+    await Bun.sleep(Math.max(0, deadline - Date.now()) + 5);
+    await resumeRun(run.id);
+    await waitFor(() => getRun(run.id)?.status !== "running");
+    expect(getRun(run.id)?.error?.code).toBe("STEP_TIMEOUT");
+    expect(getRun(run.id)?.context["done"]).toBeUndefined();
+  });
+
+  test("completed branch effects, votes, and the admitted definition survive cache eviction", async () => {
+    const marker = join(
+      mkdtempSync(join(tmpdir(), "parallel-once-")),
+      "effect.txt",
+    );
+    const pipeline = createPipeline(
+      definition([
+        parallel("both", ["write", "gate"]),
+        script("write", 'printf once >> "$MARKER"', { MARKER: marker }),
+        gate(),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await atGate(run.id);
+    await waitFor(
+      () =>
+        getRun(run.id)?.steps.find((step) => step.id === "write")?.status ===
+        "completed",
+    );
+    expect(approve(run.id, "gate", "alice")).toBe(true);
+    await paused(run.id);
+    updatePipeline(pipeline.id, { steps: [mark("replacement")] });
+    _evictPipelineCacheForTesting();
+    await resumeRun(run.id);
+    await atGate(run.id);
+    expect(approve(run.id, "gate", "alice")).toBe(false);
+    const done = await finish(run.id);
+    expect(done.pipelineVersion).toBe(1);
+    expect(done.context["done"]).toBe(true);
+    expect(done.context["replacement"]).toBeUndefined();
+    expect(readFileSync(marker, "utf8")).toBe("once");
+    expect(state(run.id)["parallelFrames"]).toEqual({});
+  });
+
+  for (const nested of [false, true]) {
+    test(`refuses uncertain script effects in ${nested ? "nested" : "plain"} parallel branches`, async () => {
+      const marker = join(
+        mkdtempSync(join(tmpdir(), "parallel-uncertain-")),
+        "effect.txt",
+      );
+      const pipeline = createPipeline(
+        definition([
+          parallel("outer", [nested ? "inner" : "write"]),
+          ...(nested ? [parallel("inner", ["write"])] : []),
+          script("write", 'printf x >> "$MARKER"; sleep 10', {
+            MARKER: marker,
+          }),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      await waitFor(() => existsSync(marker));
+      await paused(run.id);
+      _evictPipelineCacheForTesting();
+      await expect(resumeRun(run.id)).rejects.toMatchObject({
+        code: "UNSAFE_PARALLEL_RESUME",
+      });
+      const response = await new Hono()
+        .route("/pipelines", pipelines)
+        .request(`/pipelines/${pipeline.id}/runs/${run.id}/resume`, {
+          method: "POST",
+        });
+      expect(response.status).toBe(409);
+      expect((await response.json()).error.code).toBe("UNSAFE_PARALLEL_RESUME");
+      expect(getRun(run.id)?.status).toBe("paused");
+      expect(readFileSync(marker, "utf8")).toBe("x");
+    });
+  }
+
+  test("rejects missing, malformed, foreign, and inconsistent parallel receipts before claiming a run", async () => {
+    const pipeline = createPipeline(
+      definition([
+        { ...parallel("both", ["other", "gate"]), timeout: 60_000 },
+        mark("other"),
+        gate(),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await atGate(run.id);
+    await paused(run.id);
+    const saved = state(run.id);
+    const mutations = [
+      (value: Record<string, any>) => {
+        delete value["parallelFrames"];
+      },
+      (value: Record<string, any>) => {
+        delete value["parallelFrames"]['["both"]'].deadline;
+      },
+      (value: Record<string, any>) => {
+        value["parallelFrames"]['["both"]'].stepId = "other";
+      },
+      (value: Record<string, any>) => {
+        delete value["parallelFrames"]['["both"]'].branches['"other"'];
+      },
+      (value: Record<string, any>) => {
+        value["parallelFrames"]['["both"]'].branches['"gate"'].completed = [
+          "gate",
+        ];
+      },
+      (value: Record<string, any>) => {
+        value["parallelFrames"]['["both"]'].branches['"gate"'].context = [];
+      },
+      (value: Record<string, any>) => {
+        value["parallelFrames"]['["both"]'].branches['"foreign"'] = {
+          context: {},
+          completed: [],
+        };
+      },
+    ];
+    for (const mutate of mutations) {
+      const corrupt = structuredClone(saved);
+      mutate(corrupt);
+      saveState(run.id, corrupt);
+      await expect(resumeRun(run.id)).rejects.toMatchObject({
+        code: "UNSAFE_PARALLEL_RESUME",
+      });
+      expect(getRun(run.id)?.status).toBe("paused");
+      expect(getRun(run.id)?.context["done"]).toBeUndefined();
+    }
+    saveState(run.id, saved);
+    await resumeRun(run.id);
+    expect((await finish(run.id)).context["done"]).toBe(true);
+  });
+
+  for (const timed of [false, true]) {
+    test(`legacy parallel checkpoints ${timed ? "reject an unknown original budget" : "resume when no budget was configured"}`, async () => {
+      const pipeline = createPipeline(
+        definition([
+          { ...parallel("both", ["gate"]), ...(timed && { timeout: 60_000 }) },
+          gate(),
+          mark("done"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      await atGate(run.id);
+      await paused(run.id);
+      const saved = state(run.id);
+      const frame = saved["parallelFrames"]['["both"]'];
+      delete frame.version;
+      delete frame.stepId;
+      delete frame.deadline;
+      saveState(run.id, saved);
+      _evictPipelineCacheForTesting();
+      if (timed) {
+        await expect(resumeRun(run.id)).rejects.toMatchObject({
+          code: "UNSAFE_PARALLEL_RESUME",
+        });
+        expect(getRun(run.id)?.status).toBe("paused");
+      } else {
+        await resumeRun(run.id);
+        expect((await finish(run.id)).context["done"]).toBe(true);
+      }
+    });
+  }
+
+  test("a consumed conditional never re-adopts its abandoned parallel children", async () => {
+    const pipeline = createPipeline(
+      definition([
+        { ...choice("choose", ["both"]), continueOnFailure: true },
+        parallel("both", ["fail"]),
+        script("fail", "exit 1"),
+        gate(),
+        mark("done"),
+      ]),
+    );
+    const run = await runPipeline(pipeline.id, {
+      params: { selected: "original" },
+    });
+    await atGate(run.id);
+    await paused(run.id);
+    await resumeRun(run.id);
+    expect((await finish(run.id)).context["done"]).toBe(true);
+  });
+});
 
 describe("Durable conditional branch recovery", () => {
   test("Resume retains the original conditional deadline and cannot dispatch children after it expires", async () => {

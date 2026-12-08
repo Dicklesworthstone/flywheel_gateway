@@ -136,6 +136,10 @@ interface StepExecutionScope {
 }
 
 interface ParallelExecutionFrame {
+  /** Older untimed frames can resume; timed frames require the saved budget. */
+  version?: 2;
+  stepId?: string;
+  deadline?: number | null;
   baseline: Record<string, unknown>;
   completedBefore: string[];
   branches: Record<
@@ -1624,6 +1628,192 @@ function isLoopContext(value: unknown): value is Record<string, unknown> {
   );
 }
 
+/** Validate admission before a parallel branch can be reused after interruption. */
+function assertParallelsResumable(
+  run: PipelineRun,
+  state: RunExecutionState | undefined,
+): void {
+  function reject(stepId: string, reason: string): never {
+    throw new PipelineResumeError(
+      "UNSAFE_PARALLEL_RESUME",
+      `Parallel ${stepId} cannot resume: ${reason}. Inspect its branch checkpoints and external effects before starting replacement work.`,
+    );
+  }
+  const frames = state?.parallelFrames;
+  if (frames !== undefined && !isLoopContext(frames)) {
+    reject("unknown", "the parallel checkpoint is invalid");
+  }
+  const steps = new Map(run.steps.map((step) => [step.id, step]));
+  const stepIds = new Set(steps.keys());
+  const visited = new Set<string>();
+  const descendants = (id: string, found = new Set<string>()): Set<string> => {
+    if (found.has(id)) return found;
+    found.add(id);
+    const config = steps.get(id)!.config;
+    const children =
+      config.type === "parallel" || config.type === "loop"
+        ? config.config.steps
+        : config.type === "conditional"
+          ? [...config.config.thenSteps, ...(config.config.elseSteps ?? [])]
+          : [];
+    for (const child of children) descendants(child, found);
+    return found;
+  };
+  const validCompletions = (value: unknown): value is string[] =>
+    Array.isArray(value) &&
+    value.every((id) => typeof id === "string" && stepIds.has(id)) &&
+    new Set(value).size === value.length;
+  const visit = (
+    ids: string[],
+    path: string[],
+    completed: string[],
+    inheritedBudget = false,
+    enclosingDeadline?: number,
+  ): void => {
+    for (const id of ids) {
+      const step = steps.get(id)!;
+      const config = step.config;
+      const key = JSON.stringify([...path, id]);
+      if (completed.includes(id)) {
+        // A consumed container cannot re-adopt abandoned descendants, including
+        // after an explicit continueOnFailure. Their frames cannot cause replay.
+        const prefix = `${key.slice(0, -1)},`;
+        for (const savedKey of Object.keys(frames ?? {})) {
+          if (savedKey === key || savedKey.startsWith(prefix))
+            visited.add(savedKey);
+        }
+        continue;
+      }
+      const hasExecutionBudget = inheritedBudget || step.timeout !== undefined;
+      if (config.type === "conditional") {
+        const frame = state?.conditionalFrames?.[key];
+        if (isConditionalExecutionFrame(frame, id, config.config, stepIds)) {
+          visit(
+            conditionalBranchSteps(config.config, frame.branch),
+            [...path, id],
+            completed,
+            hasExecutionBudget,
+            frame.deadline ?? enclosingDeadline,
+          );
+        }
+        continue;
+      }
+      // Supported resumable loops have no parallel children. Their own guard
+      // rejects unsupported interrupted invocations before this traversal.
+      if (config.type !== "parallel") continue;
+      const frame = frames?.[key];
+      if (frame === undefined) {
+        if (step.startedAt) reject(id, "its branch admission was not saved");
+        continue;
+      }
+      visited.add(key);
+      if (
+        !isLoopContext(frame) ||
+        !isLoopContext(frame.baseline) ||
+        !isLoopContext(frame.branches) ||
+        !validCompletions(frame.completedBefore) ||
+        !frame.completedBefore.every((entry) => completed.includes(entry)) ||
+        frame.completedBefore.includes(id) ||
+        (frame.version === undefined
+          ? frame.deadline !== undefined || frame.stepId !== undefined
+          : frame.version !== 2 ||
+            frame.stepId !== id ||
+            !(
+              frame.deadline === null ||
+              (Number.isSafeInteger(frame.deadline) && frame.deadline! > 0)
+            ))
+      ) {
+        reject(id, "its branch checkpoint does not match its definition");
+      }
+      if (
+        hasExecutionBudget &&
+        (frame.version !== 2 || frame.deadline === null)
+      ) {
+        reject(id, "its original execution deadline was not saved");
+      }
+      if (
+        enclosingDeadline !== undefined &&
+        (frame.deadline === undefined ||
+          frame.deadline === null ||
+          frame.deadline > enclosingDeadline)
+      ) {
+        reject(id, "its execution deadline exceeds the enclosing budget");
+      }
+      const branchKeys = new Set(
+        config.config.steps.map((child) => JSON.stringify(child)),
+      );
+      if (
+        Object.keys(frame.branches).some(
+          (branchKey) => !branchKeys.has(branchKey),
+        )
+      ) {
+        reject(id, "its checkpoint contains an unknown branch");
+      }
+      for (const childId of config.config.steps) {
+        const child = steps.get(childId)!;
+        const branch = frame.branches[JSON.stringify(childId)];
+        if (branch === undefined) {
+          if (
+            !frame.completedBefore.includes(childId) &&
+            (child.startedAt || run.executedStepIds.includes(childId))
+          ) {
+            reject(
+              id,
+              `branch ${childId} started without its admission receipt`,
+            );
+          }
+          continue;
+        }
+        const allowed = descendants(childId);
+        if (
+          !isLoopContext(branch) ||
+          !isLoopContext(branch.context) ||
+          !validCompletions(branch.completed) ||
+          !frame.completedBefore.every((entry) =>
+            branch.completed.includes(entry),
+          ) ||
+          !branch.completed.every(
+            (entry) =>
+              run.executedStepIds.includes(entry) &&
+              (frame.completedBefore.includes(entry) || allowed.has(entry)),
+          ) ||
+          branch.completed.includes(id)
+        ) {
+          reject(id, `branch ${childId} has inconsistent completion receipts`);
+        }
+        if (!branch.completed.includes(childId)) {
+          if (run.executedStepIds.includes(childId)) {
+            reject(id, `branch ${childId} lost its durable completion receipt`);
+          }
+          if (
+            child.startedAt &&
+            (child.type === "script" || child.type === "webhook")
+          ) {
+            reject(
+              id,
+              `unfinished ${child.type} step ${childId} may have executed external work`,
+            );
+          }
+        }
+        visit(
+          [childId],
+          [...path, id, childId],
+          branch.completed,
+          hasExecutionBudget,
+          frame.deadline ?? enclosingDeadline,
+        );
+      }
+    }
+  };
+  visit(getRootStepIds(run.steps), [], run.executedStepIds);
+  if (Object.keys(frames ?? {}).some((key) => !visited.has(key))) {
+    reject(
+      "unknown",
+      "a checkpoint does not belong to an unfinished parallel invocation",
+    );
+  }
+}
+
 function conditionalBranchSteps(
   config: ConditionalConfig,
   branch: "then" | "else",
@@ -2320,6 +2510,27 @@ function assertSubPipelineInvocation(
   }
 }
 
+/** Explicit Resume must not repeat an unfinished external operation. */
+function assertExternalStepsResumable(
+  run: PipelineRun,
+  consumed: ReadonlySet<string>,
+): void {
+  const unfinished = run.steps.find(
+    (step) =>
+      (step.type === "script" || step.type === "webhook") &&
+      step.startedAt &&
+      !consumed.has(step.id) &&
+      step.status !== "completed" &&
+      step.status !== "skipped",
+  );
+  if (unfinished) {
+    throw new PipelineResumeError(
+      "UNSAFE_EXTERNAL_STEP_RESUME",
+      `The unfinished ${unfinished.type} step ${unfinished.id} may have executed external work. Inspect its effects before starting replacement work; Resume cannot replay this step.`,
+    );
+  }
+}
+
 /** Existing task and loop guards also apply when resuming through a parent. */
 function assertSubPipelineChildResumable(
   child: ReturnType<typeof readSubPipelineChild>,
@@ -2351,21 +2562,10 @@ function assertSubPipelineChildResumable(
   try {
     assertLoopsResumable(run, executionState);
     assertConditionalsResumable(run, executionState);
+    assertParallelsResumable(run, executionState);
     const consumed = assertSubPipelinesResumable(run, executionState, visited);
     assertAgentTasksResumable(run, executionState, consumed);
-    if (
-      run.steps.some(
-        (step) =>
-          ["script", "webhook"].includes(step.type) &&
-          step.startedAt &&
-          !consumed.has(step.id) &&
-          !["completed", "skipped"].includes(step.status),
-      )
-    ) {
-      throw new Error(
-        "An unfinished child script or webhook may have executed external work",
-      );
-    }
+    assertExternalStepsResumable(run, consumed);
   } catch (error) {
     throw subPipelineRecoveryError(
       `Child ${run.id} cannot safely resume: ${error instanceof Error ? error.message : String(error)}`,
@@ -3515,11 +3715,20 @@ async function executeParallel(
   const path = [...scope.path, stepId];
   const frameKey = JSON.stringify(path);
   frames[frameKey] ??= {
+    version: 2,
+    stepId,
+    deadline: scope.deadline ?? null,
     baseline: structuredClone(scope.context),
     completedBefore: [...scope.completed],
     branches: {},
   };
   const frame = frames[frameKey];
+  if (frame.version === undefined) {
+    // Resume only admits legacy frames without a configured execution budget.
+    frame.version = 2;
+    frame.stepId = stepId;
+    frame.deadline = scope.deadline ?? null;
+  }
   // Commit each child's completion and branch variables together. On recovery,
   // use the original baseline so siblings still cannot observe one another.
   persistRunToDb(run);
@@ -3583,6 +3792,7 @@ async function executeParallel(
         completed: new Set(savedBranch?.completed ?? completedBefore),
         loopDepth: scope.loopDepth,
         concurrentIterations: scope.concurrentIterations,
+        ...(scope.deadline !== undefined && { deadline: scope.deadline }),
         path: [...path, childStepId],
         checkpoint: () => {
           frame.branches[branchKey] = {
@@ -3623,7 +3833,6 @@ async function executeParallel(
     );
     if (signal?.aborted) throw new Error("Execution cancelled");
     if (firstError !== undefined) throw firstError;
-    delete frames[frameKey];
     return { completedSteps, failedSteps };
   } finally {
     signal?.removeEventListener("abort", onAbort);
@@ -6097,7 +6306,9 @@ async function executeStep(
       ? checkpoint?.conditionalFrames?.[invocationKey]
       : step.type === "loop"
         ? checkpoint?.loopFrames?.[invocationKey]
-        : undefined;
+        : step.type === "parallel"
+          ? checkpoint?.parallelFrames?.[invocationKey]
+          : undefined;
   const deadline =
     containerAdmission?.version === 2
       ? (containerAdmission.deadline ?? undefined)
@@ -6239,7 +6450,12 @@ async function executeStep(
               config.config,
               run,
               step.id,
-              scope,
+              {
+                ...scope,
+                ...(Number.isFinite(inheritedDeadline) && {
+                  deadline: inheritedDeadline,
+                }),
+              },
               executeChildren,
               stepSignal,
             );
@@ -6893,6 +7109,12 @@ async function executePipeline(
       }
       if (step.type === "loop" && result.success) {
         const frames = runExecutionStates.get(run.id)?.loopFrames;
+        if (frames) delete frames[JSON.stringify([...scope.path, stepId])];
+      }
+      if (step.type === "parallel" && consumed) {
+        // Retire admission in the same durable update as its completion receipt.
+        // A crash before this update must retain the original branch snapshots.
+        const frames = runExecutionStates.get(run.id)?.parallelFrames;
         if (frames) delete frames[JSON.stringify([...scope.path, stepId])];
       }
       if (step.type === "conditional" && consumed) {
@@ -7904,11 +8126,13 @@ export async function resumeRun(
       }
       assertLoopsResumable(saved.run, saved.executionState);
       assertConditionalsResumable(saved.run, saved.executionState);
+      assertParallelsResumable(saved.run, saved.executionState);
       const consumed = assertSubPipelinesResumable(
         saved.run,
         saved.executionState,
       );
       assertAgentTasksResumable(saved.run, saved.executionState, consumed);
+      assertExternalStepsResumable(saved.run, consumed);
       const previousRun = { ...run };
       const previousCached = runs.get(runId);
       const previousState = runExecutionStates.get(runId);
