@@ -32,6 +32,7 @@ import {
   isSafeTransformExpression,
   listPipelines,
   listRuns,
+  PipelineDeletionError,
   PipelineResumeError,
   PipelineTriggerError,
   pauseRun,
@@ -508,7 +509,10 @@ function handleError(error: unknown, c: Context) {
     return sendError(c, error.code, error.message, error.status);
   }
 
-  if (error instanceof PipelineResumeError) {
+  if (
+    error instanceof PipelineResumeError ||
+    error instanceof PipelineDeletionError
+  ) {
     return sendError(c, error.code, error.message, 409);
   }
 

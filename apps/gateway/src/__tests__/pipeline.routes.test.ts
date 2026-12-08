@@ -5816,6 +5816,266 @@ describe("Pipeline Routes", () => {
   });
 
   describe("DELETE /pipelines/:id", () => {
+    test("preserves a running script and its cancellation receipt until cleanup settles", async () => {
+      const directory = mkdtempSync(join(tmpdir(), "pipeline-delete-running-"));
+      const pidPath = join(directory, "child.pid");
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "work",
+            name: "Owned script",
+            type: "script",
+            config: {
+              type: "script",
+              config: {
+                script:
+                  'printf "%s" "$$" > "$CHILD_PID_PATH"\nwhile :; do sleep 0.01; done',
+                env: { CHILD_PID_PATH: pidPath },
+                timeout: 30_000,
+              },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      await waitForPipeline(() => existsSync(pidPath));
+      const pid = Number(readFileSync(pidPath, "utf8"));
+      const denied = await app.request(`/pipelines/${pipeline.id}`, {
+        method: "DELETE",
+      });
+      expect(denied.status).toBe(409);
+      const body = await denied.json();
+      expect(body.error.code).toBe("PIPELINE_IN_USE");
+      expect(body.error.message).toContain(run.id);
+      expect(getRun(run.id)?.status).toBe("running");
+      expect(() => process.kill(pid, 0)).not.toThrow();
+      expect(cancelRun(run.id)?.status).toBe("cancelled");
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      expect(() => process.kill(pid, 0)).toThrow();
+      const deleted = await app.request(`/pipelines/${pipeline.id}`, {
+        method: "DELETE",
+      });
+      expect(deleted.status).toBe(200);
+      expect(getRun(run.id)).toBeUndefined();
+      expect(getPipeline(pipeline.id)).toBeUndefined();
+    });
+
+    test("retains paused work even after its current executor has settled", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "wait",
+            name: "Recoverable wait",
+            type: "wait",
+            config: {
+              type: "wait",
+              config: { mode: "duration", duration: 30_000, timeout: 30_000 },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      expect(pauseRun(run.id)?.status).toBe("paused");
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      const denied = await app.request(`/pipelines/${pipeline.id}`, {
+        method: "DELETE",
+      });
+      expect(denied.status).toBe(409);
+      expect(getRun(run.id)?.status).toBe("paused");
+      expect(cancelRun(run.id)?.status).toBe("cancelled");
+      expect(
+        (await app.request(`/pipelines/${pipeline.id}`, { method: "DELETE" }))
+          .status,
+      ).toBe(200);
+    });
+
+    test("reads foreign ownership and cleanup state from storage rather than a completed cached run", async () => {
+      const pipeline = createPipeline(executionPipeline([markerStep("done")]));
+      const run = await runPipeline(pipeline.id);
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      expect(run.status).toBe("completed");
+      const original = sqlite
+        .query(
+          "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+        )
+        .get(run.id) as { execution_state: string };
+      const state = JSON.parse(original.execution_state);
+      sqlite
+        .query("UPDATE pipeline_runs SET status = 'running' WHERE id = ?")
+        .run(run.id);
+      sqlite
+        .query(
+          "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+        )
+        .run(
+          JSON.stringify({
+            ...state,
+            executionSettled: false,
+            owner: {
+              id: "foreign-executor",
+              hostname: "remote-gateway",
+              pid: 42,
+            },
+          }),
+          run.id,
+        );
+      try {
+        const denied = await app.request(`/pipelines/${pipeline.id}`, {
+          method: "DELETE",
+        });
+        expect(denied.status).toBe(409);
+        expect((await denied.json()).error.code).toBe("PIPELINE_IN_USE");
+        expect(
+          sqlite
+            .query("SELECT status FROM pipeline_runs WHERE id = ?")
+            .get(run.id),
+        ).toEqual({ status: "running" });
+        expect(storedTaskState(run.id).executionSettled).toBe(false);
+      } finally {
+        sqlite
+          .query("UPDATE pipeline_runs SET status = 'completed' WHERE id = ?")
+          .run(run.id);
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+          )
+          .run(original.execution_state, run.id);
+      }
+    });
+
+    test("requires verified cleanup even when a run already has a terminal status", async () => {
+      const pipeline = createPipeline(executionPipeline([markerStep("done")]));
+      const run = await runPipeline(pipeline.id);
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      const original = sqlite
+        .query(
+          "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+        )
+        .get(run.id) as { execution_state: string };
+      const state = JSON.parse(original.execution_state);
+      try {
+        for (const damaged of [
+          JSON.stringify({ ...state, executionSettled: false }),
+          JSON.stringify({
+            ...state,
+            cleanupError: "Owned child cleanup is uncertain",
+          }),
+          "invalid execution receipt",
+        ]) {
+          sqlite
+            .query(
+              "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+            )
+            .run(damaged, run.id);
+          const denied = await app.request(`/pipelines/${pipeline.id}`, {
+            method: "DELETE",
+          });
+          expect(denied.status).toBe(409);
+          expect((await denied.json()).error.code).toBe("PIPELINE_IN_USE");
+          expect(
+            sqlite
+              .query("SELECT id FROM pipeline_runs WHERE id = ?")
+              .get(run.id),
+          ).toEqual({ id: run.id });
+        }
+      } finally {
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+          )
+          .run(original.execution_state, run.id);
+      }
+    });
+
+    test("keeps completed child receipts while their parent still needs cancellation or recovery", async () => {
+      const child = createPipeline(
+        executionPipeline([markerStep("child_done")]),
+      );
+      const parent = createPipeline(
+        executionPipeline([
+          {
+            id: "child",
+            name: "Child",
+            type: "sub_pipeline",
+            config: {
+              type: "sub_pipeline",
+              config: {
+                pipelineId: child.id,
+                inputs: {},
+                outputVariable: "child_result",
+              },
+            },
+          },
+          {
+            id: "gate",
+            name: "Parent gate",
+            type: "approval",
+            config: {
+              type: "approval",
+              config: {
+                approvers: ["operator"],
+                message: "Review child work",
+              },
+            },
+          },
+        ]),
+      );
+      const run = await runPipeline(parent.id);
+      await waitForPipeline(() => run.steps[1]?.approvals !== undefined);
+      const childId = (run.context["child_result"] as { runId: string }).runId;
+      expect(getRun(childId)?.status).toBe("completed");
+      const denied = await app.request(`/pipelines/${child.id}`, {
+        method: "DELETE",
+      });
+      expect(denied.status).toBe(409);
+      expect((await denied.json()).error.message).toContain(run.id);
+      expect(getRun(childId)?.context["child_done"]).toBe(true);
+      expect(cancelRun(run.id)?.status).toBe("cancelled");
+      await waitForPipeline(
+        () => storedTaskState(run.id).executionSettled === true,
+      );
+      expect(
+        (await app.request(`/pipelines/${child.id}`, { method: "DELETE" }))
+          .status,
+      ).toBe(200);
+      expect(getRun(run.id)?.status).toBe("cancelled");
+    });
+
+    test("a database deletion failure leaves the definition available for a later successful delete", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([markerStep("unused")]),
+      );
+      sqlite.exec(`CREATE TEMP TRIGGER reject_pipeline_delete BEFORE DELETE ON pipelines
+        WHEN OLD.id = '${pipeline.id}' BEGIN SELECT RAISE(ABORT, 'delete unavailable'); END`);
+      try {
+        expect(
+          (await app.request(`/pipelines/${pipeline.id}`, { method: "DELETE" }))
+            .status,
+        ).toBe(500);
+        expect(
+          sqlite
+            .query("SELECT id FROM pipelines WHERE id = ?")
+            .get(pipeline.id),
+        ).toEqual({ id: pipeline.id });
+      } finally {
+        sqlite.exec("DROP TRIGGER reject_pipeline_delete");
+      }
+      // Do not refresh the cache between attempts: a failed transaction must
+      // leave the definition available to the ordinary delete path.
+      expect(
+        (await app.request(`/pipelines/${pipeline.id}`, { method: "DELETE" }))
+          .status,
+      ).toBe(200);
+    });
+
     test("deletes pipeline", async () => {
       const pipeline = createPipeline(createTestPipelineInput());
 

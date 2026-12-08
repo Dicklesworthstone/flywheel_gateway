@@ -1326,6 +1326,15 @@ export class PipelineResumeError extends Error {
   }
 }
 
+export class PipelineDeletionError extends Error {
+  readonly code = "PIPELINE_IN_USE";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "PipelineDeletionError";
+  }
+}
+
 class PipelineExecutionError extends Error {
   constructor(
     readonly code: string,
@@ -7584,14 +7593,98 @@ export function updatePipeline(
  * Delete a pipeline.
  */
 export function deletePipeline(id: string): boolean {
-  hydratePipelinesAndRunsFromDb();
+  ensurePipelineTables();
   const log = getLogger();
-  const deleted = pipelines.delete(id);
+  const deleted = sqlite
+    .transaction(() => {
+      if (!sqlite.query("SELECT id FROM pipelines WHERE id = ?").get(id))
+        return false;
+
+      // A definition owns its execution and recovery receipts. Deleting it must
+      // never cascade those receipts while local or remote work still uses them.
+      for (const run of runs.values()) {
+        if (
+          run.pipelineId === id &&
+          (activeRunExecutions.has(run.id) || activeRunControllers.has(run.id))
+        ) {
+          throw new PipelineDeletionError(
+            `Run ${run.id} is still executing or cleaning up. Cancel it and wait for cleanup before deleting this pipeline.`,
+          );
+        }
+      }
+      type DeletionRun = {
+        id: string;
+        status: string;
+        execution_state: unknown;
+      };
+      const readState = (row: DeletionRun): RunExecutionState | undefined => {
+        const state = parseJsonColumn<unknown>(row.execution_state, undefined);
+        return isLoopContext(state)
+          ? (state as unknown as RunExecutionState)
+          : undefined;
+      };
+      const settled = (
+        row: DeletionRun,
+        state: RunExecutionState | undefined,
+      ): boolean =>
+        ["completed", "failed", "cancelled"].includes(row.status) &&
+        state?.executionSettled === true &&
+        !state.cleanupError &&
+        !activeRunExecutions.has(row.id) &&
+        !activeRunControllers.has(row.id);
+      const savedRuns = sqlite
+        .query<DeletionRun, [string]>(`SELECT r.id, r.status, s.execution_state
+      FROM pipeline_runs r LEFT JOIN pipeline_run_snapshots s ON s.run_id = r.id
+      WHERE r.pipeline_id = ?`)
+        .all(id);
+      for (const run of savedRuns) {
+        const state = readState(run);
+        if (!settled(run, state)) {
+          throw new PipelineDeletionError(
+            `Run ${run.id} is ${run.status} or has no verified cleanup receipt. Cancel or resolve its saved execution before deleting this pipeline; remote work must be settled by its owning gateway.`,
+          );
+        }
+        const invocation = state!.parentInvocation;
+        if (invocation === undefined) continue;
+        if (
+          !isSubPipelineInvocation(invocation) ||
+          invocation.childRunId !== run.id ||
+          invocation.pipelineId !== id
+        ) {
+          throw new PipelineDeletionError(
+            `Run ${run.id} has an invalid parent ownership receipt. Review its saved child admission before deleting this pipeline.`,
+          );
+        }
+        // Both sides of this backlink committed with the original admission.
+        // Even a completed child may be read again when its parent resumes or
+        // cancels, so retain it until the parent's execution has fully settled.
+        const parent = sqlite
+          .query<
+            DeletionRun,
+            [string]
+          >(`SELECT r.id, r.status, s.execution_state
+        FROM pipeline_runs r LEFT JOIN pipeline_run_snapshots s ON s.run_id = r.id
+        WHERE r.id = ?`)
+          .get(invocation.parentRunId);
+        if (parent && !settled(parent, readState(parent))) {
+          throw new PipelineDeletionError(
+            `Parent run ${parent.id} still owns child run ${run.id}. Finish or cancel the parent and wait for cleanup before deleting this pipeline.`,
+          );
+        }
+      }
+      deletePipelineFromDb(id);
+      return true;
+    })
+    .immediate();
   if (deleted) {
-    deletePipelineFromDb(id);
+    pipelines.delete(id);
     for (const [runId, r] of runs.entries()) {
       if (r.pipelineId === id) {
         runs.delete(runId);
+        runDefinitions.delete(runId);
+        runExecutionStates.delete(runId);
+        pendingApprovals.delete(runId);
+        pendingWebhooks.delete(runId);
       }
     }
     log.info({ pipelineId: id }, "[PIPELINE] Deleted pipeline");
