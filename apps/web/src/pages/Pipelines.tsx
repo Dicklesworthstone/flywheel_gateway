@@ -34,6 +34,7 @@ import {
   PipelineEditor,
   parsePipelineParameters,
 } from "../components/pipelines/PipelineEditor";
+import { PipelineTemplates } from "../components/pipelines/PipelineTemplates";
 import { MockDataBanner } from "../components/ui/MockDataBanner";
 import { StatusPill } from "../components/ui/StatusPill";
 import {
@@ -969,6 +970,11 @@ export function PipelinesPage() {
   const [showRuns, setShowRuns] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "enabled" | "disabled">("all");
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showTemplates, setShowTemplates] = useState(false);
+  const [preparedDefinition, setPreparedDefinition] = useState<
+    CreatePipelineInput | undefined
+  >();
+  const [draftVersion, setDraftVersion] = useState(0);
   const [editingPipeline, setEditingPipeline] = useState<Pipeline | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [runRefreshKey, setRunRefreshKey] = useState(0);
@@ -1039,6 +1045,8 @@ export function PipelinesPage() {
         })
       : await createPipeline(definition);
     setShowCreateForm(false);
+    setShowTemplates(false);
+    setPreparedDefinition(undefined);
     setEditingPipeline(null);
     setExpandedId(saved.id);
     setShowRuns(saved.id);
@@ -1068,12 +1076,28 @@ export function PipelinesPage() {
               className="btn btn--primary"
               onClick={() => {
                 setEditingPipeline(null);
+                setShowTemplates(false);
+                setPreparedDefinition(undefined);
+                setDraftVersion((value) => value + 1);
                 setShowCreateForm(true);
               }}
               disabled={readOnly || isCreating || isUpdating}
             >
               <Plus size={16} />
               New Pipeline
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              disabled={readOnly || isCreating || isUpdating}
+              onClick={() => {
+                setShowCreateForm(false);
+                setEditingPipeline(null);
+                setPreparedDefinition(undefined);
+                setShowTemplates(true);
+              }}
+            >
+              From Template
             </button>
             <button
               type="button"
@@ -1097,17 +1121,34 @@ export function PipelinesPage() {
         </p>
       )}
 
+      {showTemplates && (
+        <PipelineTemplates
+          disabled={readOnly || isCreating || isUpdating}
+          onPrepared={({ definition }) => {
+            setPreparedDefinition(definition);
+            setEditingPipeline(null);
+            setDraftVersion((value) => value + 1);
+            setShowTemplates(false);
+            setShowCreateForm(true);
+          }}
+          onCancel={() => setShowTemplates(false)}
+        />
+      )}
       {showCreateForm && (
         <PipelineEditor
           key={
             editingPipeline
               ? `${editingPipeline.id}:${editingPipeline.version}`
-              : "new"
+              : `new:${draftVersion}`
           }
           pipeline={editingPipeline ?? undefined}
+          initialDefinition={preparedDefinition}
           disabled={readOnly || isCreating || isUpdating}
           onSave={handleSave}
-          onCancel={() => setShowCreateForm(false)}
+          onCancel={() => {
+            setShowCreateForm(false);
+            setPreparedDefinition(undefined);
+          }}
         />
       )}
 
@@ -1195,6 +1236,8 @@ export function PipelinesPage() {
                 }}
                 onRun={(parameters) => void handleRun(pipeline.id, parameters)}
                 onEdit={() => {
+                  setShowTemplates(false);
+                  setPreparedDefinition(undefined);
                   setEditingPipeline(pipeline);
                   setShowCreateForm(true);
                 }}

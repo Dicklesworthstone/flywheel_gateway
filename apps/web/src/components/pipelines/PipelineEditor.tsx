@@ -289,7 +289,7 @@ function createStep(type: StepType, id: string): Step {
   };
 }
 
-function initialDefinition(pipeline?: Pipeline): Definition {
+function createInitialDefinition(pipeline?: Pipeline): Definition {
   if (!pipeline) {
     return {
       name: "",
@@ -716,6 +716,23 @@ function StepFields({
         <>
           {text("script", "Script content or path", true)}
           {text("workingDirectory", "Script working directory")}
+          {isRecord(config["env"]) &&
+            Object.entries(config["env"]).map(([key, value]) => (
+              <label key={key}>
+                Environment value: {key}
+                <textarea
+                  aria-label={`Environment value ${key}`}
+                  rows={2}
+                  value={String(value)}
+                  onChange={(event) =>
+                    set("env", {
+                      ...(config["env"] as Record<string, string>),
+                      [key]: event.target.value,
+                    })
+                  }
+                />
+              </label>
+            ))}
           <label>
             <input
               type="checkbox"
@@ -983,16 +1000,24 @@ function TriggerFields({
 
 export function PipelineEditor({
   pipeline,
+  initialDefinition,
   disabled,
   onSave,
   onCancel,
 }: {
   pipeline?: Pipeline | undefined;
+  initialDefinition?: CreatePipelineInput | undefined;
   disabled: boolean;
   onSave: (definition: Definition, expectedVersion?: number) => Promise<void>;
   onCancel: () => void;
 }) {
-  const [draft, setDraft] = useState(() => initialDefinition(pipeline));
+  const [draft, setDraft] = useState(() =>
+    pipeline
+      ? createInitialDefinition(pipeline)
+      : initialDefinition
+        ? structuredClone(initialDefinition)
+        : createInitialDefinition(),
+  );
   const [json, setJson] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -1179,6 +1204,38 @@ export function PipelineEditor({
                 pipelineId={pipeline?.id}
                 onChange={(trigger) => setDraft({ ...draft, trigger })}
               />
+              {Object.entries(draft.contextDefaults ?? {})
+                .filter(
+                  ([key, value]) =>
+                    key.startsWith("FLYWHEEL_TEMPLATE_") &&
+                    typeof value === "string" &&
+                    draft.steps.some(
+                      (step) =>
+                        step.config.type === "agent_task" &&
+                        step.config.config.prompt.includes(
+                          `\${context.${key}}`,
+                        ),
+                    ),
+                )
+                .map(([key, value]) => (
+                  <label key={key}>
+                    Agent template value: {key}
+                    <textarea
+                      aria-label={`Agent template value ${key}`}
+                      rows={2}
+                      value={String(value)}
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          contextDefaults: {
+                            ...draft.contextDefaults,
+                            [key]: event.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                ))}
               <h4>Steps</h4>
               <p className="muted">
                 Steps run in this order unless dependencies or control steps
