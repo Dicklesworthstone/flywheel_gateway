@@ -8,6 +8,42 @@
   margin: 0 auto;
 }
 
+.cost-controls__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 1.5rem;
+}
+.cost-controls fieldset {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.cost-controls label {
+  display: grid;
+  gap: 0.25rem;
+}
+.cost-controls input,
+.cost-controls select,
+.cost-controls textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+}
+.cost-controls .cost-controls__check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.cost-controls__check input {
+  width: auto;
+}
+.cost-controls form + form {
+  margin-top: 1.5rem;
+}
+
 /* Summary Cards Grid */
 .cost-dashboard__summary {
   display: grid;

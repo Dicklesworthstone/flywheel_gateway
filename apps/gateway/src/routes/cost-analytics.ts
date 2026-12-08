@@ -532,6 +532,11 @@ costAnalytics.get("/budgets", async (c) => {
       enabled: b.enabled,
       actionOnExceed: b.actionOnExceed,
       alertThresholds: b.alertThresholds,
+      projectId: b.projectId,
+      organizationId: b.organizationId,
+      rollover: b.rollover,
+      effectiveDate: b.effectiveDate.toISOString(),
+      expiresAt: b.expiresAt?.toISOString(),
     }));
 
     return sendList(c, items, { total: items.length });

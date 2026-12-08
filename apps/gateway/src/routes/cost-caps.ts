@@ -91,7 +91,10 @@ costCaps.post("/override", async (c) => {
     return sendValidationError(c, transformZodError(parsed.error));
   }
 
-  const override = createCostCapOverride(parsed.data);
+  const override = createCostCapOverride({
+    ...parsed.data,
+    actor: c.get("auth")?.userId ?? "local",
+  });
   return sendCreated(
     c,
     "cost_cap_override",
