@@ -1228,6 +1228,21 @@ describe("Durable pipeline recovery", () => {
       );
       pauseRun(run.id);
       if (conditionalParent) {
+        await waitForPipeline(
+          () => storedTaskState(run.id).executionSettled === true,
+        );
+        const snapshot = sqlite
+          .query(
+            "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+          )
+          .get(run.id) as { execution_state: string };
+        const legacy = JSON.parse(snapshot.execution_state);
+        delete legacy.conditionalFrames;
+        sqlite
+          .query(
+            "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+          )
+          .run(JSON.stringify(legacy), run.id);
         await expect(resumeRun(run.id)).rejects.toMatchObject({
           code: "UNSAFE_LOOP_RESUME",
         });

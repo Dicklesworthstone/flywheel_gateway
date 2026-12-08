@@ -169,8 +169,9 @@ unfinished operation has an uncertain outcome.
 
 Explicit **Resume** can continue a sequential `times` or `for_each` loop whose body
 contains only agent tasks, scripts, outbound webhooks, transforms, waits, approval
-gates, or sub-pipelines. This applies to top-level loops and loops inside parallel branches. The Gateway
-saves each completed child with its context and the current iteration cursor. Resume
+gates, or sub-pipelines. This applies to top-level loops and loops inside parallel
+branches or conditional branches with a saved decision. The Gateway saves each
+completed child with its context and the current iteration cursor. Resume
 skips completed children and iterations, including their external effects. A `for_each`
 collection is frozen before the first iteration, so changing its source variable
 does not change the remaining schedule. Each item is copied into its iteration.
@@ -188,10 +189,36 @@ can resume only when its exact attempt journal proves no prompt was dispatched a
 all owned agents were stopped. Completed agent tasks are skipped. Incoming-webhook
 waits may restart with a new callback identity, and duration waits start a new wait.
 
-Nested loop bodies, concurrent iterations, `while`/`until` loops, and loops inside
-conditional containers still require review and a new run after interruption. The
-Gateway also rejects missing, inconsistent, or older iteration checkpoints. It never
+Nested loop bodies, concurrent iterations, `while`/`until` loops, and loop bodies
+containing conditional containers still require review and a new run after
+interruption. The Gateway also rejects missing, inconsistent, or older iteration
+checkpoints. It never
 starts replacement work merely because an earlier process stopped responding.
+
+### Resume conditional branches
+
+Before a conditional starts its chosen branch, the Gateway saves the decision and
+its invocation path. Explicit **Resume** follows that same branch and skips its
+completed children, even when an earlier child changed the predicate's inputs or
+the conditional's admission guard. The run keeps its original pipeline definition;
+editing a pipeline does not change the branch already admitted by an existing run.
+
+Nested conditionals and conditionals inside parallel branches retain their own
+decisions and completion receipts. Parallel branches keep their separate contexts
+and still reject conflicting output writes. Approval gates retain their votes and
+original deadlines. A waited sub-pipeline keeps its original child identity and
+continues through the same selected branch, including when the child finished
+before the parent could save its result.
+
+A missing or inconsistent branch checkpoint returns `UNSAFE_CONDITIONAL_RESUME`.
+An unfinished script or outbound webhook in the chosen branch may already have
+applied external changes, so Resume requires review instead of replaying it.
+Other unfinished children retain their own recovery requirements. Completed
+conditional branches need no active decision checkpoint when resuming later steps.
+An explicitly continued failure consumes that branch; recovery does not retry its
+abandoned descendants. Each newly executed loop iteration still makes a fresh
+conditional decision, though interrupted loop bodies containing conditionals require
+review as described above.
 
 ### Resume sub-pipelines
 
@@ -214,8 +241,9 @@ unfinished script or outbound webhook, an unsupported loop checkpoint, or uncert
 cleanup can require review before the parent continues. Missing or inconsistent
 child receipts return `UNSAFE_SUB_PIPELINE_RESUME`; older interrupted sub-pipelines
 without admission receipts retain this review requirement. The Gateway does not
-create a replacement child to work around these cases. Conditional containers
-without a saved branch decision still cannot recover an interrupted child.
+create a replacement child to work around these cases. Child recovery follows saved
+conditional decisions and branch contexts. Conditional containers without a saved
+branch decision still cannot recover an interrupted child.
 
 A child executing on another live gateway can be observed through its durable
 status, but this gateway cannot claim or confirm stopping that gateway's work.
@@ -412,7 +440,11 @@ inspect the recorded agent before cancelling the paused run or starting replacem
 work. Resume returns `UNSAFE_AGENT_TASK_RESUME` when an unfinished agent task was
 dispatched or its cleanup is unconfirmed. Older unfinished tasks without a durable
 attempt journal are also blocked conservatively. A started, unfinished sub-pipeline
-returns `UNSAFE_SUB_PIPELINE_RESUME`, because relaunching its child could repeat work.
+without a valid admission receipt returns `UNSAFE_SUB_PIPELINE_RESUME`, because
+relaunching its child could repeat work. A valid receipt reattaches the existing
+child subject to its own recovery checks. Conditional branches require their saved
+decisions and completion receipts; inconsistent or missing checkpoints return
+`UNSAFE_CONDITIONAL_RESUME`.
 Review those attempts and their external effects before starting a new run.
 
 Maintenance and shutdown suspend trigger admission. Instance-backup restoration keeps

@@ -144,6 +144,16 @@ interface ParallelExecutionFrame {
   >;
 }
 
+interface ConditionalExecutionFrame {
+  version: 1;
+  stepId: string;
+  branch: "then" | "else";
+  completedBefore: string[];
+  completedChildren: string[];
+  /** The direct child being dispatched, cleared with its completion receipt. */
+  activeStepId: string | null;
+}
+
 interface LoopExecutionFrame {
   version: 1;
   stepId: string;
@@ -244,6 +254,7 @@ interface RunExecutionState {
   approvals: Record<string, { records: ApprovalRecord[]; deadline?: number }>;
   agentTasks?: Record<string, AgentTaskJournal>;
   parallelFrames?: Record<string, ParallelExecutionFrame>;
+  conditionalFrames?: Record<string, ConditionalExecutionFrame>;
   loopFrames?: Record<string, LoopExecutionFrame>;
   subPipelines?: Record<string, SubPipelineInvocation>;
   /** Detached ownership transfers only with the parent's durable step result. */
@@ -1596,6 +1607,252 @@ function isLoopContext(value: unknown): value is Record<string, unknown> {
   );
 }
 
+function conditionalBranchSteps(
+  config: ConditionalConfig,
+  branch: "then" | "else",
+): string[] {
+  return branch === "then" ? config.thenSteps : (config.elseSteps ?? []);
+}
+
+function isConditionalExecutionFrame(
+  value: unknown,
+  stepId: string,
+  config: ConditionalConfig,
+  stepIds: Set<string>,
+): value is ConditionalExecutionFrame {
+  if (!value || typeof value !== "object") return false;
+  const frame = value as ConditionalExecutionFrame;
+  if (frame.branch !== "then" && frame.branch !== "else") return false;
+  const selected = conditionalBranchSteps(config, frame.branch);
+  return (
+    frame.version === 1 &&
+    frame.stepId === stepId &&
+    Array.isArray(frame.completedBefore) &&
+    frame.completedBefore.every((id) => stepIds.has(id) && id !== stepId) &&
+    new Set(frame.completedBefore).size === frame.completedBefore.length &&
+    Array.isArray(frame.completedChildren) &&
+    isDeepStrictEqual(
+      frame.completedChildren,
+      selected.filter((id) => frame.completedChildren.includes(id)),
+    ) &&
+    (frame.activeStepId === null ||
+      (typeof frame.activeStepId === "string" &&
+        frame.activeStepId ===
+          selected.find((id) => !frame.completedChildren.includes(id))))
+  );
+}
+
+/** Decisions and child receipts must belong to the saved, immutable branch. */
+function assertConditionalsResumable(
+  run: PipelineRun,
+  state: RunExecutionState | undefined,
+): void {
+  function reject(stepId: string, reason: string): never {
+    throw new PipelineResumeError(
+      "UNSAFE_CONDITIONAL_RESUME",
+      `Conditional ${stepId} cannot resume: ${reason}. Inspect its chosen branch and external effects before starting replacement work.`,
+    );
+  }
+  const frames = state?.conditionalFrames;
+  if (frames !== undefined && !isLoopContext(frames)) {
+    reject("unknown", "the branch checkpoint is invalid");
+  }
+  const steps = new Map(run.steps.map((step) => [step.id, step]));
+  const stepIds = new Set(steps.keys());
+  const reachable = new Set<string>();
+  const locations = new Map<
+    string,
+    {
+      stepId: string;
+      config: ConditionalConfig;
+      path: string[];
+      parents: Array<{ frameKey: string; branchKey: string }>;
+    }
+  >();
+  const visit = (
+    ids: string[],
+    path: string[],
+    parents: Array<{ frameKey: string; branchKey: string }>,
+  ): void => {
+    for (const id of ids) {
+      const step = steps.get(id)!;
+      if (step.config.type === "conditional") {
+        const key = JSON.stringify([...path, id]);
+        const config = step.config.config;
+        reachable.add(id);
+        locations.set(key, { stepId: id, config, path, parents });
+        const frame = frames?.[key];
+        if (isConditionalExecutionFrame(frame, id, config, stepIds)) {
+          visit(
+            conditionalBranchSteps(config, frame.branch),
+            [...path, id],
+            parents,
+          );
+        }
+      } else if (step.config.type === "parallel") {
+        const frameKey = JSON.stringify([...path, id]);
+        for (const childId of step.config.config.steps) {
+          visit(
+            [childId],
+            [...path, id, childId],
+            [...parents, { frameKey, branchKey: JSON.stringify(childId) }],
+          );
+        }
+      }
+      // Conditional bodies inside loops still have no resumable iteration frame.
+    }
+  };
+  visit(getRootStepIds(run.steps), [], []);
+  const assertParallelChildren = (
+    conditionalId: string,
+    step: PipelineStep,
+    path: string[],
+  ): void => {
+    if (step.config.type !== "parallel") return;
+    const key = JSON.stringify([...path, step.id]);
+    const frame = state?.parallelFrames?.[key];
+    if (
+      !isLoopContext(frame?.baseline) ||
+      !isLoopContext(frame?.branches) ||
+      !Array.isArray(frame?.completedBefore) ||
+      !frame.completedBefore.every((id) => stepIds.has(id))
+    ) {
+      reject(
+        conditionalId,
+        `parallel step ${step.id} has no valid branch checkpoint`,
+      );
+    }
+    for (const childId of step.config.config.steps) {
+      const child = steps.get(childId)!;
+      const branch = frame.branches[JSON.stringify(childId)];
+      if (branch === undefined) {
+        if (child.startedAt && !frame.completedBefore.includes(childId)) {
+          reject(
+            conditionalId,
+            `parallel child ${childId} started without a branch receipt`,
+          );
+        }
+        continue;
+      }
+      if (
+        !isLoopContext(branch?.context) ||
+        !Array.isArray(branch?.completed) ||
+        !branch.completed.every((id) => stepIds.has(id))
+      ) {
+        reject(
+          conditionalId,
+          `parallel child ${childId} has an invalid branch receipt`,
+        );
+      }
+      if (branch.completed.includes(childId)) continue;
+      if (run.executedStepIds.includes(childId)) {
+        reject(
+          conditionalId,
+          `parallel child ${childId} has inconsistent completion receipts`,
+        );
+      }
+      if (!child.startedAt) continue;
+      if (child.type === "script" || child.type === "webhook") {
+        reject(
+          conditionalId,
+          `unfinished ${child.type} step ${childId} may have executed external work`,
+        );
+      }
+      assertParallelChildren(conditionalId, child, [...path, step.id, childId]);
+    }
+  };
+  const checkpointed = new Set<string>();
+  for (const [key, frame] of Object.entries(frames ?? {})) {
+    const location = locations.get(key);
+    if (
+      !location ||
+      !isConditionalExecutionFrame(
+        frame,
+        location.stepId,
+        location.config,
+        stepIds,
+      )
+    ) {
+      reject(
+        location?.stepId ?? "unknown",
+        "the branch checkpoint does not match its definition and invocation path",
+      );
+    }
+    let completed = run.executedStepIds;
+    for (const parent of location.parents) {
+      const parallel = state?.parallelFrames?.[parent.frameKey];
+      const branch = parallel?.branches?.[parent.branchKey];
+      if (
+        !isLoopContext(parallel?.baseline) ||
+        !isLoopContext(branch?.context) ||
+        !Array.isArray(branch?.completed) ||
+        !branch.completed.every((id) => stepIds.has(id)) ||
+        branch.completed.includes(location.stepId)
+      ) {
+        reject(
+          location.stepId,
+          "its owning parallel branch checkpoint is missing or inconsistent",
+        );
+      }
+      completed = branch.completed;
+    }
+    const selected = conditionalBranchSteps(location.config, frame.branch);
+    if (
+      completed.includes(location.stepId) ||
+      !frame.completedBefore.every((id) => completed.includes(id)) ||
+      !isDeepStrictEqual(
+        frame.completedChildren,
+        selected.filter((id) => completed.includes(id)),
+      )
+    ) {
+      reject(
+        location.stepId,
+        "its chosen branch completion receipts are inconsistent",
+      );
+    }
+    checkpointed.add(location.stepId);
+    if (frame.activeStepId === null) {
+      const next = steps.get(
+        selected.find((id) => !frame.completedChildren.includes(id)) ?? "",
+      );
+      if (
+        next?.startedAt &&
+        (next.status === "running" || next.status === "pending")
+      ) {
+        reject(
+          location.stepId,
+          `step ${next.id} started without a branch dispatch receipt`,
+        );
+      }
+      continue;
+    }
+    const active = steps.get(frame.activeStepId)!;
+    if (active.type === "script" || active.type === "webhook") {
+      reject(
+        location.stepId,
+        `unfinished ${active.type} step ${active.id} may have executed external work`,
+      );
+    }
+    assertParallelChildren(location.stepId, active, [
+      ...location.path,
+      location.stepId,
+    ]);
+  }
+  for (const step of run.steps) {
+    if (
+      step.type === "conditional" &&
+      reachable.has(step.id) &&
+      step.startedAt &&
+      step.status !== "completed" &&
+      step.status !== "skipped" &&
+      !run.executedStepIds.includes(step.id) &&
+      !checkpointed.has(step.id)
+    ) {
+      reject(step.id, "no durable branch decision was saved");
+    }
+  }
+}
+
 function isLoopExecutionFrame(
   value: unknown,
   stepId: string,
@@ -1691,6 +1948,22 @@ function assertLoopsResumable(
             [childId],
             [...path, id, childId],
             [...parents, { frameKey, branchKey: JSON.stringify(childId) }],
+          );
+        }
+      } else if (config.type === "conditional") {
+        const frame = state?.conditionalFrames?.[JSON.stringify([...path, id])];
+        if (
+          isConditionalExecutionFrame(
+            frame,
+            id,
+            config.config,
+            new Set(steps.keys()),
+          )
+        ) {
+          visit(
+            conditionalBranchSteps(config.config, frame.branch),
+            [...path, id],
+            parents,
           );
         }
       }
@@ -1955,13 +2228,15 @@ function assertSubPipelineChildResumable(
   assertRunMutationOwnership(executionState.owner);
   try {
     assertLoopsResumable(run, executionState);
+    assertConditionalsResumable(run, executionState);
     assertAgentTasksResumable(run, executionState);
-    assertSubPipelinesResumable(run, executionState, visited);
+    const consumed = assertSubPipelinesResumable(run, executionState, visited);
     if (
       run.steps.some(
         (step) =>
           ["script", "webhook"].includes(step.type) &&
           step.startedAt &&
+          !consumed.has(step.id) &&
           !["completed", "skipped"].includes(step.status),
       )
     ) {
@@ -1981,7 +2256,7 @@ function assertSubPipelinesResumable(
   run: PipelineRun,
   state: RunExecutionState,
   visited = new Set<string>(),
-): void {
+): Set<string> {
   if (visited.has(run.id) || visited.size >= 64) {
     throw subPipelineRecoveryError(
       "The saved child ownership chain is cyclic or too deep.",
@@ -2016,6 +2291,22 @@ function assertSubPipelinesResumable(
   }
   const checked = new Set<string>();
   const steps = new Map(run.steps.map((step) => [step.id, step]));
+  const consumed = new Set<string>();
+  const markConsumed = (ids: string[]): void => {
+    for (const id of ids) {
+      if (consumed.has(id)) continue;
+      consumed.add(id);
+      const config = steps.get(id)!.config;
+      if (config.type === "conditional") {
+        markConsumed([
+          ...config.config.thenSteps,
+          ...(config.config.elseSteps ?? []),
+        ]);
+      } else if (config.type === "parallel" || config.type === "loop") {
+        markConsumed(config.config.steps);
+      }
+    }
+  };
   const visit = (
     ids: string[],
     path: string[],
@@ -2024,7 +2315,12 @@ function assertSubPipelinesResumable(
   ): void => {
     for (const id of ids) {
       const step = steps.get(id)!;
-      if (completed.includes(id)) continue;
+      if (completed.includes(id)) {
+        // A consumed container (including explicit continueOnFailure) cannot
+        // re-adopt an abandoned descendant whose decision frame was cleared.
+        markConsumed([id]);
+        continue;
+      }
       const key = JSON.stringify([...path, id]);
       if (step.config.type === "sub_pipeline" && step.startedAt) {
         const invocation = journals?.[key];
@@ -2064,6 +2360,23 @@ function assertSubPipelinesResumable(
             frame.completedChildren,
           );
         }
+      } else if (step.config.type === "conditional") {
+        const frame = state.conditionalFrames?.[key];
+        if (
+          isConditionalExecutionFrame(
+            frame,
+            id,
+            step.config.config,
+            new Set(steps.keys()),
+          )
+        ) {
+          visit(
+            conditionalBranchSteps(step.config.config, frame.branch),
+            [...path, id],
+            context,
+            completed,
+          );
+        }
       }
     }
   };
@@ -2073,6 +2386,7 @@ function assertSubPipelinesResumable(
       step.type === "sub_pipeline" &&
       step.startedAt &&
       !["completed", "skipped"].includes(step.status) &&
+      !consumed.has(step.id) &&
       !checked.has(step.id)
     ) {
       throw subPipelineRecoveryError(
@@ -2080,6 +2394,7 @@ function assertSubPipelinesResumable(
       );
     }
   }
+  return consumed;
 }
 
 const APPROVAL_FAILURE_CODES = new Set([
@@ -2929,26 +3244,70 @@ async function collectAgentTaskOutput(
  */
 async function executeConditional(
   config: ConditionalConfig,
+  run: PipelineRun,
+  stepId: string,
   scope: StepExecutionScope,
   executeSteps: ExecuteSteps,
 ): Promise<{ branch: "then" | "else"; executedSteps: string[] }> {
   const log = getLogger();
-  const result = evaluateCondition(config.condition, scope);
+  const state = runExecutionStates.get(run.id)!;
+  state.conditionalFrames ??= {};
+  const path = [...scope.path, stepId];
+  const key = JSON.stringify(path);
+  let frame = state.conditionalFrames[key];
+  if (frame === undefined) {
+    const branch = evaluateCondition(config.condition, scope) ? "then" : "else";
+    frame = {
+      version: 1,
+      stepId,
+      branch,
+      completedBefore: [...scope.completed],
+      completedChildren: conditionalBranchSteps(config, branch).filter((id) =>
+        scope.completed.has(id),
+      ),
+      activeStepId: null,
+    };
+    state.conditionalFrames[key] = frame;
+    scope.checkpoint?.();
+    // Save admission before any child can mutate the predicate or apply effects.
+    persistRunToDb(run);
+  } else if (
+    !isConditionalExecutionFrame(
+      frame,
+      stepId,
+      config,
+      new Set(run.steps.map((step) => step.id)),
+    )
+  ) {
+    throw new PipelineExecutionError(
+      "UNSAFE_CONDITIONAL_RESUME",
+      `The branch checkpoint for conditional ${stepId} is invalid`,
+    );
+  }
+  const selected = conditionalBranchSteps(config, frame.branch);
 
   log.info(
-    { condition: config.condition, result },
-    "[PIPELINE] Evaluated conditional",
+    { condition: config.condition, branch: frame.branch },
+    "[PIPELINE] Continuing selected conditional branch",
   );
 
-  if (result) {
-    await executeSteps(config.thenSteps);
-    return { branch: "then", executedSteps: config.thenSteps };
-  } else if (config.elseSteps) {
-    await executeSteps(config.elseSteps);
-    return { branch: "else", executedSteps: config.elseSteps };
-  }
-
-  return { branch: "else", executedSteps: [] };
+  await executeSteps(selected, undefined, {
+    ...scope,
+    path,
+    checkpoint: (startedStepId) => {
+      if (startedStepId !== undefined && selected.includes(startedStepId)) {
+        frame.activeStepId = startedStepId;
+      }
+      frame.completedChildren = selected.filter((id) =>
+        scope.completed.has(id),
+      );
+      if (frame.activeStepId && scope.completed.has(frame.activeStepId)) {
+        frame.activeStepId = null;
+      }
+      scope.checkpoint?.(startedStepId);
+    },
+  });
+  return { branch: frame.branch, executedSteps: selected };
 }
 
 /**
@@ -5524,6 +5883,8 @@ async function executeStep(
   const admittedContainer =
     (step.type === "loop" &&
       checkpoint?.loopFrames?.[invocationKey] !== undefined) ||
+    (step.type === "conditional" &&
+      checkpoint?.conditionalFrames?.[invocationKey] !== undefined) ||
     (step.type === "parallel" &&
       checkpoint?.parallelFrames?.[invocationKey] !== undefined) ||
     (step.type === "sub_pipeline" &&
@@ -5672,7 +6033,13 @@ async function executeStep(
               type: "conditional";
               config: ConditionalConfig;
             };
-            return executeConditional(config.config, scope, executeChildren);
+            return executeConditional(
+              config.config,
+              run,
+              step.id,
+              scope,
+              executeChildren,
+            );
           }
           case "parallel": {
             const config = step.config as {
@@ -6311,7 +6678,9 @@ async function executePipeline(
         result.error?.code === "STEP_TIMEOUT" ||
         result.error?.code === "RUN_CLEANUP_FAILED" ||
         result.error?.code === "PARALLEL_CONTEXT_CONFLICT";
-      if (result.success || (step.continueOnFailure && !requiresStop)) {
+      const consumed =
+        result.success || (step.continueOnFailure && !requiresStop);
+      if (consumed) {
         scope.completed.add(stepId);
         scope.iterationCompleted?.add(stepId);
         if (!run.executedStepIds.includes(stepId))
@@ -6331,6 +6700,18 @@ async function executePipeline(
       if (step.type === "loop" && result.success) {
         const frames = runExecutionStates.get(run.id)?.loopFrames;
         if (frames) delete frames[JSON.stringify([...scope.path, stepId])];
+      }
+      if (step.type === "conditional" && consumed) {
+        const frames = runExecutionStates.get(run.id)?.conditionalFrames;
+        if (frames) {
+          const key = JSON.stringify([...scope.path, stepId]);
+          const childPrefix = `${key.slice(0, -1)},`;
+          for (const savedKey of Object.keys(frames)) {
+            if (savedKey === key || savedKey.startsWith(childPrefix)) {
+              delete frames[savedKey];
+            }
+          }
+        }
       }
       scope.checkpoint?.();
       persistRunToDb(run);
@@ -7328,6 +7709,7 @@ export async function resumeRun(
         );
       }
       assertLoopsResumable(saved.run, saved.executionState);
+      assertConditionalsResumable(saved.run, saved.executionState);
       assertAgentTasksResumable(saved.run, saved.executionState);
       assertSubPipelinesResumable(saved.run, saved.executionState);
       const previousRun = { ...run };
