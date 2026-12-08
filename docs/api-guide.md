@@ -216,6 +216,59 @@ DELETE /agents/:agentId?graceful=true
 
 Returns `202 Accepted` with termination status.
 
+## Pipeline Templates
+
+Pipeline templates require administrator access. `GET /templates/pipelines`
+lists the built-in and saved custom templates; `?category=quality` filters the
+catalog. `GET /templates/pipelines/{id}` returns one definition. Custom templates
+are stored in SQLite and remain available after restart and to other gateway
+processes using the same database.
+
+Prepare a template for editing with:
+
+```http
+POST /templates/pipelines/tpl_pipe_multifile_refactor/prepare
+Content-Type: application/json
+
+{
+  "name": "Refactor the parser",
+  "workingDirectory": "/absolute/path/to/project",
+  "workspaceId": "project-workspace",
+  "variables": { "MODULE_PATH": "src/parser" }
+}
+```
+
+The response contains `data.templateId`, `data.templateVersion`, and
+`data.definition`, a complete manual pipeline definition. Preparation validates
+the variables and existing working directory. It creates no pipeline, agent, or
+run. Review and edit the definition, save it with `POST /pipelines`, and start it
+separately with `POST /pipelines/{id}/run`.
+
+Templates contain ordered `script` and `agent` steps. An agent step becomes a
+normal `agent_task` that waits for completion. Its `{{VARIABLE}}` placeholders
+become context bindings whose literal values are available in
+`definition.contextDefaults`. Model, provider, account, and driver choices can
+be edited using the ordinary agent-step configuration before saving.
+
+Script templates use quoted environment bindings such as
+`printf '%s' "$FLYWHEEL_TEMPLATE_MODULE_PATH"`. Supplied values are copied to
+each script's `config.config.env`; they are never inserted into shell source.
+Variable names must be unique even after uppercasing. The prepared definition
+keeps the source script visible for review. Legacy script `{{VARIABLE}}`
+substitution and description-only conditional, approval, or parallel steps
+return `422 TEMPLATE_UNSUPPORTED`; add structured control flow in the pipeline
+editor instead. Missing or unknown variables return `400`. An unknown template
+returns `404`.
+
+Use `POST /templates/pipelines` to save a custom template,
+`GET /templates/pipelines/{id}/export` to retrieve a shareable JSON definition,
+and `POST /templates/pipelines/import` to import one. An existing ID, including a
+built-in ID, returns `409 TEMPLATE_ALREADY_EXISTS`; supply a new ID or omit it
+when importing a copy. A failed storage write returns an error without claiming
+that the template was saved. The older `POST /templates/pipelines/{id}/instantiate`
+endpoint remains a text preview; use `/prepare` to obtain an executable pipeline
+definition.
+
 ## Pipeline Webhook Waits
 
 A pipeline `wait` step with `mode: "webhook"` pauses downstream work until an

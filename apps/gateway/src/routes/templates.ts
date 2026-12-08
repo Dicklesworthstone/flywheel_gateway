@@ -39,12 +39,17 @@ import {
   createPipelineTemplate,
   exportPipelineTemplate,
   getAgentTemplate,
+  getPipelineTemplate,
   InstantiateAgentTemplateSchema,
+  InstantiatePipelineTemplateSchema,
   importPipelineTemplate,
   instantiateAgentFromTemplate,
   instantiatePipelineTemplate,
   listAgentTemplates,
   listPipelineTemplates,
+  PipelineTemplateError,
+  PreparePipelineTemplateSchema,
+  preparePipelineTemplate,
 } from "../services/templates-library.service";
 import {
   sendCreated,
@@ -78,14 +83,43 @@ function handleAgentTemplateError(c: Context, error: unknown) {
   return sendError(c, "INTERNAL_ERROR", "Agent template operation failed", 500);
 }
 
+function handlePipelineTemplateError(c: Context, error: unknown) {
+  if (error instanceof z.ZodError)
+    return sendValidationError(c, transformZodError(error));
+  if (error instanceof PipelineTemplateError)
+    return sendError(c, error.code, error.message, error.status);
+  return sendError(
+    c,
+    "INTERNAL_ERROR",
+    "Pipeline template operation failed",
+    500,
+  );
+}
+
 // ============================================================================
 // Pipeline Templates Library (bd-2hv7t)
 // ============================================================================
 
 templates.get("/pipelines", (c) => {
-  const category = c.req.query("category");
-  const items = listPipelineTemplates(category);
-  return sendList(c, items, { total: items.length });
+  try {
+    const category = c.req.query("category");
+    const items = listPipelineTemplates(category);
+    return sendList(c, items, { total: items.length });
+  } catch (error) {
+    return handlePipelineTemplateError(c, error);
+  }
+});
+
+templates.get("/pipelines/:id", (c) => {
+  try {
+    const id = c.req.param("id");
+    const template = getPipelineTemplate(id);
+    return template
+      ? sendResource(c, "pipeline_template", template)
+      : sendNotFound(c, "pipeline_template", id);
+  } catch (error) {
+    return handlePipelineTemplateError(c, error);
+  }
 });
 
 templates.post("/pipelines", async (c) => {
@@ -94,38 +128,50 @@ templates.post("/pipelines", async (c) => {
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-  const created = createPipelineTemplate(parsed.data);
-  return sendCreated(
-    c,
-    "pipeline_template",
-    created,
-    `/templates/pipelines/${created.id}`,
-  );
+  try {
+    const created = createPipelineTemplate(parsed.data);
+    const location = `/templates/pipelines/${encodeURIComponent(created.id)}`;
+    c.header("Location", location);
+    return sendCreated(c, "pipeline_template", created, location);
+  } catch (error) {
+    return handlePipelineTemplateError(c, error);
+  }
 });
 
 templates.post("/pipelines/:id/instantiate", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json().catch(() => ({}))) as {
-    variables?: Record<string, string>;
-  };
   try {
-    const instantiated = instantiatePipelineTemplate(id, body.variables ?? {});
-    return sendResource(c, "pipeline_instance", instantiated);
-  } catch (err) {
-    return sendError(
-      c,
-      "INVALID_REQUEST",
-      err instanceof Error ? err.message : "Failed to instantiate template",
-      400,
+    const body = InstantiatePipelineTemplateSchema.parse(
+      await c.req.json().catch(() => null),
     );
+    const instantiated = instantiatePipelineTemplate(id, body.variables);
+    return sendResource(c, "pipeline_instance", instantiated);
+  } catch (error) {
+    return handlePipelineTemplateError(c, error);
+  }
+});
+
+templates.post("/pipelines/:id/prepare", async (c) => {
+  try {
+    const body = PreparePipelineTemplateSchema.parse(
+      await c.req.json().catch(() => null),
+    );
+    const prepared = await preparePipelineTemplate(c.req.param("id"), body);
+    return sendResource(c, "pipeline_template_preparation", prepared);
+  } catch (error) {
+    return handlePipelineTemplateError(c, error);
   }
 });
 
 templates.get("/pipelines/:id/export", (c) => {
-  const id = c.req.param("id");
-  const exported = exportPipelineTemplate(id);
-  if (!exported) return sendNotFound(c, "pipeline_template", id);
-  return sendResource(c, "pipeline_template_export", exported);
+  try {
+    const id = c.req.param("id");
+    const exported = exportPipelineTemplate(id);
+    if (!exported) return sendNotFound(c, "pipeline_template", id);
+    return sendResource(c, "pipeline_template_export", exported);
+  } catch (error) {
+    return handlePipelineTemplateError(c, error);
+  }
 });
 
 templates.post("/pipelines/import", async (c) => {
@@ -134,13 +180,14 @@ templates.post("/pipelines/import", async (c) => {
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-  const imported = importPipelineTemplate(parsed.data);
-  return sendCreated(
-    c,
-    "pipeline_template",
-    imported,
-    `/templates/pipelines/${imported.id}`,
-  );
+  try {
+    const imported = importPipelineTemplate(parsed.data);
+    const location = `/templates/pipelines/${encodeURIComponent(imported.id)}`;
+    c.header("Location", location);
+    return sendCreated(c, "pipeline_template", imported, location);
+  } catch (error) {
+    return handlePipelineTemplateError(c, error);
+  }
 });
 
 // ============================================================================

@@ -16,6 +16,7 @@ import { isAbsolute } from "node:path";
 import { ulid } from "ulid";
 import { z } from "zod";
 import { sqlite } from "../db";
+import type { CreatePipelineInput } from "../models/pipeline";
 import { spawnAgent } from "./agent";
 import {
   kvClearNamespace,
@@ -24,6 +25,7 @@ import {
   kvSet,
 } from "./kv-persistence.service";
 import { logger } from "./logger";
+import { validatePipelineSteps } from "./pipeline.service";
 
 // ============================================================================
 // Pipeline Templates Library (bd-2hv7t)
@@ -36,30 +38,125 @@ export const PipelineTemplateCategorySchema = z.enum([
   "custom",
 ]);
 
+const TemplateValueSchema = z
+  .string()
+  .max(50_000)
+  .refine(
+    (value) => !value.includes("\0"),
+    "Template values cannot contain null bytes",
+  );
+const TemplateVariableNameSchema = z
+  .string()
+  .min(1)
+  .max(100)
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
+  .refine(
+    (value) => !["__proto__", "prototype", "constructor"].includes(value),
+    "Reserved variable name",
+  );
+const TemplateValuesSchema = z.record(
+  TemplateVariableNameSchema,
+  TemplateValueSchema,
+);
+
 export const TemplateVariableSchema = z.object({
-  name: z.string().min(1),
-  description: z.string().default(""),
+  name: TemplateVariableNameSchema,
+  description: z.string().max(1000).default(""),
   required: z.boolean().default(true),
-  defaultValue: z.string().optional(),
+  defaultValue: TemplateValueSchema.optional(),
 });
 
 export const TemplateStepSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
+  id: z
+    .string()
+    .min(1)
+    .max(100)
+    .regex(/^[A-Za-z0-9_-]+$/),
+  name: z.string().min(1).max(200),
   type: z.enum(["script", "agent", "conditional", "approval", "parallel"]),
-  commandOrPrompt: z.string().min(1),
+  commandOrPrompt: z
+    .string()
+    .min(1)
+    .max(100_000)
+    .refine(
+      (value) => !value.includes("\0"),
+      "Step text cannot contain null bytes",
+    ),
 });
 
-export const CreatePipelineTemplateSchema = z.object({
-  id: z.string().optional(),
-  name: z.string().min(1).max(120),
-  description: z.string().max(500).default(""),
-  category: PipelineTemplateCategorySchema.default("custom"),
-  version: z.string().default("1.0.0"),
-  author: z.string().default("flywheel"),
-  variables: z.array(TemplateVariableSchema).default([]),
-  steps: z.array(TemplateStepSchema).min(1),
-});
+export const CreatePipelineTemplateSchema = z
+  .object({
+    id: z.string().min(1).max(200).optional(),
+    name: z.string().min(1).max(120),
+    description: z.string().max(500).default(""),
+    category: PipelineTemplateCategorySchema.default("custom"),
+    version: z.string().min(1).max(100).default("1.0.0"),
+    author: z.string().min(1).max(200).default("flywheel"),
+    variables: z.array(TemplateVariableSchema).max(100).default([]),
+    steps: z.array(TemplateStepSchema).min(1).max(100),
+  })
+  .superRefine((template, context) => {
+    const variables = new Set<string>();
+    for (const [index, variable] of template.variables.entries()) {
+      const key = variable.name.toUpperCase();
+      if (variables.has(key))
+        context.addIssue({
+          code: "custom",
+          path: ["variables", index, "name"],
+          message:
+            "Variable names must be unique, including their uppercase environment binding",
+        });
+      variables.add(key);
+    }
+    const steps = new Set<string>();
+    for (const [index, step] of template.steps.entries()) {
+      if (steps.has(step.id))
+        context.addIssue({
+          code: "custom",
+          path: ["steps", index, "id"],
+          message: "Step IDs must be unique",
+        });
+      steps.add(step.id);
+    }
+  });
+
+export const PreparePipelineTemplateSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200).optional(),
+    workingDirectory: z
+      .string()
+      .trim()
+      .min(1)
+      .max(4096)
+      .refine(
+        (value) => isAbsolute(value) && !value.includes("\0"),
+        "workingDirectory must be an absolute directory path",
+      ),
+    workspaceId: z.string().trim().min(1).max(500).optional(),
+    variables: TemplateValuesSchema.default({}),
+  })
+  .strict();
+
+export const InstantiatePipelineTemplateSchema = z
+  .object({
+    variables: TemplateValuesSchema.default({}),
+  })
+  .strict();
+
+export class PipelineTemplateError extends Error {
+  constructor(
+    public readonly code:
+      | "TEMPLATE_NOT_FOUND"
+      | "TEMPLATE_ALREADY_EXISTS"
+      | "TEMPLATE_UNSUPPORTED"
+      | "INVALID_REQUEST",
+    message: string,
+    public readonly status: 400 | 404 | 409 | 422,
+  ) {
+    super(message);
+    this.name = "PipelineTemplateError";
+  }
+}
 
 export type PipelineTemplate = z.infer<typeof CreatePipelineTemplateSchema> & {
   id: string;
@@ -102,7 +199,7 @@ const BUILT_IN_PIPELINE_TEMPLATES: PipelineTemplate[] = [
         id: "step_deploy",
         name: "Deploy to Environment",
         type: "script",
-        commandOrPrompt: "deploy --env {{TARGET_ENV}}",
+        commandOrPrompt: 'deploy --env "$FLYWHEEL_TEMPLATE_TARGET_ENV"',
       },
     ],
   },
@@ -135,7 +232,7 @@ const BUILT_IN_PIPELINE_TEMPLATES: PipelineTemplate[] = [
         id: "step_verify",
         name: "Verify Module Tests",
         type: "script",
-        commandOrPrompt: "bun test {{MODULE_PATH}}",
+        commandOrPrompt: 'bun test -- "$FLYWHEEL_TEMPLATE_MODULE_PATH"',
       },
     ],
   },
@@ -161,6 +258,65 @@ const BUILT_IN_PIPELINE_TEMPLATES: PipelineTemplate[] = [
         name: "Generate Unit Tests",
         type: "agent",
         commandOrPrompt: "Write unit tests for {{SERVICE_NAME}} edge cases",
+      },
+    ],
+  },
+  {
+    id: "tpl_pipe_documentation_sync",
+    name: "Documentation Sync",
+    description:
+      "Update documentation for the selected module and check the resulting diff",
+    category: "quality",
+    version: "1.0.0",
+    author: "flywheel",
+    builtIn: true,
+    createdAt: "2026-12-07T00:00:00.000Z",
+    variables: [
+      {
+        name: "MODULE_PATH",
+        description: "Module whose documentation needs updating",
+        required: true,
+      },
+    ],
+    steps: [
+      {
+        id: "document",
+        name: "Update Documentation",
+        type: "agent",
+        commandOrPrompt:
+          "Update the documentation for {{MODULE_PATH}} to reflect its current behavior. Verify the documented examples and avoid unrelated changes.",
+      },
+      {
+        id: "check_diff",
+        name: "Check Diff Formatting",
+        type: "script",
+        commandOrPrompt: "git diff --check",
+      },
+    ],
+  },
+  {
+    id: "tpl_pipe_test_and_typecheck",
+    name: "Test and Typecheck",
+    description:
+      "Run the project tests and TypeScript check before further work",
+    category: "quality",
+    version: "1.0.0",
+    author: "flywheel",
+    builtIn: true,
+    createdAt: "2026-12-07T00:00:00.000Z",
+    variables: [],
+    steps: [
+      {
+        id: "test",
+        name: "Run Tests",
+        type: "script",
+        commandOrPrompt: "bun test",
+      },
+      {
+        id: "typecheck",
+        name: "Typecheck",
+        type: "script",
+        commandOrPrompt: "bun run typecheck",
       },
     ],
   },
@@ -331,30 +487,58 @@ const BUILT_IN_AGENT_TEMPLATES: AgentTemplate[] = [
 // State Stores & Operations
 // ============================================================================
 
-const pipelineTemplatesStore = new Map<string, PipelineTemplate>();
+const PIPELINE_TEMPLATES_NAMESPACE = "pipeline_templates";
 const AGENT_TEMPLATES_NAMESPACE = "agent_templates";
 const AGENT_TEMPLATE_USAGE_NAMESPACE = "agent_template_usage";
 const REQUIRED = { required: true } as const;
 
-function ensureBuiltIns(): void {
-  if (pipelineTemplatesStore.size === 0) {
-    for (const t of BUILT_IN_PIPELINE_TEMPLATES) {
-      pipelineTemplatesStore.set(t.id, structuredClone(t));
-    }
+export function getPipelineTemplate(
+  templateId: string,
+): PipelineTemplate | undefined {
+  const builtIn = BUILT_IN_PIPELINE_TEMPLATES.find(
+    (template) => template.id === templateId,
+  );
+  const stored =
+    builtIn ??
+    kvGet<PipelineTemplate>(PIPELINE_TEMPLATES_NAMESPACE, templateId, REQUIRED);
+  if (!stored) return undefined;
+  const definition = CreatePipelineTemplateSchema.parse(stored);
+  if (
+    definition.id !== templateId ||
+    typeof stored.createdAt !== "string" ||
+    !Number.isFinite(Date.parse(stored.createdAt))
+  ) {
+    throw new Error("Invalid persisted pipeline template");
   }
+  return structuredClone({
+    ...definition,
+    id: templateId,
+    builtIn: builtIn !== undefined,
+    createdAt: stored.createdAt,
+  });
 }
 
 export function listPipelineTemplates(category?: string): PipelineTemplate[] {
-  ensureBuiltIns();
-  const all = Array.from(pipelineTemplatesStore.values());
-  if (!category) return all;
-  return all.filter((t) => t.category === category);
+  const ids = new Set(
+    BUILT_IN_PIPELINE_TEMPLATES.map((template) => template.id),
+  );
+  for (const entry of kvGetAll<PipelineTemplate>(
+    PIPELINE_TEMPLATES_NAMESPACE,
+    REQUIRED,
+  ))
+    ids.add(entry.key);
+  const templates: PipelineTemplate[] = [];
+  for (const id of ids) {
+    const template = getPipelineTemplate(id);
+    if (template && (!category || template.category === category))
+      templates.push(template);
+  }
+  return templates;
 }
 
 export function createPipelineTemplate(
   input: z.input<typeof CreatePipelineTemplateSchema>,
 ): PipelineTemplate {
-  ensureBuiltIns();
   const parsed = CreatePipelineTemplateSchema.parse(input);
   const tpl: PipelineTemplate = {
     ...parsed,
@@ -362,8 +546,65 @@ export function createPipelineTemplate(
     builtIn: false,
     createdAt: new Date().toISOString(),
   };
-  pipelineTemplatesStore.set(tpl.id, tpl);
-  return tpl;
+  sqlite
+    .transaction(() => {
+      if (getPipelineTemplate(tpl.id))
+        throw new PipelineTemplateError(
+          "TEMPLATE_ALREADY_EXISTS",
+          `Pipeline template ${tpl.id} already exists`,
+          409,
+        );
+      kvSet(PIPELINE_TEMPLATES_NAMESPACE, tpl.id, tpl, REQUIRED);
+    })
+    .immediate();
+  return structuredClone(tpl);
+}
+
+function resolveTemplateValues(
+  template: PipelineTemplate,
+  input: Record<string, string>,
+): Record<string, string> {
+  const supplied = TemplateValuesSchema.parse(input);
+  const names = new Set(template.variables.map((variable) => variable.name));
+  for (const name of Object.keys(supplied)) {
+    if (!names.has(name))
+      throw new PipelineTemplateError(
+        "INVALID_REQUEST",
+        `Unknown template variable: ${name}`,
+        400,
+      );
+  }
+  const resolved = Object.create(null) as Record<string, string>;
+  for (const variable of template.variables) {
+    const value = Object.hasOwn(supplied, variable.name)
+      ? supplied[variable.name]
+      : variable.defaultValue;
+    if (variable.required && (value === undefined || value === "")) {
+      throw new PipelineTemplateError(
+        "INVALID_REQUEST",
+        `Missing required template variable: ${variable.name}`,
+        400,
+      );
+    }
+    resolved[variable.name] = value ?? "";
+  }
+  return resolved;
+}
+
+/** One pass treats values as literal text, including dollar signs and braces. */
+function resolveTemplateText(
+  text: string,
+  values: Record<string, string>,
+): string {
+  return text.replace(/\{\{([^{}]+)\}\}/g, (_match, name: string) => {
+    if (!Object.hasOwn(values, name))
+      throw new PipelineTemplateError(
+        "INVALID_REQUEST",
+        `Unknown template variable in step: ${name}`,
+        400,
+      );
+    return values[name]!;
+  });
 }
 
 export function instantiatePipelineTemplate(
@@ -374,33 +615,19 @@ export function instantiatePipelineTemplate(
   name: string;
   resolvedSteps: Array<z.infer<typeof TemplateStepSchema>>;
 } {
-  ensureBuiltIns();
-  const tpl = pipelineTemplatesStore.get(templateId);
+  const tpl = getPipelineTemplate(templateId);
   if (!tpl) {
-    throw new Error(`Pipeline template not found: ${templateId}`);
+    throw new PipelineTemplateError(
+      "TEMPLATE_NOT_FOUND",
+      `Pipeline template not found: ${templateId}`,
+      404,
+    );
   }
-
-  const resolvedVars: Record<string, string> = {};
-  for (const v of tpl.variables) {
-    const val = variableValues[v.name] ?? v.defaultValue;
-    if (v.required && (val === undefined || val === "")) {
-      throw new Error(`Missing required template variable: ${v.name}`);
-    }
-    if (val !== undefined) {
-      resolvedVars[v.name] = val;
-    }
-  }
-
-  const resolvedSteps = tpl.steps.map((step) => {
-    let commandOrPrompt = step.commandOrPrompt;
-    for (const [k, v] of Object.entries(resolvedVars)) {
-      commandOrPrompt = commandOrPrompt.replaceAll(`{{${k}}}`, v);
-    }
-    return {
-      ...step,
-      commandOrPrompt,
-    };
-  });
+  const resolvedVars = resolveTemplateValues(tpl, variableValues);
+  const resolvedSteps = tpl.steps.map((step) => ({
+    ...step,
+    commandOrPrompt: resolveTemplateText(step.commandOrPrompt, resolvedVars),
+  }));
 
   return {
     templateId: tpl.id,
@@ -409,11 +636,130 @@ export function instantiatePipelineTemplate(
   };
 }
 
+/** Prepare an editable definition. Saving and running use the existing pipeline APIs. */
+export async function preparePipelineTemplate(
+  templateId: string,
+  input: z.input<typeof PreparePipelineTemplateSchema>,
+): Promise<{
+  templateId: string;
+  templateVersion: string;
+  definition: CreatePipelineInput;
+}> {
+  const request = PreparePipelineTemplateSchema.parse(input);
+  const template = getPipelineTemplate(templateId);
+  if (!template)
+    throw new PipelineTemplateError(
+      "TEMPLATE_NOT_FOUND",
+      `Pipeline template not found: ${templateId}`,
+      404,
+    );
+  const values = resolveTemplateValues(template, request.variables);
+  let exists = false;
+  try {
+    exists = (await stat(request.workingDirectory)).isDirectory();
+  } catch {
+    /* Validate without executing any step. */
+  }
+  if (!exists)
+    throw new PipelineTemplateError(
+      "INVALID_REQUEST",
+      "workingDirectory must name an existing directory",
+      400,
+    );
+  const env = Object.fromEntries(
+    Object.entries(values).map(([key, value]) => [
+      `FLYWHEEL_TEMPLATE_${key.toUpperCase()}`,
+      value,
+    ]),
+  );
+  // The pipeline substitutes context once at execution. Keep supplied values as
+  // data so a value containing ${context.foo} cannot become template source.
+  const promptBindings = Object.fromEntries(
+    Object.keys(values).map((key) => [
+      key,
+      `\${context.FLYWHEEL_TEMPLATE_${key.toUpperCase()}}`,
+    ]),
+  );
+  const steps: CreatePipelineInput["steps"] = template.steps.map((step) => {
+    if (step.type === "script") {
+      if (
+        step.commandOrPrompt.includes("{{") ||
+        step.commandOrPrompt.includes("}}")
+      )
+        throw new PipelineTemplateError(
+          "TEMPLATE_UNSUPPORTED",
+          `Script ${step.id} contains text substitution. Use quoted $FLYWHEEL_TEMPLATE_<VARIABLE> environment bindings in script source.`,
+          422,
+        );
+      for (const match of step.commandOrPrompt.matchAll(
+        /\$\{?(FLYWHEEL_TEMPLATE_[A-Za-z0-9_]+)/g,
+      )) {
+        if (!Object.hasOwn(env, match[1]!))
+          throw new PipelineTemplateError(
+            "INVALID_REQUEST",
+            `Script ${step.id} references undeclared template binding ${match[1]}`,
+            400,
+          );
+      }
+      return {
+        id: step.id,
+        name: step.name,
+        type: "script",
+        config: {
+          type: "script",
+          config: {
+            script: step.commandOrPrompt,
+            workingDirectory: request.workingDirectory,
+            env: { ...env },
+          },
+        },
+      };
+    }
+    if (step.type === "agent")
+      return {
+        id: step.id,
+        name: step.name,
+        type: "agent_task",
+        config: {
+          type: "agent_task",
+          config: {
+            prompt: resolveTemplateText(step.commandOrPrompt, promptBindings),
+            workingDirectory: request.workingDirectory,
+            workspaceId: request.workspaceId ?? request.workingDirectory,
+            waitForCompletion: true,
+          },
+        },
+      };
+    throw new PipelineTemplateError(
+      "TEMPLATE_UNSUPPORTED",
+      `Template step ${step.id} (${step.type}) has no executable configuration. Prepare script and agent steps, then add control flow or approvals in the pipeline editor.`,
+      422,
+    );
+  });
+  validatePipelineSteps(steps);
+  return {
+    templateId: template.id,
+    templateVersion: template.version,
+    definition: {
+      name: request.name ?? template.name,
+      description: template.description,
+      enabled: true,
+      trigger: {
+        type: "manual",
+        config: { type: "manual", config: {} },
+        enabled: true,
+      },
+      steps,
+      contextDefaults: { ...env },
+      tags: ["template", template.category],
+    },
+  };
+}
+
 export function exportPipelineTemplate(
   templateId: string,
 ): PipelineTemplate | undefined {
-  ensureBuiltIns();
-  return pipelineTemplatesStore.get(templateId);
+  return getPipelineTemplate(templateId);
 }
 
 export function importPipelineTemplate(
@@ -590,7 +936,7 @@ export async function instantiateAgentFromTemplate(
 }
 
 export function clearTemplatesForTesting(): void {
-  pipelineTemplatesStore.clear();
+  kvClearNamespace(PIPELINE_TEMPLATES_NAMESPACE);
   kvClearNamespace(AGENT_TEMPLATES_NAMESPACE);
   kvClearNamespace(AGENT_TEMPLATE_USAGE_NAMESPACE);
 }
