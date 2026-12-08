@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpDriver, type AcpDriverOptions, createAcpDriver } from "../acp";
 import { createDriverOptions } from "../base-driver";
-import type { AgentAccountBinding, AgentConfig, AgentEvent } from "../types";
+import {
+  type AgentAccountBinding,
+  type AgentConfig,
+  type AgentEvent,
+  PartialAgentSpawnError,
+} from "../types";
 
 const workspace = await mkdtemp(join(tmpdir(), "flywheel-acp-protocol-"));
 const running: { driver: AcpDriver; id: string }[] = [];
@@ -16,6 +21,7 @@ let nextId = 0;
 const adapterSource = String.raw`
 import { createInterface } from "node:readline";
 import { appendFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 const scenario = process.env.ACP_TEST_SCENARIO;
 const record = process.env.ACP_TEST_RECORD;
 if(scenario === "slow-exit") {
@@ -60,6 +66,12 @@ createInterface({input:process.stdin}).on("line", async (line) => {
   if(method === "authenticate") return result(id,{});
   if(method === "session/new") {
     if(scenario === "auth-required") return send({jsonrpc:"2.0",id,error:{code:-32000,message:"Authentication required"}});
+    if(scenario === "setup-held-pipes") {
+      // The adapter can exit while a child still owns its stdio descriptors.
+      // Keep the drain incomplete long enough to exercise the cleanup deadline.
+      spawn(process.execPath,["-e","setTimeout(()=>{},400)"],{stdio:["ignore",process.stdout,process.stderr]});
+      return result(id,{sessionId});
+    }
     // Both frames in one write deliberately exercise the response/notification race.
     process.stdout.write(JSON.stringify({jsonrpc:"2.0",id,result:{sessionId,
       ...(scenario === "no-model-config" ? {} : {configOptions:configs()})}})+"\n"+
@@ -205,6 +217,7 @@ function collect(driver: AcpDriver, id: string) {
   })();
   return {
     events,
+    done,
     async stop() {
       controller.abort();
       await done;
@@ -213,8 +226,17 @@ function collect(driver: AcpDriver, id: string) {
 }
 
 afterEach(async () => {
-  for (const { driver, id } of running.splice(0))
-    await driver.terminate(id, false);
+  for (const { driver, id } of running.splice(0)) {
+    const present = await driver.getState(id).then(
+      () => true,
+      (error: unknown) => {
+        if (error instanceof Error && error.message === `Agent not found: ${id}`)
+          return false;
+        throw error;
+      },
+    );
+    if (present) await driver.terminate(id, false);
+  }
 });
 
 describe("ACP v1 subprocess client", () => {
@@ -526,6 +548,77 @@ describe("ACP v1 subprocess client", () => {
     await first;
   });
 
+  it("releases a crashed adapter's capacity and completes its event stream", async () => {
+    const peer = await fixture("exit", { maxConcurrentAgents: 1 });
+    await peer.spawn();
+    const observed = collect(peer.driver, peer.config.id);
+    await peer.driver.send(peer.config.id, "exit");
+    await eventually(async () =>
+      observed.events.some((event) => event.type === "terminated"),
+    );
+    await observed.done;
+    expect(observed.events.filter((event) => event.type === "terminated")).toEqual([
+      expect.objectContaining({ reason: "error", exitCode: 7 }),
+    ]);
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow("not found");
+    const replacement = await peer.spawn({ id: "after-crashed-adapter" });
+    expect(replacement.agent.activityState).toBe("idle");
+  });
+
+  it("retains failed-spawn ownership until incomplete cleanup can be retried", async () => {
+    const peer = await fixture("setup-held-pipes", {
+      maxConcurrentAgents: 1,
+      outputDrainTimeoutMs: 30,
+    });
+    const failure = await peer.spawn().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(PartialAgentSpawnError);
+    if (!(failure instanceof PartialAgentSpawnError))
+      throw new Error("Failed spawn must return a cleanup ownership receipt");
+    running.push({ driver: peer.driver, id: peer.config.id });
+    expect(failure.getRetainedAgent()).toMatchObject({
+      id: peer.config.id,
+      driverId: peer.driver.driverId,
+      activityState: "error",
+    });
+    expect((await peer.driver.getState(peer.config.id)).activityState).toBe("error");
+    await expect(peer.spawn()).rejects.toThrow("already exists");
+    await expect(peer.spawn({ id: "while-cleanup-unconfirmed" })).rejects.toThrow("capacity");
+    await expect(peer.driver.send(peer.config.id, "must not run")).rejects.toThrow();
+    const observed = collect(peer.driver, peer.config.id);
+    await eventually(async () => {
+      try {
+        await peer.driver.terminate(peer.config.id, false);
+        return true;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("output pipes did not close"))
+          return false;
+        throw error;
+      }
+    });
+    await observed.done;
+    expect(observed.events.filter((event) => event.type === "terminated")).toHaveLength(1);
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow("not found");
+  });
+
+  it("settles concurrent termination through one owner and permits reusing the ID", async () => {
+    const peer = await fixture("slow-exit", { maxConcurrentAgents: 1 });
+    await peer.spawn();
+    const observed = collect(peer.driver, peer.config.id);
+    await peer.driver.send(peer.config.id, "run");
+    await Promise.all([
+      peer.driver.terminate(peer.config.id),
+      peer.driver.terminate(peer.config.id),
+    ]);
+    await observed.done;
+    expect(observed.events.filter((event) => event.type === "terminated")).toHaveLength(1);
+    expect((await peer.messages()).filter((message) => message.method === "session/cancel")).toHaveLength(1);
+    const replacement = await peer.spawn();
+    expect(replacement.agent.activityState).toBe("idle");
+    await peer.driver.send(peer.config.id, "new session");
+    await peer.driver.interrupt(peer.config.id);
+    expect((await peer.driver.getState(peer.config.id)).activityState).toBe("idle");
+  });
+
   it("only invokes an explicitly requested advertised authentication method", async () => {
     const peer = await fixture("normal", { authMethodId: "existing" });
     await peer.spawn();
@@ -811,13 +904,22 @@ describe("ACP v1 subprocess client", () => {
   it("fails an adapter that ignores protocol cancellation instead of claiming idle", async () => {
     const peer = await fixture("ignore-cancel", { cancellationTimeoutMs: 50 });
     await peer.spawn();
+    const observed = collect(peer.driver, peer.config.id);
     await peer.driver.send(peer.config.id, "run");
     await expect(peer.driver.interrupt(peer.config.id)).rejects.toThrow(
       "cancellation did not settle",
     );
-    expect((await peer.driver.getState(peer.config.id)).activityState).toBe(
-      "error",
+    await eventually(async () =>
+      observed.events.some((event) => event.type === "terminated"),
     );
+    await observed.done;
+    expect(observed.events.some((event) => event.type === "error")).toBe(true);
+    expect(
+      observed.events.some(
+        (event) => event.type === "state_change" && event.newState === "idle",
+      ),
+    ).toBe(false);
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow("not found");
   });
 
   it("rejects unadvertised client file access with method-not-found", async () => {
@@ -868,14 +970,15 @@ describe("ACP v1 subprocess client", () => {
     await peer.spawn();
     const observed = collect(peer.driver, peer.config.id);
     await peer.driver.send(peer.config.id, "run");
-    await eventually(
-      async () =>
-        (await peer.driver.getState(peer.config.id)).activityState === "error",
+    await eventually(async () =>
+      observed.events.some((event) => event.type === "terminated"),
     );
-    await observed.stop();
+    await observed.done;
     expect(
       observed.events.some((e) => e.type === "error" && !e.recoverable),
     ).toBe(true);
+    expect(observed.events.filter((event) => event.type === "terminated")).toHaveLength(1);
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow("not found");
     await expect(peer.driver.send(peer.config.id, "retry")).rejects.toThrow();
   });
 });

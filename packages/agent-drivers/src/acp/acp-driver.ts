@@ -10,11 +10,13 @@ import {
   logDriver,
 } from "../base-driver";
 import type { DriverOptions } from "../interface";
-import type {
-  Agent,
-  AgentAccountBinding,
-  AgentConfig,
-  SendResult,
+import {
+  type Agent,
+  type AgentAccountBinding,
+  type AgentConfig,
+  PartialAgentSpawnError,
+  type SendResult,
+  type SpawnResult,
 } from "../types";
 
 type JsonObject = Record<string, unknown>;
@@ -83,6 +85,7 @@ interface AcpSession {
   firstPrompt: boolean;
   ready: boolean;
   closing: boolean;
+  termination: Promise<void> | undefined;
   failure: Error | undefined;
   outputDrained: Promise<void>;
   exited: Promise<void>;
@@ -330,6 +333,31 @@ export class AcpDriver extends BaseDriver {
     return environment;
   }
 
+  override async spawn(config: AgentConfig): Promise<SpawnResult> {
+    const result = await super.spawn(config);
+    const session = this.sessions.get(result.agent.id);
+    // The child can exit between doSpawn's final check and BaseDriver's
+    // admission. Never publish that stale result or touch a replacement owner.
+    if (!session || session.config !== result.agent.config) {
+      throw new Error("ACP adapter exited during session setup");
+    }
+    if (session.failure || session.process.exitCode !== null) {
+      const error =
+        session.failure ?? new Error("ACP adapter exited during session setup");
+      this.updateState(result.agent.id, { activityState: "error" });
+      try {
+        await this.terminate(result.agent.id, false);
+      } catch {
+        throw new PartialAgentSpawnError(
+          { ...result.agent, activityState: "error" },
+          error,
+        );
+      }
+      throw error;
+    }
+    return result;
+  }
+
   protected async doSpawn(config: AgentConfig): Promise<Agent> {
     if (config.provider !== this.provider) {
       throw new Error(`Configured ACP adapter only supports ${this.provider}`);
@@ -391,30 +419,48 @@ export class AcpDriver extends BaseDriver {
         );
       }
       session.ready = true;
-      const now = new Date();
       logDriver("info", "acp", "session_created", { agentId: config.id });
-      return {
-        id: config.id,
-        config,
-        driverId: this.driverId,
-        driverType: this.driverType,
-        activityState: "idle",
-        tokenUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-        contextHealth: "healthy",
-        startedAt: now,
-        lastActivityAt: now,
-      };
+      return this.newAgent(config, "idle");
     } catch (error) {
-      await this.close(session, false).catch(() => {});
+      try {
+        await this.close(session, false);
+      } catch {
+        // An exit/drain timeout is not proof that every owned resource closed.
+        // Retain the exact process handle and its capacity for a stop retry.
+        const retained = this.newAgent(config, "error");
+        this.agents.set(config.id, {
+          ...retained,
+          outputBuffer: [],
+          eventSubscribers: new Set(),
+        });
+        throw new PartialAgentSpawnError(retained, error);
+      }
       this.sessions.delete(config.id);
       throw error;
     }
   }
 
+  private newAgent(config: AgentConfig, activityState: "idle" | "error"): Agent {
+    const now = new Date();
+    return {
+      id: config.id,
+      config,
+      driverId: this.driverId,
+      driverType: this.driverType,
+      activityState,
+      tokenUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      contextHealth: "healthy",
+      startedAt: now,
+      lastActivityAt: now,
+    };
+  }
+
   override async send(agentId: string, message: string): Promise<SendResult> {
+    const session = this.requireSession(agentId);
+    if (session.termination) throw new Error("ACP session is terminating");
     // BaseDriver also permits waiting_input/stalled. A live ACP turn owns the
     // session until its response, even while waiting for a human decision.
-    if (this.sessions.get(agentId)?.turn) {
+    if (session.turn) {
       throw new Error("Previous ACP prompt has not settled");
     }
     return super.send(agentId, message);
@@ -519,6 +565,26 @@ export class AcpDriver extends BaseDriver {
     if (session.failure) throw session.failure;
   }
 
+  override terminate(agentId: string, graceful = true): Promise<void> {
+    const session = this.sessions.get(agentId);
+    if (!session || !this.agents.has(agentId)) {
+      return Promise.reject(new Error(`Agent not found: ${agentId}`));
+    }
+    if (session.termination) return session.termination;
+    // Reserve the stop before yielding. Every caller joins one cancellation,
+    // teardown and terminal event; a rejected stop remains retryable.
+    const termination = Promise.resolve()
+      .then(async () => {
+        await this.doTerminate(agentId, graceful);
+        this.releaseSession(session, "user_requested");
+      })
+      .finally(() => {
+        if (session.termination === termination) session.termination = undefined;
+      });
+    session.termination = termination;
+    return termination;
+  }
+
   protected async doTerminate(
     agentId: string,
     graceful: boolean,
@@ -536,7 +602,31 @@ export class AcpDriver extends BaseDriver {
       await this.doInterrupt(agentId).catch(() => {});
     }
     await this.close(session, graceful);
-    this.sessions.delete(agentId);
+  }
+
+  private releaseSession(
+    session: AcpSession,
+    reason: "error" | "user_requested",
+    exitCode?: number,
+  ): void {
+    const agentId = session.config.id;
+    if (this.sessions.get(agentId) !== session) return;
+    const state = this.agents.get(agentId);
+    // A setup failure is settled by doSpawn or the admission check, before
+    // any caller has received a managed agent that could be terminated.
+    if (!state) return;
+    session.closing = true;
+    if (state.stallCheckInterval) clearInterval(state.stallCheckInterval);
+    this.emitEvent(agentId, {
+      type: "terminated",
+      agentId,
+      timestamp: new Date(),
+      reason,
+      exitCode,
+    });
+    state.eventSubscribers.clear();
+    if (this.agents.get(agentId) === state) this.agents.delete(agentId);
+    if (this.sessions.get(agentId) === session) this.sessions.delete(agentId);
   }
 
   private requireSession(agentId: string): AcpSession {
@@ -573,6 +663,7 @@ export class AcpDriver extends BaseDriver {
       firstPrompt: true,
       ready: false,
       closing: false,
+      termination: undefined,
       failure: undefined,
       outputDrained: Promise.resolve(),
       exited: Promise.resolve(),
@@ -592,19 +683,19 @@ export class AcpDriver extends BaseDriver {
           );
         } catch (error) {
           this.fail(session, error);
+          // A descendant can still own the pipes after the adapter exits.
+          // Keep the failed session visible until drain or an explicit retry.
+          await session.outputDrained;
         }
-        if (!session.closing) {
+        if (!session.closing && !session.termination) {
           this.fail(
             session,
             new Error(`ACP adapter exited with code ${exitCode}`),
           );
-          this.emitEvent(config.id, {
-            type: "terminated",
-            agentId: config.id,
-            timestamp: new Date(),
-            reason: "error",
-            exitCode,
-          });
+          await session.turn;
+          if (!session.closing && !session.termination) {
+            this.releaseSession(session, "error", exitCode);
+          }
         }
       })
       .catch((error: unknown) => this.fail(session, error));
@@ -1071,7 +1162,7 @@ export class AcpDriver extends BaseDriver {
     const error = cause instanceof Error ? cause : new Error(String(cause));
     if (!session.failure) {
       session.failure = error;
-      if (!session.closing) {
+      if (!session.closing && this.sessions.get(session.config.id) === session) {
         this.updateState(session.config.id, { activityState: "error" });
         this.emitEvent(session.config.id, {
           type: "error",
