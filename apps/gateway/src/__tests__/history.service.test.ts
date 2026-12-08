@@ -3,7 +3,7 @@
  */
 
 import { beforeAll, describe, expect, test } from "bun:test";
-import type { AgentEvent } from "@flywheel/agent-drivers";
+import { AgentBusyError, type AgentEvent } from "@flywheel/agent-drivers";
 import { agents, db, history } from "../db";
 import {
   AgentHistoryRecorder,
@@ -707,6 +707,105 @@ describe("Managed interaction history", () => {
     recorder.close("test_complete");
   });
 
+  for (const concurrent of [false, true]) {
+    test(`busy refusals preserve an accepted turn through ${concurrent ? "concurrent" : "sequential"} admission bursts`, async () => {
+      const { agentId, recorder, base } = await recorderFixture();
+      let release!: () => void;
+      const delayed = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let completed!: Promise<void>;
+      await recorder.dispatch({ prompt: "Accepted task" }, async () => {
+        completed = delayed.then(() => {
+          recorder.observe({
+            ...base,
+            type: "output",
+            output: {
+              type: "text",
+              timestamp: new Date(),
+              content: "The accepted task finished",
+            },
+          });
+          recorder.observe({
+            ...base,
+            type: "usage",
+            eventId: "accepted-usage",
+            provider: "claude",
+            model: "test-model",
+            success: true,
+            usage: { promptTokens: 12, completionTokens: 7, totalTokens: 19 },
+          });
+          recorder.observe({
+            ...base,
+            type: "state_change",
+            previousState: "working",
+            newState: "idle",
+          });
+        });
+        return { messageId: "accepted", queued: false };
+      });
+      const accepted = (await queryHistory({ agentId })).entries[0]!;
+      const refuse = async (index: number) => {
+        const error = new AgentBusyError(agentId);
+        await expect(
+          recorder.dispatch({ prompt: `Refused prompt ${index}` }, async () => {
+            throw error;
+          }),
+        ).rejects.toBe(error);
+      };
+      if (concurrent) {
+        await Promise.all(
+          Array.from({ length: 32 }, (_, index) => refuse(index)),
+        );
+      } else {
+        for (let index = 0; index < 32; index++) await refuse(index);
+      }
+      const refused = (
+        await queryHistory({ agentId, search: "Refused prompt", limit: 100 })
+      ).entries;
+      expect(refused).toHaveLength(32);
+      for (const entry of refused) {
+        expect(entry).toMatchObject({
+          outcome: "failure",
+          responseSummary: "",
+          promptTokens: 0,
+          responseTokens: 0,
+        });
+        expect(entry.metadata?.["execution"]).toMatchObject({
+          dispatch: "rejected",
+          observation: "completed",
+          stopReason: "agent_busy",
+        });
+      }
+      expect(
+        (await getHistoryEntry(accepted.id))?.metadata?.["execution"],
+      ).toMatchObject({
+        dispatch: "accepted",
+        observation: "active",
+      });
+
+      release();
+      await completed;
+      expect(await getHistoryEntry(accepted.id)).toMatchObject({
+        outcome: "success",
+        responseSummary: "The accepted task finished",
+        promptTokens: 12,
+        responseTokens: 7,
+        metadata: {
+          execution: {
+            dispatch: "accepted",
+            observation: "completed",
+            usageSource: "provider",
+          },
+        },
+      });
+      expect(
+        (await queryHistory({ agentId, outcome: ["pending"] })).entries,
+      ).toHaveLength(0);
+      recorder.close("test_complete");
+    });
+  }
+
   test("does not invent rejection or lose observed completion when send acknowledgement fails", async () => {
     const { agentId, recorder, base } = await recorderFixture();
     await expect(
@@ -827,7 +926,7 @@ describe("Managed interaction history", () => {
     recorder.close("test_complete");
   });
 
-  test("bounds stored/live text and prevents a late evicted callback from polluting another prompt", async () => {
+  test("bounds stored/live text and prevents an unobserved callback from polluting an active prompt", async () => {
     const { agentId, recorder, base } = await recorderFixture();
     let release!: () => void;
     const delayed = new Promise<void>((resolve) => {
@@ -844,17 +943,6 @@ describe("Managed interaction history", () => {
           content: "r".repeat(40_000),
         },
       });
-      late = delayed.then(() => {
-        recorder.observe({
-          ...base,
-          type: "output",
-          output: {
-            type: "text",
-            timestamp: new Date(),
-            content: "MUST_NOT_ATTACH_TO_NEW_TURN",
-          },
-        });
-      });
       return { messageId: "large", queued: false };
     });
     const large = (await queryHistory({ agentId })).entries[0]!;
@@ -865,10 +953,22 @@ describe("Managed interaction history", () => {
       responseTruncated: true,
     });
     for (let i = 0; i < 17; i++) {
-      await recorder.dispatch({ prompt: `Later prompt ${i}` }, async () => ({
-        messageId: `later-${i}`,
-        queued: true,
-      }));
+      await recorder.dispatch({ prompt: `Later prompt ${i}` }, async () => {
+        if (i === 16) {
+          late = delayed.then(() => {
+            recorder.observe({
+              ...base,
+              type: "output",
+              output: {
+                type: "text",
+                timestamp: new Date(),
+                content: "MUST_NOT_ATTACH_TO_ACTIVE_TURN",
+              },
+            });
+          });
+        }
+        return { messageId: `later-${i}`, queued: true };
+      });
     }
     release();
     await late;
@@ -877,7 +977,11 @@ describe("Managed interaction history", () => {
     ).toHaveLength(0);
     expect(
       (await getHistoryEntry(large.id))?.metadata?.["execution"],
-    ).toMatchObject({
+    ).toMatchObject({ observation: "active", dispatch: "accepted" });
+    const limited = (await queryHistory({ agentId, search: "Later prompt 16" }))
+      .entries[0]!;
+    expect(limited.responseSummary).toBe("");
+    expect(limited.metadata?.["execution"]).toMatchObject({
       observation: "detached",
       stopReason: "history_observation_limit",
     });

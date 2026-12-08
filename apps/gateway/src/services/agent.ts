@@ -12,6 +12,7 @@ import {
   type ActivityState,
   type Agent,
   type AgentAccountBinding,
+  AgentBusyError,
   type AgentConfig,
   type AgentDriver,
   type AgentDriverType,
@@ -4299,13 +4300,6 @@ async function sendAgentMessage(
     contextPackDigest = composed.pack.digest;
   }
 
-  // Transition to EXECUTING state when processing a message
-  try {
-    markAgentExecuting(agentId);
-  } catch {
-    // May already be in EXECUTING state, which is fine
-  }
-
   try {
     // A send may fail after the provider accepted it. Invalidate prior packs
     // before crossing that boundary, so their attachment is never replayed.
@@ -4357,9 +4351,8 @@ async function sendAgentMessage(
       );
     }
 
-    // Note: Transition back to READY happens when agent finishes processing
-    // This is typically detected through output events or polling
-    // For now, we stay in EXECUTING until the next status check detects idle state
+    // Driver state events own execution transitions, including a turn that
+    // finishes before send() resolves. Rejected admission never starts a turn.
 
     log.info(
       { agentId, messageId: result.messageId, type },
@@ -4392,6 +4385,10 @@ async function sendAgentMessage(
         }),
     };
   } catch (error) {
+    if (error instanceof AgentBusyError && error.agentId === agentId) {
+      throw new AgentError("AGENT_BUSY", error.message);
+    }
+
     // Create error checkpoint before propagating the error
     const runtimeCheckpoint = recoveryCheckpoints.get(record);
     if (runtimeCheckpoint) {

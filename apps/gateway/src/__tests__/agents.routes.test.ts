@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   type Agent,
+  AgentBusyError,
   type AgentConfig,
   type AgentDriverType,
   BaseDriver,
@@ -31,12 +32,15 @@ import {
   terminateAgent,
 } from "../services/agent";
 import { getAgentState } from "../services/agent-state-machine";
+import { getAgentCheckpoints } from "../services/checkpoint";
 
 class SessionDriver extends BaseDriver {
   healthy = true;
   failTermination = false;
+  sendError?: Error;
   calls: string[] = [];
   history = new Map<string, unknown[]>();
+  waitingForApproval = new Set<string>();
 
   constructor(type: AgentDriverType) {
     super({
@@ -68,7 +72,23 @@ class SessionDriver extends BaseDriver {
     this.calls.push(`send:${agentId}`);
     this.history.get(agentId)!.push({ role: "user", content });
     this.addOutput(agentId, { timestamp: new Date(), type: "text", content });
+    if (this.sendError) throw this.sendError;
     return { messageId: crypto.randomUUID(), queued: false };
+  }
+
+  override async send(agentId: string, content: string) {
+    if (this.waitingForApproval.has(agentId)) throw new AgentBusyError(agentId);
+    return super.send(agentId, content);
+  }
+
+  waitForApproval(agentId: string) {
+    this.waitingForApproval.add(agentId);
+    this.updateState(agentId, { activityState: "waiting_input" });
+  }
+
+  finishTurn(agentId: string) {
+    this.waitingForApproval.delete(agentId);
+    this.updateState(agentId, { activityState: "idle" });
   }
 
   protected async doInterrupt(agentId: string) {
@@ -271,6 +291,73 @@ describe("Agent Routes", () => {
   });
 
   describe("POST /agents/:id/send", () => {
+    test.each([
+      new Error("Provider accepted the prompt but lost its response"),
+      new AgentBusyError("a-different-agent"),
+    ])("preserves recovery for an uncertain send failure: %s", async (error) => {
+      const driver = registerSessionDriver("sdk");
+      driver.sendError = error;
+      const { agentId } = await spawnAgent({ workingDirectory: "/tmp" });
+      const response = await app.request(`/agents/${agentId}/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "user",
+          content: "Accepted before failure",
+        }),
+      });
+      expect(response.status).toBe(502);
+      expect((await response.json()).error.code).toBe(
+        "DRIVER_COMMUNICATION_ERROR",
+      );
+      expect(driver.history.get(agentId)).toHaveLength(1);
+      expect(
+        (await getAgentCheckpoints(agentId)).some((checkpoint) =>
+          checkpoint.tags?.includes("error"),
+        ),
+      ).toBe(true);
+      await terminateAgent(agentId);
+    });
+
+    test.each([
+      "working",
+      "waiting_input",
+    ] as const)("returns conflict for an occupied %s session without disturbing its active turn", async (activity) => {
+      const driver = registerSessionDriver("sdk");
+      const { agentId } = await spawnAgent({ workingDirectory: "/tmp" });
+      await sendMessage(agentId, "user", "Original request");
+      if (activity === "waiting_input") driver.waitForApproval(agentId);
+      await Bun.sleep(0);
+      const before = getAgentState(agentId)!.currentState;
+      const transitions = getAgentState(agentId)!.history.length;
+      const response = await app.request(`/agents/${agentId}/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "user", content: "Concurrent prompt" }),
+      });
+      expect(response.status).toBe(409);
+      expect((await response.json()).error.code).toBe("AGENT_BUSY");
+      expect(getAgentState(agentId)!.currentState).toBe(before);
+      expect(getAgentState(agentId)!.history).toHaveLength(transitions);
+      expect((await driver.getState(agentId)).activityState).toBe(activity);
+      expect(driver.history.get(agentId)).toEqual([
+        { role: "user", content: "Original request" },
+      ]);
+      expect(
+        (await getAgentCheckpoints(agentId)).filter((checkpoint) =>
+          checkpoint.tags?.includes("SEND_FAILED"),
+        ),
+      ).toEqual([]);
+      driver.finishTurn(agentId);
+      await Bun.sleep(0);
+      await sendMessage(agentId, "user", "Next accepted request");
+      expect(driver.calls.filter((call) => call.startsWith("send:"))).toEqual([
+        `send:${agentId}`,
+        `send:${agentId}`,
+      ]);
+      await terminateAgent(agentId);
+    });
+
     test("returns 404 for non-existent agent", async () => {
       const res = await app.request("/agents/nonexistent-agent/send", {
         method: "POST",

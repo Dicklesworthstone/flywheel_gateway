@@ -230,7 +230,10 @@ afterEach(async () => {
     const present = await driver.getState(id).then(
       () => true,
       (error: unknown) => {
-        if (error instanceof Error && error.message === `Agent not found: ${id}`)
+        if (
+          error instanceof Error &&
+          error.message === `Agent not found: ${id}`
+        )
           return false;
         throw error;
       },
@@ -557,10 +560,12 @@ describe("ACP v1 subprocess client", () => {
       observed.events.some((event) => event.type === "terminated"),
     );
     await observed.done;
-    expect(observed.events.filter((event) => event.type === "terminated")).toEqual([
-      expect.objectContaining({ reason: "error", exitCode: 7 }),
-    ]);
-    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow("not found");
+    expect(
+      observed.events.filter((event) => event.type === "terminated"),
+    ).toEqual([expect.objectContaining({ reason: "error", exitCode: 7 })]);
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow(
+      "not found",
+    );
     const replacement = await peer.spawn({ id: "after-crashed-adapter" });
     expect(replacement.agent.activityState).toBe("idle");
   });
@@ -580,24 +585,37 @@ describe("ACP v1 subprocess client", () => {
       driverId: peer.driver.driverId,
       activityState: "error",
     });
-    expect((await peer.driver.getState(peer.config.id)).activityState).toBe("error");
+    expect((await peer.driver.getState(peer.config.id)).activityState).toBe(
+      "error",
+    );
     await expect(peer.spawn()).rejects.toThrow("already exists");
-    await expect(peer.spawn({ id: "while-cleanup-unconfirmed" })).rejects.toThrow("capacity");
-    await expect(peer.driver.send(peer.config.id, "must not run")).rejects.toThrow();
+    await expect(
+      peer.spawn({ id: "while-cleanup-unconfirmed" }),
+    ).rejects.toThrow("capacity");
+    await expect(
+      peer.driver.send(peer.config.id, "must not run"),
+    ).rejects.toThrow();
     const observed = collect(peer.driver, peer.config.id);
     await eventually(async () => {
       try {
         await peer.driver.terminate(peer.config.id, false);
         return true;
       } catch (error) {
-        if (error instanceof Error && error.message.includes("output pipes did not close"))
+        if (
+          error instanceof Error &&
+          error.message.includes("output pipes did not close")
+        )
           return false;
         throw error;
       }
     });
     await observed.done;
-    expect(observed.events.filter((event) => event.type === "terminated")).toHaveLength(1);
-    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow("not found");
+    expect(
+      observed.events.filter((event) => event.type === "terminated"),
+    ).toHaveLength(1);
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow(
+      "not found",
+    );
   });
 
   it("settles concurrent termination through one owner and permits reusing the ID", async () => {
@@ -610,13 +628,21 @@ describe("ACP v1 subprocess client", () => {
       peer.driver.terminate(peer.config.id),
     ]);
     await observed.done;
-    expect(observed.events.filter((event) => event.type === "terminated")).toHaveLength(1);
-    expect((await peer.messages()).filter((message) => message.method === "session/cancel")).toHaveLength(1);
+    expect(
+      observed.events.filter((event) => event.type === "terminated"),
+    ).toHaveLength(1);
+    expect(
+      (await peer.messages()).filter(
+        (message) => message.method === "session/cancel",
+      ),
+    ).toHaveLength(1);
     const replacement = await peer.spawn();
     expect(replacement.agent.activityState).toBe("idle");
     await peer.driver.send(peer.config.id, "new session");
     await peer.driver.interrupt(peer.config.id);
-    expect((await peer.driver.getState(peer.config.id)).activityState).toBe("idle");
+    expect((await peer.driver.getState(peer.config.id)).activityState).toBe(
+      "idle",
+    );
   });
 
   it("only invokes an explicitly requested advertised authentication method", async () => {
@@ -919,7 +945,9 @@ describe("ACP v1 subprocess client", () => {
         (event) => event.type === "state_change" && event.newState === "idle",
       ),
     ).toBe(false);
-    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow("not found");
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow(
+      "not found",
+    );
   });
 
   it("rejects unadvertised client file access with method-not-found", async () => {
@@ -977,8 +1005,12 @@ describe("ACP v1 subprocess client", () => {
     expect(
       observed.events.some((e) => e.type === "error" && !e.recoverable),
     ).toBe(true);
-    expect(observed.events.filter((event) => event.type === "terminated")).toHaveLength(1);
-    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow("not found");
+    expect(
+      observed.events.filter((event) => event.type === "terminated"),
+    ).toHaveLength(1);
+    await expect(peer.driver.getState(peer.config.id)).rejects.toThrow(
+      "not found",
+    );
     await expect(peer.driver.send(peer.config.id, "retry")).rejects.toThrow();
   });
 });

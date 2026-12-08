@@ -9,18 +9,19 @@
  */
 
 import type { AgentDriver, DriverOptions } from "./interface";
-import type {
-  Agent,
-  AgentConfig,
-  AgentDriverType,
-  AgentEvent,
-  AgentState,
-  ContextUsage,
-  DriverCapabilities,
-  OutputLine,
-  SendResult,
-  SpawnResult,
-  TokenUsage,
+import {
+  type Agent,
+  AgentBusyError,
+  type AgentConfig,
+  type AgentDriverType,
+  type AgentEvent,
+  type AgentState,
+  type ContextUsage,
+  type DriverCapabilities,
+  type OutputLine,
+  type SendResult,
+  type SpawnResult,
+  type TokenUsage,
 } from "./types";
 
 type DriverLogLevel = "debug" | "info" | "warn" | "error";
@@ -289,7 +290,7 @@ export abstract class BaseDriver implements AgentDriver {
       state.activityState === "working" ||
       state.activityState === "tool_calling"
     ) {
-      throw new Error(`Agent ${agentId} is busy`);
+      throw new AgentBusyError(agentId);
     }
 
     // Update state

@@ -148,6 +148,20 @@ export interface Agent extends AgentState {
 }
 
 /**
+ * A prompt was rejected before dispatch because the session is occupied.
+ * This admission rejection leaves the current request and agent state intact.
+ */
+export class AgentBusyError extends Error {
+  readonly agentId: string;
+
+  constructor(agentId: string, reason?: string) {
+    super(`Agent ${agentId} is busy${reason ? `: ${reason}` : ""}`);
+    this.name = "AgentBusyError";
+    this.agentId = agentId;
+  }
+}
+
+/**
  * A failed spawn created a new backend agent whose cleanup could not be
  * confirmed. The matching caller must retain ownership and close admission.
  * Ordinary spawn failures (including duplicate IDs) must never adopt an agent.

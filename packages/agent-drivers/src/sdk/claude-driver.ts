@@ -13,16 +13,17 @@ import {
   logDriver,
 } from "../base-driver";
 import type { DriverOptions } from "../interface";
-import type {
-  Agent,
-  AgentAccountBinding,
-  AgentConfig,
-  Checkpoint,
-  CheckpointMetadata,
-  ContextUsage,
-  DriverCapabilities,
-  SendResult,
-  TokenUsage,
+import {
+  type Agent,
+  type AgentAccountBinding,
+  AgentBusyError,
+  type AgentConfig,
+  type Checkpoint,
+  type CheckpointMetadata,
+  type ContextUsage,
+  type DriverCapabilities,
+  type SendResult,
+  type TokenUsage,
 } from "../types";
 
 export type ClaudeQuery = (args: {
@@ -317,16 +318,24 @@ export class ClaudeSDKDriver extends BaseDriver {
     };
   }
 
+  override async send(agentId: string, message: string): Promise<SendResult> {
+    const session = this.requireSession(agentId);
+    // Permission waits and stalls still belong to the pending SDK request.
+    // Reject before BaseDriver changes activity or emits a provider error.
+    if (session.pendingRequests.size > 0) {
+      throw new AgentBusyError(
+        agentId,
+        "Previous SDK request has not settled; interrupt or retry termination first",
+      );
+    }
+    return super.send(agentId, message);
+  }
+
   protected async doSend(
     agentId: string,
     message: string,
   ): Promise<SendResult> {
     const session = this.requireSession(agentId);
-    if (session.pendingRequests.size > 0) {
-      throw new Error(
-        "Previous SDK request has not settled; interrupt or retry termination first",
-      );
-    }
     const messageId = generateSecureId("msg");
     session.conversationHistory.push({
       role: "user",

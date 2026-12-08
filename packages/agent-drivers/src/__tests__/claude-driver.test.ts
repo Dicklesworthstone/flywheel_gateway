@@ -8,7 +8,13 @@ import {
   ClaudeSDKDriver,
   createClaudeDriver,
 } from "../sdk/claude-driver";
-import type { AgentAccountBinding, AgentConfig, AgentEvent } from "../types";
+import {
+  type ActivityState,
+  type AgentAccountBinding,
+  AgentBusyError,
+  type AgentConfig,
+  type AgentEvent,
+} from "../types";
 
 const config: AgentConfig = {
   id: "sdk-agent",
@@ -86,7 +92,7 @@ function stream(
 
 async function waitFor(
   driver: ClaudeSDKDriver,
-  state: "idle" | "error",
+  state: ActivityState,
   id = config.id,
 ): Promise<void> {
   for (let i = 0; i < 200; i++) {
@@ -1191,6 +1197,111 @@ describe("ClaudeSDKDriver", () => {
       }),
     ).toEqual({});
     expect(seen).toEqual([false, false]);
+  });
+
+  it("rejects another prompt during tool approval without failing the active request", async () => {
+    let approve!: () => void;
+    const decision = new Promise<void>((resolve) => {
+      approve = resolve;
+    });
+    driver = new ClaudeSDKDriver(
+      { ...createDriverOptions("sdk"), stallThresholdMs: 0 },
+      {
+        authorizeTool: async () => {
+          await decision;
+          return { allowed: true };
+        },
+        query: (args) => {
+          calls.push(args);
+          return {
+            async *[Symbol.asyncIterator]() {
+              await args.options.canUseTool!(
+                "Bash",
+                { command: "echo approved" },
+                {
+                  signal: args.options.abortController!.signal,
+                  toolUseID: "approval-tool",
+                },
+              );
+              yield assistant([{ type: "text", text: "Approved response" }]);
+              yield result();
+            },
+            close() {},
+          };
+        },
+      },
+    );
+    await driver.spawn(config);
+    const watched = watch(driver);
+    try {
+      await driver.send(config.id, "Original request");
+      await waitFor(driver, "waiting_input");
+      const before = await driver.getState(config.id);
+      const rejected = await driver
+        .send(config.id, "Rejected concurrent prompt")
+        .catch((error: unknown) => error);
+      expect(await driver.getState(config.id)).toEqual(before);
+      expect(rejected).toBeInstanceOf(AgentBusyError);
+      expect(calls).toHaveLength(1);
+    } finally {
+      approve();
+      await waitFor(driver, "idle");
+      await watched.finish();
+    }
+    expect(watched.events.filter((item) => item.type === "error")).toEqual([]);
+    expect((await driver.getState(config.id)).tokenUsage.totalTokens).toBe(20);
+    const checkpoint = await driver.createCheckpoint(config.id);
+    expect(
+      JSON.stringify(
+        (await driver.getCheckpoint(config.id, checkpoint.id))
+          .conversationHistory,
+      ),
+    ).not.toContain("Rejected concurrent prompt");
+    await driver.send(config.id, "Next accepted request");
+    await waitFor(driver, "idle");
+    expect(calls).toHaveLength(2);
+  });
+
+  it("keeps a stalled request intact when another prompt is rejected", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    driver = new ClaudeSDKDriver(
+      { ...createDriverOptions("sdk"), stallThresholdMs: 5 },
+      {
+        query: (args) => {
+          calls.push(args);
+          return {
+            async *[Symbol.asyncIterator]() {
+              await gate;
+              yield assistant([{ type: "text", text: "Original response" }]);
+              yield result();
+            },
+            close() {},
+          };
+        },
+      },
+    );
+    await driver.spawn(config);
+    const watched = watch(driver);
+    try {
+      await driver.send(config.id, "Slow original request");
+      await waitFor(driver, "stalled");
+      const before = await driver.getState(config.id);
+      const rejected = await driver
+        .send(config.id, "Rejected concurrent prompt")
+        .catch((error: unknown) => error);
+      expect(await driver.getState(config.id)).toEqual(before);
+      expect(rejected).toBeInstanceOf(AgentBusyError);
+      expect(calls).toHaveLength(1);
+    } finally {
+      release();
+      await waitFor(driver, "idle");
+      await watched.finish();
+    }
+    expect(watched.events.filter((item) => item.type === "error")).toEqual([]);
+    expect((await driver.getState(config.id)).tokenUsage.totalTokens).toBe(20);
   });
 
   it("interrupts and drains an active SDK request before allowing checkpoint restore", async () => {

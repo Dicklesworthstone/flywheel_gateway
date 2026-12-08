@@ -10,7 +10,11 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AgentEvent, SendResult } from "@flywheel/agent-drivers";
+import {
+  AgentBusyError,
+  type AgentEvent,
+  type SendResult,
+} from "@flywheel/agent-drivers";
 import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
 import { and, desc, eq, gte, inArray, lt, lte, or, sql } from "drizzle-orm";
 import { db } from "../db";
@@ -263,7 +267,7 @@ interface ManagedHistoryTurn {
   outcome: HistoryOutcome;
   error: string | undefined;
   execution: {
-    dispatch: "requested" | "accepted" | "uncertain";
+    dispatch: "requested" | "accepted" | "rejected" | "uncertain";
     observation: "active" | "completed" | "detached";
     eventMode: "emission_order" | "stream_order";
     startedAt: string;
@@ -357,6 +361,21 @@ export class AgentHistoryRecorder {
       this.persist(turn);
       return result;
     } catch (error) {
+      if (
+        error instanceof AgentBusyError &&
+        error.agentId === this.agentId &&
+        !turn.observed
+      ) {
+        // This typed refusal proves that dispatch did not begin. Retain its
+        // terminal audit entry without occupying the live turn's observation
+        // budget or attributing that turn's later output to a refused prompt.
+        turn.execution.dispatch = "rejected";
+        turn.execution.dispatchError = this.redactError(error);
+        turn.error = turn.execution.dispatchError;
+        this.finish(turn, "failure", "agent_busy");
+        this.turns.delete(turn.id);
+        throw error;
+      }
       // A transport error may follow provider acceptance. Keep an unobserved
       // attempt pending, and preserve an already observed terminal outcome.
       turn.execution.dispatch = "uncertain";
@@ -479,26 +498,29 @@ export class AgentHistoryRecorder {
   private begin(input: HistoryInput): ManagedHistoryTurn | undefined {
     try {
       while (this.turns.size >= this.maxTurns) {
-        const oldest = this.turns.values().next().value!;
-        if (oldest.outcome === "pending") {
-          oldest.execution.observation = "detached";
-          oldest.execution.stopReason = "history_observation_limit";
-          this.persist(oldest);
-        }
+        // Concurrent candidates can fill the budget before their admission
+        // promises settle. Never evict an active turn for a prompt that may be
+        // refused; drop only a completed or already detached observation.
+        const oldest = [...this.turns.values()].find(
+          (turn) => turn.execution.observation !== "active",
+        );
+        if (!oldest) break;
         this.turns.delete(oldest.id);
         this.activeIds = this.activeIds.filter((id) => id !== oldest.id);
       }
+      const observe = this.turns.size < this.maxTurns;
       const prompt = String(redactSensitiveData(input.prompt));
       const startedAt = Date.now();
       const execution: ManagedHistoryTurn["execution"] = {
         dispatch: "requested",
-        observation: "active",
+        observation: observe ? "active" : "detached",
         eventMode: this.eventMode,
         startedAt: new Date(startedAt).toISOString(),
         promptTruncated: prompt.length > this.maxPromptChars,
         responseTruncated: false,
         usageSource: "unavailable",
         usageIncomplete: false,
+        ...(!observe && { stopReason: "history_observation_limit" }),
       };
       const turn: ManagedHistoryTurn = {
         id: generateHistoryId(),
@@ -526,8 +548,10 @@ export class AgentHistoryRecorder {
         error: undefined,
         execution,
       };
-      this.turns.set(turn.id, turn);
-      this.activeIds.push(turn.id);
+      if (observe) {
+        this.turns.set(turn.id, turn);
+        this.activeIds.push(turn.id);
+      }
       this.persist(turn);
       return turn;
     } catch (error) {

@@ -589,41 +589,40 @@ describe("Idempotency Middleware", () => {
       expect(callCount).toBe(2);
     });
 
-    test.each([303, 408, 425, 429, 502, 503, 504])(
-      "HTTP %s does not permit repeating an admitted side effect",
-      async (status) => {
-        const effects: string[] = [];
-        const app = new Hono();
-        app.use("*", idempotencyMiddleware());
-        app.post("/jobs", () => {
-          const id = crypto.randomUUID();
-          effects.push(id);
-          return new Response(JSON.stringify({ id }), {
-            status,
-            headers: {
-              "Content-Type": "application/json",
-              Location: `/jobs/${id}`,
-            },
-          });
+    test.each([
+      303, 408, 425, 429, 502, 503, 504,
+    ])("HTTP %s does not permit repeating an admitted side effect", async (status) => {
+      const effects: string[] = [];
+      const app = new Hono();
+      app.use("*", idempotencyMiddleware());
+      app.post("/jobs", () => {
+        const id = crypto.randomUUID();
+        effects.push(id);
+        return new Response(JSON.stringify({ id }), {
+          status,
+          headers: {
+            "Content-Type": "application/json",
+            Location: `/jobs/${id}`,
+          },
         });
-        const request = {
-          method: "POST",
-          headers: { "Idempotency-Key": crypto.randomUUID() },
-        };
+      });
+      const request = {
+        method: "POST",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+      };
 
-        const first = await app.request("/jobs", request);
-        const replay = await app.request("/jobs", request);
+      const first = await app.request("/jobs", request);
+      const replay = await app.request("/jobs", request);
 
-        expect(first.status).toBe(status);
-        expect(replay.status).toBe(status);
-        expect(replay.headers.get("X-Idempotent-Replayed")).toBe("true");
-        expect(replay.headers.get("Location")).toBe(
-          first.headers.get("Location"),
-        );
-        expect(await replay.text()).toBe(await first.text());
-        expect(effects).toHaveLength(1);
-      },
-    );
+      expect(first.status).toBe(status);
+      expect(replay.status).toBe(status);
+      expect(replay.headers.get("X-Idempotent-Replayed")).toBe("true");
+      expect(replay.headers.get("Location")).toBe(
+        first.headers.get("Location"),
+      );
+      expect(await replay.text()).toBe(await first.text());
+      expect(effects).toHaveLength(1);
+    });
 
     test("concurrent duplicates receive the same failed result without redispatch", async () => {
       let callCount = 0;

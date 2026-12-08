@@ -13,6 +13,7 @@ import type { DriverOptions } from "../interface";
 import {
   type Agent,
   type AgentAccountBinding,
+  AgentBusyError,
   type AgentConfig,
   PartialAgentSpawnError,
   type SendResult,
@@ -440,7 +441,10 @@ export class AcpDriver extends BaseDriver {
     }
   }
 
-  private newAgent(config: AgentConfig, activityState: "idle" | "error"): Agent {
+  private newAgent(
+    config: AgentConfig,
+    activityState: "idle" | "error",
+  ): Agent {
     const now = new Date();
     return {
       id: config.id,
@@ -461,7 +465,7 @@ export class AcpDriver extends BaseDriver {
     // BaseDriver also permits waiting_input/stalled. A live ACP turn owns the
     // session until its response, even while waiting for a human decision.
     if (session.turn) {
-      throw new Error("Previous ACP prompt has not settled");
+      throw new AgentBusyError(agentId, "Previous ACP prompt has not settled");
     }
     return super.send(agentId, message);
   }
@@ -579,7 +583,8 @@ export class AcpDriver extends BaseDriver {
         this.releaseSession(session, "user_requested");
       })
       .finally(() => {
-        if (session.termination === termination) session.termination = undefined;
+        if (session.termination === termination)
+          session.termination = undefined;
       });
     session.termination = termination;
     return termination;
@@ -1162,7 +1167,10 @@ export class AcpDriver extends BaseDriver {
     const error = cause instanceof Error ? cause : new Error(String(cause));
     if (!session.failure) {
       session.failure = error;
-      if (!session.closing && this.sessions.get(session.config.id) === session) {
+      if (
+        !session.closing &&
+        this.sessions.get(session.config.id) === session
+      ) {
         this.updateState(session.config.id, { activityState: "error" });
         this.emitEvent(session.config.id, {
           type: "error",
