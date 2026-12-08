@@ -1856,6 +1856,7 @@ export function clearNotifications(): void {
   sqlite.query("DELETE FROM gateway_notifications").run();
   sqlite.query("DELETE FROM gateway_notification_digest_receipts").run();
   sqlite.query("DELETE FROM gateway_notification_source_receipts").run();
+  sqlite.query("DELETE FROM gateway_slo_notification_receipts").run();
 }
 
 /**

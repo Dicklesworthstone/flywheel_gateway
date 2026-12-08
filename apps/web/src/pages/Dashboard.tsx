@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { SafetyPosturePanel } from "../components/dashboard/SafetyPosturePanel";
+import { SloManagementPanel } from "../components/dashboard/SloManagementPanel";
 import { SnapshotSummaryPanel } from "../components/dashboard/SnapshotSummaryPanel";
 import { StatusPill, type Tone } from "../components/ui/StatusPill";
 import { useDashboardTelemetry } from "../hooks/useDashboardTelemetry";
@@ -290,6 +291,9 @@ export function DashboardPage() {
         >
           {replay === undefined ? missing : `${replay} events`}
         </MetricCard>
+      </section>
+      <section style={{ marginTop: "24px" }}>
+        <SloManagementPanel />
       </section>
       <section style={{ marginTop: "24px" }}>
         <SafetyPosturePanel />

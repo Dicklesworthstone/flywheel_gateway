@@ -311,8 +311,9 @@ export function generateScheduledNotificationDigests(
             sqlite
               .query(
                 `SELECT 1 FROM gateway_notification_digest_items i
-                 JOIN gateway_notification_source_receipts r ON r.notification_id = i.notification_id
                  WHERE i.recipient_id = ? AND i.digest_notification_id IS NULL AND i.created_at <= ?
+                   AND (EXISTS (SELECT 1 FROM gateway_notification_source_receipts r WHERE r.notification_id = i.notification_id)
+                     OR EXISTS (SELECT 1 FROM gateway_slo_notification_receipts r WHERE r.notification_id = i.notification_id))
                    AND ${eligible.sql} LIMIT 1`,
               )
               .get(

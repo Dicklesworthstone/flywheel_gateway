@@ -6,8 +6,47 @@ import type {
   Notification,
 } from "../models/notification";
 import { logger } from "./logger";
+import type { SloEvaluationStatus } from "./slo.service";
 
-type SourceKind = "approval" | "budget";
+type SourceKind = "approval" | "budget" | "slo";
+
+interface SloEventRow {
+  id: string;
+  episode_id: string;
+  state: "healthy" | "breached";
+  payload: string;
+}
+
+function sloNotification(
+  row: SloEventRow,
+  recipientId: string,
+): CreateNotificationRequest {
+  const status = JSON.parse(row.payload) as SloEvaluationStatus;
+  const breached = row.state === "breached";
+  return {
+    type: breached ? "slo.breached" : "slo.recovered",
+    category: "system",
+    priority: breached
+      ? (status.burnRate ?? 0) >= 2
+        ? "urgent"
+        : "high"
+      : "normal",
+    title: `${breached ? "SLO breached" : "SLO recovered"}: ${status.slo.name}`,
+    body: `${status.slo.target} (${status.source}): ${status.violationCount} of ${status.sampleCount} requests failed or exceeded ${status.slo.objectiveMs}ms in the ${status.slo.window} window. Error-budget burn is ${(status.burnRate ?? 0).toFixed(2)}x.`,
+    recipientId,
+    source: { type: "system", id: status.slo.id, name: "slo" },
+    link: "/",
+    metadata: {
+      sloId: status.slo.id,
+      episodeId: row.episode_id,
+      state: row.state,
+      sampleCount: status.sampleCount,
+      violationCount: status.violationCount,
+      burnRate: status.burnRate,
+      windowStart: status.windowStart,
+    },
+  };
+}
 
 interface ApprovalRow {
   id: string;
@@ -137,7 +176,9 @@ export function generateOperatorNotifications(options: {
       `DELETE FROM gateway_notification_digest_items
        WHERE digest_notification_id IS NULL AND notification_id IN (
          SELECT notification_id FROM gateway_notification_source_receipts
-         WHERE recipient_id NOT IN (SELECT value FROM json_each(?))
+         WHERE recipient_id NOT IN (SELECT value FROM json_each(?1))
+         UNION ALL SELECT notification_id FROM gateway_slo_notification_receipts
+         WHERE recipient_id NOT IN (SELECT value FROM json_each(?1))
        )`,
     )
     .run(JSON.stringify(recipients));
@@ -191,6 +232,14 @@ export function generateOperatorNotifications(options: {
             request: CreateNotificationRequest,
           ) => {
             const notification = options.persist(request, options.now);
+            if (kind === "slo") {
+              sqlite
+                .query(`INSERT INTO gateway_slo_notification_receipts
+                (event_id, recipient_id, notification_id, created_at) VALUES (?, ?, ?, ?)`)
+                .run(id, recipientId, notification.id, options.now.getTime());
+              result.push(notification);
+              return;
+            }
             sqlite
               .query(
                 `INSERT INTO gateway_notification_source_receipts
@@ -210,6 +259,18 @@ export function generateOperatorNotifications(options: {
             record("approval", row.id, approvalNotification(row, recipientId));
           for (const row of budgets)
             record("budget", row.id, budgetNotification(row, recipientId));
+          const sloEvents = sqlite
+            .query<SloEventRow, [string, number]>(
+              `SELECT e.id, e.episode_id, e.state, e.payload FROM gateway_slo_events e
+             JOIN gateway_slo_definitions d ON d.id = e.slo_id
+             WHERE d.revision = e.revision AND d.episode_id = e.episode_id AND d.alert_state = e.state
+               AND NOT EXISTS (SELECT 1 FROM gateway_slo_notification_receipts r
+                 WHERE r.event_id = e.id AND r.recipient_id = ?)
+             ORDER BY e.created_at, e.id LIMIT ?`,
+            )
+            .all(recipientId, limit);
+          for (const row of sloEvents)
+            record("slo", row.id, sloNotification(row, recipientId));
           return result;
         })
         .immediate();
@@ -240,7 +301,9 @@ export function operatorNotificationIsActionable(
       [string]
     >(
       `SELECT source_kind, source_id, recipient_id
-       FROM gateway_notification_source_receipts WHERE notification_id = ?`,
+       FROM gateway_notification_source_receipts WHERE notification_id = ?1
+       UNION ALL SELECT 'slo', event_id, recipient_id
+       FROM gateway_slo_notification_receipts WHERE notification_id = ?1 LIMIT 1`,
     )
     .get(notificationId);
   if (!receipt) {
@@ -257,6 +320,16 @@ export function operatorNotificationIsActionable(
   }
   if (!getOperatorNotificationRecipients().includes(receipt.recipient_id))
     return false;
+  if (receipt.source_kind === "slo") {
+    return Boolean(
+      sqlite
+        .query(`SELECT 1 FROM gateway_slo_events e
+      JOIN gateway_slo_definitions d ON d.id = e.slo_id
+      WHERE e.id = ? AND d.revision = e.revision
+        AND d.episode_id = e.episode_id AND d.alert_state = e.state`)
+        .get(receipt.source_id),
+    );
+  }
   const seconds = Math.floor(now.getTime() / 1000);
   if (receipt.source_kind === "approval") {
     return Boolean(

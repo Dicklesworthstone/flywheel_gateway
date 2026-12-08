@@ -2108,6 +2108,7 @@ export const fileReservations = sqliteTable(
 // ============================================================================
 
 export * from "./schema/alert-channels";
+export * from "./schema/slo";
 
 // An unresolved owner may have performed an external effect before a crash.
 // Only completed records receive an expiry and become eligible for reuse.

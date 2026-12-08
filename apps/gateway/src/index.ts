@@ -24,6 +24,7 @@ import { loggingMiddleware } from "./middleware/logging";
 import { maintenanceMiddleware } from "./middleware/maintenance";
 import { gatewayRateLimitMiddleware } from "./middleware/rate-limit";
 import { apiSecurityHeaders } from "./middleware/security-headers";
+import { sloMetricsMiddleware } from "./middleware/slo-metrics";
 import { routes } from "./routes";
 import { initializeAgentService } from "./services/agent";
 import { startAgentEvents } from "./services/agent-events";
@@ -108,6 +109,11 @@ import {
   stopCleanupJob as stopSafetyCleanupJob,
 } from "./services/safety.service";
 import {
+  closeSloMetrics,
+  startSloMonitor,
+  stopSloMonitor,
+} from "./services/slo.service";
+import {
   startCleanupJob as startWsEventLogCleanupJob,
   stopCleanupJob as stopWsEventLogCleanupJob,
 } from "./services/ws-event-log.service";
@@ -131,6 +137,7 @@ const app = new Hono();
 // Apply global middlewares
 app.use("*", correlationMiddleware());
 app.use("*", loggingMiddleware());
+app.use("*", sloMetricsMiddleware());
 app.use("*", apiSecurityHeaders());
 app.use("*", authMiddleware());
 app.use("*", gatewayRateLimitMiddleware());
@@ -186,6 +193,7 @@ export async function startGateway() {
   startHandoffCleanupJob();
   startWsEventLogCleanupJob();
   startEventDeliveryWorker();
+  startSloMonitor();
   startNotificationWorker();
   startAlertDeliveryWorker();
   startHeartbeat();
@@ -423,6 +431,7 @@ export async function startGateway() {
     });
     const notificationsStopped = stopNotificationWorker();
     const alertDeliveriesStopped = stopAlertDeliveryWorker();
+    stopSloMonitor();
     // Attach settlement handlers immediately, and keep waiting for every owner
     // if one cleanup fails while another still owns a subprocess.
     const backgroundStopped = Promise.allSettled([
@@ -498,6 +507,7 @@ export async function startGateway() {
 
     // If anything is still active, force-close remaining connections.
     await bunServer.stop(true);
+    closeSloMetrics();
 
     // Best-effort flush/shutdown of telemetry before exit (bounded).
     const remainingMs = Math.max(0, shutdownDeadlineAt - Date.now());

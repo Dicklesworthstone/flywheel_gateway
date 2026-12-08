@@ -725,6 +725,73 @@ structured tool output serialized as text; it does not search unrelated agent
 state events. This endpoint has no dependency on the separate manual indexing,
 tagging, or saved-search API.
 
+## Service Level Objectives
+
+The Dashboard's **Service level objectives** panel creates, edits and deletes
+latency and error-budget objectives. Gateway requests are measured automatically
+using the HTTP method and registered route template, such as `GET /agents/:agentId`.
+Use the observed-target selector to discover the exact template. Concrete IDs,
+query strings and unmatched paths are not cataloged. Latency measures the time
+until the response is produced; it does not measure a streaming body's lifetime.
+
+The following routes require administrator access when authentication is enabled.
+The web application accesses them through the `/api` proxy.
+
+| Endpoint | Behavior |
+|----------|----------|
+| `GET /slo` | List durable objective definitions. |
+| `POST /slo` | Create a definition, or update the definition specified by `id`. |
+| `DELETE /slo/:id` | Delete a definition and its measurement counters; returns 204. |
+| `GET /slo/targets` | Discover observed HTTP and synthetic targets with cumulative observation counts. |
+| `GET /slo/status` | Read rolling measurements, approximate percentiles, exact violation counts and budget state. |
+| `POST /slo/probes` | Submit a synthetic probe with `probeName`, `target`, `latencyMs` and `success`. |
+| `GET /slo/annotations` | List annotations, optionally filtered by `sloId`. |
+| `POST /slo/annotations` | Add an annotation with type `deployment`, `incident`, `config_change` or `note`; actor comes from authentication. |
+| `GET /slo/export` | Export status, annotations and recent synthetic probes without emitting alerts. |
+
+For example, create an HTTP objective with this `POST /slo` body:
+
+```json
+{
+  "name": "Agent details",
+  "source": "http",
+  "target": "GET /agents/:agentId",
+  "objectiveMs": 500,
+  "errorBudgetPercent": 1,
+  "window": "1h"
+}
+```
+
+Windows are `1h`, `6h` or `24h`. `source` defaults to `http`; use `synthetic` for
+probe targets. HTTP and synthetic measurements remain separate even when their
+target labels match. A violation is a response slower than the latency limit,
+an HTTP 5xx response, or a failed synthetic probe. A response exactly at the
+latency limit passes. Budget burn is the violation percentage divided by the
+allowed percentage; exceeding the budget triggers a breach.
+
+Measurements begin after creation. Changing the target, source, latency limit,
+budget or window starts a new revision and clears prior measurements. Renaming
+preserves them. Up to 100 objectives can be configured. The observed-target
+catalog is bounded to 512 entries; its counts are cumulative since `firstSeenAt`,
+not counts for an objective's rolling window.
+
+Status distinguishes `healthy`, `breached` and `no_data`. Empty windows have
+zero sample and violation counts and null percentiles, violation rate and burn
+rate; missing traffic does not demonstrate recovery. Percentiles use bounded
+histograms and are approximate upper estimates. Alert decisions use exact
+violation counts. Windows exclude the partial oldest minute, so coverage can
+be slightly shorter than the named window; `windowStart` gives the actual bound.
+
+Definitions, measurements, annotations and alert transitions persist in SQLite.
+A background monitor evaluates objectives every 30 seconds. Breach and recovery
+transitions feed the existing operator notification worker, inbox, digest and
+delivery channels. Reading status or exporting a snapshot never creates alerts.
+Alerts use the configured operator audience and notification preferences;
+authenticated deployments must set `GATEWAY_NOTIFICATION_RECIPIENTS`. Telemetry
+writes never wait behind another SQLite writer. If the database is busy, the
+gateway preserves the response and logs the dropped measurement as incomplete
+telemetry; collection resumes after contention clears.
+
 ## Health & Metrics
 
 ### Health Check

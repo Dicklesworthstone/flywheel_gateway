@@ -204,6 +204,13 @@
       "when": 1796619600000,
       "tag": "0028_fleet_sync_execution_receipts",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1796706000000,
+      "tag": "0029_live_slo_monitoring",
+      "breakpoints": true
     }
   ]
 }
