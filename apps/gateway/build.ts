@@ -2,19 +2,24 @@ import { cp } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 const dist = new URL("./dist/", import.meta.url);
-const result = await Bun.build({
-  entrypoints: [fileURLToPath(new URL("./src/server.ts", import.meta.url))],
-  outdir: fileURLToPath(dist),
-  naming: "index.js",
-  target: "bun",
-  // The SDK resolves its optional native executable relative to its own package.
-  // Keeping the import external preserves that location and packaged assets.
-  external: ["@anthropic-ai/claude-agent-sdk"],
-});
+for (const [entry, naming] of [
+  ["./src/server.ts", "index.js"],
+  ["./src/instance-backup-worker.ts", "instance-backup-worker.js"],
+] as const) {
+  const result = await Bun.build({
+    entrypoints: [fileURLToPath(new URL(entry, import.meta.url))],
+    outdir: fileURLToPath(dist),
+    naming,
+    target: "bun",
+    // The SDK resolves its optional native executable relative to its own package.
+    // Keeping the import external preserves that location and packaged assets.
+    external: ["@anthropic-ai/claude-agent-sdk"],
+  });
 
-if (!result.success) {
-  for (const message of result.logs) console.error(message);
-  process.exit(1);
+  if (!result.success) {
+    for (const message of result.logs) console.error(message);
+    process.exit(1);
+  }
 }
 
 // The bundled SQLite connection resolves this folder relative to dist/index.js.

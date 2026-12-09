@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { Buffer } from "node:buffer";
 import type { HandoffRecord } from "@flywheel/shared/types";
+import { quarantineBackupSchedule } from "./instance-backup-schedule";
 
 export interface StagedRecoveryQuarantine {
   quarantined: Record<string, number>;
@@ -133,6 +134,10 @@ export function quarantineStagedDatabase(
       "agents",
       "UPDATE agents SET status = 'failed' WHERE status NOT IN ('terminated', 'failed')",
     );
+    if (tables.has("gateway_kv_store")) {
+      const count = quarantineBackupSchedule(database);
+      if (count > 0) quarantined["instance_backup_schedule"] = count;
+    }
     if (tables.has("handoff_records")) {
       quarantined["handoff_records"] = quarantineHandoffs(database);
     }
@@ -324,6 +329,7 @@ export function quarantineStagedDatabase(
       "Restore agents explicitly from verified checkpoints; saved session IDs have been detached from external backends.",
       "Review historical handoff receipts and actual resource owners before creating a fresh offer. Open offers, interrupted transfers and outstanding fallback decisions have been quarantined.",
       "Review and re-enable pipeline triggers, schedules, runbooks, context automation, and alert channels individually.",
+      "Review the snapshot directory and available space before re-enabling scheduled instance snapshots.",
       "Webhook subscriptions are disabled. Review receiver effects before re-enabling subscriptions or explicitly redriving quarantined dead-letter deliveries; delivery IDs are preserved for receiver deduplication.",
       "Pending gateway event captures are quarantined. Review them through /events/capture before explicitly retrying or discarding them with an audit reason.",
       "Pending authorizations have been invalidated. Obtain new approval for any operation that still needs to run.",

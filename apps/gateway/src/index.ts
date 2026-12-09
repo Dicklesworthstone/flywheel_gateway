@@ -28,6 +28,7 @@ import { sloMetricsMiddleware } from "./middleware/slo-metrics";
 import { routes } from "./routes";
 import { dashboardDataSourceMiddleware } from "./routes/dashboards";
 import { initializeAgentService } from "./services/agent";
+import { startInstanceBackupScheduler, stopInstanceBackupScheduler } from "./services/instance-backup-scheduler.service";
 import { startAgentEvents } from "./services/agent-events";
 import {
   startAgentHealthScoreBroadcaster,
@@ -212,6 +213,7 @@ export async function startGateway() {
   startAgentHealthScoreBroadcaster();
   startRunbookScheduler();
   startContextAutomationScheduler();
+  startInstanceBackupScheduler();
   startPipelineScheduler(dispatchScheduledPipelines);
   startPipelineTriggers();
 
@@ -431,6 +433,7 @@ export async function startGateway() {
     const fleetSweepsStopped = stopFleetSweeps();
     const runbookStopped = stopRunbookScheduler();
     const contextAutomationStopped = stopContextAutomationScheduler();
+    const instanceBackupsStopped = stopInstanceBackupScheduler();
     const pipelineSchedulerStopped = stopPipelineScheduler();
     const pipelineTriggersStopped = stopPipelineTriggers();
     stopPipelineEventWorker();
@@ -446,6 +449,7 @@ export async function startGateway() {
       getJobService().stop(),
       runbookStopped,
       contextAutomationStopped,
+      instanceBackupsStopped,
       pipelineSchedulerStopped,
       pipelineTriggersStopped,
       eventDeliveryStopped,

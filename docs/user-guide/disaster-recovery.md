@@ -31,6 +31,12 @@ A successful response contains a ready manifest with the actual file size, SHA-2
 
 Creation uses SQLite's consistent snapshot operation, including committed WAL data, and validates both SQLite integrity and foreign keys before publishing the manifest. A failed integrity check or insufficient free space prevents a ready snapshot from being published.
 
+## Schedule instance snapshots
+
+Administrators can save a policy with `PUT /instance-backups/schedule` and a body such as `{"enabled":true,"intervalMinutes":1440}`. The schedule starts disabled. Intervals range from 15 minutes to 7 days. The first snapshot becomes due one interval after enabling the schedule. The gateway checks every 30 seconds while running. After downtime it captures one overdue snapshot and schedules the next interval from that attempt.
+
+`GET /instance-backups/schedule` reports the next due time, latest attempt and last successful backup ID. Scheduled snapshots use the same protected directory and verification as manual snapshots. Allow space for each snapshot. Administrators manage retention separately. Disabling the schedule prevents future attempts and lets any already claimed snapshot finish. A staged recovery starts with automatic instance snapshots disabled.
+
 ## Prepare a recovery
 
 Send an empty object to the chosen snapshot's restore endpoint:

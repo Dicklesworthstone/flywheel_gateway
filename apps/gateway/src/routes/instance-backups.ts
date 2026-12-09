@@ -4,6 +4,7 @@
  */
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import { sqlite } from "../db";
 import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { audit } from "../services/audit";
 import {
@@ -15,6 +16,11 @@ import {
   StageInstanceBackupSchema,
   stageInstanceBackup,
 } from "../services/instance-backup.service";
+import {
+  BackupSchedulePolicy,
+  getBackupSchedule,
+  updateBackupSchedule,
+} from "../services/instance-backup-schedule";
 import {
   sendCreated,
   sendError,
@@ -37,7 +43,7 @@ instanceBackups.onError((error, c) => {
 
 function recordBackupAudit(
   c: Context<{ Variables: { auth: AuthContext } }>,
-  action: "backup.create" | "backup.stage",
+  action: "backup.create" | "backup.stage" | "backup.schedule",
   resource: string,
   outcome: "success" | "failure",
   metadata: Record<string, unknown>,
@@ -65,6 +71,18 @@ instanceBackups.get("/", (c) => {
     return sendValidationError(c, transformZodError(parsed.error));
   const items = listInstanceBackups();
   return sendList(c, items, { total: items.length });
+});
+
+instanceBackups.get("/schedule", (c) =>
+  sendResource(c, "instance_backup_schedule", getBackupSchedule(sqlite)),
+);
+
+instanceBackups.put("/schedule", async (c) => {
+  const parsed = BackupSchedulePolicy.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return sendValidationError(c, transformZodError(parsed.error));
+  const schedule = updateBackupSchedule(sqlite, parsed.data);
+  recordBackupAudit(c, "backup.schedule", "instance", "success", parsed.data);
+  return sendResource(c, "instance_backup_schedule", schedule);
 });
 
 instanceBackups.get("/:id", (c) => {

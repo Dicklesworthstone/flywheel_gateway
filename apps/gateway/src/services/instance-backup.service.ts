@@ -459,6 +459,7 @@ export class InstanceBackupService {
   }
   create(
     input: z.input<typeof CreateInstanceBackupSchema>,
+    reservedId?: string,
   ): InstanceBackupManifest {
     const parsed = CreateInstanceBackupSchema.parse(input);
     verifyDatabase(this.options.database);
@@ -470,7 +471,7 @@ export class InstanceBackupService {
       page_size: number;
     };
     assertSpace(root, pageCount.page_count * pageSize.page_size);
-    const id = "bkp_" + ulid();
+    const id = reservedId === undefined ? "bkp_" + ulid() : BackupIdSchema.parse(reservedId);
     const directory = join(root, id);
     mkdirSync(directory, { mode: 0o700 });
     const snapshotPath = join(directory, "database.sqlite");
@@ -660,7 +661,7 @@ export class InstanceBackupService {
   }
 }
 
-function productionBackupService(): InstanceBackupService {
+export function productionBackupService(): InstanceBackupService {
   const main = (
     sqlite.query("PRAGMA database_list").all() as {
       name: string;

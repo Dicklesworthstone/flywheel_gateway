@@ -21,6 +21,7 @@ export type AuditAction =
   | "session.create"
   | "session.restore"
   | "backup.create"
+  | "backup.schedule"
   | "backup.stage"
   | "ws.replay"
   | "auth.login"
