@@ -111,6 +111,77 @@ afterEach(() => {
 });
 
 describe("Protected instance database snapshots and staged recovery", () => {
+  test("keeps the gateway responsive while a file-backed snapshot is created and staged", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flywheel-worker-roundtrip-"));
+    const route = new URL("../routes/instance-backups.ts", import.meta.url)
+      .pathname;
+    const db = new URL("../db/index.ts", import.meta.url).pathname;
+    const program = `
+      import { instanceBackups } from ${JSON.stringify(route)};
+      import { sqlite } from ${JSON.stringify(db)};
+      import { Database } from "bun:sqlite";
+      import { Hono } from "hono";
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("auth", { isAdmin: true }); await next(); });
+      app.route("/instance-backups", instanceBackups);
+      let ticks = 0;
+      const timer = setInterval(() => ticks++, 1);
+      async function post(path, body) {
+        const previous = ticks;
+        const response = await app.request(path, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        });
+        return { status: response.status, body: await response.json(), responsive: ticks > previous };
+      }
+      try {
+        sqlite.exec("CREATE TABLE worker_probe AS SELECT 'before' AS value");
+        const failed = await post("/instance-backups/bkp_01ARZ3NDEKTSV4RRFFQ69G5FAV/restore", {});
+        const backup = await post("/instance-backups", {scope:"instance", label:"Operator snapshot"});
+        if (backup.status !== 201) throw new Error(JSON.stringify(backup));
+        sqlite.exec("UPDATE worker_probe SET value = 'after'");
+        const stage = await post("/instance-backups/" + backup.body.data.id + "/restore", {});
+        if (stage.status !== 200) throw new Error(JSON.stringify(stage));
+        const restored = new Database(stage.body.data.databasePath, { readonly: true });
+        console.log(JSON.stringify({
+          failed: [failed.status, failed.body.error.details.code], createResponsive: backup.responsive,
+          stageResponsive: stage.responsive, original: sqlite.query("SELECT value FROM worker_probe").get().value,
+          copy: restored.query("SELECT value FROM worker_probe").get().value,
+          staged: stage.body.data.integrityVerified, activated: stage.body.data.activated,
+        }));
+        restored.close();
+      } finally { clearInterval(timer); }
+    `;
+    const child = Bun.spawn([process.execPath, "--eval", program], {
+      cwd: new URL("../..", import.meta.url).pathname,
+      env: {
+        ...process.env,
+        DB_FILE_NAME: join(directory, "gateway.db"),
+        GATEWAY_BACKUP_DIR: join(directory, "snapshots"),
+        DB_AUTO_MIGRATE: "true",
+        NODE_ENV: "production",
+        BUN_TEST: "0",
+        LOG_LEVEL: "silent",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [status, output, errors] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect({ status, errors }).toEqual({ status: 0, errors: "" });
+    expect(JSON.parse(output)).toEqual({
+      failed: [404, "BACKUP_NOT_FOUND"],
+      createResponsive: true,
+      stageResponsive: true,
+      original: "after",
+      copy: "before",
+      staged: true,
+      activated: false,
+    });
+  }, 20_000);
+
   test("a restored gateway cannot accept a copied offer or broadcast replacement offers on startup", async () => {
     const { service, database, backupDirectory } = fixture();
     const initiated = await initiateHandoff({

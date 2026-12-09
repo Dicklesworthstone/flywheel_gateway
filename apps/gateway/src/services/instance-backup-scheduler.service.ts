@@ -1,8 +1,8 @@
-import { fileURLToPath } from "node:url";
 import { sqlite } from "../db";
 import { productionBackupService } from "./instance-backup.service";
 import { backupScheduleNeedsWorker, runDueBackupSchedule } from "./instance-backup-schedule";
 import { logger } from "./logger";
+import { instanceBackupWorkerPath } from "./instance-backup-worker-client";
 
 let timer: ReturnType<typeof setInterval> | undefined;
 let activeWorker: Promise<void> | undefined;
@@ -15,11 +15,7 @@ async function dispatch(): Promise<void> {
   }
   // The dedicated child performs integrity checks, VACUUM and SHA-256 away
   // from the HTTP event loop. Competing children claim the interval in SQLite.
-  const path = new URL(
-    import.meta.url.endsWith(".ts") ? "../instance-backup-worker.ts" : "./instance-backup-worker.js",
-    import.meta.url,
-  );
-  const child = Bun.spawn([process.execPath, fileURLToPath(path)], {
+  const child = Bun.spawn([process.execPath, instanceBackupWorkerPath()], {
     env: { ...process.env, DB_FILE_NAME: sqlite.filename, DB_AUTO_MIGRATE: "false" },
     stdout: "ignore",
     stderr: "inherit",

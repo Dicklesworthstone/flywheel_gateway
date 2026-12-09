@@ -9,13 +9,12 @@ import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { audit } from "../services/audit";
 import {
   CreateInstanceBackupSchema,
-  createInstanceBackup,
   getInstanceBackup,
   InstanceBackupError,
   listInstanceBackups,
   StageInstanceBackupSchema,
-  stageInstanceBackup,
 } from "../services/instance-backup.service";
+import { runManualBackup } from "../services/instance-backup-worker-client";
 import {
   BackupSchedulePolicy,
   getBackupSchedule,
@@ -100,7 +99,7 @@ instanceBackups.post("/", async (c) => {
   if (!parsed.success)
     return sendValidationError(c, transformZodError(parsed.error));
   try {
-    const manifest = createInstanceBackup(parsed.data);
+    const manifest = await runManualBackup({ operation: "create", input: parsed.data });
     recordBackupAudit(c, "backup.create", manifest.id, "success", {
       snapshotBytes: manifest.snapshotBytes,
       checksumSha256: manifest.checksumSha256,
@@ -129,7 +128,7 @@ instanceBackups.post("/:id/restore", async (c) => {
   if (!parsed.success)
     return sendValidationError(c, transformZodError(parsed.error));
   try {
-    const result = stageInstanceBackup(id);
+    const result = await runManualBackup({ operation: "stage", backupId: id });
     recordBackupAudit(c, "backup.stage", id, "success", {
       stageId: result.stageId,
       activated: false,
