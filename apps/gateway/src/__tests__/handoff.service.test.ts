@@ -1173,6 +1173,9 @@ describe("Durable handoff fallback", () => {
     "verified",
     "paused",
     "resource",
+    "transferring",
+    "rolling_back",
+    "uncertain-resource",
     "unknown",
   ])("does not replay a failed transfer with unresolved evidence: %s", async (condition) => {
     const id = await offer();
@@ -1197,6 +1200,15 @@ describe("Durable handoff fallback", () => {
           resourceType: "reservation",
           resourceId: "still-owned",
           success: true,
+        },
+      ];
+    if (condition === "transferring" || condition === "rolling_back" || condition === "uncertain-resource")
+      record.transferReceipts = [
+        {
+          resourceType: "checkpoint",
+          resourceId: "in-flight",
+          success: false,
+          status: condition === "uncertain-resource" ? "uncertain" : condition,
         },
       ];
     const result = await failHandoff({
@@ -1404,6 +1416,62 @@ describe("Handoff resource transfer integration", () => {
       expect((await getReservation(id))?.agentId).toBe("receiver");
   });
 
+  test("journals reservation moves and compensation before each ownership change", async () => {
+    const reservation = await reserve();
+    const manifest = await buildResourceManifest("project-1", "source");
+    manifest.checkpoints.push({
+      checkpointId: "missing-after-reservations",
+      description: "Rollback the acquired reservations",
+      createdAt: new Date(),
+    });
+    const handoff = await prepareHandoff(manifest);
+    const changes: Array<[string | undefined, string]> = [];
+    const result = await transferResources(handoff, {
+      onJournal: () => {
+        const receipt = handoff.transferReceipts?.find((item) => item.resourceId === reservation.id);
+        const row = sqlite.query("SELECT agent_id FROM file_reservations WHERE id = ?")
+          .get(reservation.id) as { agent_id: string };
+        changes.push([receipt?.status, row.agent_id]);
+      },
+    });
+    expect(result.success).toBe(false);
+    expect(changes[0]).toEqual(["transferring", "source"]);
+    expect(changes).toContainEqual(["transferred", "receiver"]);
+    expect(changes).toContainEqual(["rolling_back", "receiver"]);
+    expect(changes.at(-1)).toEqual(["rolled_back", "source"]);
+    expect(result.transfers?.map((item) => item.status)).toEqual(["rolled_back", "failed"]);
+  });
+
+  test("a refused write-ahead receipt prevents any ownership move", async () => {
+    const reservation = await reserve();
+    const handoff = await prepareHandoff(await buildResourceManifest("project-1", "source"));
+    const result = await transferResources(handoff, {
+      onJournal: () => { throw new Error("record revision changed"); },
+    });
+    expect(result).toMatchObject({ success: false, transferredResources: 0 });
+    expect(result.error).toContain("record revision changed");
+    expect((await getReservation(reservation.id))?.agentId).toBe("source");
+  });
+
+  test("an interrupted compensation leaves an inspectable receipt and forbids replay", async () => {
+    const reservation = await reserve();
+    const handoff = await prepareHandoff(await buildResourceManifest("project-1", "source"));
+    const transfer = transferResources(handoff, {
+      onJournal: () => {
+        if (handoff.transferReceipts?.[0]?.status !== "transferring") {
+          throw new Error("handoff journal unavailable");
+        }
+      },
+    });
+    await expect(transfer).rejects.toThrow("handoff journal unavailable");
+    expect((await getReservation(reservation.id))?.agentId).toBe("receiver");
+    expect(handoff.transferReceipts?.[0]?.status).toBe("rolling_back");
+    const replay = await transferResources(handoff);
+    expect(replay.success).toBe(false);
+    expect(replay.error).toContain("already has a resource transfer journal");
+    expect((await getReservation(reservation.id))?.agentId).toBe("receiver");
+  });
+
   test("keeps the entire reservation group when one requested lease is missing", async () => {
     const reservation = structuredClone(await reserve());
     const manifest = await buildResourceManifest("project-1", "source");
@@ -1483,7 +1551,9 @@ describe("Handoff resource transfer integration", () => {
       },
     });
     expect(result.success).toBe(false);
-    expect(result.transferredResources).toBe(2);
+    expect(result.transferredResources).toBe(1);
+    expect(result.transfers?.find((item) => item.resourceId === first.id)?.status).toBe("transferred");
+    expect(result.transfers?.find((item) => item.resourceId === second.id)?.status).toBe("uncertain");
     expect(result.error).toContain("rollback failed");
     expect(result.failedResources).toContain(first.id);
     expect(result.failedResources).toContain(second.id);

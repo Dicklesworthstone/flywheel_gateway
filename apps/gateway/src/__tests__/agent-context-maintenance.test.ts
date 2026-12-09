@@ -136,6 +136,19 @@ async function runContextScenario(
           assert.equal(response.status, 201, JSON.stringify(body));
           return body.data.handoffId;
         };
+        // Fail the actual ownership write if its intent is absent in SQLite.
+        // A later snapshot or an in-memory progress callback cannot satisfy it.
+        const requireDurableOwnershipIntent = () => {
+          for (const table of ["file_reservations", "checkpoints"]) {
+            sqlite.exec("CREATE TEMP TRIGGER require_intent_" + table +
+              " BEFORE UPDATE OF agent_id ON " + table + " WHEN OLD.agent_id != NEW.agent_id AND NOT EXISTS (" +
+              "SELECT 1 FROM handoff_records AS h, json_each(h.record_json, '$.transferReceipts') AS j " +
+              "WHERE json_extract(j.value, '$.resourceId') = NEW.id AND (" +
+              "(h.source_agent_id = OLD.agent_id AND h.target_agent_id = NEW.agent_id AND json_extract(j.value, '$.status') = 'transferring') OR " +
+              "(h.source_agent_id = NEW.agent_id AND h.target_agent_id = OLD.agent_id AND json_extract(j.value, '$.status') = 'rolling_back'))) " +
+              "BEGIN SELECT RAISE(ABORT, 'Missing durable resource transfer intent'); END");
+          }
+        };
         const accept = (handoffId, receivingAgentId = "receiver") => handoffs.request("/" + handoffId + "/accept", {
           method: "POST", headers: { "content-type": "application/json" },
           body: JSON.stringify({ receivingAgentId }),
@@ -145,7 +158,7 @@ async function runContextScenario(
           assert.equal(response.status, 200);
           return (await response.json()).data;
         };
-        return { handoffs, create, accept, inspect, cancelHandoff, getHandoff, getReservation, reservation, checkpoint };
+        return { handoffs, create, accept, inspect, requireDurableOwnershipIntent, cancelHandoff, getHandoff, getReservation, reservation, checkpoint };
       };
       try {
         ${scenario}
@@ -1023,6 +1036,7 @@ test.each([
     await recoverAgent("receiver", "pause");
     const fixture = await createHttpHandoffFixture();
     const handoffId = await fixture.create();
+    fixture.requireDurableOwnershipIntent();
     const originalCapture = driver.captureCheckpointState.bind(driver);
     const originalImport = driver.applyCheckpoint.bind(driver);
     let injected = false;
@@ -1056,6 +1070,7 @@ test.each([
     assert.equal(saved.deliveryReceipt.sourcePaused, false);
     assert.equal(saved.deliveryReceipt.targetPaused, true);
     assert.equal(saved.transferProgress.transferredResources, 0);
+    assert.ok(fixture.getHandoff(handoffId).transferReceipts.every(item => item.status === "rolled_back"));
     if (${JSON.stringify(failure)} === "conflict") {
       assert.deepEqual((await capture()).toolState, { concurrentChange: "must survive" });
     }

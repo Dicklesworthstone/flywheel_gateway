@@ -367,6 +367,8 @@ export interface RespondHandoffResult {
  * Result of transferring resources.
  */
 export interface ResourceTransferReceipt {
+  /** Absent on older records. In-flight and uncertain moves require ownership review. */
+  status?: "transferring" | "transferred" | "failed" | "rolling_back" | "rolled_back" | "uncertain";
   resourceId: string;
   resourceType: string;
   success: boolean;

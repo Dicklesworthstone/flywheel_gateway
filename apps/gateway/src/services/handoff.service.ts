@@ -866,14 +866,32 @@ export async function acceptAndDeliverHandoff(
           Date.now() < current.request.expiresAt.getTime())
     );
   };
+  // A cancellation in another gateway may advance the row revision. Merge
+  // only this executor's evidence into that row, preserving its durable phase.
+  const ownedRecord = () => {
+    const current = getHandoff(handoff.id);
+    if (
+      !current ||
+      handoffOwners.get(handoff.id)?.id !== executor.id ||
+      current.acknowledgment?.receivingAgentId !== params.receivingAgentId
+    ) {
+      throw new AgentError(
+        "HANDOFF_STATE_CONFLICT",
+        "This gateway no longer owns the handoff transfer",
+      );
+    }
+    return current;
+  };
+  const journalResources = () => {
+    const current = ownedRecord();
+    if (handoff.transferReceipts) current.transferReceipts = handoff.transferReceipts;
+    if (handoff.transferProgress) current.transferProgress = handoff.transferProgress;
+    current.updatedAt = new Date();
+    persistHandoff(current);
+  };
   const recordReceipt = (receipt: HandoffDeliveryReceipt) => {
     if (!receiverClaimed) return;
-    const current = getHandoff(handoff.id);
-    if (!current)
-      throw new AgentError(
-        "HANDOFF_NOT_FOUND",
-        "The handoff record is unavailable",
-      );
+    const current = ownedRecord();
     current.deliveryReceipt = structuredClone(receipt);
     current.updatedAt = new Date();
     persistHandoff(current);
@@ -896,14 +914,9 @@ export async function acceptAndDeliverHandoff(
           controls.assertCurrent();
           const transferred = await transferResources(handoff, {
             assertCurrent: controls.assertCurrent,
-            onProgress: () => {
-              controls.assertCurrent();
-              handoff.updatedAt = new Date();
-              persistHandoff(handoff);
-            },
+            onJournal: journalResources,
           });
-          handoff.updatedAt = new Date();
-          persistHandoff(handoff);
+          journalResources();
           if (!transferred.success) {
             throw new AgentError(
               "HANDOFF_TRANSFER_FAILED",
@@ -944,24 +957,17 @@ export async function acceptAndDeliverHandoff(
               rollbackFailures = await rollbackTransfer(
                 handoff,
                 handoff.transferReceipts ?? [],
+                { onJournal: journalResources },
               );
               if (handoff.transferProgress) {
                 handoff.transferProgress.transferredResources = (
                   handoff.transferReceipts ?? []
                 ).filter((item) => item.success && !item.rolledBack).length;
               }
-              const current = getHandoff(handoff.id);
-              if (current) {
-                if (handoff.transferReceipts) {
-                  current.transferReceipts = handoff.transferReceipts;
-                }
-                if (handoff.transferProgress) {
-                  current.transferProgress = handoff.transferProgress;
-                }
-                addAuditEntry(current, "handoff_delivery_compensated", {
-                  rollbackFailures,
-                });
-              }
+              journalResources();
+              addAuditEntry(ownedRecord(), "handoff_delivery_compensated", {
+                rollbackFailures,
+              });
               if (rollbackFailures.length > 0) controls.retainPauses();
             } catch (rollbackError) {
               controls.retainPauses();
@@ -1171,7 +1177,13 @@ function unsafeFallbackReason(record: HandoffRecord): string | undefined {
     return "Context delivery or retained runtime pauses require operator review";
   }
   if (
-    record.transferReceipts?.some((item) => item.success && !item.rolledBack) ||
+    record.transferReceipts?.some(
+      (item) =>
+        (item.success && !item.rolledBack) ||
+        item.status === "transferring" ||
+        item.status === "rolling_back" ||
+        item.status === "uncertain",
+    ) ||
     (record.transferProgress?.transferredResources ?? 0) > 0
   ) {
     return "Resource ownership has not been fully restored to the source";
