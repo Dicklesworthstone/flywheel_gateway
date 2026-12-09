@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import type { GraphHandoff } from "../../hooks/useCollabGraph";
+import type { ConflictNode } from "../../hooks/useCollabGraph";
 import { useUiStore } from "../../stores/ui";
 import { CollaborationGraphPage } from "../CollaborationGraph";
 
@@ -16,6 +17,123 @@ const originalFetch = globalThis.fetch;
 afterEach(() => {
   cleanup();
   globalThis.fetch = originalFetch;
+});
+
+test("reviews all paths, requires fresh confirmation after a stale cycle, and recovers the receipt after an interrupted response", async () => {
+  useUiStore.getState().setMockMode(false);
+  const now = new Date().toISOString();
+  const projectId = "/work/circular";
+  const originalId = "reservation-cycle-" + "1".repeat(64);
+  const currentId = "reservation-cycle-" + "2".repeat(64);
+  const cycle: ConflictNode = {
+    id: originalId,
+    projectId,
+    conflictType: "deadlock",
+    involvedAgents: ["a", "b"],
+    severity: "critical",
+    involvedResources: ["one.ts", "two.ts"],
+    detectedAt: now,
+    waits: [
+      {
+        reservationId: "lease-a",
+        holderId: "a",
+        waiterId: "b",
+        patterns: ["one.ts", "more.ts"],
+        expiresAt: now,
+      },
+      {
+        reservationId: "lease-b",
+        holderId: "b",
+        waiterId: "a",
+        patterns: ["two.ts"],
+        expiresAt: now,
+      },
+    ],
+  };
+  let current: ConflictNode | null = cycle;
+  const writes: { path: string; body: unknown }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), "http://gateway.test").pathname;
+    if (path === "/api/collaboration/graph")
+      return Response.json({
+        data: {
+          projectIds: [projectId],
+          agents: [],
+          reservations: [],
+          edges: [],
+          conflicts: current ? [current] : [],
+          recentMessages: [],
+          stats: {
+            totalAgents: 0,
+            activeAgents: 0,
+            blockedAgents: 0,
+            totalReservations: 0,
+            activeConflicts: current ? 1 : 0,
+            messagesLast5m: 0,
+          },
+          lastUpdated: now,
+        },
+      });
+    if (init?.method === "POST") {
+      writes.push({ path, body: JSON.parse(String(init.body)) });
+      if (path.includes(originalId)) {
+        current = { ...cycle, id: currentId };
+        return Response.json(
+          { error: { message: "Reviewed leases have changed" } },
+          { status: 409 },
+        );
+      }
+      current = null;
+      if (writes.length === 2)
+        throw new TypeError("Connection lost before receipt");
+      return Response.json({
+        data: {
+          cycleId: currentId,
+          projectId,
+          reservationId: "lease-a",
+          holderId: "a",
+          released: true,
+          releasedAt: now,
+          releasedBy: "operator",
+        },
+      });
+    }
+    return Response.json({ data: null });
+  }) as typeof fetch;
+  const view = render(<CollaborationGraphPage />);
+  const panel = within(
+    await view.findByRole("region", { name: "Circular reservation waits" }),
+  );
+  expect(panel.getByText("more.ts")).toBeDefined();
+  fireEvent.click(
+    panel.getByRole("button", { name: "Review release of lease-a" }),
+  );
+  fireEvent.click(panel.getByRole("button", { name: "Cancel" }));
+  expect(writes).toEqual([]);
+  fireEvent.click(
+    panel.getByRole("button", { name: "Review release of lease-a" }),
+  );
+  fireEvent.click(panel.getByRole("button", { name: "Confirm release" }));
+  await panel.findByText("Reviewed leases have changed");
+  fireEvent.click(
+    await panel.findByRole("button", { name: "Review release of lease-a" }),
+  );
+  expect(writes).toHaveLength(1);
+  fireEvent.click(panel.getByRole("button", { name: "Confirm release" }));
+  const retry = await panel.findByRole("button", {
+    name: "Retry confirmed release of lease-a",
+  });
+  expect(writes).toHaveLength(2);
+  fireEvent.click(retry);
+  const status = await panel.findByRole("status");
+  expect(status.textContent).toContain("operator");
+  expect(status.textContent).toContain("lease-a");
+  expect(writes).toEqual(
+    [originalId, currentId, currentId].map((id) => ({
+      path: `/api/collaboration/graph/deadlocks/${id}/release`,
+      body: { projectId, reservationId: "lease-a", holderId: "a" },
+    })),
+  );
 });
 
 test("opens the right participant from the live queue and pages within the selected project", async () => {

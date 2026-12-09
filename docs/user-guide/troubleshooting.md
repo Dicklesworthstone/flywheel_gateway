@@ -2,6 +2,14 @@
 
 Common issues and their solutions.
 
+## Circular reservation waits
+
+Open **Collaboration Graph → Circular reservation waits** when agents are each waiting on leases held by others in the same project. The graph joins unresolved reservation requests to the current holders of live leases. A handoff can change which agents participate in a cycle.
+
+Review the affected paths with the holder. Once that agent can safely give up the entire lease, select **Review release** for its reservation ID and **Confirm release**. All paths listed under that lease become available. Waiting agents must retry their reservation requests. A change in ownership, expiration, or the wait cycle requires a fresh review.
+
+Administrators can take the same action with `POST /collaboration/graph/deadlocks/:id/release`. Use the cycle ID and the exact `projectId`, `reservationId`, and `holderId` from `GET /collaboration/graph`. The response records who released the lease and when. Retrying the same confirmed request returns its original receipt. HTTP 409 calls for refreshing the graph before selecting a lease again.
+
 ## Connection Issues
 
 ### "Unable to connect to server"

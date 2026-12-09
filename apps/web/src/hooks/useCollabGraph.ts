@@ -6,7 +6,11 @@
  * updates and view mode filtering.
  */
 
-import type { HandoffPhase } from "@flywheel/shared/types";
+import type {
+  DeadlockReleaseReceipt,
+  HandoffPhase,
+  ReservationWaitEvidence,
+} from "@flywheel/shared/types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWebSocket } from "../lib/websocket-context";
 import { useUiStore } from "../stores/ui";
@@ -63,6 +67,7 @@ export interface ConflictNode {
   severity: ConflictSeverity;
   detectedAt: string;
   resolution?: string;
+  waits?: ReservationWaitEvidence[];
 }
 
 export interface MessageEvent {
@@ -393,6 +398,15 @@ const mockGraphData: CollabGraphData = {
 
 const API_BASE = "/api/collaboration";
 
+export class GraphHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
 async function fetchAPI<T>(
   endpoint: string,
   options?: RequestInit,
@@ -411,8 +425,9 @@ async function fetchAPI<T>(
     const error = await response
       .json()
       .catch(() => ({ message: "Request failed" }));
-    throw new Error(
+    throw new GraphHttpError(
       error.error?.message || error.message || `HTTP ${response.status}`,
+      response.status,
     );
   }
 
@@ -532,6 +547,41 @@ export function fetchCollaborationHandoffs(
     `/graph/handoffs?${search}`,
     { signal },
   );
+}
+
+export type DeadlockRelease = Pick<
+  DeadlockReleaseReceipt,
+  "cycleId" | "projectId" | "reservationId" | "holderId"
+>;
+
+export async function releaseDeadlockLease(
+  action: DeadlockRelease,
+  signal: AbortSignal,
+) {
+  const { cycleId, ...lease } = action;
+  const receipt = await fetchAPI<DeadlockReleaseReceipt>(
+    `/graph/deadlocks/${encodeURIComponent(cycleId)}/release`,
+    {
+      method: "POST",
+      body: JSON.stringify(lease),
+      signal,
+    },
+  );
+  if (
+    !receipt ||
+    receipt.released !== true ||
+    receipt.cycleId !== cycleId ||
+    receipt.projectId !== lease.projectId ||
+    receipt.reservationId !== lease.reservationId ||
+    receipt.holderId !== lease.holderId ||
+    !receipt.releasedBy ||
+    !Number.isFinite(Date.parse(receipt.releasedAt))
+  ) {
+    throw new Error(
+      "The gateway did not confirm the selected reservation release.",
+    );
+  }
+  return receipt;
 }
 
 /**

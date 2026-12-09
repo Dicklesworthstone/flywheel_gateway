@@ -31,6 +31,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AgentMailPanel } from "../components/AgentMailPanel";
 import { CollaborationHandoffs } from "../components/CollaborationHandoffs";
+import { ReservationDeadlocks } from "../components/ReservationDeadlocks";
 import { Skeleton } from "../components/ui/Skeleton";
 import { StatusPill } from "../components/ui/StatusPill";
 import { Tooltip } from "../components/ui/Tooltip";
@@ -792,6 +793,9 @@ function ConflictDetailContent({
           ))}
         </div>
       </div>
+      {conflict.waits?.length ? (
+        <a href="#reservation-deadlocks">Review circular reservation waits</a>
+      ) : null}
       {conflict.resolution && (
         <div className="collab-detail__field">
           <div className="eyebrow">Suggested Resolution</div>
@@ -1148,6 +1152,13 @@ export function CollaborationGraphPage() {
         </div>
       </div>
 
+      {!mockMode && (
+        <ReservationDeadlocks
+          key={`deadlocks:${projectId}`}
+          conflicts={data?.conflicts ?? []}
+          onRefresh={refetch}
+        />
+      )}
       {!mockMode && data?.handoffs && (
         <CollaborationHandoffs
           key={`handoffs:${projectId}`}
