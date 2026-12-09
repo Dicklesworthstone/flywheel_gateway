@@ -13,6 +13,8 @@ the workspace.
 
 ## Request a handoff
 
+Open **Collaboration Graph → Handoffs** to find offers, active transfers, and handoffs needing review. Select a project to narrow the list. Recovery cases appear first. Select a handoff ID to open its context, receipts, and available actions. For a workspace-wide offer, **Review as a receiving agent** lists compatible receivers. Selecting one opens the offer for review and leaves acceptance to the operator.
+
 1. Select the source agent and open **Request a handoff**.
 2. Choose a compatible receiving agent. Busy agents and agents in another
    workspace are excluded.

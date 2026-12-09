@@ -6,6 +6,7 @@
  * updates and view mode filtering.
  */
 
+import type { HandoffPhase } from "@flywheel/shared/types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWebSocket } from "../lib/websocket-context";
 import { useUiStore } from "../stores/ui";
@@ -91,10 +92,27 @@ export interface GraphStats {
   totalReservations: number;
   activeConflicts: number;
   messagesLast5m: number;
+  pendingHandoffs?: number;
+  transferringHandoffs?: number;
+  handoffsNeedingReview?: number;
+}
+
+export interface GraphHandoff {
+  id: string;
+  projectId: string;
+  sourceAgentId: string;
+  targetAgentId: string | null;
+  state: "pending" | "transferring" | "needs_review";
+  phase: HandoffPhase;
+  deliveryStatus?: "not_applied" | "uncertain" | "verified";
+  expiresAt: string;
+  updatedAt: string;
 }
 
 export interface CollabGraphData {
   projectIds?: string[];
+  handoffs?: GraphHandoff[];
+  handoffNextCursor?: string;
   agents: AgentNode[];
   reservations: ReservationNode[];
   conflicts: ConflictNode[];
@@ -500,6 +518,19 @@ export function useCollabGraphData(
   return useQuery(
     projectId ? `/graph?projectId=${encodeURIComponent(projectId)}` : "/graph",
     mockGraphData,
+  );
+}
+
+export function fetchCollaborationHandoffs(
+  projectId: string,
+  cursor: string,
+  signal: AbortSignal,
+) {
+  const search = new URLSearchParams({ cursor });
+  if (projectId) search.set("projectId", projectId);
+  return fetchAPI<{ handoffs: GraphHandoff[]; nextCursor?: string }>(
+    `/graph/handoffs?${search}`,
+    { signal },
   );
 }
 

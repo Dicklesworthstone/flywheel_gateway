@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AgentMailPanel } from "../components/AgentMailPanel";
+import { CollaborationHandoffs } from "../components/CollaborationHandoffs";
 import { Skeleton } from "../components/ui/Skeleton";
 import { StatusPill } from "../components/ui/StatusPill";
 import { Tooltip } from "../components/ui/Tooltip";
@@ -207,6 +208,7 @@ function GraphVisualization({
       target: GraphPosition;
       type: string;
       animated: boolean;
+      label: string;
     }> = [];
 
     // Preserve project-qualified node identities and dependency edges from the
@@ -224,6 +226,10 @@ function GraphVisualization({
         target: target.position,
         type: edge.type,
         animated: edge.animated ?? false,
+        label:
+          edge.type === "handoff"
+            ? `Handoff · ${edge.label?.replaceAll("_", " ") ?? "pending"}`
+            : (edge.label ?? edge.type),
       });
     }
 
@@ -240,6 +246,8 @@ function GraphVisualization({
         return "var(--danger)";
       case "message":
         return "var(--primary)";
+      case "handoff":
+        return "var(--warning)";
       default:
         return "var(--border)";
     }
@@ -264,15 +272,19 @@ function GraphVisualization({
             x2={edge.target.x}
             y2={edge.target.y}
             stroke={getEdgeColor(edge.type)}
-            strokeWidth={2}
+            strokeWidth={edge.type === "handoff" ? 3 : 2}
             strokeDasharray={
-              edge.type === "waiting" || edge.type === "message"
+              edge.type === "waiting" ||
+              edge.type === "message" ||
+              (edge.type === "handoff" && edge.animated)
                 ? "5,5"
                 : undefined
             }
             opacity={0.6}
             className={edge.animated ? "collab-graph__edge--animated" : ""}
-          />
+          >
+            <title>{edge.label}</title>
+          </line>
         ))}
       </g>
 
@@ -521,6 +533,19 @@ function GraphLegend() {
             />
           </svg>
           <span>Message Flow</span>
+        </div>
+        <div className="collab-legend__item">
+          <svg width={24} height={12} aria-hidden="true">
+            <line
+              x1={0}
+              y1={6}
+              x2={24}
+              y2={6}
+              stroke="var(--warning)"
+              strokeWidth={3}
+            />
+          </svg>
+          <span>Agent Handoff</span>
         </div>
       </div>
     </div>
@@ -799,8 +824,6 @@ export function CollaborationGraphPage() {
   const [handoffStats, setHandoffStats] = useState<{
     totalHandoffs: number;
     completedHandoffs: number;
-    averageTransferTimeMs: number;
-    broadcastCount: number | null;
   } | null>(null);
 
   // Fetch graph data and lightweight stats
@@ -854,28 +877,14 @@ export function CollaborationGraphPage() {
         // Ignore if offline or mock mode
       });
 
-    Promise.all([
-      fetch("/api/handoffs/stats", request).then((r) =>
-        r.ok ? r.json() : null,
-      ),
-      projectId
-        ? fetch(
-            `/api/handoffs/broadcast/${encodeURIComponent(projectId)}`,
-            request,
-          ).then((r) => (r.ok ? r.json() : null))
-        : Promise.resolve(null),
-    ])
-      .then(([statsJson, broadcastJson]) => {
-        const s = statsJson?.data;
-        const b = Array.isArray(broadcastJson?.data)
-          ? broadcastJson.data.length
-          : null;
+    fetch("/api/handoffs/stats", request)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((json) => {
+        const s = json?.data;
         if (s && !controller.signal.aborted) {
           setHandoffStats({
             totalHandoffs: s.totalHandoffs ?? 0,
             completedHandoffs: s.completedHandoffs ?? 0,
-            averageTransferTimeMs: s.averageTransferTimeMs ?? 0,
-            broadcastCount: b,
           });
         }
       })
@@ -883,7 +892,7 @@ export function CollaborationGraphPage() {
         // Ignore if offline or mock mode
       });
     return () => controller.abort();
-  }, [mockMode, projectId]);
+  }, [mockMode]);
 
   // Selection state
   const { selectedNodeId, selectNode, clearSelection } = useGraphSelection();
@@ -971,12 +980,10 @@ export function CollaborationGraphPage() {
               Agent Mail: {mailHealth.status ?? "healthy"}
             </StatusPill>
           )}
-          {handoffStats && (
+          {!projectId && handoffStats && (
             <StatusPill tone="info">
               Handoffs (all projects): {handoffStats.completedHandoffs}/
               {handoffStats.totalHandoffs}
-              {handoffStats.broadcastCount !== null &&
-                ` (${handoffStats.broadcastCount} open in project)`}
             </StatusPill>
           )}
           {gitSyncStats && (
@@ -1141,6 +1148,15 @@ export function CollaborationGraphPage() {
         </div>
       </div>
 
+      {!mockMode && data?.handoffs && (
+        <CollaborationHandoffs
+          key={`handoffs:${projectId}`}
+          projectId={projectId}
+          snapshot={data.handoffs}
+          firstCursor={data.handoffNextCursor}
+          stats={data.stats}
+        />
+      )}
       <AgentMailPanel key={projectId} />
 
       {/* Styles */}
