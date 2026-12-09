@@ -50,6 +50,12 @@ function shellValue(value: string): string {
 interface BackupSchedule {
   enabled: boolean;
   intervalMinutes: number;
+  keepLastScheduled?: number | null;
+  lastRetention?: {
+    checkedAt: string;
+    removedCount: number;
+    error: string | null;
+  } | null;
   nextRunAt: string | null;
   lastSuccessfulBackupId: string | null;
   lastAttempt: {
@@ -78,6 +84,7 @@ function BackupScheduleSettings() {
   const client = useQueryClient();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [intervalValue, setIntervalValue] = useState<string | null>(null);
+  const [keepValue, setKeepValue] = useState<string | null>(null);
   const schedule = useQuery({
     queryKey: scheduleKey,
     queryFn: async ({ signal }) =>
@@ -86,7 +93,10 @@ function BackupScheduleSettings() {
   });
   const update = useMutation({
     mutationFn: async (
-      policy: Pick<BackupSchedule, "enabled" | "intervalMinutes">,
+      policy: Pick<
+        BackupSchedule,
+        "enabled" | "intervalMinutes" | "keepLastScheduled"
+      >,
     ) =>
       readSchedule(
         await fetch(scheduleUrl, {
@@ -100,16 +110,18 @@ function BackupScheduleSettings() {
       client.setQueryData(scheduleKey, saved);
       setEnabled(null);
       setIntervalValue(null);
+      setKeepValue(null);
     },
   });
   const policy = schedule.data;
   const latest = policy?.lastSuccessfulBackupId;
+  const lastCleanup = policy?.lastRetention?.checkedAt;
   useEffect(() => {
-    if (latest)
+    if (latest || lastCleanup)
       void client.invalidateQueries({
         queryKey: ["settings", "instance-backups", false],
       });
-  }, [client, latest]);
+  }, [client, latest, lastCleanup]);
 
   if (!policy) {
     if (schedule.error)
@@ -126,19 +138,34 @@ function BackupScheduleSettings() {
   const selected = enabled ?? policy.enabled;
   const minutes = intervalValue ?? String(policy.intervalMinutes);
   const intervalMinutes = Number(minutes);
+  const supportsRetention = policy.keepLastScheduled !== undefined;
+  const keepInput = keepValue ?? String(policy.keepLastScheduled ?? "");
+  const keepLastScheduled = keepInput === "" ? null : Number(keepInput);
+  const retentionChanged =
+    supportsRetention && keepLastScheduled !== policy.keepLastScheduled;
   const valid =
     Number.isInteger(intervalMinutes) &&
     intervalMinutes >= 15 &&
-    intervalMinutes <= 10080;
+    intervalMinutes <= 10080 &&
+    (keepLastScheduled === null ||
+      (Number.isInteger(keepLastScheduled) &&
+        keepLastScheduled >= 1 &&
+        keepLastScheduled <= 1000));
   const changed =
-    selected !== policy.enabled || intervalMinutes !== policy.intervalMinutes;
+    selected !== policy.enabled ||
+    intervalMinutes !== policy.intervalMinutes ||
+    retentionChanged;
 
   return (
     <form
       onSubmit={(event) => {
         event.preventDefault();
         if (changed && valid && !update.isPending)
-          update.mutate({ enabled: selected, intervalMinutes });
+          update.mutate({
+            enabled: selected,
+            intervalMinutes,
+            ...(retentionChanged && { keepLastScheduled }),
+          });
       }}
     >
       <fieldset disabled={update.isPending}>
@@ -163,13 +190,39 @@ function BackupScheduleSettings() {
             onChange={(event) => setIntervalValue(event.target.value)}
           />
         </label>
+        {supportsRetention && (
+          <>
+            <label>
+              Scheduled snapshots to keep
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                step={1}
+                value={keepInput}
+                placeholder="Keep all"
+                aria-describedby="scheduled-snapshot-retention-help"
+                onChange={(event) => setKeepValue(event.target.value)}
+              />
+            </label>
+            <p id="scheduled-snapshot-retention-help" className="muted">
+              Leave blank to keep all snapshots. With a limit, each verified
+              scheduled snapshot can remove older scheduled snapshots. Manual
+              snapshots and staged recoveries are kept.
+            </p>
+          </>
+        )}
         <button type="submit" disabled={!changed || !valid}>
           Save snapshot schedule
         </button>
-        <p>
-          Completed snapshots remain on disk until an administrator removes
-          them.
-        </p>
+        {policy.lastRetention && (
+          <p role={policy.lastRetention.error ? "alert" : "status"}>
+            Last snapshot cleanup ·{" "}
+            {new Date(policy.lastRetention.checkedAt).toLocaleString()} ·{" "}
+            {policy.lastRetention.removedCount} removed
+            {policy.lastRetention.error && ` · ${policy.lastRetention.error}`}
+          </p>
+        )}
         <p>
           {policy.enabled && policy.nextRunAt
             ? "Next snapshot " + new Date(policy.nextRunAt).toLocaleString()

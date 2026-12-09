@@ -108,7 +108,8 @@ function connect(
       requests.push(request);
       const handled = await handle(request);
       if (handled) return handled;
-      if (request.url === "/api/instance-backups/schedule") return response(backupSchedule);
+      if (request.url === "/api/instance-backups/schedule")
+        return response(backupSchedule);
       if (request.url === "/api/instance-backups") return response([snapshot]);
       if (request.url === "/api/backups/retention/policy")
         return response(retentionPolicy);
@@ -145,6 +146,55 @@ afterEach(() => {
 });
 
 describe("Settings instance snapshots and workspace archives", () => {
+  test("sets and clears scheduled retention and reports the confirmed cleanup", async () => {
+    let keep: number | null = null;
+    const writes: unknown[] = [];
+    connect(({ url, init }) => {
+      if (url !== "/api/instance-backups/schedule") return undefined;
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        keep = body.keepLastScheduled;
+      }
+      return response({
+        ...backupSchedule,
+        enabled: true,
+        keepLastScheduled: keep,
+        lastRetention: {
+          checkedAt: "2026-12-09T01:00:00Z",
+          removedCount: 2,
+          error: "One snapshot could not be verified",
+        },
+      });
+    });
+    const view = renderSettings();
+    const field = (await view.findByLabelText(
+      "Scheduled snapshots to keep",
+    )) as HTMLInputElement;
+    const save = view.getByRole("button", {
+      name: "Save snapshot schedule",
+    }) as HTMLButtonElement;
+    expect(field.value).toBe("");
+    expect(
+      (await view.findByText(/One snapshot could not be verified/)).textContent,
+    ).toContain("2 removed");
+    fireEvent.change(field, { target: { value: "0" } });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(field, { target: { value: "1001" } });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(field, { target: { value: "5" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(save.disabled).toBe(true));
+    expect(field.value).toBe("5");
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(save.disabled).toBe(true));
+    expect(writes).toEqual([
+      { enabled: true, intervalMinutes: 1440, keepLastScheduled: 5 },
+      { enabled: true, intervalMinutes: 1440, keepLastScheduled: null },
+    ]);
+  });
+
   test("saves a recurring snapshot interval and shows the confirmed backup receipt", async () => {
     const ready = {
       ...backupSchedule,
