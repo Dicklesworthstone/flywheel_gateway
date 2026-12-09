@@ -603,25 +603,40 @@ describe("Velocity Dashboard Routes (/velocity)", () => {
   beforeEach(() => {
     _clearAllReservations();
     delete process.env["JWT_SECRET"];
+    delete process.env["GATEWAY_ADMIN_KEY"];
+    sqlite.exec("SAVEPOINT velocity_dashboard_routes");
+    sqlite.exec("DELETE FROM history");
+    sqlite.exec("DELETE FROM handoff_records");
+    sqlite.exec("DELETE FROM br_mutation_events");
+    sqlite.exec("DELETE FROM scanner_scans");
+    sqlite.exec(
+      "DELETE FROM gateway_kv_store WHERE namespace LIKE 'context-packs:%'",
+    );
   });
 
   afterEach(() => {
+    sqlite.exec("ROLLBACK TO velocity_dashboard_routes");
+    sqlite.exec("RELEASE velocity_dashboard_routes");
     _clearAllReservations();
   });
 
-  it("GET /velocity/score returns computed score and component breakdown", async () => {
+  it("GET /velocity/score reports unavailable observations for an empty database", async () => {
     const app = createApp();
     const res = await app.request("/velocity/score?period=7d");
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.object).toBe("velocity_score");
     expect(body.data.period).toBe("7d");
-    expect(typeof body.data.overall_score).toBe("number");
-    expect(body.data.components.throughput_score).toBeGreaterThan(0);
-    expect(body.data.components.cycle_time_score).toBeGreaterThan(0);
-    expect(body.data.components.success_rate_score).toBeGreaterThan(0);
-    expect(body.data.components.learning_rate_score).toBeGreaterThan(0);
-    expect(body.data.components.collaboration_score).toBeGreaterThan(0);
+    expect(body.data.overall_score).toBeNull();
+    expect(Object.values(body.data.components)).toEqual([
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
+    expect(body.data.coverage.status).toBe("unavailable");
+    expect(body.data.evidence.completed_interactions).toBe(0);
   });
 
   it("GET /velocity/score rejects invalid period parameter", async () => {
@@ -649,19 +664,26 @@ describe("Velocity Dashboard Routes (/velocity)", () => {
     const learningRes = await app.request("/velocity/learning");
     expect(learningRes.status).toBe(200);
     const learningBody = await learningRes.json();
-    expect(learningBody.data.improvement_rate.overall).toBeGreaterThan(0);
+    expect(learningBody.data.improvement_rate.overall).toBeNull();
+    expect(learningBody.data.sample_size.current).toBe(0);
 
     const trendsRes = await app.request("/velocity/trends");
     expect(trendsRes.status).toBe(200);
     const trendsBody = await trendsRes.json();
-    expect(trendsBody.data.forecast_7d.expected_velocity).toBeGreaterThan(0);
+    expect(trendsBody.data.forecast_7d).toBeNull();
+    expect(trendsBody.data.confidence).toBeNull();
     expect(Array.isArray(trendsBody.data.recommendations)).toBe(true);
 
     const historyRes = await app.request("/velocity/history?period=30d");
     expect(historyRes.status).toBe(200);
     const historyBody = await historyRes.json();
     expect(historyBody.data.period).toBe("30d");
-    expect(historyBody.data.points.length).toBe(31);
+    expect(historyBody.data.points.length).toBe(30);
+    expect(
+      historyBody.data.points.every(
+        (point: { score: number | null }) => point.score === null,
+      ),
+    ).toBe(true);
   });
 });
 

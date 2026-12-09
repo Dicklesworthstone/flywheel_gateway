@@ -9,7 +9,6 @@
  * - Historical velocity comparison
  */
 
-import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
   AlertTriangle,
@@ -37,6 +36,7 @@ import {
   useTrendAnalysis,
   useVelocityHistory,
   useVelocityScore,
+  type VelocityCoverage,
   type VelocityPeriod,
   type VelocityTrend,
 } from "../hooks/useVelocity";
@@ -70,14 +70,20 @@ const tabs: Tab[] = [
 
 function formatDate(dateString: string): string {
   const date = new Date(dateString);
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  return date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
 }
 
-function formatPercent(value: number): string {
+function formatPercent(value: number | null): string {
+  if (value === null) return "Not measured";
   return `${Math.round(value * 100)}%`;
 }
 
-function formatDuration(seconds: number): string {
+function formatDuration(seconds: number | null): string {
+  if (seconds === null) return "Not measured";
   if (seconds < 60) return `${Math.round(seconds)}s`;
   if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
   return `${Math.round(seconds / 3600)}h`;
@@ -105,10 +111,89 @@ function getTrendColor(trend: VelocityTrend): string {
   }
 }
 
-function getScoreColor(score: number): string {
+function getScoreColor(score: number | null): string {
+  if (score === null) return "var(--muted)";
   if (score >= 80) return "var(--positive)";
   if (score >= 60) return "var(--warning)";
   return "var(--danger)";
+}
+
+function formatNumber(value: number | null): string {
+  return value === null ? "Not measured" : value.toLocaleString();
+}
+
+function formatChange(value: number | null, unit = "%"): string {
+  if (value === null) return "Insufficient data";
+  return `${value > 0 ? "+" : ""}${value.toFixed(1)}${unit}`;
+}
+
+function formatTrend(trend: VelocityTrend): string {
+  return trend === "insufficient_data" ? "Insufficient data" : trend;
+}
+
+function DataState({
+  loading,
+  error,
+  label,
+  retry,
+}: {
+  loading: boolean;
+  error: Error | null;
+  label: string;
+  retry: () => void;
+}) {
+  if (loading && !error) {
+    return (
+      <output className="loading-state">
+        <RefreshCw className="spin" size={24} />
+        <span>Loading {label}...</span>
+      </output>
+    );
+  }
+  return (
+    <div className="card" role="alert">
+      <h3>Could not load {label}</h3>
+      <p>{error?.message ?? "The gateway returned no measurements."}</p>
+      <button type="button" className="btn btn--secondary" onClick={retry}>
+        Retry
+      </button>
+    </div>
+  );
+}
+
+function MeasurementNotes({ notes }: { notes: string[] }) {
+  if (notes.length === 0) return null;
+  return (
+    <ul className="muted" style={{ margin: "8px 0", paddingLeft: "20px" }}>
+      {notes.map((note) => (
+        <li key={note}>{note}</li>
+      ))}
+    </ul>
+  );
+}
+
+function CoverageSummary({ coverage }: { coverage: VelocityCoverage }) {
+  return (
+    <section className="card" aria-label="Measurement coverage">
+      <h3>Measurement coverage: {formatPercent(coverage.available_weight)}</h3>
+      <p className="muted">
+        The composite uses available measurements with their weights
+        renormalized. Missing components are shown as not measured. Trend
+        comparisons use the same components in both periods (
+        {formatPercent(coverage.comparison_weight)} of planned weight).
+      </p>
+      {coverage.baseline ? (
+        <p className="muted">
+          Baseline: {formatDate(coverage.baseline.start)}–
+          {formatDate(coverage.baseline.end)} UTC
+          {coverage.baseline.mature ? " (complete)" : " (still collecting)"}.
+        </p>
+      ) : (
+        <p className="muted">A historical baseline is not yet available.</p>
+      )}
+      <MeasurementNotes notes={coverage.notes} />
+    </section>
+  );
 }
 
 function getRecommendationIcon(type: TrendRecommendation["type"]) {
@@ -127,11 +212,10 @@ function getRecommendationIcon(type: TrendRecommendation["type"]) {
 // ============================================================================
 
 interface VelocityGaugeProps {
-  score: number;
+  score: number | null;
   trend: VelocityTrend;
-  trendMagnitude: number;
+  trendMagnitude: number | null;
   period: VelocityPeriod;
-  onPeriodChange: (period: VelocityPeriod) => void;
 }
 
 function VelocityGauge({
@@ -139,31 +223,12 @@ function VelocityGauge({
   trend,
   trendMagnitude,
   period,
-  onPeriodChange,
 }: VelocityGaugeProps) {
   const circumference = 2 * Math.PI * 90;
-  const strokeDashoffset = circumference - (score / 100) * circumference;
+  const strokeDashoffset = circumference - ((score ?? 0) / 100) * circumference;
 
   return (
     <div className="card" style={{ textAlign: "center", padding: "32px" }}>
-      <div
-        className="card__header"
-        style={{ justifyContent: "center", marginBottom: "24px" }}
-      >
-        <div style={{ display: "flex", gap: "8px" }}>
-          {(["24h", "7d", "30d"] as VelocityPeriod[]).map((p) => (
-            <button
-              type="button"
-              key={p}
-              className={`btn btn--sm ${period === p ? "btn--primary" : "btn--secondary"}`}
-              onClick={() => onPeriodChange(p)}
-            >
-              {p}
-            </button>
-          ))}
-        </div>
-      </div>
-
       <div
         style={{
           position: "relative",
@@ -208,12 +273,12 @@ function VelocityGauge({
         >
           <div
             style={{
-              fontSize: "48px",
+              fontSize: score === null ? "24px" : "48px",
               fontWeight: 700,
               color: getScoreColor(score),
             }}
           >
-            {score}
+            {score ?? "Not measured"}
           </div>
           <div className="muted">Velocity Score</div>
         </div>
@@ -230,8 +295,7 @@ function VelocityGauge({
       >
         {getTrendIcon(trend)}
         <span style={{ color: getTrendColor(trend), fontWeight: 600 }}>
-          {trend === "accelerating" ? "+" : trend === "decelerating" ? "-" : ""}
-          {trendMagnitude.toFixed(1)}%
+          {formatChange(trendMagnitude)}
         </span>
         <span className="muted">vs previous {period}</span>
       </div>
@@ -245,7 +309,7 @@ function VelocityGauge({
 
 interface ComponentScoreCardProps {
   label: string;
-  score: number;
+  score: number | null;
   weight: string;
   icon: React.ReactNode;
 }
@@ -263,8 +327,8 @@ function ComponentScoreCard({
         {icon}
       </div>
       <div style={{ display: "flex", alignItems: "baseline", gap: "8px" }}>
-        <span className="metric">{score}</span>
-        <span className="muted">/ 100</span>
+        <span className="metric">{score ?? "Not measured"}</span>
+        {score !== null && <span className="muted">/ 100</span>}
       </div>
       <div
         style={{
@@ -277,7 +341,7 @@ function ComponentScoreCard({
         <div
           style={{
             height: "100%",
-            width: `${score}%`,
+            width: `${score ?? 0}%`,
             backgroundColor: getScoreColor(score),
             borderRadius: "2px",
             transition: "width 0.3s ease-out",
@@ -295,17 +359,24 @@ function ComponentScoreCard({
 // Overview Tab
 // ============================================================================
 
-function OverviewTab() {
-  const [period, setPeriod] = useState<VelocityPeriod>("24h");
-  const { data: velocityScore, isLoading } = useVelocityScore(period);
-  const { data: trendData } = useTrendAnalysis();
+function OverviewTab({ period }: { period: VelocityPeriod }) {
+  const {
+    data: velocityScore,
+    isLoading,
+    error,
+    refetch,
+  } = useVelocityScore(period);
+  const trends = useTrendAnalysis(period);
+  const trendData = trends.data;
 
-  if (isLoading || !velocityScore) {
+  if (error || isLoading || !velocityScore) {
     return (
-      <div className="loading-state">
-        <RefreshCw className="spin" size={24} />
-        <span>Loading velocity data...</span>
-      </div>
+      <DataState
+        loading={isLoading}
+        error={error}
+        label="velocity data"
+        retry={refetch}
+      />
     );
   }
 
@@ -314,14 +385,18 @@ function OverviewTab() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
       <div
-        style={{ display: "grid", gridTemplateColumns: "1fr 2fr", gap: "24px" }}
+        style={{
+          display: "grid",
+          gridTemplateColumns:
+            "repeat(auto-fit, minmax(min(100%, 280px), 1fr))",
+          gap: "24px",
+        }}
       >
         <VelocityGauge
           score={velocityScore.overall_score}
           trend={velocityScore.trend}
           trendMagnitude={velocityScore.trend_magnitude}
           period={period}
-          onPeriodChange={setPeriod}
         />
 
         <div className="card">
@@ -331,7 +406,7 @@ function OverviewTab() {
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(3, 1fr)",
+              gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
               gap: "16px",
               marginTop: "16px",
             }}
@@ -370,6 +445,55 @@ function OverviewTab() {
         </div>
       </div>
 
+      <CoverageSummary coverage={velocityScore.coverage} />
+      <div className="card">
+        <h3>Observed activity</h3>
+        <p className="muted">
+          {velocityScore.evidence.window_start} to{" "}
+          {velocityScore.evidence.window_end} (UTC). Interaction results are
+          counted when they complete.
+        </p>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+            gap: "16px",
+          }}
+        >
+          <div>
+            <div className="eyebrow">Completed interactions</div>
+            <div className="metric">
+              {formatNumber(velocityScore.evidence.completed_interactions)}
+            </div>
+          </div>
+          <div>
+            <div className="eyebrow">Successful interactions</div>
+            <div className="metric">
+              {formatNumber(velocityScore.evidence.successful_interactions)}
+            </div>
+          </div>
+          <div>
+            <div className="eyebrow">Success rate</div>
+            <div className="metric">
+              {formatPercent(velocityScore.evidence.success_rate)}
+            </div>
+          </div>
+          <div>
+            <div className="eyebrow">Completed handoffs</div>
+            <div className="metric">
+              {formatNumber(velocityScore.evidence.completed_handoffs)}
+            </div>
+          </div>
+        </div>
+      </div>
+      {trends.error && (
+        <DataState
+          loading={false}
+          error={trends.error}
+          label="recommendations"
+          retry={trends.refetch}
+        />
+      )}
       {trendData && trendData.recommendations.length > 0 && (
         <div className="card">
           <div className="card__header">
@@ -425,7 +549,7 @@ function OverviewTab() {
 interface StageCardProps {
   name: string;
   icon: React.ReactNode;
-  metrics: { label: string; value: string; score?: number }[];
+  metrics: { label: string; value: string; score?: number | null }[];
   color: string;
 }
 
@@ -449,7 +573,7 @@ function StageCard({ name, icon, metrics, color }: StageCardProps) {
               style={{
                 fontWeight: 600,
                 color:
-                  m.score !== undefined
+                  m.score !== undefined && m.score !== null
                     ? getScoreColor(m.score * 100)
                     : undefined,
               }}
@@ -467,15 +591,22 @@ function StageCard({ name, icon, metrics, color }: StageCardProps) {
 // Stages Tab
 // ============================================================================
 
-function StagesTab() {
-  const { data: stageMetrics, isLoading } = useStageMetrics();
+function StagesTab({ period }: { period: VelocityPeriod }) {
+  const {
+    data: stageMetrics,
+    isLoading,
+    error,
+    refetch,
+  } = useStageMetrics(period);
 
-  if (isLoading || !stageMetrics) {
+  if (error || isLoading || !stageMetrics) {
     return (
-      <div className="loading-state">
-        <RefreshCw className="spin" size={24} />
-        <span>Loading stage metrics...</span>
-      </div>
+      <DataState
+        loading={isLoading}
+        error={error}
+        label="stage metrics"
+        retry={refetch}
+      />
     );
   }
 
@@ -483,34 +614,39 @@ function StagesTab() {
     <div
       style={{
         display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))",
         gap: "16px",
       }}
     >
+      <div className="card" style={{ gridColumn: "1 / -1" }}>
+        <h3>Recorded stage activity</h3>
+        <p className="muted">
+          {stageMetrics.window_start} to {stageMetrics.window_end} (UTC).
+        </p>
+        <MeasurementNotes notes={stageMetrics.notes} />
+      </div>
       <StageCard
         name="Plan"
         icon={<Target size={20} />}
         color="var(--primary)"
         metrics={[
           {
-            label: "Avg Duration",
+            label: "Recorded bead changes",
+            value: formatNumber(stageMetrics.plan.recorded_changes),
+          },
+          {
+            label: "Beads created",
+            value: formatNumber(stageMetrics.plan.beads_created),
+          },
+          {
+            label: "Beads closed",
+            value: formatNumber(stageMetrics.plan.beads_closed),
+          },
+          {
+            label: "Planning duration",
             value: formatDuration(
               stageMetrics.plan.avg_planning_duration_seconds,
             ),
-          },
-          {
-            label: "Quality Score",
-            value: `${stageMetrics.plan.plan_quality_score}`,
-            score: stageMetrics.plan.plan_quality_score / 100,
-          },
-          {
-            label: "Revision Rate",
-            value: formatPercent(stageMetrics.plan.plan_revision_rate),
-          },
-          {
-            label: "Estimation Accuracy",
-            value: formatPercent(stageMetrics.plan.estimation_accuracy),
-            score: stageMetrics.plan.estimation_accuracy,
           },
         ]}
       />
@@ -520,30 +656,19 @@ function StagesTab() {
         color="var(--info)"
         metrics={[
           {
-            label: "Avg Duration",
+            label: "Completed handoffs",
+            value: formatNumber(stageMetrics.coordinate.completed_handoffs),
+          },
+          {
+            label: "Handoff success rate",
+            value: formatPercent(stageMetrics.coordinate.handoff_success_rate),
+            score: stageMetrics.coordinate.handoff_success_rate,
+          },
+          {
+            label: "Avg handoff duration",
             value: formatDuration(
               stageMetrics.coordinate.avg_coordination_duration_seconds,
             ),
-          },
-          {
-            label: "Assignment Efficiency",
-            value: formatPercent(
-              stageMetrics.coordinate.agent_assignment_efficiency,
-            ),
-            score: stageMetrics.coordinate.agent_assignment_efficiency,
-          },
-          {
-            label: "Contention Rate",
-            value: formatPercent(
-              stageMetrics.coordinate.resource_contention_rate,
-            ),
-          },
-          {
-            label: "Parallel Ratio",
-            value: formatPercent(
-              stageMetrics.coordinate.parallel_execution_ratio,
-            ),
-            score: stageMetrics.coordinate.parallel_execution_ratio,
           },
         ]}
       />
@@ -553,24 +678,23 @@ function StagesTab() {
         color="var(--warning)"
         metrics={[
           {
-            label: "Avg Duration",
+            label: "Completed interactions",
+            value: formatNumber(stageMetrics.execute.completed_interactions),
+          },
+          {
+            label: "Interaction success rate",
+            value: formatPercent(stageMetrics.execute.interaction_success_rate),
+            score: stageMetrics.execute.interaction_success_rate,
+          },
+          {
+            label: "Avg successful duration",
             value: formatDuration(
               stageMetrics.execute.avg_execution_duration_seconds,
             ),
           },
           {
-            label: "Tool Success Rate",
-            value: formatPercent(stageMetrics.execute.tool_call_success_rate),
-            score: stageMetrics.execute.tool_call_success_rate,
-          },
-          {
             label: "Retry Rate",
             value: formatPercent(stageMetrics.execute.retry_rate),
-          },
-          {
-            label: "Efficiency",
-            value: formatPercent(stageMetrics.execute.execution_efficiency),
-            score: stageMetrics.execute.execution_efficiency,
           },
         ]}
       />
@@ -580,22 +704,24 @@ function StagesTab() {
         color="var(--positive)"
         metrics={[
           {
-            label: "Avg Duration",
+            label: "Completed scans",
+            value: formatNumber(stageMetrics.scan.completed_scans),
+          },
+          {
+            label: "Files scanned",
+            value: formatNumber(stageMetrics.scan.files_scanned),
+          },
+          {
+            label: "Findings reported",
+            value: formatNumber(stageMetrics.scan.findings_reported),
+          },
+          {
+            label: "Avg scan duration",
             value: formatDuration(stageMetrics.scan.avg_scan_duration_seconds),
           },
           {
             label: "Files/Second",
-            value: stageMetrics.scan.files_scanned_per_second.toLocaleString(),
-          },
-          {
-            label: "Detection Rate",
-            value: formatPercent(stageMetrics.scan.issue_detection_rate),
-            score: stageMetrics.scan.issue_detection_rate,
-          },
-          {
-            label: "Coverage",
-            value: formatPercent(stageMetrics.scan.scan_coverage_percent / 100),
-            score: stageMetrics.scan.scan_coverage_percent / 100,
+            value: formatNumber(stageMetrics.scan.files_scanned_per_second),
           },
         ]}
       />
@@ -605,29 +731,22 @@ function StagesTab() {
         color="var(--danger)"
         metrics={[
           {
-            label: "Avg Duration",
+            label: "Context packs created",
+            value: formatNumber(stageMetrics.remember.context_packs_created),
+          },
+          {
+            label: "Avg context pack build",
             value: formatDuration(
-              stageMetrics.remember.avg_remember_duration_seconds,
+              stageMetrics.remember.context_pack_build_seconds,
             ),
           },
           {
-            label: "Entries Created",
-            value:
-              stageMetrics.remember.knowledge_entries_created.toLocaleString(),
+            label: "Packs using memory",
+            value: formatPercent(stageMetrics.remember.memory_pack_rate),
           },
           {
-            label: "Retrieval Hit Rate",
-            value: formatPercent(
-              stageMetrics.remember.knowledge_retrieval_hit_rate,
-            ),
-            score: stageMetrics.remember.knowledge_retrieval_hit_rate,
-          },
-          {
-            label: "Cross-Agent Sharing",
-            value: formatPercent(
-              stageMetrics.remember.cross_agent_sharing_rate,
-            ),
-            score: stageMetrics.remember.cross_agent_sharing_rate,
+            label: "Context pack references",
+            value: formatPercent(stageMetrics.remember.context_attachment_rate),
           },
         ]}
       />
@@ -639,82 +758,117 @@ function StagesTab() {
 // Learning Tab
 // ============================================================================
 
-function LearningTab() {
-  const { data: learningMetrics, isLoading } = useLearningMetrics();
+function LearningTab({ period }: { period: VelocityPeriod }) {
+  const {
+    data: learningMetrics,
+    isLoading,
+    error,
+    refetch,
+  } = useLearningMetrics(period);
 
-  if (isLoading || !learningMetrics) {
+  if (error || isLoading || !learningMetrics) {
     return (
-      <div className="loading-state">
-        <RefreshCw className="spin" size={24} />
-        <span>Loading learning metrics...</span>
-      </div>
+      <DataState
+        loading={isLoading}
+        error={error}
+        label="learning metrics"
+        retry={refetch}
+      />
     );
   }
 
   const { improvement_rate, knowledge_reuse, error_reduction } =
     learningMetrics;
+  const errorChange = error_reduction.overall_error_rate_trend;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
+      <div className="card">
+        <h3>Comparison evidence</h3>
+        <p className="muted">
+          Current: {learningMetrics.period.start} to{" "}
+          {learningMetrics.period.end} (UTC).
+        </p>
+        <p className="muted">
+          Previous: {learningMetrics.comparison_period.start} to{" "}
+          {learningMetrics.comparison_period.end} (UTC).
+        </p>
+        <p>
+          Completed interactions: {learningMetrics.sample_size.current} current,{" "}
+          {learningMetrics.sample_size.previous} previous. Each comparison
+          requires at least {learningMetrics.sample_size.minimum} qualifying
+          samples in each period.
+        </p>
+        <MeasurementNotes notes={learningMetrics.notes} />
+      </div>
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(3, 1fr)",
+          gridTemplateColumns:
+            "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
           gap: "16px",
         }}
       >
         <div className="card" style={{ textAlign: "center", padding: "24px" }}>
-          <div className="eyebrow">Overall Improvement</div>
+          <div className="eyebrow">Successful duration improvement</div>
           <div
             className="metric"
             style={{
               color:
-                improvement_rate.overall > 0
-                  ? "var(--positive)"
-                  : "var(--danger)",
+                improvement_rate.overall === null ||
+                improvement_rate.overall === 0
+                  ? "var(--muted)"
+                  : improvement_rate.overall > 0
+                    ? "var(--positive)"
+                    : "var(--danger)",
             }}
           >
-            {improvement_rate.overall > 0 ? "+" : ""}
-            {improvement_rate.overall.toFixed(1)}%
-          </div>
-          <div className="muted">per week</div>
-        </div>
-        <div className="card" style={{ textAlign: "center", padding: "24px" }}>
-          <div className="eyebrow">Cache Hit Rate</div>
-          <div
-            className="metric"
-            style={{
-              color: getScoreColor(knowledge_reuse.cache_hit_rate * 100),
-            }}
-          >
-            {formatPercent(knowledge_reuse.cache_hit_rate)}
-          </div>
-          <div className="muted">knowledge reuse</div>
-        </div>
-        <div className="card" style={{ textAlign: "center", padding: "24px" }}>
-          <div className="eyebrow">Error Rate Trend</div>
-          <div
-            className="metric"
-            style={{
-              color:
-                error_reduction.overall_error_rate_trend < 0
-                  ? "var(--positive)"
-                  : "var(--danger)",
-            }}
-          >
-            {error_reduction.overall_error_rate_trend > 0 ? "+" : ""}
-            {(error_reduction.overall_error_rate_trend * 100).toFixed(1)}%
+            {formatChange(improvement_rate.overall)}
           </div>
           <div className="muted">
-            {error_reduction.overall_error_rate_trend < 0
-              ? "improving"
-              : "declining"}
+            Reduction in mean duration vs previous {period}
+          </div>
+        </div>
+        <div className="card" style={{ textAlign: "center", padding: "24px" }}>
+          <div className="eyebrow">Context pack references</div>
+          <div className="metric">
+            {formatPercent(knowledge_reuse.context_attachment_rate)}
+          </div>
+          <div className="muted">
+            Recorded references among completed attempts
+          </div>
+        </div>
+        <div className="card" style={{ textAlign: "center", padding: "24px" }}>
+          <div className="eyebrow">Failure rate change</div>
+          <div
+            className="metric"
+            style={{
+              color:
+                errorChange === null || errorChange === 0
+                  ? "var(--muted)"
+                  : errorChange < 0
+                    ? "var(--positive)"
+                    : "var(--danger)",
+            }}
+          >
+            {formatChange(
+              errorChange === null ? null : errorChange * 100,
+              " pp",
+            )}
+          </div>
+          <div className="muted">
+            Percentage points vs previous {period}; lower is better
           </div>
         </div>
       </div>
 
       <div
-        style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "24px" }}
+        style={{
+          display: "grid",
+          gridTemplateColumns:
+            "repeat(auto-fit, minmax(min(100%, 260px), 1fr))",
+          gap: "24px",
+        }}
       >
         <div className="card">
           <div className="card__header">
@@ -723,6 +877,11 @@ function LearningTab() {
           <div
             style={{ display: "flex", flexDirection: "column", gap: "12px" }}
           >
+            {Object.keys(improvement_rate.by_task_type).length === 0 && (
+              <p className="muted">
+                No task types have enough comparable duration samples.
+              </p>
+            )}
             {Object.entries(improvement_rate.by_task_type).map(
               ([type, rate]) => (
                 <div key={type}>
@@ -774,6 +933,11 @@ function LearningTab() {
           <div
             style={{ display: "flex", flexDirection: "column", gap: "12px" }}
           >
+            {Object.keys(improvement_rate.by_agent).length === 0 && (
+              <p className="muted">
+                No agents have enough comparable duration samples.
+              </p>
+            )}
             {Object.entries(improvement_rate.by_agent).map(([agent, rate]) => (
               <div key={agent}>
                 <div
@@ -824,7 +988,7 @@ function LearningTab() {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(4, 1fr)",
+            gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
             gap: "16px",
           }}
         >
@@ -862,15 +1026,22 @@ function LearningTab() {
 // Trends Tab
 // ============================================================================
 
-function TrendsTab() {
-  const { data: trendData, isLoading } = useTrendAnalysis();
+function TrendsTab({ period }: { period: VelocityPeriod }) {
+  const {
+    data: trendData,
+    isLoading,
+    error,
+    refetch,
+  } = useTrendAnalysis(period);
 
-  if (isLoading || !trendData) {
+  if (error || isLoading || !trendData) {
     return (
-      <div className="loading-state">
-        <RefreshCw className="spin" size={24} />
-        <span>Loading trend analysis...</span>
-      </div>
+      <DataState
+        loading={isLoading}
+        error={error}
+        label="trend analysis"
+        retry={refetch}
+      />
     );
   }
 
@@ -879,7 +1050,8 @@ function TrendsTab() {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "1fr 1fr 1fr",
+          gridTemplateColumns:
+            "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
           gap: "16px",
         }}
       >
@@ -902,22 +1074,25 @@ function TrendsTab() {
                 textTransform: "capitalize",
               }}
             >
-              {trendData.velocity_trend}
+              {formatTrend(trendData.velocity_trend)}
             </span>
           </div>
           <div className="muted" style={{ marginTop: "8px" }}>
-            {formatPercent(trendData.confidence)} confidence
+            {trendData.confidence === null
+              ? "Confidence not estimated"
+              : `${formatPercent(trendData.confidence)} confidence`}
           </div>
         </div>
 
         <div className="card" style={{ textAlign: "center", padding: "24px" }}>
           <div className="eyebrow">7-Day Forecast</div>
           <div className="metric" style={{ marginTop: "8px" }}>
-            {trendData.forecast_7d.expected_velocity}
+            {trendData.forecast_7d?.expected_velocity ?? "Unavailable"}
           </div>
           <div className="muted" style={{ marginTop: "8px" }}>
-            Range: {trendData.forecast_7d.confidence_interval[0]} -{" "}
-            {trendData.forecast_7d.confidence_interval[1]}
+            {trendData.forecast_7d
+              ? `Range: ${trendData.forecast_7d.confidence_interval[0]}–${trendData.forecast_7d.confidence_interval[1]}`
+              : trendData.forecast_unavailable_reason}
           </div>
         </div>
 
@@ -947,14 +1122,25 @@ function TrendsTab() {
         </div>
       </div>
 
+      <CoverageSummary coverage={trendData.coverage} />
       <div
-        style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "24px" }}
+        style={{
+          display: "grid",
+          gridTemplateColumns:
+            "repeat(auto-fit, minmax(min(100%, 260px), 1fr))",
+          gap: "24px",
+        }}
       >
         <div className="card">
           <div className="card__header">
             <h3 style={{ color: "var(--positive)" }}>Acceleration Factors</h3>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+            {trendData.acceleration_factors.length === 0 && (
+              <p className="muted">
+                No measured acceleration factors for this period.
+              </p>
+            )}
             {trendData.acceleration_factors.map((factor) => (
               <div
                 key={factor}
@@ -979,6 +1165,11 @@ function TrendsTab() {
             <h3 style={{ color: "var(--danger)" }}>Deceleration Factors</h3>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+            {trendData.deceleration_factors.length === 0 && (
+              <p className="muted">
+                No measured deceleration factors for this period.
+              </p>
+            )}
             {trendData.deceleration_factors.map((factor) => (
               <div
                 key={factor}
@@ -1004,6 +1195,11 @@ function TrendsTab() {
           <h3>Recommendations</h3>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          {trendData.recommendations.length === 0 && (
+            <p className="muted">
+              No evidence-based recommendations for this period.
+            </p>
+          )}
           {trendData.recommendations.map((rec) => (
             <div
               key={rec.id}
@@ -1072,67 +1268,60 @@ function TrendsTab() {
 
 function HistoryTab() {
   const [period, setPeriod] = useState<"30d" | "60d" | "90d">("30d");
-  const { data: history, isLoading } = useVelocityHistory(period);
-  const { data: telemetryHistory } = useQuery({
-    queryKey: ["velocity", "telemetry-snapshots"],
-    queryFn: async () => {
-      const [snapshotsRes, replaysRes, wsReplayRes] = await Promise.all([
-        fetch("/api/metrics/snapshots").catch(() => null),
-        fetch("/api/replays/frames/default/default").catch(() => null),
-        fetch("/api/ws-replay/stats").catch(() => null),
-      ]);
-      const snapshotsJson = snapshotsRes?.ok ? await snapshotsRes.json() : null;
-      const replaysJson = replaysRes?.ok ? await replaysRes.json() : null;
-      const wsReplayJson = wsReplayRes?.ok ? await wsReplayRes.json() : null;
-      const snapshotsList = Array.isArray(snapshotsJson?.data)
-        ? snapshotsJson.data
-        : [];
-      const replayFrames = Array.isArray(replaysJson?.data)
-        ? replaysJson.data
-        : [];
-      const wsBufferedEvents = Number(
-        (wsReplayJson?.data ?? wsReplayJson)?.totalEvents ?? 0,
-      );
-      return {
-        snapshotsCount: snapshotsList.length,
-        replayFramesCount: replayFrames.length,
-        wsBufferedEvents,
-      };
-    },
-    staleTime: 30_000,
-  });
+  const {
+    data: history,
+    isLoading,
+    error,
+    refetch,
+  } = useVelocityHistory(period);
 
-  if (isLoading || !history) {
+  if (error || isLoading || !history) {
     return (
-      <div className="loading-state">
-        <RefreshCw className="spin" size={24} />
-        <span>Loading history...</span>
-      </div>
+      <DataState
+        loading={isLoading}
+        error={error}
+        label="velocity history"
+        retry={refetch}
+      />
     );
   }
-
-  const maxScore = Math.max(...history.points.map((p) => p.score));
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
       <div className="card">
         <div className="card__header">
           <h3>Velocity History</h3>
-          <div style={{ display: "flex", gap: "8px" }}>
+          <fieldset
+            aria-label="History range"
+            style={{
+              display: "flex",
+              gap: "8px",
+              flexWrap: "wrap",
+              border: 0,
+              margin: 0,
+              padding: 0,
+            }}
+          >
             {(["30d", "60d", "90d"] as const).map((p) => (
               <button
                 type="button"
                 key={p}
+                aria-pressed={period === p}
                 className={`btn btn--sm ${period === p ? "btn--primary" : "btn--secondary"}`}
                 onClick={() => setPeriod(p)}
               >
                 {p}
               </button>
             ))}
-          </div>
+          </fieldset>
         </div>
 
-        {/* Simple bar chart */}
+        <p className="muted">
+          Daily UTC measurements on a fixed 0–100 scale. Gaps are unmeasured
+          days; a recorded score of zero remains zero. Compare coverage before
+          interpreting a change in composite score.
+        </p>
+        <MeasurementNotes notes={history.notes} />
         <div
           style={{
             display: "flex",
@@ -1141,28 +1330,42 @@ function HistoryTab() {
             height: "200px",
             marginTop: "16px",
             padding: "16px 0",
+            overflowX: "auto",
           }}
         >
           {history.points.map((point) => (
             <div
-              key={`${point.timestamp}-${point.score}`}
+              key={point.timestamp}
               style={{
                 flex: 1,
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "center",
+                minWidth: "6px",
               }}
             >
               <div
+                role="img"
+                aria-label={`${formatDate(point.timestamp)} UTC: ${point.score === null ? "Not measured" : `score ${point.score}`}; ${formatPercent(point.available_weight)} coverage; ${point.completed_interactions} completed interactions`}
                 style={{
                   width: "100%",
-                  height: `${(point.score / maxScore) * 160}px`,
-                  backgroundColor: getTrendColor(point.trend),
+                  height:
+                    point.score === null
+                      ? "2px"
+                      : `${Math.max(2, (point.score / 100) * 160)}px`,
+                  backgroundColor:
+                    point.score === null
+                      ? "transparent"
+                      : getTrendColor(point.trend),
+                  borderBottom:
+                    point.score === null
+                      ? "2px dashed var(--muted)"
+                      : undefined,
                   borderRadius: "2px 2px 0 0",
                   opacity: 0.8,
                   transition: "height 0.3s ease-out",
                 }}
-                title={`${formatDate(point.timestamp)}: ${point.score}`}
+                title={`${formatDate(point.timestamp)} UTC: ${point.score ?? "Not measured"}; ${formatPercent(point.available_weight)} coverage; ${point.completed_interactions} completed interactions`}
               />
             </div>
           ))}
@@ -1187,56 +1390,37 @@ function HistoryTab() {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(3, 1fr)",
+          gridTemplateColumns:
+            "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
           gap: "16px",
         }}
       >
         <div className="card" style={{ textAlign: "center", padding: "24px" }}>
           <div className="eyebrow">Average</div>
-          <div className="metric">{history.average}</div>
-          <div className="muted">over {period}</div>
+          <div className="metric">{history.average ?? "Not measured"}</div>
+          <div className="muted">of fully measured days over {period}</div>
         </div>
         <div className="card" style={{ textAlign: "center", padding: "24px" }}>
           <div className="eyebrow">Best Day</div>
           <div className="metric" style={{ color: "var(--positive)" }}>
-            {history.best.score}
+            {history.best?.score ?? "Not measured"}
           </div>
-          <div className="muted">{formatDate(history.best.timestamp)}</div>
+          {history.best && (
+            <div className="muted">
+              {formatDate(history.best.timestamp)} UTC
+            </div>
+          )}
         </div>
         <div className="card" style={{ textAlign: "center", padding: "24px" }}>
           <div className="eyebrow">Worst Day</div>
           <div className="metric" style={{ color: "var(--danger)" }}>
-            {history.worst.score}
+            {history.worst?.score ?? "Not measured"}
           </div>
-          <div className="muted">{formatDate(history.worst.timestamp)}</div>
-        </div>
-      </div>
-
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(3, 1fr)",
-          gap: "16px",
-        }}
-      >
-        <div className="card card--compact">
-          <div className="eyebrow">Named Metrics Snapshots</div>
-          <div className="metric">{telemetryHistory?.snapshotsCount ?? 0}</div>
-          <div className="muted">Saved baselines (/api/metrics/snapshots)</div>
-        </div>
-        <div className="card card--compact">
-          <div className="eyebrow">Recorded Replay Frames</div>
-          <div className="metric">
-            {telemetryHistory?.replayFramesCount ?? 0}
-          </div>
-          <div className="muted">Debug frames (/api/replays/frames)</div>
-        </div>
-        <div className="card card--compact">
-          <div className="eyebrow">WS Replay Buffer</div>
-          <div className="metric">
-            {telemetryHistory?.wsBufferedEvents ?? 0}
-          </div>
-          <div className="muted">Buffered events (/api/ws-replay/stats)</div>
+          {history.worst && (
+            <div className="muted">
+              {formatDate(history.worst.timestamp)} UTC
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -1249,6 +1433,7 @@ function HistoryTab() {
 
 export function VelocityPage() {
   const [activeTab, setActiveTab] = useState<TabId>("overview");
+  const [period, setPeriod] = useState<VelocityPeriod>("24h");
   const [perfMetrics, setPerfMetrics] = useState<PerformanceMetrics | null>(
     null,
   );
@@ -1303,11 +1488,16 @@ export function VelocityPage() {
         )}
       </header>
 
-      <nav className="tabs" style={{ marginBottom: "24px" }}>
+      <nav
+        className="tabs"
+        aria-label="Velocity sections"
+        style={{ marginBottom: "16px", flexWrap: "wrap" }}
+      >
         {tabs.map((tab) => (
           <button
             type="button"
             key={tab.id}
+            aria-pressed={activeTab === tab.id}
             className={`tabs__tab ${activeTab === tab.id ? "tabs__tab--active" : ""}`}
             onClick={() => setActiveTab(tab.id)}
           >
@@ -1316,11 +1506,38 @@ export function VelocityPage() {
         ))}
       </nav>
 
+      {activeTab !== "history" && (
+        <fieldset
+          aria-label="Measurement period"
+          style={{
+            display: "flex",
+            gap: "8px",
+            flexWrap: "wrap",
+            margin: "0 0 24px",
+            padding: 0,
+            border: 0,
+            alignItems: "center",
+          }}
+        >
+          <span className="muted">Measurement period</span>
+          {(["24h", "7d", "30d"] as const).map((value) => (
+            <button
+              type="button"
+              key={value}
+              aria-pressed={period === value}
+              className={`btn btn--sm ${period === value ? "btn--primary" : "btn--secondary"}`}
+              onClick={() => setPeriod(value)}
+            >
+              {value}
+            </button>
+          ))}
+        </fieldset>
+      )}
       <main className="page__content">
-        {activeTab === "overview" && <OverviewTab />}
-        {activeTab === "stages" && <StagesTab />}
-        {activeTab === "learning" && <LearningTab />}
-        {activeTab === "trends" && <TrendsTab />}
+        {activeTab === "overview" && <OverviewTab period={period} />}
+        {activeTab === "stages" && <StagesTab period={period} />}
+        {activeTab === "learning" && <LearningTab period={period} />}
+        {activeTab === "trends" && <TrendsTab period={period} />}
         {activeTab === "history" && <HistoryTab />}
       </main>
     </div>
