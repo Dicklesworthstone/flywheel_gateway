@@ -768,6 +768,51 @@ describe("Agent handoff workflow", () => {
     ).toHaveLength(1);
   });
 
+  test("sends partial resource transfer only after the source opts in", async () => {
+    const api = server();
+    const view = renderPanel(api.participants);
+    await view.findByRole("option", { name: "receiver (sdk, idle)" });
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Task to continue"), {
+      target: { value: "Continue with available checkpoints" },
+    });
+    const partial = view.getByLabelText("Allow partial resource transfer") as HTMLInputElement;
+    expect(partial.checked).toBe(false);
+    fireEvent.click(partial);
+    fireEvent.click(view.getByRole("button", { name: "Request handoff" }));
+    await view.findByText(/Handoff requested\./);
+    const created = api.requests.find((request) => request.method === "POST");
+    expect(created?.body?.["preferences"]).toMatchObject({
+      requireAcknowledgment: true,
+      allowPartialTransfer: true,
+    });
+  });
+
+  test("exposes partial terms before accepting and names each skipped resource after acceptance", async () => {
+    const offer = handoff({ allowPartialTransfer: true });
+    const api = server({ records: [offer] });
+    const view = renderPanel(api.participants, "receiver");
+    await view.findByText(/The source allows partial resource transfer/);
+    offer.phase = "complete";
+    offer.deliveryReceipt = receipt();
+    offer.acknowledgment = {
+      status: "partial",
+      receivingAgentId: "receiver",
+      partialDetails: {
+        accepted: ["file-lock"],
+        rejected: ["checkpoint-skipped"],
+        reasons: { "checkpoint-skipped": "Checkpoint retained by source" },
+      },
+    };
+    fireEvent.click(view.getByRole("button", { name: "Refresh handoffs" }));
+    const report = within(await view.findByRole("region", { name: "Partial resource transfer" }));
+    expect(report.getByText("file-lock").closest("li")?.textContent).toContain("Transferred");
+    expect(report.getByText("checkpoint-skipped").closest("li")?.textContent).toContain("Checkpoint retained by source");
+    expect(view.getByText("Context delivery verified")).toBeDefined();
+  });
+
   test("shows requested reservations and checkpoints to the receiver before acceptance", async () => {
     const api = server({
       records: [handoff()],

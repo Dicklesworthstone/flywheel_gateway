@@ -382,6 +382,8 @@ export interface TransferResult {
   failedResources: string[];
   error?: string;
   transfers?: ResourceTransferReceipt[];
+  /** Present only after all manifest items have a known, verified disposition. */
+  partialDetails?: PartialTransferDetails;
 }
 
 /**

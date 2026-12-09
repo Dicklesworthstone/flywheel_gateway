@@ -5,6 +5,7 @@ import type {
   HandoffPhase,
   HandoffReason,
   HandoffUrgency,
+  PartialTransferDetails,
   ResourceManifest,
   ResourceTransferReceipt,
   TaskPhase,
@@ -74,6 +75,7 @@ export interface HandoffResourceManifest
 }
 
 export interface HandoffDetail extends HandoffSummary {
+  allowPartialTransfer?: boolean;
   transferReceipts?: ResourceTransferReceipt[];
   beadId?: string;
   updatedAt: string;
@@ -82,6 +84,7 @@ export interface HandoffDetail extends HandoffSummary {
     receivingAgentId: string;
     status: string;
     rejectionReason?: string;
+    partialDetails?: PartialTransferDetails;
     receiverNotes?: string;
   };
   transferProgress?: {
@@ -111,7 +114,7 @@ export interface CreateHandoffInput {
   };
   preferences: {
     requireAcknowledgment: true;
-    allowPartialTransfer: false;
+    allowPartialTransfer: boolean;
     timeoutMs: number;
     fallbackBehavior: HandoffFallbackBehavior;
   };
@@ -134,6 +137,7 @@ type HandoffAction =
   | { action: "cancel"; handoffId: string; agentId: string; reason: string };
 
 export interface HandoffActionResult {
+  partialDetails?: PartialTransferDetails;
   handoffId: string;
   phase: HandoffPhase;
   deliveryReceipt?: HandoffDeliveryReceipt;

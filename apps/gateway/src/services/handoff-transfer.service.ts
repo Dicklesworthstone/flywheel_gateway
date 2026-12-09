@@ -9,10 +9,12 @@
 
 import type {
   HandoffRecord,
+  PartialTransferDetails,
   ResourceManifest,
   ResourceTransferReceipt,
   TransferResult,
 } from "@flywheel/shared/types";
+import { sqlite } from "../db";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
@@ -121,6 +123,81 @@ async function recordOwners(
   }
 }
 
+/** Verify every declared item against its durable owner. The completion
+ * caller holds a SQLite write transaction across this read and its phase change. */
+export function verifyResourceDisposition(
+  handoff: HandoffRecord,
+): PartialTransferDetails | undefined {
+  const receiver = handoff.acknowledgment?.receivingAgentId;
+  if (!receiver) return;
+  const manifest = handoff.request.resourceManifest;
+  const expected = new Map<string, string>([
+    ...manifest.fileReservations.map((item) => [item.reservationId, "reservation"] as const),
+    ...manifest.checkpoints.map((item) => [item.checkpointId, "checkpoint"] as const),
+    ...manifest.pendingMessages.map((item) => [item.messageId, "message"] as const),
+    ...manifest.activeSubscriptions.map((item) => [item.subscriptionId, "subscription"] as const),
+  ]);
+  const receipts = handoff.transferReceipts ?? [];
+  const declared = manifest.fileReservations.length + manifest.checkpoints.length +
+    manifest.pendingMessages.length + manifest.activeSubscriptions.length;
+  if (expected.size !== declared || expected.size !== receipts.length) return;
+  const accepted: string[] = [];
+  const skipped: Array<[string, string]> = [];
+  const leases: Array<{ receipt: ResourceTransferReceipt; expiresAt: number }> = [];
+  const markUnverified = (item: ResourceTransferReceipt, reason: string) => {
+    setStatus(item, "uncertain", reason);
+    if (handoff.transferProgress) {
+      handoff.transferProgress.transferredResources = receiverCount(receipts);
+    }
+  };
+  for (const item of receipts) {
+    if (expected.get(item.resourceId) !== item.resourceType || item.rolledBack) return;
+    expected.delete(item.resourceId);
+    if (item.status === "transferred" && item.success && !item.error) {
+      if (item.resourceType !== "checkpoint" && item.resourceType !== "reservation") return;
+      accepted.push(item.resourceId);
+    } else {
+      if (!handoff.request.preferences.allowPartialTransfer || item.resourceType === "reservation") return;
+      if (item.status !== "failed" || item.success || !item.error) return;
+      skipped.push([item.resourceId, item.error]);
+    }
+    try {
+      if (item.resourceType === "reservation") {
+        const row = sqlite.query<{ agent_id: string; expires_at: number }, [string, string]>(
+          "SELECT agent_id, expires_at FROM file_reservations WHERE id = ? AND project_id = ?",
+        ).get(item.resourceId, handoff.request.projectId);
+        if (row?.agent_id !== receiver) {
+          markUnverified(item, "Reservation ownership or workspace changed during handoff");
+          return;
+        }
+        leases.push({ receipt: item, expiresAt: row.expires_at });
+      } else if (item.resourceType === "checkpoint") {
+        const row = sqlite.query<{ agent_id: string }, [string]>(
+          "SELECT agent_id FROM checkpoints WHERE id = ?",
+        ).get(item.resourceId);
+        if (row?.agent_id !== (item.success ? receiver : handoff.request.sourceAgentId)) {
+          markUnverified(item, "Checkpoint ownership changed during handoff");
+          return;
+        }
+      }
+    } catch (error) {
+      markUnverified(item, String(error));
+      return;
+    }
+  }
+  const expired = leases.filter((lease) => !(lease.expiresAt > Date.now()));
+  if (expired.length) {
+    for (const lease of expired) markUnverified(lease.receipt, "Reservation expired during handoff");
+    return;
+  }
+  if (expected.size || (skipped.length && !accepted.length)) return;
+  return {
+    accepted,
+    rejected: skipped.map(([id]) => id),
+    reasons: Object.fromEntries(skipped),
+  };
+}
+
 function publishTransferEvent(workspaceId: string, eventType: MessageType, payload: Record<string, unknown>): void {
   try {
     const channel: Channel = { type: "workspace:handoffs", workspaceId };
@@ -219,6 +296,7 @@ export async function transferResources(handoff: HandoffRecord, options?: Transf
     }
     assertActive();
   };
+  let partialDetails: PartialTransferDetails | undefined;
   try {
     assertActive();
     if (unsupported.length) {
@@ -231,6 +309,10 @@ export async function transferResources(handoff: HandoffRecord, options?: Transf
     await transferGroup(manifest.fileReservations.map((item) => item.reservationId), "reservation", "reservations");
     for (const item of manifest.checkpoints) await transferGroup([item.checkpointId], "checkpoint", "checkpoints");
     assertActive();
+    if (allowPartial && receipts.some((item) => !item.success)) {
+      partialDetails = verifyResourceDisposition(handoff);
+      assertActive();
+    }
   } catch (error) {
     const rollbackFailures = await rollbackTransfer(handoff, receipts, options);
     handoff.transferProgress.transferredResources = receiverCount(receipts);
@@ -245,6 +327,7 @@ export async function transferResources(handoff: HandoffRecord, options?: Transf
     return failed;
   }
   const result = outcome();
+  if (partialDetails) result.partialDetails = partialDetails;
   if (!result.success) result.error = result.failedResources.length + " resources failed to transfer";
   publishTransferEvent(projectId, "handoff.transfer_completed", {
     handoffId: handoff.id, success: result.success, transferredResources: result.transferredResources,

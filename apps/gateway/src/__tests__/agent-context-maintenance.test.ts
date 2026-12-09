@@ -1123,6 +1123,109 @@ test.each([
   `);
 });
 
+test.each(["opt-in", "strict", "required-lease", "changed-owner"])(
+  "handoff HTTP completes only a verified and explicitly permitted partial transfer: %s",
+  async (mode) => {
+    await runContextScenario(`
+      const mode = ${JSON.stringify(mode)};
+      const before = await createHandoffTarget();
+      const fixture = await createHttpHandoffFixture();
+      const handoffId = await fixture.create({ preferences: { allowPartialTransfer: mode !== "strict" } });
+      assert.equal((await fixture.inspect(handoffId)).allowPartialTransfer, mode !== "strict");
+      const table = mode === "required-lease" ? "file_reservations" : "checkpoints";
+      sqlite.exec("CREATE TEMP TRIGGER keep_at_source BEFORE UPDATE OF agent_id ON " + table +
+        " WHEN OLD.agent_id = 'source' AND NEW.agent_id = 'receiver'" +
+        " BEGIN SELECT RAISE(ABORT, 'Resource is retained by the source'); END");
+      if (mode === "changed-owner") {
+        const originalImport = driver.applyCheckpoint.bind(driver);
+        driver.applyCheckpoint = async (...args) => {
+          await originalImport(...args);
+          sqlite.query("UPDATE file_reservations SET agent_id = 'third-party' WHERE id = ?").run(fixture.reservation.id);
+        };
+      }
+      const response = await fixture.accept(handoffId);
+      const body = await response.json();
+      const saved = await fixture.inspect(handoffId);
+      const reservationId = fixture.reservation.id;
+      const checkpointId = fixture.checkpoint.id;
+      assert.equal((await getCheckpoint(checkpointId)).agentId, "source");
+      if (mode === "opt-in") {
+        assert.equal(response.status, 200, JSON.stringify(body));
+        assert.equal(saved.phase, "complete");
+        assert.equal(saved.deliveryReceipt.status, "verified");
+        assert.equal(saved.acknowledgment.status, "partial");
+        assert.equal(saved.acknowledgment.contextReceived.resourcesTransferred, 1);
+        const details = body.data.partialDetails;
+        assert.deepEqual(details, saved.acknowledgment.partialDetails);
+        assert.deepEqual(details.accepted, [reservationId]);
+        const skipped = fixture.getHandoff(handoffId).request.resourceManifest.checkpoints.map(item => item.checkpointId);
+        assert.deepEqual(details.rejected.toSorted(), skipped.toSorted());
+        assert.ok(skipped.includes(checkpointId));
+        for (const id of skipped) assert.ok(details.reasons[id]);
+        assert.equal((await fixture.getReservation(reservationId)).agentId, "receiver");
+        const retry = await fixture.accept(handoffId);
+        assert.equal(retry.status, 200);
+        assert.deepEqual((await retry.json()).data.partialDetails, details);
+      } else {
+        assert.equal(response.status, 409, JSON.stringify(body));
+        assert.equal(saved.phase, "failed");
+        assert.equal(saved.acknowledgment.partialDetails, undefined);
+        if (mode === "changed-owner") {
+          assert.equal(saved.deliveryReceipt.status, "verified");
+          assert.equal(saved.deliveryReceipt.sourcePaused, true);
+          assert.equal(saved.deliveryReceipt.targetPaused, true);
+          assert.equal((await fixture.getReservation(reservationId)).agentId, "third-party");
+          assert.equal(saved.transferReceipts.find(item => item.resourceId === reservationId).status, "uncertain");
+          assert.equal(saved.transferProgress.transferredResources, 0);
+        } else {
+          assert.equal(saved.deliveryReceipt.status, "not_applied");
+          assert.equal((await fixture.getReservation(reservationId)).agentId, "source");
+          assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), before);
+        }
+      }
+    `);
+  },
+);
+
+test.each(["reservation-owner", "expired-lease", "checkpoint-owner"])(
+  "strict handoff verifies the complete resource manifest after driver import: %s",
+  async (change) => {
+    await runContextScenario(`
+      await createHandoffTarget();
+      const fixture = await createHttpHandoffFixture();
+      const handoffId = await fixture.create();
+      const change = ${JSON.stringify(change)};
+      const originalImport = driver.applyCheckpoint.bind(driver);
+      driver.applyCheckpoint = async (...args) => {
+        await originalImport(...args);
+        if (change === "expired-lease") {
+          sqlite.query("UPDATE file_reservations SET expires_at = ? WHERE id = ?")
+            .run(Date.now() - 1, fixture.reservation.id);
+        } else if (change === "reservation-owner") {
+          sqlite.query("UPDATE file_reservations SET agent_id = 'third-party' WHERE id = ?")
+            .run(fixture.reservation.id);
+        } else {
+          sqlite.query("UPDATE checkpoints SET agent_id = 'source' WHERE id = ?")
+            .run(fixture.checkpoint.id);
+        }
+      };
+      const response = await fixture.accept(handoffId);
+      const body = await response.json();
+      assert.equal(response.status, 409, JSON.stringify(body));
+      const saved = await fixture.inspect(handoffId);
+      assert.equal(saved.phase, "failed");
+      assert.equal(saved.deliveryReceipt.status, "verified");
+      assert.equal(saved.deliveryReceipt.sourcePaused, true);
+      assert.equal(saved.deliveryReceipt.targetPaused, true);
+      const affected = change === "checkpoint-owner" ? fixture.checkpoint.id : fixture.reservation.id;
+      assert.equal(saved.transferReceipts.find(item => item.resourceId === affected).status, "uncertain");
+      assert.equal(saved.transferProgress.transferredResources, saved.transferReceipts.length - 1);
+      assert.equal(saved.acknowledgment.contextReceived, undefined);
+      assert.equal((await fixture.accept(handoffId)).status, 409);
+    `);
+  },
+);
+
 test("handoff HTTP interrupted delivery retains uncertainty and refuses replay after restart", async () => {
   const directory = mkdtempSync(
     join(tmpdir(), "flywheel-handoff-interrupted-"),

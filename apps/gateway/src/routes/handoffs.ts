@@ -448,6 +448,7 @@ handoffs.get("/:handoffId", async (c) => {
     updatedAt: handoff.updatedAt.toISOString(),
     completedAt: handoff.completedAt?.toISOString(),
     acknowledgment: handoff.acknowledgment,
+    allowPartialTransfer: handoff.request.preferences.allowPartialTransfer,
     deliveryReceipt: handoff.deliveryReceipt,
     transferReceipts: handoff.transferReceipts,
     transferProgress: handoff.transferProgress,
@@ -550,6 +551,7 @@ handoffs.post("/:handoffId/accept", async (c) => {
       phase: result.phase,
       accepted: true,
       deliveryReceipt: result.deliveryReceipt,
+      ...(result.partialDetails && { partialDetails: result.partialDetails }),
     });
   } catch (error) {
     if (error instanceof z.ZodError) {

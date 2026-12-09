@@ -207,6 +207,7 @@ export function HandoffPanel({
   const [phase, setPhase] = useState<TaskPhase>("implementing");
   const [progress, setProgress] = useState("0");
   const [expiresMinutes, setExpiresMinutes] = useState("5");
+  const [allowPartialTransfer, setAllowPartialTransfer] = useState(false);
   const [fallbackBehavior, setFallbackBehavior] =
     useState<HandoffFallbackBehavior>("escalate");
   const [responseNote, setResponseNote] = useState("");
@@ -246,6 +247,9 @@ export function HandoffPanel({
   );
   const busy = handoffs.action.isPending;
   const detail = handoffs.detail.data;
+  const partial = detail?.acknowledgment?.status === "partial"
+    ? detail.acknowledgment.partialDetails
+    : undefined;
   const detailSource = participants.find(
     (agent) => agent.agentId === detail?.sourceAgentId,
   );
@@ -303,7 +307,9 @@ export function HandoffPanel({
         setOutcome(
           result.phase === "complete" &&
             result.deliveryReceipt?.status === "verified"
-            ? "Handoff completed with verified context delivery."
+            ? result.partialDetails
+              ? "Context delivery verified. Some requested resources were skipped."
+              : "Handoff completed with verified context delivery."
             : "Acceptance returned without confirmed completion. Review the current handoff and delivery evidence.",
         );
       } else {
@@ -398,7 +404,7 @@ export function HandoffPanel({
         },
         preferences: {
           requireAcknowledgment: true,
-          allowPartialTransfer: false,
+          allowPartialTransfer,
           timeoutMs: Math.round(minutes * 60_000),
           fallbackBehavior,
         },
@@ -637,10 +643,19 @@ export function HandoffPanel({
                 : "Allow one replacement offer after rejection, expiry, or a fully reversed failed transfer. A receiver must accept the new offer. If it cannot complete, the gateway asks for operator review."}{" "}
               Uncertain delivery always requires review before continuing.
             </p>
-            <p className="muted">
-              The gateway includes the source agent’s reservations and
-              checkpoints. The receiver must accept, and all requested resources
-              must transfer.
+            <label>
+              <input
+                type="checkbox"
+                checked={allowPartialTransfer}
+                onChange={(event) => setAllowPartialTransfer(event.target.checked)}
+                aria-describedby="handoff-resource-policy"
+              />{" "}
+              Allow partial resource transfer
+            </label>
+            <p id="handoff-resource-policy" className="muted">
+              {allowPartialTransfer
+                ? "All file reservations must transfer together. The gateway may skip a checkpoint that remains with the source or an unsupported message or subscription. At least one requested resource must transfer for a partial handoff."
+                : "Every requested reservation and checkpoint must transfer before this handoff can complete."}
             </p>
             <button
               type="submit"
@@ -859,6 +874,15 @@ export function HandoffPanel({
                     </details>
                   </>
                 )}
+                {detail.phase === "pending" && (
+                  <p>
+                    {detail.allowPartialTransfer
+                      ? "The source allows partial resource transfer. Acceptance can leave some requested resources behind."
+                      : detail.allowPartialTransfer === false
+                        ? "The source requires all requested resources to transfer."
+                        : "Resource transfer policy unavailable."}
+                  </p>
+                )}
                 {handoffs.context.data?.resourceManifest ? (
                   <RequestedResources manifest={handoffs.context.data.resourceManifest} />
                 ) : context && detail.phase === "pending" ? (
@@ -898,6 +922,28 @@ export function HandoffPanel({
                     {detail.error.code}: {detail.error.message}
                   </p>
                 )}
+                {partial && (
+                    <section aria-label="Partial resource transfer">
+                      <h5>Partial resource transfer</h5>
+                      <p>
+                        Transferred {partial.accepted.length} ·{" "}
+                        Skipped {partial.rejected.length}
+                      </p>
+                      <ul>
+                        {partial.accepted.map((id) => (
+                          <li key={id}>Transferred <code>{id}</code></li>
+                        ))}
+                        {partial.rejected.map((id) => (
+                          <li key={id}>
+                            Skipped <code>{id}</code>
+                            {partial.reasons[id] && (
+                              <> · {partial.reasons[id]}</>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
                 {detail.acknowledgment?.rejectionReason && (
                   <p>
                     Rejection reason: {detail.acknowledgment.rejectionReason}

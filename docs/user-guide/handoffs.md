@@ -33,9 +33,7 @@ conversation. It then reads back the resulting state and verifies that the full
 context arrived while preserving the receiver's configuration, tool state, and
 lifetime usage accounting.
 
-Resource transfer currently covers Gateway file reservations and checkpoint
-ownership. Requests requiring unsupported Agent Mail message or subscription
-transfers fail explicitly.
+Every requested resource must transfer by default. The source can select **Allow partial resource transfer** when creating the request. The receiver sees this choice before accepting. All file reservations must still transfer together. The gateway can skip a checkpoint confirmed to remain with the source, or an unsupported Agent Mail message or subscription. A partial handoff requires at least one successful resource transfer and verified context delivery. Its acknowledgment lists each transferred and skipped ID and the reason for each skip.
 
 A handoff becomes **complete** only after verified context delivery and a
 successful resource transfer. The source stays paused. The receiver is released

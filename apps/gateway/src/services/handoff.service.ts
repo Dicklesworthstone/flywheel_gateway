@@ -10,6 +10,7 @@
  */
 
 import { hostname } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import type {
   CompleteHandoffResult,
   HandoffContext,
@@ -22,6 +23,7 @@ import type {
   HandoffStats,
   HandoffUrgency,
   InitiateHandoffResult,
+  PartialTransferDetails,
   ResourceManifest,
   RespondHandoffResult,
 } from "@flywheel/shared/types";
@@ -39,6 +41,7 @@ import {
 import {
   rollbackTransfer,
   transferResources,
+  verifyResourceDisposition,
 } from "./handoff-transfer.service";
 import { logger } from "./logger";
 
@@ -572,6 +575,7 @@ function transitionPhase(
   handoffId: string,
   newPhase: HandoffPhase,
   details?: Record<string, unknown>,
+  afterCommit?: Array<() => void>,
 ): boolean {
   const record = getHandoff(handoffId);
   if (!record) {
@@ -596,54 +600,53 @@ function transitionPhase(
     ...details,
   });
 
-  // Handle terminal states (rejected is semi-terminal - can only go to cancelled)
-  if (
-    newPhase === "complete" ||
-    newPhase === "cancelled" ||
-    newPhase === "failed" ||
-    newPhase === "rejected"
-  ) {
-    record.completedAt = new Date();
-
-    // Remove from indices to prevent memory leak
-    removeFromIndex(sourceAgentIndex, record.request.sourceAgentId, handoffId);
-    if (record.request.targetAgentId) {
-      removeFromIndex(
-        targetAgentIndex,
-        record.request.targetAgentId,
-        handoffId,
-      );
-    }
-    if (record.acknowledgment?.receivingAgentId) {
-      removeFromIndex(
-        targetAgentIndex,
-        record.acknowledgment.receivingAgentId,
-        handoffId,
-      );
-    }
-
-    // Update stats
-    if (newPhase === "complete") {
-      stats.completedHandoffs++;
-      const transferTime =
-        record.completedAt.getTime() - record.createdAt.getTime();
-      stats.totalTransferTimeMs += transferTime;
-    } else if (newPhase === "failed") {
-      stats.failedHandoffs++;
-    } else if (newPhase === "cancelled") {
-      stats.cancelledHandoffs++;
-    }
-  }
-
+  const terminal = newPhase === "complete" || newPhase === "cancelled" ||
+    newPhase === "failed" || newPhase === "rejected";
+  const completedAt = terminal ? new Date() : undefined;
+  if (completedAt) record.completedAt = completedAt;
   persistHandoff(record);
-  // Publish event
-  publishHandoffEvent(record.request.projectId, "handoff.phase_changed", {
-    handoffId,
-    previousPhase,
-    newPhase,
-    timestamp: new Date().toISOString(),
-    ...details,
-  });
+
+  const notifyTransition = () => {
+    if (completedAt) {
+      // Remove from indices to prevent memory leak
+      removeFromIndex(sourceAgentIndex, record.request.sourceAgentId, handoffId);
+      if (record.request.targetAgentId) {
+        removeFromIndex(
+          targetAgentIndex,
+          record.request.targetAgentId,
+          handoffId,
+        );
+      }
+      if (record.acknowledgment?.receivingAgentId) {
+        removeFromIndex(
+          targetAgentIndex,
+          record.acknowledgment.receivingAgentId,
+          handoffId,
+        );
+      }
+
+      // Update stats
+      if (newPhase === "complete") {
+        stats.completedHandoffs++;
+        const transferTime =
+          completedAt.getTime() - record.createdAt.getTime();
+        stats.totalTransferTimeMs += transferTime;
+      } else if (newPhase === "failed") {
+        stats.failedHandoffs++;
+      } else if (newPhase === "cancelled") {
+        stats.cancelledHandoffs++;
+      }
+    }
+    publishHandoffEvent(record.request.projectId, "handoff.phase_changed", {
+      handoffId,
+      previousPhase,
+      newPhase,
+      timestamp: new Date().toISOString(),
+      ...details,
+    });
+  };
+  if (afterCommit) afterCommit.push(notifyTransition);
+  else notifyTransition();
 
   return true;
 }
@@ -776,6 +779,7 @@ export async function acceptHandoff(params: {
 export interface DeliveredHandoffResult extends RespondHandoffResult {
   code?: string;
   deliveryReceipt?: HandoffDeliveryReceipt;
+  partialDetails?: PartialTransferDetails;
   rollbackFailures?: string[];
 }
 
@@ -821,6 +825,9 @@ export async function acceptAndDeliverHandoff(
       handoffId: handoff.id,
       phase: handoff.phase,
       deliveryReceipt: receipt,
+      ...(handoff.acknowledgment.partialDetails && {
+        partialDetails: handoff.acknowledgment.partialDetails,
+      }),
     };
   }
 
@@ -833,6 +840,7 @@ export async function acceptAndDeliverHandoff(
     handoff.request.sourceAgentId !== params.receivingAgentId &&
     Date.now() < handoff.request.expiresAt.getTime();
   let receiverClaimed = false;
+  let transferRecord = handoff;
   const claimReceiver = async () => {
     const accepted = await acceptHandoff(params);
     if (!accepted.success) {
@@ -842,6 +850,8 @@ export async function acceptAndDeliverHandoff(
       );
     }
     receiverClaimed = true;
+    // Another gateway may have advanced the pending row's revision during preflight.
+    transferRecord = getHandoff(handoff.id)!;
   };
   const request = structuredClone(handoff.request);
   let completionCommitted = false;
@@ -852,6 +862,8 @@ export async function acceptAndDeliverHandoff(
       !!current &&
       current.request.sourceAgentId === request.sourceAgentId &&
       current.request.projectId === request.projectId &&
+      current.request.preferences.allowPartialTransfer === request.preferences.allowPartialTransfer &&
+      isDeepStrictEqual(current.request.resourceManifest, request.resourceManifest) &&
       JSON.stringify(current.request.context) ===
         JSON.stringify(request.context) &&
       (receiverClaimed
@@ -884,8 +896,8 @@ export async function acceptAndDeliverHandoff(
   };
   const journalResources = () => {
     const current = ownedRecord();
-    if (handoff.transferReceipts) current.transferReceipts = handoff.transferReceipts;
-    if (handoff.transferProgress) current.transferProgress = handoff.transferProgress;
+    if (transferRecord.transferReceipts) current.transferReceipts = transferRecord.transferReceipts;
+    if (transferRecord.transferProgress) current.transferProgress = transferRecord.transferProgress;
     current.updatedAt = new Date();
     persistHandoff(current);
   };
@@ -912,25 +924,31 @@ export async function acceptAndDeliverHandoff(
       async (controls) => {
         try {
           controls.assertCurrent();
-          const transferred = await transferResources(handoff, {
+          const transferred = await transferResources(transferRecord, {
             assertCurrent: controls.assertCurrent,
             onJournal: journalResources,
           });
           journalResources();
-          if (!transferred.success) {
+          if (!transferred.success && !transferred.partialDetails) {
             throw new AgentError(
               "HANDOFF_TRANSFER_FAILED",
               transferred.error ?? "Resource transfer failed",
             );
           }
+          const expectedResources = transferred.partialDetails ?? {
+            accepted: (transferred.transfers ?? []).map((item) => item.resourceId),
+            rejected: [],
+            reasons: {},
+          };
           controls.assertCurrent();
           await controls.deliverContext();
           controls.assertCurrent();
-          const transferredReceipts = (handoff.transferReceipts ?? []).filter(
+          const transferredReceipts = (transferRecord.transferReceipts ?? []).filter(
             (item) => item.success && !item.rolledBack,
           );
           const completed = await completeHandoff({
             handoffId: handoff.id,
+            managed: { request, receivingAgentId: params.receivingAgentId, expectedResources },
             transferSummary: {
               filesModified: request.context.filesModified.length,
               reservationsTransferred: transferredReceipts.filter(
@@ -955,13 +973,13 @@ export async function acceptAndDeliverHandoff(
           if (controls.deliveryReceipt.status === "not_applied") {
             try {
               rollbackFailures = await rollbackTransfer(
-                handoff,
-                handoff.transferReceipts ?? [],
+                transferRecord,
+                transferRecord.transferReceipts ?? [],
                 { onJournal: journalResources },
               );
-              if (handoff.transferProgress) {
-                handoff.transferProgress.transferredResources = (
-                  handoff.transferReceipts ?? []
+              if (transferRecord.transferProgress) {
+                transferRecord.transferProgress.transferredResources = (
+                  transferRecord.transferReceipts ?? []
                 ).filter((item) => item.success && !item.rolledBack).length;
               }
               journalResources();
@@ -995,6 +1013,9 @@ export async function acceptAndDeliverHandoff(
       phase: current.phase,
       ...(current.deliveryReceipt && {
         deliveryReceipt: current.deliveryReceipt,
+      }),
+      ...(current.acknowledgment?.partialDetails && {
+        partialDetails: current.acknowledgment.partialDetails,
       }),
     };
   } catch (error) {
@@ -1530,6 +1551,12 @@ export async function cancelHandoff(params: {
  */
 export async function completeHandoff(params: {
   handoffId: string;
+  /** Captured by the managed receiver while holding both live-session leases. */
+  managed?: {
+    request: HandoffRecord["request"];
+    receivingAgentId: string;
+    expectedResources: PartialTransferDetails;
+  };
   transferSummary: {
     filesModified: number;
     reservationsTransferred: number;
@@ -1537,6 +1564,29 @@ export async function completeHandoff(params: {
     messagesForwarded: number;
   };
 }): Promise<CompleteHandoffResult> {
+  const afterCommit: Array<() => void> = [];
+  let result: CompleteHandoffResult;
+  try {
+    result = sqlite.transaction(() => commitCompletion(params, afterCommit)).immediate();
+  } catch (error) {
+    // An aborted transaction can roll back several successful intermediate writes.
+    handoffRevisions.delete(params.handoffId);
+    throw error;
+  }
+  for (const notify of afterCommit) {
+    try {
+      notify();
+    } catch (error) {
+      getLogger().warn({ handoffId: params.handoffId, error }, "Could not publish committed handoff");
+    }
+  }
+  return result;
+}
+
+function commitCompletion(
+  params: Parameters<typeof completeHandoff>[0],
+  afterCommit: Array<() => void>,
+): CompleteHandoffResult {
   const log = getLogger().child({
     handoffId: params.handoffId,
     correlationId: getCorrelationId(),
@@ -1574,6 +1624,20 @@ export async function completeHandoff(params: {
     };
   }
 
+  if (
+    params.managed &&
+    (handoffOwners.get(record.id)?.id !== executor.id ||
+      receivingAgentId !== params.managed.receivingAgentId ||
+      !isDeepStrictEqual(record.request, params.managed.request))
+  ) {
+    return {
+      success: false,
+      handoffId: params.handoffId,
+      newOwnerAgentId: receivingAgentId,
+      transferSummary: params.transferSummary,
+      error: "The handoff request, executor or receiver changed before completion",
+    };
+  }
   if (!hasVerifiedDelivery(record, receivingAgentId, record.deliveryReceipt)) {
     return {
       success: false,
@@ -1582,6 +1646,26 @@ export async function completeHandoff(params: {
       transferSummary: params.transferSummary,
       error: "Handoff completion requires a verified context delivery receipt",
     };
+  }
+  // Verify the disposition again after the driver's asynchronous import. A
+  // changed owner keeps the handoff from claiming partial completion.
+  let partialDetails: PartialTransferDetails | undefined;
+  if (
+    params.managed ||
+    record.transferReceipts?.some((item) => !item.success || item.rolledBack || item.error)
+  ) {
+    const verified = verifyResourceDisposition(record);
+    if (!verified || (params.managed && !isDeepStrictEqual(verified, params.managed.expectedResources))) {
+      addAuditEntry(record, "handoff_resource_verification_failed", {});
+      return {
+        success: false,
+        handoffId: params.handoffId,
+        newOwnerAgentId: receivingAgentId,
+        transferSummary: params.transferSummary,
+        error: "The complete resource manifest could not be verified after context delivery",
+      };
+    }
+    if (verified.rejected.length) partialDetails = verified;
   }
   if (Date.now() >= record.request.expiresAt.getTime()) {
     return {
@@ -1595,6 +1679,10 @@ export async function completeHandoff(params: {
 
   // Update acknowledgment with receipt
   if (record.acknowledgment) {
+    if (partialDetails) {
+      record.acknowledgment.status = "partial";
+      record.acknowledgment.partialDetails = partialDetails;
+    }
     record.acknowledgment.contextReceived = {
       filesModified: params.transferSummary.filesModified,
       decisionsReceived: record.request.context.decisionsMade.length,
@@ -1605,7 +1693,7 @@ export async function completeHandoff(params: {
     };
   }
 
-  if (!transitionPhase(params.handoffId, "complete")) {
+  if (!transitionPhase(params.handoffId, "complete", undefined, afterCommit)) {
     return {
       success: false,
       handoffId: params.handoffId,
@@ -1616,24 +1704,28 @@ export async function completeHandoff(params: {
   }
   addAuditEntry(record, "handoff_completed", {
     newOwnerAgentId: receivingAgentId,
+    ...(partialDetails && { partialDetails }),
     transferSummary: params.transferSummary,
   });
 
-  log.info(
-    { receivingAgentId, transferSummary: params.transferSummary },
-    "Handoff completed",
-  );
+  afterCommit.push(() => {
+    log.info(
+      { receivingAgentId, transferSummary: params.transferSummary },
+      "Handoff completed",
+    );
 
-  // Publish event
-  publishHandoffEvent(record.request.projectId, "handoff.completed", {
-    handoffId: params.handoffId,
-    sourceAgentId: record.request.sourceAgentId,
-    receivingAgentId,
-    transferSummary: params.transferSummary,
-    completedAt: new Date().toISOString(),
-    durationMs: record.completedAt
-      ? record.completedAt.getTime() - record.createdAt.getTime()
-      : 0,
+    // Publish event
+    publishHandoffEvent(record.request.projectId, "handoff.completed", {
+      handoffId: params.handoffId,
+      ...(partialDetails && { partialDetails }),
+      sourceAgentId: record.request.sourceAgentId,
+      receivingAgentId,
+      transferSummary: params.transferSummary,
+      completedAt: new Date().toISOString(),
+      durationMs: record.completedAt
+        ? record.completedAt.getTime() - record.createdAt.getTime()
+        : 0,
+    });
   });
 
   return {
