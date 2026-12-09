@@ -82,7 +82,16 @@ async function runContextScenario(
       const importSnapshot = async snapshot => driver.applyCheckpoint("source", {
         ...initial, ...snapshot,
       });
-      const checkpointCount = () => sqlite.query("SELECT COUNT(*) AS count FROM checkpoints WHERE agent_id = ?").get("source").count;
+      // The runtime can capture its own token-threshold backup while maintenance is idle.
+      const maintenanceCheckpointCount = () => {
+        const row = sqlite.query(
+          "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE " +
+          "json_extract(CAST(state AS TEXT), '$.tags') = json_array('auto', 'token_threshold')) AS automatic " +
+          "FROM checkpoints WHERE agent_id = ?"
+        ).get("source");
+        assert.ok(row.automatic <= 1, "The source must not acquire duplicate threshold backups");
+        return row.total - row.automatic;
+      };
       const assertOnlyAutomaticSourceCheckpoint = async () => {
         // Initialization samples the source's 100,000 billed tokens. That may
         // create its normal threshold backup, independently of handoff admission.
@@ -245,7 +254,7 @@ async function runContextScenario(
 test("warning preparation is read-only and returns metadata bound to the live SDK state", async () => {
   await runContextScenario(`
     const before = await capture();
-    const count = checkpointCount();
+    const count = maintenanceCheckpointCount();
     const prepared = await prepareAgentContext("source");
     assert.match(prepared.sourceFingerprint, /^[a-f0-9]{64}$/);
     assert.ok(prepared.preparationId);
@@ -256,7 +265,7 @@ test("warning preparation is read-only and returns metadata bound to the live SD
     assert.equal(prepared.conversationHistory, undefined);
     assert.equal(prepared.summaries, undefined);
     assert.deepEqual(await capture(), before);
-    assert.equal(checkpointCount(), count);
+    assert.equal(maintenanceCheckpointCount(), count);
   `);
 });
 
@@ -312,7 +321,7 @@ test("busy and paused agents are deferred while manual compaction preserves its 
     await recoverAgent("source", "pause");
     await assert.rejects(prepareAgentContext("source"), error => error.code === "AGENT_PAUSED");
     await assert.rejects(compactAgentContext("source", { respectPause: true }), error => error.code === "AGENT_PAUSED");
-    assert.equal(checkpointCount(), 0);
+    assert.equal(maintenanceCheckpointCount(), 0);
     assert.equal((await compactAgentContext("source")).changed, true);
     assert.equal((await getAgent("source")).state, "paused");
   `);
@@ -325,7 +334,7 @@ test("policy revocation after the durable checkpoint prevents live import", asyn
     const originalImport = driver.applyCheckpoint.bind(driver);
     driver.applyCheckpoint = async (...args) => { imports++; return originalImport(...args); };
     await assert.rejects(compactAgentContext("source", {
-      respectPause: true, canProceed: () => checkpointCount() === 0,
+      respectPause: true, canProceed: () => maintenanceCheckpointCount() === 0,
     }), error => error.code === "CONTEXT_MAINTENANCE_CANCELLED" && !!error.contextMaintenanceResult.safetyCheckpointId);
     assert.equal(imports, 0);
     assert.deepEqual(await capture(), before);
@@ -450,7 +459,7 @@ test("active pipeline and durable job bindings prevent automatic source replacem
       sqlite.query("UPDATE jobs SET status = ? WHERE id = 'active-job'").run(status);
       await assert.rejects(rotateAgentContext("source"), error => error.code === "CONTEXT_ROTATION_IN_USE");
     }
-    assert.equal(checkpointCount(), 0);
+    assert.equal(maintenanceCheckpointCount(), 0);
     assert.equal((await getAgent("source")).state, "idle");
     sqlite.query("UPDATE jobs SET status = 'completed' WHERE id = 'active-job'").run();
     assert.equal(getAgentContextRotationBlocker("source"), undefined);
@@ -472,7 +481,7 @@ test("protected short context is an honest no-op and active work is never interr
     assert.equal(result.changed, false);
     assert.equal(result.compacted, false);
     assert.equal(result.replacementAgentId, undefined);
-    assert.equal(checkpointCount(), 0);
+    assert.equal(maintenanceCheckpointCount(), 0);
     assert.equal((await getAgent("source")).state, "idle");
   `);
 });

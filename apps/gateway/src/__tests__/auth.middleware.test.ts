@@ -250,9 +250,10 @@ describe("authMiddleware", () => {
         method: "POST",
         headers,
       });
-      expect(replay.status).toBe(200);
-      expect((await replay.json()).data.prompt).toBe(entry.prompt);
-      expect((await getHistoryEntry(entry.id))?.replayCount).toBe(1);
+      // Operator access alone cannot dispatch a prompt without a confirmed target.
+      expect(replay.status).toBe(400);
+      expect((await replay.json()).data).toBeUndefined();
+      expect((await getHistoryEntry(entry.id))?.replayCount).toBe(0);
 
       delete process.env["JWT_SECRET"];
       delete process.env["GATEWAY_ADMIN_KEY"];

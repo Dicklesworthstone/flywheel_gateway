@@ -460,5 +460,11 @@ describe("Recorded history HTTP journeys", () => {
     );
     expect(driver.sends).toHaveLength(0);
     expect((await getHistoryEntry(data.entry.id))?.replayCount).toBe(0);
+
+    const admitted = await server.request(replayRequest(data));
+    expect(admitted.status).toBe(202);
+    expect((await admitted.json()).data.historyEntryId).toBe(data.entry.id);
+    expect(driver.sends).toEqual([{ agentId: data.target.agentId, content: data.prompt }]);
+    expect((await getHistoryEntry(data.entry.id))?.replayCount).toBe(1);
   });
 });
