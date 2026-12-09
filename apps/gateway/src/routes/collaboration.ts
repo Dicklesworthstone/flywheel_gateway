@@ -5,6 +5,8 @@
  * coordination events into the graph structure consumed by CollaborationGraph.tsx.
  */
 
+import { createHash } from "node:crypto";
+import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
 import type { HandoffDeliveryReceipt, HandoffPhase } from "@flywheel/shared/types";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
@@ -138,6 +140,7 @@ export interface CollabGraphData {
   conflicts: ConflictNode[];
   recentMessages: MessageEvent[];
   handoffs: GraphHandoff[];
+  handoffNextCursor?: string;
   edges: GraphEdge[];
   stats: GraphStats;
   lastUpdated: string;
@@ -452,19 +455,91 @@ function gatherMessages(projectId?: string): MessageEvent[] {
 const handoffStates = ["needs_review", "transferring", "pending"] as const;
 const visibleHandoffLimit = 100;
 type HandoffPriority = 0 | 1 | 2;
+type HandoffRow = Omit<GraphHandoff, "state" | "updatedAt" | "deliveryStatus"> & {
+  priority: HandoffPriority;
+  updatedAt: number;
+  deliveryStatus: HandoffDeliveryReceipt["status"] | null;
+};
+type HandoffPosition = Pick<HandoffRow, "id" | "priority" | "updatedAt">;
+
+const HandoffPageQuerySchema = ProjectQuerySchema.extend({
+  cursor: z.string().min(1).max(1024).regex(/^[a-zA-Z0-9_-]+$/).optional(),
+  limit: z.coerce.number().int().min(1).max(visibleHandoffLimit).default(visibleHandoffLimit),
+});
+
+function handoffCursorScope(projectId?: string): string {
+  // A workspace path may be thousands of characters long.
+  return createHash("sha256").update(projectId ?? "").digest("base64url");
+}
+
+function handoffPosition(cursor: string, projectId?: string): HandoffPosition | undefined {
+  const decoded = decodeCursor(cursor);
+  if (!decoded || typeof decoded.sortValue !== "string") return;
+  const match = /^handoffs:([\w-]{43}):([012]):(-?\d{1,16})$/.exec(decoded.sortValue);
+  if (!match || match[1] !== handoffCursorScope(projectId)) return;
+  const updatedAt = Number(match[3]);
+  if (!Number.isSafeInteger(updatedAt)) return;
+  return { id: decoded.id, priority: Number(match[2]) as HandoffPriority, updatedAt };
+}
+
+const visibleHandoffs = "(priority != 2 OR expires_at > $now)";
+
+function readHandoffPage(
+  projectId: string | undefined,
+  now: string,
+  limit: number,
+  after?: HandoffPosition,
+) {
+  const scope = projectId ? " AND project_id = $project" : "";
+  const select = `SELECT handoff_id AS id, project_id AS projectId, source_agent_id AS sourceAgentId,
+      target_agent_id AS targetAgentId, phase, priority, expires_at AS expiresAt,
+      updated_at AS updatedAt, delivery_status AS deliveryStatus
+    FROM handoff_graph_entries WHERE ${visibleHandoffs}${scope}`;
+  // Each range seeks into the index, even inside a group of equal timestamps.
+  // Paging still works if the last seen row disappears between requests.
+  const ranges = after
+    ? `${select} AND priority = $priority AND updated_at = $time AND handoff_id > $id
+       UNION ALL ${select} AND priority = $priority AND updated_at < $time
+       UNION ALL ${select} AND priority > $priority`
+    : select;
+  const rows = sqlite.query<HandoffRow, Record<string, string | number>>(
+    `${ranges} ORDER BY priority, updatedAt DESC, id LIMIT $limit`,
+  ).all({
+    $now: now,
+    $limit: limit + 1,
+    ...(projectId && { $project: projectId }),
+    ...(after && { $priority: after.priority, $time: after.updatedAt, $id: after.id }),
+  });
+  const last = rows.length > limit ? rows[limit - 1] : undefined;
+  const handoffs: GraphHandoff[] = rows.slice(0, limit).map(
+    ({ priority, updatedAt, deliveryStatus, ...row }) => ({
+      ...row,
+      state: handoffStates[priority],
+      updatedAt: new Date(updatedAt).toISOString(),
+      ...(deliveryStatus && { deliveryStatus }),
+    }),
+  );
+  return {
+    handoffs,
+    ...(last && {
+      nextCursor: createCursor(
+        last.id,
+        `handoffs:${handoffCursorScope(projectId)}:${last.priority}:${last.updatedAt}`,
+      ),
+    }),
+  };
+}
 
 function gatherHandoffs(projectId?: string) {
   const now = new Date().toISOString();
   // Expired offers disappear even if the cleanup job has not yet run. The
   // counts and visible rows use the same timestamp and SQLite read snapshot.
-  const visible = "(priority != 2 OR expires_at > ?)";
-  const scope = projectId ? " AND project_id = ?" : "";
   return sqlite.transaction(() => {
     const totals = sqlite.query<
       { project_id: string; priority: HandoffPriority; count: number },
-      [string]
+      { $now: string }
     >(`SELECT project_id, priority, count(*) AS count FROM handoff_graph_entries
-       WHERE ${visible} GROUP BY project_id, priority`).all(now);
+       WHERE ${visibleHandoffs} GROUP BY project_id, priority`).all({ $now: now });
     const counts = { pendingHandoffs: 0, transferringHandoffs: 0, handoffsNeedingReview: 0 };
     for (const row of totals) {
       if (projectId && row.project_id !== projectId) continue;
@@ -472,26 +547,8 @@ function gatherHandoffs(projectId?: string) {
       else if (row.priority === 1) counts.transferringHandoffs += row.count;
       else counts.pendingHandoffs += row.count;
     }
-    const rows = sqlite.query<
-      Omit<GraphHandoff, "state" | "updatedAt" | "deliveryStatus"> & {
-        priority: HandoffPriority;
-        updatedAt: number;
-        deliveryStatus: HandoffDeliveryReceipt["status"] | null;
-      }, (string | number)[]
-    >(`SELECT handoff_id AS id, project_id AS projectId, source_agent_id AS sourceAgentId,
-              target_agent_id AS targetAgentId, phase, priority, expires_at AS expiresAt,
-              updated_at AS updatedAt, delivery_status AS deliveryStatus
-       FROM handoff_graph_entries WHERE ${visible}${scope}
-       ORDER BY priority, updated_at DESC, handoff_id LIMIT ?`).all(
-      now, ...(projectId ? [projectId] : []), visibleHandoffLimit,
-    );
-    const handoffs: GraphHandoff[] = rows.map(({ priority, updatedAt, deliveryStatus, ...row }) => ({
-      ...row,
-      state: handoffStates[priority],
-      updatedAt: new Date(updatedAt).toISOString(),
-      ...(deliveryStatus && { deliveryStatus }),
-    }));
-    return { handoffs, counts, projectIds: totals.map((row) => row.project_id) };
+    const page = readHandoffPage(projectId, now, visibleHandoffLimit);
+    return { ...page, counts, projectIds: totals.map((row) => row.project_id) };
   })();
 }
 
@@ -715,6 +772,7 @@ async function buildCollabGraphData(
     conflicts,
     recentMessages,
     handoffs: handoffSnapshot.handoffs,
+    ...(handoffSnapshot.nextCursor && { handoffNextCursor: handoffSnapshot.nextCursor }),
     edges,
     stats,
     lastUpdated: new Date().toISOString(),
@@ -738,6 +796,23 @@ collaboration.get("/graph", async (c) => {
     const { projectId } = ProjectQuerySchema.parse(c.req.query());
     const graphData = await buildCollabGraphData(projectId);
     return sendResource(c, "collaboration_graph", graphData);
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+collaboration.get("/graph/handoffs", (c) => {
+  try {
+    const { projectId, cursor, limit } = HandoffPageQuerySchema.parse(c.req.query());
+    const after = cursor ? handoffPosition(cursor, projectId) : undefined;
+    if (cursor && !after) {
+      return sendValidationError(c, [{
+        path: "cursor",
+        message: "Invalid handoff cursor for this workspace selection",
+      }]);
+    }
+    const page = readHandoffPage(projectId, new Date().toISOString(), limit, after);
+    return sendResource(c, "collaboration_handoffs", page);
   } catch (error) {
     return handleError(error, c);
   }

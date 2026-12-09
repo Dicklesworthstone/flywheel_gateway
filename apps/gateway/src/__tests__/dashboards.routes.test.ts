@@ -1141,6 +1141,40 @@ describe("Collaboration Graph Routes (/collaboration)", () => {
       .toEqual(["escalated", "post-completion", "retained-resource", "uncertain", "transferring"]);
     expect(data.handoffs[3].deliveryStatus).toBe("uncertain");
     expect(data.handoffs[5].id).toBe("pending-109");
+    expect(typeof data.handoffNextCursor).toBe("string");
+    const app = createApp();
+    const pageUrl = (projectId: string, cursor: string) =>
+      `/collaboration/graph/handoffs?${new URLSearchParams({ projectId, cursor })}`;
+    const page = await app.request(pageUrl(project, data.handoffNextCursor));
+    expect(page.status).toBe(200);
+    const tail = (await page.json()).data;
+    expect(tail.handoffs.map((row: { id: string }) => row.id)).toEqual(
+      Array.from({ length: 15 }, (_, index) => `pending-${14 - index}`),
+    );
+    expect(tail.nextCursor).toBeUndefined();
+    expect((await app.request(pageUrl("another-project", data.handoffNextCursor))).status).toBe(400);
+    expect((await app.request(`/collaboration/graph/handoffs?cursor=${data.handoffNextCursor}`)).status).toBe(400);
+    expect((await app.request(pageUrl(project, "invalid"))).status).toBe(400);
+    expect((await app.request(pageUrl(project, "z".repeat(1025)))).status).toBe(400);
+    expect((await app.request("/collaboration/graph/handoffs?limit=101")).status).toBe(400);
+
+    // The first four entries tie on priority and time. Removing the cursor row
+    // before continuing must preserve the remaining peers and the next class.
+    const first = await app.request(`/collaboration/graph/handoffs?projectId=${project}&limit=2`);
+    expect(first.status).toBe(200);
+    const head = (await first.json()).data;
+    expect(head.handoffs.map((row: { id: string }) => row.id)).toEqual(["escalated", "post-completion"]);
+    sqlite.query("DELETE FROM handoff_records WHERE id = ?").run("post-completion");
+    const next = await app.request(pageUrl(project, head.nextCursor) + "&limit=3");
+    expect(next.status).toBe(200);
+    const following = (await next.json()).data;
+    expect(following.handoffs.map((row: { id: string }) => row.id)).toEqual(["retained-resource", "uncertain", "transferring"]);
+    expect(typeof following.nextCursor).toBe("string");
+    const global = await app.request("/collaboration/graph/handoffs?limit=1");
+    expect(global.status).toBe(200);
+    const globalCursor = (await global.json()).data.nextCursor;
+    expect((await app.request(pageUrl(project, globalCursor))).status).toBe(400);
+    expect((await app.request(`/collaboration/graph/handoffs?cursor=${globalCursor}`)).status).toBe(200);
   });
 
   it("backfills existing durable offers during migration and rolls back snapshots with the writer", () => {
@@ -1179,6 +1213,7 @@ describe("Collaboration Graph Routes (/collaboration)", () => {
     for (const path of [
       "/graph?projectId=project-a",
       "/graph/stats?projectId=project-a",
+      "/graph/handoffs?projectId=project-a",
       "/messages?projectId=project-a",
       "/graph",
     ]) {
