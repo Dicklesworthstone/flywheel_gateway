@@ -38,7 +38,7 @@ import {
   pauseRun,
   resumeRun,
   runPipeline,
-  submitApproval,
+  submitApprovalDecision,
   submitWebhook,
   TRANSFORM_MAP_ALLOWED_IDENTIFIERS,
   TRANSFORM_REDUCE_ALLOWED_IDENTIFIERS,
@@ -1189,25 +1189,46 @@ pipelines.post("/:id/runs/:runId/approve", async (c) => {
           403,
         );
       }
-      if (step.approvals?.some((approval) => approval.userId === userId)) {
-        return sendError(
-          c,
-          "APPROVAL_ALREADY_SUBMITTED",
-          "You have already submitted a decision for this step",
-          409,
-        );
-      }
     }
 
     // Submit the approval
-    const success = submitApproval(runId, stepId, {
-      userId,
-      decision: parsed.data.decision,
-      comment: parsed.data.comment,
-      timestamp: new Date(),
-    });
+    const outcome = submitApprovalDecision(
+      runId,
+      stepId,
+      {
+        userId,
+        decision: parsed.data.decision,
+        comment: parsed.data.comment,
+        timestamp: new Date(),
+      },
+      c.req.query("gate_id"),
+    );
 
-    if (!success) {
+    if (outcome === "duplicate") {
+      return sendError(
+        c,
+        "APPROVAL_ALREADY_SUBMITTED",
+        "You have already submitted a decision for this step",
+        409,
+      );
+    }
+    if (outcome === "forbidden") {
+      return sendError(
+        c,
+        "FORBIDDEN",
+        "You are not an approver for this step",
+        403,
+      );
+    }
+    if (outcome === "stale_gate" || outcome === "gate_required") {
+      return sendError(
+        c,
+        "APPROVAL_GATE_CHANGED",
+        "Refresh this run and submit the current approvalGateId as gate_id",
+        409,
+      );
+    }
+    if (outcome !== "accepted") {
       return sendError(
         c,
         "APPROVAL_NOT_PENDING",

@@ -559,9 +559,6 @@ describe("Durable pipeline recovery", () => {
           await waitFor(() => run.steps[1].approvals !== undefined);
           await Bun.write(${JSON.stringify(ownerReady)}, JSON.stringify({runId:run.id,pipelineId:pipeline.id,historyId:history.id}));
           await waitFor(() => Bun.file(${JSON.stringify(advanceOwner)}).exists());
-          for (const userId of ["alice","bob"]) {
-            if (!p.submitApproval(run.id,"gate",{userId,decision:"approved",timestamp:new Date()})) throw new Error("First gate vote failed");
-          }
           await waitFor(() => run.steps[3].approvals !== undefined);
           if (!p.submitApproval(run.id,"second-gate",{userId:"alice",decision:"approved",timestamp:new Date()})) throw new Error("Second gate vote failed");
           const first = await p.runPipeline(history.id);
@@ -609,6 +606,9 @@ describe("Durable pipeline recovery", () => {
             for (const mutate of [p.pauseRun,p.cancelRun]) {
               try { mutate(initial.id); conflicts.push("allowed"); }
               catch (error) { conflicts.push(error.code); }
+            }
+            for (const userId of ["alice","bob"]) {
+              if (!p.submitApproval(initial.id, "gate", {userId, decision:"approved", timestamp:new Date()})) throw new Error("Remote vote failed");
             }
             await Bun.write(${JSON.stringify(observerReady)}, JSON.stringify({initialRecovered,status:initial.status,conflicts}));
             await waitFor(() => Bun.file(${JSON.stringify(ownerAdvanced)}).exists());
@@ -702,6 +702,182 @@ describe("Durable pipeline recovery", () => {
       ]);
     }
   }, 30000);
+
+  test("a second gateway records the quorum before the owner can observe it, and recovery consumes it once", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-remote-approval-"));
+    const marker = join(directory, "effects");
+    const ready = join(directory, "owner.json");
+    const env = {
+      ...process.env,
+      DB_FILE_NAME: join(directory, "db.sqlite"),
+      GATEWAY_ADMIN_KEY: "approval-admin",
+      LOG_LEVEL: "silent",
+    };
+    const spawn = (script: string) =>
+      Bun.spawn([process.execPath, "-e", script], {
+        cwd: fileURLToPath(new URL("../../", import.meta.url)),
+        env,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+    const definition = executionPipeline([
+      approvalStep(),
+      {
+        id: "release",
+        name: "Record approved release",
+        type: "script",
+        config: {
+          type: "script",
+          config: { script: 'printf x >> "$MARKER"', env: { MARKER: marker } },
+        },
+      },
+    ]);
+    if (definition.steps[0]?.config.type === "approval")
+      definition.steps[0].config.config.timeout = 60_000;
+    const owner = spawn(`
+      import { createPipeline, runPipeline } from "./src/services/pipeline.service.ts";
+      import { writeFileSync } from "node:fs";
+      const p = createPipeline(${JSON.stringify(definition)});
+      const run = await runPipeline(p.id);
+      while (!run.steps[0].approvalGateId) await Bun.sleep(1);
+      writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ path: "/pipelines/" + p.id + "/runs/" + run.id, id: run.steps[0].approvalGateId }));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    `);
+    const children = [owner];
+    const readFile = async (path: string, child: typeof owner) => {
+      const end = Date.now() + 10000;
+      while (!existsSync(path)) {
+        if (child.exitCode !== null)
+          throw new Error(await new Response(child.stderr).text());
+        if (Date.now() >= end) throw new Error("Timed out waiting for gateway");
+        await Bun.sleep(5);
+      }
+      return JSON.parse(readFileSync(path, "utf8"));
+    };
+    const server = (portFile: string) => {
+      const process = spawn(`
+        import { Hono } from "hono";
+        import { authMiddleware } from "./src/middleware/auth.ts";
+        import { pipelines } from "./src/routes/pipelines.ts";
+        import { recoverInterruptedPipelineRuns } from "./src/services/pipeline.service.ts";
+        import { writeFileSync } from "node:fs";
+        recoverInterruptedPipelineRuns();
+        const app = new Hono();
+        app.use("*", authMiddleware()); app.route("/pipelines", pipelines);
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch });
+        writeFileSync(${JSON.stringify(portFile)}, JSON.stringify(server.url.href));
+      `);
+      children.push(process);
+      return readFile(portFile, process);
+    };
+    try {
+      const { path, id } = await readFile(ready, owner);
+      let base = await server(join(directory, "replica.json"));
+      const headers = {
+        Authorization: "Bearer approval-admin",
+        "Content-Type": "application/json",
+      };
+      const inspect = async () =>
+        (await (await fetch(new URL(path, base), { headers })).json()).data;
+      const vote = (userId: string) =>
+        fetch(
+          new URL(
+            path +
+              "/approve?" +
+              new URLSearchParams({
+                step_id: "gate",
+                gate_id: id,
+                user_id: userId,
+              }),
+            base,
+          ),
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ decision: "approved" }),
+          },
+        );
+      expect((await inspect()).steps[0].approvalGateId).toBe(id);
+      expect((await vote("mallory")).status).toBe(403);
+      const competing = await Promise.all([vote("alice"), vote("alice")]);
+      expect(competing.map((response) => response.status).sort()).toEqual([
+        200, 409,
+      ]);
+      expect((await inspect()).steps[0].approvals).toHaveLength(1);
+      expect((await vote("bob")).status).toBe(200);
+      expect((await inspect()).steps[0].approvalGateId).toBeUndefined();
+      expect(existsSync(marker)).toBe(false);
+      for (const child of children) child.kill("SIGKILL");
+      await Promise.all(children.map((child) => child.exited));
+      base = await server(join(directory, "recovery.json"));
+      const stopped = await inspect();
+      expect(stopped.status).toBe("paused");
+      expect(
+        stopped.steps[0].approvals.map(
+          (record: { userId: string }) => record.userId,
+        ),
+      ).toEqual(["alice", "bob"]);
+      expect(existsSync(marker)).toBe(false);
+      expect(
+        (
+          await fetch(new URL(path + "/resume", base), {
+            method: "POST",
+            headers,
+          })
+        ).status,
+      ).toBe(200);
+      const until = Date.now() + 3000;
+      let run = await inspect();
+      while (run.status === "running" && Date.now() < until) {
+        await Bun.sleep(5);
+        run = await inspect();
+      }
+      expect(run.status).toBe("completed");
+      expect(readFileSync(marker, "utf8")).toBe("x");
+    } finally {
+      for (const child of children)
+        if (child.exitCode === null) child.kill("SIGKILL");
+      await Promise.all(children.map((child) => child.exited));
+    }
+  }, 30000);
+
+  test("a delayed approval cannot vote on the next iteration or a resumed gate", async () => {
+    const p = createPipeline(
+      executionPipeline([recoverableLoop({ steps: ["gate"] }), approvalStep()]),
+    );
+    const run = await runPipeline(p.id);
+    const step = () => run.steps.find((s) => s.id === "gate")!;
+    const vote = (user: string, id?: string) =>
+      app.request(
+        `/pipelines/${p.id}/runs/${run.id}/approve?${new URLSearchParams({ step_id: "gate", user_id: user, ...(id && { gate_id: id }) })}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approved" }),
+        },
+      );
+    await waitForPipeline(() => Boolean(step().approvalGateId));
+    const first = step().approvalGateId!;
+    expect((await vote("alice")).status).toBe(409);
+    expect((await vote("alice", first)).status).toBe(200);
+    expect((await vote("bob", first)).status).toBe(200);
+    await waitForPipeline(() =>
+      Boolean(step().approvalGateId && step().approvalGateId !== first),
+    );
+    const second = step().approvalGateId!;
+    expect((await vote("alice", first)).status).toBe(409);
+    expect(step().approvals).toHaveLength(0);
+    expect((await vote("alice", second)).status).toBe(200);
+    pauseRun(run.id);
+    await resumeRun(run.id);
+    await waitForPipeline(() =>
+      Boolean(step().approvalGateId && step().approvalGateId !== second),
+    );
+    expect((await vote("bob", second)).status).toBe(409);
+    expect(step().approvals?.map((record) => record.userId)).toEqual(["alice"]);
+    expect((await vote("bob", step().approvalGateId)).status).toBe(200);
+    await waitForPipeline(() => run.status === "completed");
+  });
 
   test("a real process restart preserves the original definition, completed work and partial quorum", async () => {
     const directory = mkdtempSync(
@@ -6578,6 +6754,44 @@ describe("Pipeline Routes", () => {
   });
 
   describe("POST /pipelines/:id/runs/:runId/approve", () => {
+    test("a failed vote write can be retried without releasing the gate", async () => {
+      const pipeline = createPipeline(
+        executionPipeline([
+          {
+            id: "gate",
+            name: "Approval",
+            type: "approval",
+            config: {
+              type: "approval",
+              config: { approvers: ["alice"], message: "Ready?" },
+            },
+          },
+          markerStep("released"),
+        ]),
+      );
+      const run = await runPipeline(pipeline.id);
+      const url = `/pipelines/${pipeline.id}/runs/${run.id}/approve?step_id=gate&user_id=alice`;
+      const post = () =>
+        app.request(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approved" }),
+        });
+      sqlite.exec(
+        `CREATE TRIGGER reject_approval_vote BEFORE UPDATE OF votes ON pipeline_approval_gates BEGIN SELECT RAISE(ABORT, 'vote write failed'); END`,
+      );
+      try {
+        expect((await post()).status).toBe(500);
+        expect(run.steps[0]?.approvals).toEqual([]);
+        expect(run.context["released"]).toBeUndefined();
+      } finally {
+        sqlite.exec("DROP TRIGGER reject_approval_vote");
+      }
+      expect((await post()).status).toBe(200);
+      await waitForPipeline(() => run.status === "completed");
+      expect(run.context["released"]).toBe(true);
+    });
+
     test("rejects unauthorized and duplicate votes without completing the gate", async () => {
       const pipeline = createPipeline(
         executionPipeline([

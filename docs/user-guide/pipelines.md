@@ -7,8 +7,14 @@ changes future runs, while an active run continues with its original steps.
 
 When multiple gateways share a database, any gateway can show a run's latest
 persisted status, step results, and approval votes. The history view includes
-runs started by other gateways. Send live approvals to the gateway executing the
-run. Any gateway sharing the database can accept a webhook callback.
+runs started by other gateways. Any gateway sharing the database can record an
+approval vote or webhook callback. Only the run's executor advances the workflow.
+
+The run view displays the current approval gate and its votes. API clients can
+read the step's `approvalGateId` and send it as `gate_id` alongside `step_id`
+on the approval endpoint. The dashboard sends it automatically. A loop requires
+this ID so a delayed decision cannot authorize a different iteration. Refresh the
+run after a `409 APPROVAL_GATE_CHANGED` response and review the current gate.
 
 ## Create and edit a workflow
 

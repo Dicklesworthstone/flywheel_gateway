@@ -1337,6 +1337,23 @@ export const pipelineWebhookWaits = sqliteTable(
   (table) => [primaryKey({ columns: [table.runId, table.invocationKey] })],
 );
 
+export const pipelineApprovalGates = sqliteTable(
+  "pipeline_approval_gates",
+  {
+    runId: text("run_id").notNull().references(() => pipelineRuns.id, { onDelete: "cascade" }),
+    stepId: text("step_id").notNull(),
+    gateId: text("gate_id").notNull(),
+    invocationKey: text("invocation_key").notNull(),
+    requiresId: integer("requires_id", { mode: "boolean" }).notNull(),
+    approvers: text("approvers").notNull(),
+    quorum: integer("quorum").notNull(),
+    deadline: integer("deadline"),
+    active: integer("active", { mode: "boolean" }).notNull(),
+    votes: text("votes").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.stepId] })],
+);
+
 /** One durable admission per pipeline, trigger kind and external delivery ID. */
 export const pipelineTriggerReceipts = sqliteTable(
   "pipeline_trigger_receipts",

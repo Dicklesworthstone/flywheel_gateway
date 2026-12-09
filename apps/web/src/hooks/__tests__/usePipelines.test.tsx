@@ -1323,6 +1323,8 @@ describe("pipeline UI with real gateway routes", () => {
     const approve = await view.findByRole("button", {
       name: "Approve Security review",
     });
+    const gateId = run.steps[1]?.approvalGateId;
+    expect(gateId).toBeDefined();
     expect(
       view.getByRole("button", { name: "Approve Release review" }),
     ).toBeDefined();
@@ -1339,6 +1341,7 @@ describe("pipeline UI with real gateway routes", () => {
     )!;
     const url = new URL(String(approvalRequest[0]), "http://gateway.test");
     expect(url.searchParams.get("step_id")).toBe("security:review");
+    expect(url.searchParams.get("gate_id")).toBe(gateId!);
     expect(url.searchParams.has("user_id")).toBe(false);
     expect(JSON.parse(String(approvalRequest[1]?.body))).toEqual({
       decision: "approved",

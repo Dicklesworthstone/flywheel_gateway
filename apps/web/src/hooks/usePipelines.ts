@@ -124,6 +124,7 @@ export interface PipelineStep {
     comment?: string;
     timestamp: string;
   }>;
+  approvalGateId?: string;
   webhookWait?: { id: string; expiresAt: string; callbackPath: string };
   startedAt?: string;
   completedAt?: string;
@@ -1149,7 +1150,7 @@ export function useCancelPipeline(): MutationResult<
  */
 export function useSubmitApproval(): MutationResult<
   ApprovalResult,
-  [string, string, string, "approved" | "rejected", string?]
+  [string, string, string, "approved" | "rejected", string?, string?]
 > {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -1162,6 +1163,7 @@ export function useSubmitApproval(): MutationResult<
       stepId: string,
       decision: "approved" | "rejected",
       comment?: string,
+      gateId?: string,
     ): Promise<ApprovalResult> => {
       setIsLoading(true);
       setError(null);
@@ -1180,7 +1182,7 @@ export function useSubmitApproval(): MutationResult<
 
       try {
         return await fetchAPI<ApprovalResult>(
-          `/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}/approve?step_id=${encodeURIComponent(stepId)}`,
+          `/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}/approve?${new URLSearchParams({ step_id: stepId, ...(gateId && { gate_id: gateId }) })}`,
           {
             method: "POST",
             body: JSON.stringify({ decision, comment }),

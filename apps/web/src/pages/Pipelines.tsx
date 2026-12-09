@@ -557,7 +557,11 @@ interface RunRowProps {
   onPause: () => void;
   onResume: () => void;
   onCancel: () => void;
-  onDecision: (stepId: string, decision: "approved" | "rejected") => void;
+  onDecision: (
+    stepId: string,
+    decision: "approved" | "rejected",
+    gateId?: string,
+  ) => void;
   isLoading: boolean;
 }
 
@@ -811,7 +815,9 @@ function RunRow({
                           type="button"
                           className="btn btn--primary btn--sm"
                           disabled={isLoading}
-                          onClick={() => onDecision(step.id, "approved")}
+                          onClick={() =>
+                            onDecision(step.id, "approved", step.approvalGateId)
+                          }
                           aria-label={`Approve ${step.name}`}
                         >
                           <CheckCircle2 size={14} />
@@ -821,7 +827,9 @@ function RunRow({
                           type="button"
                           className="btn btn--ghost btn--sm"
                           disabled={isLoading}
-                          onClick={() => onDecision(step.id, "rejected")}
+                          onClick={() =>
+                            onDecision(step.id, "rejected", step.approvalGateId)
+                          }
                           aria-label={`Reject ${step.name}`}
                         >
                           <XCircle size={14} />
@@ -940,13 +948,15 @@ function PipelineRuns({ pipelineId, refreshKey }: PipelineRunsProps) {
           onPause={() => void performAction(() => pause(pipelineId, run.id))}
           onResume={() => void performAction(() => resume(pipelineId, run.id))}
           onCancel={() => void performAction(() => cancel(pipelineId, run.id))}
-          onDecision={(stepId, decision) =>
+          onDecision={(stepId, decision, gateId) =>
             void performAction(async () => {
               const result = await submitApproval(
                 pipelineId,
                 run.id,
                 stepId,
                 decision,
+                undefined,
+                gateId,
               );
               setDecisionNotice(
                 `Decision ${result.decision} recorded for ${result.stepId} by ${result.submittedBy}.`,

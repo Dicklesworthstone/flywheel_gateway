@@ -472,6 +472,8 @@ export interface PipelineStep {
   result?: StepResult | undefined;
   /** Approval records (for approval steps) */
   approvals?: ApprovalRecord[] | undefined;
+  /** Bound to the currently admitted execution of an approval step. */
+  approvalGateId?: string | undefined;
   /** Current webhook wait. Each iteration and explicit pause/resume gets a new ID. */
   webhookWait?:
     | { id: string; expiresAt: string; callbackPath: string }

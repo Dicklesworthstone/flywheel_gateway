@@ -78,6 +78,17 @@ import { createStrategy } from "./context-budget.service";
 import { kvClearNamespace, kvGet, kvSet } from "./kv-persistence.service";
 import { getMaintenanceState } from "./maintenance.service";
 import {
+  type ApprovalSubmission,
+  closeApprovalGate,
+  ensurePipelineApprovalGates,
+  gateVotes,
+  observeApprovalGate,
+  openApprovalGate,
+  readRunApprovalGates,
+  recordApprovalVote,
+  suspendApprovalGates,
+} from "./pipeline-approval-gates.service";
+import {
   ensurePipelineEventTables,
   recordPipelineEvents,
 } from "./pipeline-events.service";
@@ -435,10 +446,10 @@ function assertRunMutationOwnership(owner: PipelineRunOwner | undefined): void {
 const runDefinitions = new Map<string, RunDefinition>();
 const runExecutionStates = new Map<string, RunExecutionState>();
 
-/** Pending approvals: runId -> stepId -> Promise resolver */
+/** A local vote wakes the executor immediately; other gateways only persist votes. */
 const pendingApprovals = new Map<
   string,
-  Map<string, (decision: ApprovalRecord) => boolean>
+  Map<string, { id: string; wake: () => void }>
 >();
 
 /** Active run controllers for cancellation */
@@ -554,6 +565,7 @@ function ensurePipelineTables(): void {
       CREATE INDEX IF NOT EXISTS pipeline_runs_pipeline_status_idx ON pipeline_runs(pipeline_id, status);
     `);
   ensurePipelineWebhookWaits();
+  ensurePipelineApprovalGates();
   ensurePipelineEventTables();
   pipelineTablesReady = true;
 }
@@ -1150,6 +1162,22 @@ function decodeStoredRun(
     };
   });
 
+  for (const gate of readRunApprovalGates(runId)) {
+    const step = hydratedSteps.find(
+      (candidate) => candidate.id === gate.step_id,
+    );
+    if (step) {
+      step.approvals = gateVotes(gate);
+      if (
+        row["status"] === "running" &&
+        step.status === "running" &&
+        gate.active &&
+        (gate.deadline === null || gate.deadline > Date.now())
+      ) {
+        step.approvalGateId = gate.gate_id;
+      }
+    }
+  }
   if (row["status"] === "running") {
     for (const wait of readOpenWebhookWaits(runId)) {
       const step = hydratedSteps.find(
@@ -4182,120 +4210,103 @@ async function executeApproval(
     });
   }
   const checkpoint = state.approvals[stepId]!;
-  const approvals = checkpoint.records;
-  step.approvals = approvals;
   persistRunToDb(run);
-
-  log.info(
-    { stepId, runId, approvers: config.approvers },
-    "[PIPELINE] Waiting for approval",
+  const effectiveDeadline = Math.min(
+    checkpoint.deadline ?? Infinity,
+    scope.deadline ?? Infinity,
   );
+  const gate = openApprovalGate(
+    runId,
+    stepId,
+    JSON.stringify([...scope.path, stepId]),
+    [...approvers],
+    minApprovals,
+    Number.isFinite(effectiveDeadline) ? effectiveDeadline : undefined,
+    scope.loopDepth > 0,
+    checkpoint.records,
+  );
+  step.approvalGateId = gate.gate_id;
+  step.approvals = checkpoint.records;
+  log.info({ stepId, runId }, "[PIPELINE] Waiting for approval");
 
-  // Create approval promise
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error("Execution cancelled"));
-      return;
-    }
-
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
+    let projected: string | undefined;
     const cleanup = () => {
       settled = true;
-      if (timeoutId) clearTimeout(timeoutId);
-      const runApprovals = pendingApprovals.get(runId);
-      if (runApprovals?.get(stepId) === handler) runApprovals.delete(stepId);
-      if (runApprovals?.size === 0) pendingApprovals.delete(runId);
+      clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+      const pending = pendingApprovals.get(runId);
+      if (pending?.get(stepId)?.id === gate.gate_id) pending.delete(stepId);
+      if (!pending?.size) pendingApprovals.delete(runId);
+      step.approvalGateId = undefined;
     };
     const onAbort = () => {
       cleanup();
-      reject(new Error("Execution cancelled"));
-    };
-
-    const expire = () => {
-      if (settled) return;
-      cleanup();
-
-      switch (config.onTimeout) {
-        case "approve":
-          resolve({ approved: true, approvals });
-          break;
-        case "reject":
-          resolve({ approved: false, approvals });
-          break;
-        default:
-          reject(
-            new PipelineExecutionError("APPROVAL_TIMEOUT", "Approval timeout"),
-          );
-      }
-    };
-
-    const settleDecision = (): boolean => {
-      if (approvals.some((record) => record.decision === "rejected")) {
-        cleanup();
-        resolve({ approved: false, approvals });
-        return true;
-      }
-      if (
-        approvals.filter((record) => record.decision === "approved").length >=
-        minApprovals
-      ) {
-        cleanup();
-        resolve({ approved: true, approvals });
-        return true;
-      }
-      return false;
-    };
-
-    // Register approval handler
-    if (!pendingApprovals.has(runId)) {
-      pendingApprovals.set(runId, new Map());
-    }
-    const runApprovals = pendingApprovals.get(runId)!;
-
-    const handler = (record: ApprovalRecord): boolean => {
-      if (
-        settled ||
-        signal?.aborted ||
-        run.status !== "running" ||
-        !approvers.has(record.userId) ||
-        approvals.some((approval) => approval.userId === record.userId)
-      ) {
-        return false;
-      }
-      if (
-        checkpoint.deadline !== undefined &&
-        Date.now() >= checkpoint.deadline
-      ) {
-        expire();
-        return false;
-      }
-      approvals.push(record);
       try {
-        // A vote is acknowledged only after it is durably recorded.
-        persistRunToDb(run);
+        closeApprovalGate(runId, stepId, gate.gate_id);
+        reject(new Error("Execution cancelled"));
       } catch (error) {
-        approvals.pop();
-        throw error;
+        reject(error);
       }
-      settleDecision();
-      return true;
     };
-
-    // A quorum/rejection may have been saved immediately before interruption.
-    if (settleDecision()) return;
-    if (checkpoint.deadline !== undefined) {
-      const remaining = checkpoint.deadline - Date.now();
-      if (remaining <= 0) {
-        expire();
-        return;
+    const wake = () => {
+      if (settled) return;
+      try {
+        const now = Date.now();
+        const row = observeApprovalGate(
+          runId,
+          stepId,
+          gate.gate_id,
+          gate.deadline,
+          now,
+        );
+        if (row.votes !== projected) {
+          step.approvals = checkpoint.records = gateVotes(row);
+          persistRunToDb(run);
+          projected = row.votes;
+        }
+        const approvals = checkpoint.records;
+        const rejected = approvals.some((vote) => vote.decision === "rejected");
+        if (rejected || approvals.length >= minApprovals) {
+          closeApprovalGate(runId, stepId, gate.gate_id);
+          cleanup();
+          resolve({ approved: !rejected, approvals });
+          return;
+        }
+        const remaining = row.deadline === null ? Infinity : row.deadline - now;
+        if (remaining <= 0) {
+          // The enclosing executor aborts its children and records their cancellation.
+          if (
+            checkpoint.deadline === undefined ||
+            checkpoint.deadline >= (scope.deadline ?? Infinity)
+          )
+            return;
+          cleanup();
+          if (config.onTimeout === "approve" || config.onTimeout === "reject") {
+            resolve({ approved: config.onTimeout === "approve", approvals });
+            return;
+          }
+          throw new PipelineExecutionError(
+            "APPROVAL_TIMEOUT",
+            "Approval timeout",
+          );
+        }
+        if (!row.active) throw new Error("Approval gate is no longer active");
+        clearTimeout(timer);
+        timer = setTimeout(wake, Math.min(remaining, 250));
+      } catch (error) {
+        cleanup();
+        reject(error);
       }
-      timeoutId = setTimeout(expire, remaining);
-    }
-    runApprovals.set(stepId, handler);
-
+    };
+    if (signal?.aborted) return onAbort();
+    let pending = pendingApprovals.get(runId);
+    if (!pending) pendingApprovals.set(runId, (pending = new Map()));
+    pending.set(stepId, { id: gate.gate_id, wake });
     signal?.addEventListener("abort", onAbort, { once: true });
+    wake();
   });
 }
 
@@ -6785,7 +6796,9 @@ async function executeStep(
               step,
               run,
               config.config,
-              scope,
+              Number.isFinite(inheritedDeadline)
+                ? { ...scope, deadline: inheritedDeadline }
+                : scope,
               stepSignal,
             );
             if (!approval.approved) {
@@ -8597,6 +8610,7 @@ export async function resumeRun(
       run.error = undefined;
       try {
         suspendPendingWebhookWaits(runId);
+        suspendApprovalGates(runId);
         persistRunToDb(run);
       } catch (error) {
         replaceRun(previousRun);
@@ -8888,17 +8902,27 @@ export function submitApproval(
   stepId: string,
   decision: ApprovalRecord,
 ): boolean {
-  const runApprovals = pendingApprovals.get(runId);
-  if (!runApprovals) {
-    return false;
-  }
+  // Existing in-process callers address the current local invocation directly.
+  return (
+    submitApprovalDecision(
+      runId,
+      stepId,
+      decision,
+      pendingApprovals.get(runId)?.get(stepId)?.id,
+    ) === "accepted"
+  );
+}
 
-  const handler = runApprovals.get(stepId);
-  if (!handler) {
-    return false;
-  }
-
-  return handler(decision);
+export function submitApprovalDecision(
+  runId: string,
+  stepId: string,
+  decision: ApprovalRecord,
+  gateId?: string,
+): ApprovalSubmission {
+  ensurePipelineTables();
+  const result = recordApprovalVote(runId, stepId, decision, gateId);
+  if (result === "accepted") pendingApprovals.get(runId)?.get(stepId)?.wake();
+  return result;
 }
 
 /** Deliver one authenticated callback to the current execution of a wait step. */
