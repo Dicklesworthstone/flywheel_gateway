@@ -232,6 +232,13 @@
       "when": 1796710200000,
       "tag": "0032_pipeline_event_outbox",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1796774400000,
+      "tag": "0033_collaboration_handoffs",
+      "breakpoints": true
     }
   ]
 }

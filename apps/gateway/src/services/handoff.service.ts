@@ -252,9 +252,9 @@ function persistHandoff(record: HandoffRecord): void {
     .query(`UPDATE handoff_records SET phase = ?, source_agent_id = ?,
     target_agent_id = ?, project_id = ?, record_json = ?, owner_id = ?, owner_pid = ?,
     owner_hostname = ?, created_at = ?, updated_at = ?, revision = revision + 1
-    WHERE id = ? AND revision = ?`)
-    .run(...values, record.id, revision);
-  if (changed.changes !== 1) {
+    WHERE id = ? AND revision = ? RETURNING id`)
+    .get(...values, record.id, revision);
+  if (!changed) {
     const row = sqlite
       .query("SELECT * FROM handoff_records WHERE id = ?")
       .get(record.id) as HandoffRow | null;
@@ -1372,15 +1372,15 @@ async function handleFallback(
       });
       const saved = sqlite
         .query(`UPDATE handoff_records SET phase = ?, record_json = ?, updated_at = ?, revision = revision + 1
-      WHERE id = ? AND revision = ?`)
-        .run(
+      WHERE id = ? AND revision = ? RETURNING id`)
+        .get(
           parent.phase,
           JSON.stringify(parent),
           now.getTime(),
           parent.id,
           row.revision,
         );
-      if (saved.changes !== 1)
+      if (!saved)
         throw new AgentError(
           "HANDOFF_STATE_CONFLICT",
           "The handoff changed before fallback admission",
@@ -2015,9 +2015,9 @@ async function cleanupExpiredHandoffs(): Promise<number> {
   // Remove old terminal handoffs
   for (const { id, revision } of toRemove) {
     const removed = sqlite
-      .query("DELETE FROM handoff_records WHERE id = ? AND revision = ?")
-      .run(id, revision);
-    if (removed.changes !== 1) continue;
+      .query("DELETE FROM handoff_records WHERE id = ? AND revision = ? RETURNING id")
+      .get(id, revision);
+    if (!removed) continue;
     handoffStore.delete(id);
     handoffRevisions.delete(id);
     handoffOwners.delete(id);

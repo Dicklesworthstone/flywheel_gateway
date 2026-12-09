@@ -3,7 +3,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { Widget, WidgetData, WidgetType } from "@flywheel/shared";
 import { Hono } from "hono";
 import { costRecords, db, sqlite } from "../db";
@@ -24,6 +26,13 @@ import {
   recordResourceAccess,
 } from "../services/conflict.service";
 import { clearCostData } from "../services/cost-tracker.service";
+import { createMinimalContext } from "../services/handoff-context.service";
+import {
+  _clearAllHandoffs,
+  acceptHandoff,
+  cancelHandoff,
+  initiateHandoff,
+} from "../services/handoff.service";
 import {
   clearDashboardStore,
   createDashboard,
@@ -689,6 +698,7 @@ describe("Velocity Dashboard Routes (/velocity)", () => {
 
 describe("Collaboration Graph Routes (/collaboration)", () => {
   beforeEach(() => {
+    _clearAllHandoffs();
     _clearAllReservations();
     _clearAgentsForTest();
     clearConflictState();
@@ -697,6 +707,7 @@ describe("Collaboration Graph Routes (/collaboration)", () => {
   });
 
   afterEach(() => {
+    _clearAllHandoffs();
     _clearAllReservations();
     _clearAgentsForTest();
     clearConflictState();
@@ -1052,7 +1063,109 @@ describe("Collaboration Graph Routes (/collaboration)", () => {
     ).toBe(1);
   });
 
-  it("keeps actual mail metadata behind the same admin boundary as Agent Mail", async () => {
+  it("projects scoped handoff offers and connects a broadcast only after a receiver claims it", async () => {
+    const app = createApp();
+    const sourceAgentId = "source:shared";
+    const target = "target/shared";
+    const project = "handoff/project A";
+    const other = "handoff/project B";
+    const offer = async (projectId: string, targetAgentId: string | null) => {
+      const result = await initiateHandoff({
+        sourceAgentId, targetAgentId, projectId, reason: "session_limit",
+        context: createMinimalContext("private task", "private conversation"),
+        resourceManifest: { fileReservations: [], checkpoints: [], pendingMessages: [], activeSubscriptions: [] },
+      });
+      expect(result.success).toBe(true);
+      return result.handoffId!;
+    };
+    const read = async (path: string) => {
+      const response = await app.request(`/collaboration${path}`);
+      expect(response.status).toBe(200);
+      return (await response.json()).data;
+    };
+    const targeted = await offer(project, target);
+    const broadcast = await offer(project, null);
+    const outside = await offer(other, target);
+    const path = `/graph?projectId=${encodeURIComponent(project)}`;
+    const scoped = await read(path);
+    expect(scoped.projectIds).toEqual(expect.arrayContaining([project, other]));
+    expect(scoped.stats.pendingHandoffs).toBe(2);
+    expect(scoped.handoffs).toHaveLength(2);
+    expect(scoped.handoffs).toContainEqual(expect.objectContaining({ id: broadcast, targetAgentId: null, state: "pending" }));
+    expect(scoped.edges.filter((edge: { type: string }) => edge.type === "handoff")).toHaveLength(1);
+    expect(JSON.stringify(scoped)).not.toContain(outside);
+    expect(JSON.stringify(scoped)).not.toContain("private conversation");
+    expect(JSON.stringify(scoped)).not.toContain("private task");
+    const all = await read("/graph");
+    const sourceNodes = all.agents.filter((agent: { agentId: string }) => agent.agentId === sourceAgentId);
+    expect(new Set(sourceNodes.map((node: { id: string }) => node.id)).size).toBe(2);
+    const edge = all.edges.find((edge: { id: string }) => edge.id === `handoff:${targeted}`);
+    expect(edge.source).toBe(sourceNodes.find((node: { projectId: string }) => node.projectId === project).id);
+    expect(edge.target).toBe(all.agents.find((node: { projectId: string; agentId: string }) => node.projectId === project && node.agentId === target).id);
+    expect((await acceptHandoff({ handoffId: broadcast, receivingAgentId: "receiver" })).success).toBe(true);
+    expect((await cancelHandoff({ handoffId: targeted, agentId: sourceAgentId })).success).toBe(true);
+    const claimed = await read(path);
+    expect(claimed.handoffs).toHaveLength(1);
+    expect(claimed.handoffs[0]).toMatchObject({ id: broadcast, targetAgentId: "receiver", state: "transferring", phase: "transfer" });
+    const receiver = claimed.agents.find((node: { agentId: string }) => node.agentId === "receiver");
+    expect(claimed.edges).toContainEqual(expect.objectContaining({ id: `handoff:${broadcast}`, target: receiver.id, animated: true }));
+    expect(await read(`/graph/stats?projectId=${encodeURIComponent(project)}`)).toMatchObject({ transferringHandoffs: 1, pendingHandoffs: 0, handoffsNeedingReview: 0 });
+  });
+
+  it("counts all actionable rows and keeps older recovery work visible ahead of pending offers", async () => {
+    const project = "handoff-pagination";
+    const future = new Date(Date.now() + 60_000).toISOString();
+    const insert = sqlite.query(`INSERT INTO handoff_records
+      (id, project_id, source_agent_id, target_agent_id, phase, record_json, created_at, updated_at)
+      VALUES (?, ?, 'source', 'receiver', ?, ?, 1, ?)`);
+    const save = (id: string, phase: string, changes: Record<string, unknown> = {}, time = 1) =>
+      insert.run(id, project, phase, JSON.stringify({ request: { expiresAt: future }, ...changes }), time);
+    sqlite.transaction(() => {
+      for (let i = 0; i < 110; i++) save(`pending-${i}`, "pending", {}, i + 10);
+      save("expired", "pending", { request: { expiresAt: new Date(0).toISOString() } });
+      save("uncertain", "failed", { deliveryReceipt: { status: "uncertain" } });
+      save("retained-resource", "failed", { transferReceipts: [{ success: true, rolledBack: false }] });
+      save("escalated", "rejected", { fallback: { status: "escalated" } });
+      save("reviewed", "cancelled", { deliveryReceipt: { status: "uncertain" }, fallback: { status: "resolved" } });
+      save("benign", "rejected");
+      save("successful", "complete", { deliveryReceipt: { status: "verified", sourcePaused: true } });
+      save("post-completion", "complete", { error: { code: "HANDOFF_TARGET_RESUME_FAILED" } });
+      save("transferring", "transfer", { request: { expiresAt: new Date(0).toISOString() } });
+    })();
+    const response = await createApp().request(`/collaboration/graph?projectId=${project}`);
+    expect(response.status).toBe(200);
+    const { data } = await response.json();
+    expect(data.stats).toMatchObject({ pendingHandoffs: 110, transferringHandoffs: 1, handoffsNeedingReview: 4 });
+    expect(data.handoffs).toHaveLength(100);
+    expect(data.handoffs.slice(0, 5).map((handoff: { id: string }) => handoff.id))
+      .toEqual(["escalated", "post-completion", "retained-resource", "uncertain", "transferring"]);
+    expect(data.handoffs[3].deliveryStatus).toBe("uncertain");
+    expect(data.handoffs[5].id).toBe("pending-109");
+  });
+
+  it("backfills existing durable offers during migration and rolls back snapshots with the writer", () => {
+    const legacy = new Database(":memory:");
+    try {
+      const migration = (name: string) => readFileSync(new URL(`../db/migrations/${name}.sql`, import.meta.url), "utf8");
+      legacy.exec("PRAGMA foreign_keys = ON");
+      legacy.exec(migration("0016_durable_handoff_delivery"));
+      legacy.query(`INSERT INTO handoff_records(id,project_id,source_agent_id,target_agent_id,phase,record_json,created_at,updated_at)
+        VALUES ('existing','older','source','target','pending',?,1,2)`).run(JSON.stringify({ request: { expiresAt: "2099-01-01T00:00:00Z" } }));
+      legacy.exec(migration("0033_collaboration_handoffs"));
+      const lookup = legacy.query("SELECT project_id, priority FROM handoff_graph_entries WHERE handoff_id = 'existing'");
+      expect(lookup.get()).toEqual({ project_id: "older", priority: 2 });
+      legacy.exec("BEGIN; UPDATE handoff_records SET phase='cancelled';");
+      expect(lookup.get()).toBeNull();
+      legacy.exec("ROLLBACK");
+      expect(lookup.get()).toEqual({ project_id: "older", priority: 2 });
+      legacy.exec("DELETE FROM handoff_records");
+      expect(lookup.get()).toBeNull();
+    } finally {
+      legacy.close();
+    }
+  });
+
+  it("keeps handoffs, graph counts and actual mail metadata behind the admin boundary", async () => {
     process.env["JWT_SECRET"] = TEST_JWT_SECRET;
     const scopedToken = createJwt(
       { sub: "reader", workspaceIds: ["project-a"] },
@@ -1065,9 +1178,11 @@ describe("Collaboration Graph Routes (/collaboration)", () => {
     const app = createApp();
     for (const path of [
       "/graph?projectId=project-a",
+      "/graph/stats?projectId=project-a",
       "/messages?projectId=project-a",
       "/graph",
     ]) {
+      expect((await app.request(`/collaboration${path}`)).status).toBe(401);
       const denied = await app.request(`/collaboration${path}`, {
         headers: { Authorization: `Bearer ${scopedToken}` },
       });

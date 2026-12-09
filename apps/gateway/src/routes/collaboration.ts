@@ -5,6 +5,7 @@
  * coordination events into the graph structure consumed by CollaborationGraph.tsx.
  */
 
+import type { HandoffDeliveryReceipt, HandoffPhase } from "@flywheel/shared/types";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { sqlite } from "../db";
@@ -113,6 +114,21 @@ export interface GraphStats {
   totalReservations: number;
   activeConflicts: number;
   messagesLast5m: number;
+  pendingHandoffs: number;
+  transferringHandoffs: number;
+  handoffsNeedingReview: number;
+}
+
+export interface GraphHandoff {
+  id: string;
+  projectId: string;
+  sourceAgentId: string;
+  targetAgentId: string | null;
+  phase: HandoffPhase;
+  state: "needs_review" | "transferring" | "pending";
+  expiresAt: string;
+  updatedAt: string;
+  deliveryStatus?: HandoffDeliveryReceipt["status"];
 }
 
 export interface CollabGraphData {
@@ -121,6 +137,7 @@ export interface CollabGraphData {
   reservations: ReservationNode[];
   conflicts: ConflictNode[];
   recentMessages: MessageEvent[];
+  handoffs: GraphHandoff[];
   edges: GraphEdge[];
   stats: GraphStats;
   lastUpdated: string;
@@ -308,6 +325,7 @@ async function gatherAgents(
   reservations: ReservationNode[],
   conflicts: ConflictNode[],
   messages: MessageEvent[],
+  handoffs: GraphHandoff[],
 ): Promise<AgentNode[]> {
   const nodes = new Map<string, AgentNode>();
   const ensureAgent = (
@@ -376,6 +394,12 @@ async function gatherAgents(
     ensureAgent(message.projectId, message.toAgentId, message.timestamp)
       .messagesReceived++;
   }
+  for (const handoff of handoffs) {
+    ensureAgent(handoff.projectId, handoff.sourceAgentId, handoff.updatedAt);
+    if (handoff.targetAgentId) {
+      ensureAgent(handoff.projectId, handoff.targetAgentId, handoff.updatedAt);
+    }
+  }
   return [...nodes.values()];
 }
 
@@ -425,16 +449,76 @@ function gatherMessages(projectId?: string): MessageEvent[] {
   return messages.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 }
 
+const handoffStates = ["needs_review", "transferring", "pending"] as const;
+const visibleHandoffLimit = 100;
+type HandoffPriority = 0 | 1 | 2;
+
+function gatherHandoffs(projectId?: string) {
+  const now = new Date().toISOString();
+  // Expired offers disappear even if the cleanup job has not yet run. The
+  // counts and visible rows use the same timestamp and SQLite read snapshot.
+  const visible = "(priority != 2 OR expires_at > ?)";
+  const scope = projectId ? " AND project_id = ?" : "";
+  return sqlite.transaction(() => {
+    const totals = sqlite.query<
+      { project_id: string; priority: HandoffPriority; count: number },
+      [string]
+    >(`SELECT project_id, priority, count(*) AS count FROM handoff_graph_entries
+       WHERE ${visible} GROUP BY project_id, priority`).all(now);
+    const counts = { pendingHandoffs: 0, transferringHandoffs: 0, handoffsNeedingReview: 0 };
+    for (const row of totals) {
+      if (projectId && row.project_id !== projectId) continue;
+      if (row.priority === 0) counts.handoffsNeedingReview += row.count;
+      else if (row.priority === 1) counts.transferringHandoffs += row.count;
+      else counts.pendingHandoffs += row.count;
+    }
+    const rows = sqlite.query<
+      Omit<GraphHandoff, "state" | "updatedAt" | "deliveryStatus"> & {
+        priority: HandoffPriority;
+        updatedAt: number;
+        deliveryStatus: HandoffDeliveryReceipt["status"] | null;
+      }, (string | number)[]
+    >(`SELECT handoff_id AS id, project_id AS projectId, source_agent_id AS sourceAgentId,
+              target_agent_id AS targetAgentId, phase, priority, expires_at AS expiresAt,
+              updated_at AS updatedAt, delivery_status AS deliveryStatus
+       FROM handoff_graph_entries WHERE ${visible}${scope}
+       ORDER BY priority, updated_at DESC, handoff_id LIMIT ?`).all(
+      now, ...(projectId ? [projectId] : []), visibleHandoffLimit,
+    );
+    const handoffs: GraphHandoff[] = rows.map(({ priority, updatedAt, deliveryStatus, ...row }) => ({
+      ...row,
+      state: handoffStates[priority],
+      updatedAt: new Date(updatedAt).toISOString(),
+      ...(deliveryStatus && { deliveryStatus }),
+    }));
+    return { handoffs, counts, projectIds: totals.map((row) => row.project_id) };
+  })();
+}
+
 function buildEdges(
   agents: AgentNode[],
   reservations: ReservationNode[],
   conflicts: ConflictNode[],
   messages: MessageEvent[],
+  handoffs: GraphHandoff[],
 ): GraphEdge[] {
   const edges: GraphEdge[] = [];
   const nodeByAgentId = new Map(
     agents.map((a) => [agentKey(a.projectId, a.agentId), a.id]),
   );
+
+  for (const handoff of handoffs) {
+    if (!handoff.targetAgentId) continue;
+    edges.push({
+      id: `handoff:${handoff.id}`,
+      type: "handoff",
+      source: agentNodeId(handoff.projectId, handoff.sourceAgentId),
+      target: agentNodeId(handoff.projectId, handoff.targetAgentId),
+      animated: handoff.state === "transferring",
+      label: handoff.state,
+      data: { handoffId: handoff.id, phase: handoff.phase, state: handoff.state },
+    });
+  }
 
   for (const msg of messages) {
     if (msg.toAgentId !== "all") {
@@ -552,6 +636,7 @@ async function buildCollabGraphData(
   } while (conflictCursor);
 
   const allMessages = gatherMessages();
+  const handoffSnapshot = gatherHandoffs(projectId);
   const predictionProjects = sqlite
     .query(
       "SELECT DISTINCT repository_id FROM conflict_predictions WHERE has_conflicts = 1 AND expires_at > ?",
@@ -563,6 +648,7 @@ async function buildCollabGraphData(
       ...liveAgents.map((agent) => agent.config.workspaceId),
       ...allMessages.map((message) => message.projectId),
       ...activeConflicts.map((conflict) => conflict.projectId),
+      ...handoffSnapshot.projectIds,
       ...predictionProjects.map((prediction) => prediction.repository_id),
       ...(projectId ? [projectId] : []),
     ]),
@@ -602,9 +688,10 @@ async function buildCollabGraphData(
     reservations,
     conflicts,
     messages,
+    handoffSnapshot.handoffs,
   );
   const recentMessages = messages.slice(0, 20);
-  const edges = buildEdges(agents, reservations, conflicts, recentMessages);
+  const edges = buildEdges(agents, reservations, conflicts, recentMessages, handoffSnapshot.handoffs);
 
   const fiveMinAgo = Date.now() - 5 * 60 * 1000;
   const messagesLast5m = messages.filter(
@@ -618,6 +705,7 @@ async function buildCollabGraphData(
     totalReservations: reservations.length,
     activeConflicts: conflicts.length,
     messagesLast5m,
+    ...handoffSnapshot.counts,
   };
 
   return {
@@ -626,6 +714,7 @@ async function buildCollabGraphData(
     reservations,
     conflicts,
     recentMessages,
+    handoffs: handoffSnapshot.handoffs,
     edges,
     stats,
     lastUpdated: new Date().toISOString(),

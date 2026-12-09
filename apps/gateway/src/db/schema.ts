@@ -1,3 +1,4 @@
+import { desc } from "drizzle-orm";
 import {
   blob,
   index,
@@ -2186,6 +2187,26 @@ export const handoffRecords = sqliteTable(
   (table) => [
     index("handoff_records_source_idx").on(table.sourceAgentId, table.phase),
     index("handoff_records_target_idx").on(table.targetAgentId, table.phase),
+  ],
+);
+
+/** Compact graph rows maintained by the handoff record's database transaction. */
+export const handoffGraphEntries = sqliteTable(
+  "handoff_graph_entries",
+  {
+    handoffId: text("handoff_id").primaryKey().references(() => handoffRecords.id, { onDelete: "cascade" }),
+    projectId: text("project_id").notNull(),
+    sourceAgentId: text("source_agent_id").notNull(),
+    targetAgentId: text("target_agent_id"),
+    phase: text("phase").notNull(),
+    priority: integer("priority").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    deliveryStatus: text("delivery_status"),
+  },
+  (table) => [
+    index("handoff_graph_scope_idx").on(table.projectId, table.priority, desc(table.updatedAt), table.handoffId),
+    index("handoff_graph_order_idx").on(table.priority, desc(table.updatedAt), table.handoffId),
   ],
 );
 
