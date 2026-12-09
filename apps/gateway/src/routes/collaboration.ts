@@ -11,7 +11,7 @@ import type { HandoffDeliveryReceipt, HandoffPhase, ReservationWaitEvidence } fr
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { sqlite } from "../db";
-import { requireAdminMiddleware } from "../middleware/auth";
+import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import { getAgent, listAgents } from "../services/agent";
 import {
@@ -25,9 +25,11 @@ import {
   getReservationStats,
   listReservations,
   reconcileReservationConflicts,
+  releaseDeadlockedReservation,
 } from "../services/reservation.service";
 import { reservationDeadlocks, reservationWaits } from "../services/reservation-waits.service";
 import {
+  sendConflict,
   sendInternalError,
   sendResource,
   sendValidationError,
@@ -35,7 +37,7 @@ import {
 import { transformZodError } from "../utils/validation";
 import { getHub } from "../ws/hub";
 
-const collaboration = new Hono();
+const collaboration = new Hono<{ Variables: { auth: AuthContext | undefined } }>();
 
 // Graphs include actual Agent Mail sender/recipient metadata. Preserve the
 // same authorization boundary as /mail instead of exposing a second inbox.
@@ -784,6 +786,40 @@ collaboration.get("/graph", async (c) => {
     const { projectId } = ProjectQuerySchema.parse(c.req.query());
     const graphData = await buildCollabGraphData(projectId);
     return sendResource(c, "collaboration_graph", graphData);
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+collaboration.post("/graph/deadlocks/:id/release", async (c) => {
+  try {
+    const id = z
+      .string()
+      .regex(/^reservation-cycle-[a-f0-9]{64}$/)
+      .parse(c.req.param("id"));
+    const input = z
+      .object({
+        projectId: z.string().min(1).max(4096),
+        reservationId: z.string().min(1),
+        holderId: z.string().min(1),
+      })
+      .strict()
+      .parse(await c.req.json().catch(() => null));
+    const auth = c.get("auth");
+    const receipt = releaseDeadlockedReservation(
+      id,
+      input.projectId,
+      input.reservationId,
+      input.holderId,
+      auth?.userId ?? auth?.apiKeyId ?? "local-admin",
+    );
+    if (!receipt)
+      return sendConflict(
+        c,
+        "DEADLOCK_CHANGED",
+        "The reviewed circular wait or reservation changed. Refresh before releasing a lease.",
+      );
+    return sendResource(c, "reservation_release", receipt);
   } catch (error) {
     return handleError(error, c);
   }

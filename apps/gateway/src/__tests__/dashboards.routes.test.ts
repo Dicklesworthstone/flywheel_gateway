@@ -47,6 +47,7 @@ import {
   _clearAllReservations,
   _getReservationStore,
   createReservation,
+  getReservation,
   transferReservation,
 } from "../services/reservation.service";
 import { getHub } from "../ws/hub";
@@ -759,6 +760,105 @@ describe("Collaboration Graph Routes (/collaboration)", () => {
     expect(deadlocks(await graph())[0].involvedAgents).toEqual(["A", "C", "D"]);
     sqlite.query("UPDATE file_reservations SET expires_at = ? WHERE id = ?").run(Date.now() - 1, first.id);
     expect(deadlocks(await graph())).toEqual([]);
+  });
+
+  it("releases only the reviewed lease, fences stale reviews and replays the durable operator receipt", async () => {
+    const projectId = "review/project";
+    const reserve = (agentId: string, patterns: string[]) =>
+      createReservation({ projectId, agentId, patterns, mode: "exclusive" });
+    const a = (await reserve("a", ["one.ts", "other.ts"])).reservation!;
+    const b = (await reserve("b", ["two.ts"])).reservation!;
+    const unrelated = (await reserve("b", ["elsewhere.ts"])).reservation!;
+    await reserve("b", ["one.ts"]);
+    await reserve("a", ["two.ts"]);
+    const app = createApp();
+    const cycle = async () =>
+      (
+        await (await app.request("/collaboration/graph")).json()
+      ).data.conflicts.find(
+        (c: { conflictType: string }) => c.conflictType === "deadlock",
+      );
+    const original = await cycle();
+    expect(
+      original.waits.find(
+        (wait: { reservationId: string }) => wait.reservationId === a.id,
+      ).patterns,
+    ).toEqual(["one.ts", "other.ts"]);
+    const send = (
+      id: string,
+      reservationId: string,
+      holderId: string,
+      scope = projectId,
+      token?: string,
+    ) =>
+      app.request(`/collaboration/graph/deadlocks/${id}/release`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token && { Authorization: `Bearer ${token}` }),
+        },
+        body: JSON.stringify({ projectId: scope, reservationId, holderId }),
+      });
+    expect((await send(original.id, a.id, "b")).status).toBe(409);
+    expect((await send(original.id, unrelated.id, "b")).status).toBe(409);
+    expect((await send(original.id, a.id, "a", "wrong-project")).status).toBe(
+      409,
+    );
+    sqlite
+      .query(
+        "UPDATE file_reservations SET expires_at = expires_at + 60000 WHERE id = ?",
+      )
+      .run(b.id);
+    expect((await send(original.id, a.id, "a")).status).toBe(409);
+    const current = await cycle();
+    expect(current.id).not.toBe(original.id);
+    process.env["GATEWAY_ADMIN_KEY"] = "review-admin";
+    process.env["JWT_SECRET"] = TEST_JWT_SECRET;
+    expect((await send(current.id, a.id, "a")).status).toBe(401);
+    expect(
+      (
+        await send(
+          current.id,
+          a.id,
+          "a",
+          projectId,
+          createJwt({ sub: "reader" }, TEST_JWT_SECRET),
+        )
+      ).status,
+    ).toBe(403);
+    expect(await getReservation(a.id)).not.toBeNull();
+    // A failed receipt write rolls back removal, so a caller can safely retry.
+    sqlite.exec(`CREATE TEMP TRIGGER fail_review_receipt BEFORE INSERT ON gateway_kv_store
+      WHEN NEW.namespace = 'reservation_deadlock_releases' BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+    try {
+      expect(
+        (await send(current.id, a.id, "a", projectId, "review-admin")).status,
+      ).toBe(500);
+      expect(await getReservation(a.id)).not.toBeNull();
+    } finally {
+      sqlite.exec("DROP TRIGGER fail_review_receipt");
+    }
+    const first = await send(current.id, a.id, "a", projectId, "review-admin");
+    expect(first.status).toBe(200);
+    const receipt = (await first.json()).data;
+    expect(receipt).toMatchObject({
+      cycleId: current.id,
+      reservationId: a.id,
+      holderId: "a",
+      projectId,
+      released: true,
+    });
+    expect(typeof receipt.releasedBy).toBe("string");
+    expect(new Date(receipt.releasedAt).toISOString()).toBe(receipt.releasedAt);
+    const retry = await send(current.id, a.id, "a", projectId, "review-admin");
+    expect((await retry.json()).data).toEqual(receipt);
+    expect(
+      (await send(current.id, b.id, "b", projectId, "review-admin")).status,
+    ).toBe(409);
+    expect(await getReservation(a.id)).toBeNull();
+    expect(await getReservation(b.id)).not.toBeNull();
+    expect(await getReservation(unrelated.id)).not.toBeNull();
+    expect((await reserve("b", ["one.ts"])).granted).toBe(true);
   });
 
   it("reflects live reservations, conflicts, agents, and edges in /collaboration/graph", async () => {

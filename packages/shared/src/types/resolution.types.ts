@@ -18,6 +18,16 @@ export interface ReservationWaitEvidence {
   expiresAt: string;
 }
 
+export interface DeadlockReleaseReceipt {
+  cycleId: string;
+  projectId: string;
+  reservationId: string;
+  holderId: string;
+  released: true;
+  releasedAt: string;
+  releasedBy: string;
+}
+
 /**
  * Resolution strategy types.
  * Each strategy represents a different approach to resolving resource conflicts.

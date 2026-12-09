@@ -15,6 +15,7 @@ import {
   decodeCursor,
 } from "@flywheel/shared/api/pagination";
 import { sqlite } from "../db";
+import type { DeadlockReleaseReceipt } from "@flywheel/shared/types";
 import { getCorrelationId } from "../middleware/correlation";
 import type { Channel } from "../ws/channels";
 import { getHub } from "../ws/hub";
@@ -28,6 +29,8 @@ import {
   resolveConflict as resolveRecordedConflict,
 } from "./conflict.service";
 import { logger } from "./logger";
+import { kvGet, kvSet } from "./kv-persistence.service";
+import { reservationDeadlocks, reservationWaits } from "./reservation-waits.service";
 import {
   createReservationConflictEngine,
   globToRegex,
@@ -848,40 +851,136 @@ export async function releaseReservation(
     .query(
       "DELETE FROM file_reservations WHERE id = ? AND project_id = ? AND agent_id = ?",
     )
-    .run(params.reservationId, reservation.projectId, params.agentId);
-  if (removed.changes !== 1) {
+    .run(params.reservationId, reservation.projectId, params.agentId).changes;
+  if (removed !== 1) {
     return {
       released: false,
       error: "Reservation ownership changed or lease no longer exists",
     };
   }
-  reservationStore.delete(params.reservationId);
-  warnedExpiringReservations.delete(params.reservationId);
-  conflictEngine.removeReservation(reservation.projectId, params.reservationId);
+  finishReservationRelease(reservation, params.agentId, "reservation_released");
+  return { released: true };
+}
+
+function finishReservationRelease(
+  reservation: FileReservation,
+  actor: string,
+  reason: string,
+): void {
+  reservationStore.delete(reservation.id);
+  warnedExpiringReservations.delete(reservation.id);
+  conflictEngine.removeReservation(reservation.projectId, reservation.id);
   resolveConflictsForReservation(
     reservation.projectId,
-    params.reservationId,
-    "reservation_released",
-    params.agentId,
+    reservation.id,
+    reason,
+    actor,
   );
 
-  log.info(
-    { projectId: reservation.projectId, patterns: reservation.patterns },
+  logger.info(
+    {
+      projectId: reservation.projectId,
+      patterns: reservation.patterns,
+      reservationId: reservation.id,
+      agentId: reservation.agentId,
+      actor,
+    },
     "Reservation released",
   );
 
   // Publish released event
   publishReservationEvent(reservation.projectId, "reservation.released", {
-    reservationId: params.reservationId,
+    reservationId: reservation.id,
     projectId: reservation.projectId,
-    requesterId: params.agentId,
+    requesterId: reservation.agentId,
     patterns: reservation.patterns,
     releasedAt: new Date().toISOString(),
   });
+}
 
-  return {
-    released: true,
-  };
+/** The release, ownership check, cycle check and replay receipt share a writer lock. */
+export function releaseDeadlockedReservation(
+  cycleId: string,
+  projectId: string,
+  reservationId: string,
+  holderId: string,
+  operator: string,
+): DeadlockReleaseReceipt | null {
+  const namespace = "reservation_deadlock_releases";
+  const result = sqlite
+    .transaction(() => {
+      const prior = kvGet<DeadlockReleaseReceipt>(namespace, cycleId, {
+        required: true,
+      });
+      if (prior) {
+        return prior.projectId === projectId &&
+          prior.reservationId === reservationId &&
+          prior.holderId === holderId
+          ? { receipt: prior, lease: null }
+          : null;
+      }
+      const leases = readActiveProjectReservations(projectId);
+      const lease = leases.find(
+        (entry) => entry.id === reservationId && entry.agentId === holderId,
+      );
+      if (!lease) return null;
+      const waits = reservationWaits(
+        getRecordedReservationConflicts(projectId),
+        leases.map((entry) => ({
+          id: entry.id,
+          projectId,
+          holderId: entry.agentId,
+          patterns: entry.patterns,
+          expiresAt: entry.expiresAt.toISOString(),
+        })),
+      );
+      const cycle = reservationDeadlocks(
+        projectId,
+        waits.get(projectId) ?? [],
+      ).find((entry) => entry.id === cycleId);
+      const now = Date.now();
+      if (
+        !cycle ||
+        !cycle.waits.some((edge) => edge.reservationId === reservationId) ||
+        cycle.waits.some((edge) => Date.parse(edge.expiresAt) <= now)
+      )
+        return null;
+      const removed = sqlite
+        .query(
+          "DELETE FROM file_reservations WHERE id = ? AND project_id = ? AND agent_id = ? AND expires_at > ? RETURNING id",
+        )
+        .get(reservationId, projectId, holderId, now);
+      if (!removed) return null;
+      const receipt: DeadlockReleaseReceipt = {
+        cycleId,
+        projectId,
+        reservationId,
+        holderId,
+        released: true,
+        releasedAt: new Date(now).toISOString(),
+        releasedBy: operator,
+      };
+      kvSet(namespace, cycleId, receipt, { required: true });
+      return { receipt, lease };
+    })
+    .immediate();
+  if (!result) return null;
+  if (result.lease) {
+    try {
+      finishReservationRelease(
+        result.lease,
+        operator,
+        "reservation_released_after_deadlock_review",
+      );
+    } catch (error) {
+      // Durable reads reconcile released leases even if local notification fails.
+      logger.error(
+        { error, cycleId, reservationId },
+        "Reservation released; conflict refresh failed",
+      );
+    }
+  }
+  return result.receipt;
 }
 
 /**
