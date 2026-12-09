@@ -268,6 +268,47 @@ afterEach(() => {
 });
 
 describe("Agent incident review", () => {
+  test("opens the handoff from the review link when its agent and offer are outside the current inventory", async () => {
+    setPageUrl(
+      "http://gateway.test/agents?agentId=retired-source&handoffId=review-offer#handoffs",
+    );
+    connectHistory(
+      () => [historyAgent("another-agent")],
+      () => Response.json({ data: [] }),
+    );
+    const fallbackFetch = globalThis.fetch;
+    const requests: string[] = [];
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        requests.push(url);
+        if (url === "/api/handoffs/review-offer") {
+          return Response.json({
+            data: {
+              id: "review-offer",
+              phase: "cancelled",
+              sourceAgentId: "retired-source",
+              targetAgentId: null,
+              projectId: "work",
+              urgency: "normal",
+              reason: "user_requested",
+              createdAt: "2026-12-01T12:00:00Z",
+              updatedAt: "2026-12-01T12:01:00Z",
+              expiresAt: "2026-12-01T12:05:00Z",
+            },
+          });
+        }
+        if (url === "/api/handoffs/review-offer/context")
+          return Response.json({ data: { context: null } });
+        return fallbackFetch(input, init);
+      },
+    ) as unknown as typeof fetch;
+    const view = renderAgents();
+    await view.findByText("review-offer");
+    expect(requests).toContain("/api/handoffs/review-offer/context");
+    expect(requests).toContain("/api/agents/retired-source");
+  });
+
   test("refreshes the exact linked runtime after lifecycle events even when it is outside the inventory page", async () => {
     const agentId = "linked-runtime";
     setPageUrl(`http://gateway.test/agents?agentId=${agentId}`);

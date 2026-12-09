@@ -12,6 +12,7 @@ import {
   type HandoffDeliveryReceipt,
   HandoffRequestError,
   type HandoffResourceManifest,
+  handoffReviewHref,
   useHandoffs,
 } from "../../hooks/useHandoffs";
 import { StatusPill, type Tone } from "../ui/StatusPill";
@@ -197,21 +198,39 @@ function DeliveryReceipt({
 
 interface HandoffPanelProps {
   agentId: string;
+  initialHandoffId?: string | null;
   agents: HandoffAgentSummary[];
   onInspectAgent: (agentId: string) => void;
 }
 
 export function HandoffPanel(props: HandoffPanelProps) {
-  return <AgentHandoffs key={props.agentId} {...props} />;
+  return (
+    <AgentHandoffs
+      key={JSON.stringify([props.agentId, props.initialHandoffId])}
+      {...props}
+    />
+  );
 }
 
 type ResourceMode = "all" | "selected" | "none";
 
-function AgentHandoffs({ agentId, agents, onInspectAgent }: HandoffPanelProps) {
+function AgentHandoffs({
+  agentId,
+  agents,
+  initialHandoffId,
+  onInspectAgent,
+}: HandoffPanelProps) {
   const [resourceMode, setResourceMode] = useState<ResourceMode>("all");
   const [reservationIds, setReservationIds] = useState<string[]>([]);
   const [checkpointIds, setCheckpointIds] = useState<string[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    initialHandoffId ?? null,
+  );
+  useEffect(() => {
+    if (initialHandoffId && window.location.hash === "#handoffs") {
+      document.getElementById("handoffs")?.scrollIntoView?.({ block: "start" });
+    }
+  }, [initialHandoffId]);
   const handoffs = useHandoffs(
     agentId,
     agents,
@@ -302,7 +321,9 @@ function AgentHandoffs({ agentId, agents, onInspectAgent }: HandoffPanelProps) {
   const receiving = Boolean(
     detail &&
       detail.sourceAgentId !== agentId &&
-      (detail.targetAgentId === null || detail.targetAgentId === agentId),
+      (detail.targetAgentId === agentId ||
+        (detail.targetAgentId === null &&
+          source?.config.workspaceId === detail.projectId)),
   );
   const expired = detail ? Date.parse(detail.expiresAt) <= Date.now() : false;
   const canAccept = Boolean(
@@ -472,6 +493,7 @@ function AgentHandoffs({ agentId, agents, onInspectAgent }: HandoffPanelProps) {
 
   return (
     <section
+      id="handoffs"
       className="card"
       style={{ marginTop: 16 }}
       aria-label="Agent handoffs"
@@ -928,6 +950,36 @@ function AgentHandoffs({ agentId, agents, onInspectAgent }: HandoffPanelProps) {
                   Requested {time(detail.createdAt)} ·{" "}
                   {expired ? "Expired" : "Expires"} {time(detail.expiresAt)}
                 </p>
+                {detail.phase === "pending" &&
+                  detail.targetAgentId === null &&
+                  detail.sourceAgentId === agentId &&
+                  !expired &&
+                  !handoffs.mockMode && (
+                    <details>
+                      <summary>Review as a receiving agent</summary>
+                      {availableReceivers.length > 0 ? (
+                        <ul>
+                          {availableReceivers.map((candidate) => (
+                            <li key={candidate.agentId}>
+                              <a
+                                href={handoffReviewHref(
+                                  candidate.agentId,
+                                  detail.id,
+                                )}
+                              >
+                                Review as {candidate.agentId}
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p>
+                          No compatible receiver is ready in the loaded agent
+                          inventory.
+                        </p>
+                      )}
+                    </details>
+                  )}
                 {(detail.fallbackOf || detail.fallback) && (
                   <section
                     aria-label="Handoff fallback history"

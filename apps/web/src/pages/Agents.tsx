@@ -287,9 +287,14 @@ function coalesceOutputLines(lines: OutputLine[]): OutputLine[] {
   return result;
 }
 
-function linkedAgentId(): string | null {
-  if (typeof window === "undefined") return null;
-  return new URLSearchParams(window.location.search).get("agentId") || null;
+function linkedAgent() {
+  const search = new URLSearchParams(
+    typeof window === "undefined" ? "" : window.location.search,
+  );
+  return {
+    agentId: search.get("agentId") || null,
+    handoffId: search.get("handoffId") || null,
+  };
 }
 
 export function AgentsPage() {
@@ -307,8 +312,9 @@ export function AgentsPage() {
     createNewSessionOptions(),
   );
   const { driver, workingDirectory } = newSessionOptions;
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(() =>
-    mockMode ? null : linkedAgentId(),
+  const [linked, setLinked] = useState(linkedAgent);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(
+    mockMode ? null : linked.agentId,
   );
   const [contextAgentId, setContextAgentId] = useState("");
   const [promptInput, setPromptInput] = useState("");
@@ -322,8 +328,10 @@ export function AgentsPage() {
   useEffect(() => {
     if (mockMode || typeof window === "undefined") return;
     const followLocation = () => {
+      const destination = linkedAgent();
       setInventoryFilter("all");
-      setSelectedAgentId(linkedAgentId());
+      setLinked(destination);
+      setSelectedAgentId(destination.agentId);
     };
     window.addEventListener("popstate", followLocation);
     return () => window.removeEventListener("popstate", followLocation);
@@ -1603,8 +1611,12 @@ export function AgentsPage() {
       />
 
       <HandoffPanel
-        key={`handoff:${activeAgentId}`}
         agentId={activeAgentId}
+        initialHandoffId={
+          !mockMode && activeAgentId === linked.agentId
+            ? linked.handoffId
+            : null
+        }
         agents={agentsList}
         onInspectAgent={(agentId) => {
           setInventoryFilter("all");

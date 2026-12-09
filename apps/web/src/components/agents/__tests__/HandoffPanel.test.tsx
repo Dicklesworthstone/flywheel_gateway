@@ -292,7 +292,11 @@ function server(
   return { requests, records, contexts, participants, fetch };
 }
 
-function renderPanel(participants: HandoffAgent[], agentId = "source") {
+function renderPanel(
+  participants: HandoffAgent[],
+  agentId = "source",
+  initialHandoffId?: string,
+) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false, gcTime: 0 },
@@ -304,6 +308,7 @@ function renderPanel(participants: HandoffAgent[], agentId = "source") {
     <QueryClientProvider client={client}>
       <HandoffPanel
         agentId={id}
+        initialHandoffId={initialHandoffId ?? null}
         agents={participants}
         onInspectAgent={() => {}}
       />
@@ -325,6 +330,77 @@ afterEach(() => {
 });
 
 describe("Agent handoff workflow", () => {
+  test("opens the linked handoff and its context even when a newer offer exists", async () => {
+    const api = server({
+      records: [
+        handoff({ id: "latest", createdAt: new Date().toISOString() }),
+        handoff({ id: "linked", createdAt: new Date(0).toISOString() }),
+      ],
+    });
+    const view = renderPanel(api.participants, "receiver", "linked");
+    const detail = within(
+      view.getByRole("region", { name: "Selected handoff" }),
+    );
+    await detail.findByText("linked");
+    await detail.findByText("Finish the release checks");
+    expect(detail.queryByText("latest")).toBeNull();
+    expect(api.requests.some((request) => request.method === "POST")).toBe(
+      false,
+    );
+  });
+
+  test("opens a broadcast for review as a compatible receiver without accepting it", async () => {
+    const api = server({
+      records: [handoff({ id: "open-offer", targetAgentId: null })],
+      participants: [
+        participant("source"),
+        participant("ready & available"),
+        participant("away", {
+          config: {
+            workspaceId: "elsewhere",
+            workingDirectory: "/work/repository",
+          },
+        }),
+        participant("busy", {
+          handoffCapabilities: {
+            capture: true,
+            receive: true,
+            ready: false,
+            reason: "Busy",
+          },
+        }),
+      ],
+    });
+    const view = renderPanel(api.participants, "source", "open-offer");
+    fireEvent.click(await view.findByText("Review as a receiving agent"));
+    const link = await view.findByRole("link", {
+      name: "Review as ready & available",
+    });
+    expect(link.getAttribute("href")).toBe(
+      "/agents?agentId=ready+%26+available&handoffId=open-offer#handoffs",
+    );
+    expect(view.queryByRole("link", { name: "Review as busy" })).toBeNull();
+    expect(view.queryByRole("link", { name: "Review as away" })).toBeNull();
+    view.selectAgent("away");
+    await within(
+      view.getByRole("region", { name: "Selected handoff" }),
+    ).findByText("open-offer");
+    expect(view.queryByRole("button", { name: "Reject handoff" })).toBeNull();
+    view.selectAgent("ready & available");
+    await waitFor(() =>
+      expect(
+        (
+          view.getByRole("button", {
+            name: "Accept handoff",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
+    expect(api.requests.some((request) => request.method === "POST")).toBe(
+      false,
+    );
+  });
+
   test("creates a real request payload with preserved continuation context and only compatible receivers", async () => {
     const api = server({
       participants: [

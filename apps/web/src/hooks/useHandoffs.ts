@@ -10,10 +10,15 @@ import type {
   ResourceTransferReceipt,
   TaskPhase,
 } from "@flywheel/shared/types";
+
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect } from "react";
 import { useWebSocket } from "../lib/websocket-context";
 import { useUiStore } from "../stores/ui";
+
+export function handoffReviewHref(agentId: string, handoffId: string): string {
+  return `/agents?${new URLSearchParams({ agentId, handoffId })}#handoffs`;
+}
 
 export interface HandoffAgentSummary {
   agentId: string;
