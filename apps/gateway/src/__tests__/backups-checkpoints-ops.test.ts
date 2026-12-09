@@ -15,9 +15,10 @@ import {
   clearBackupRestoreForTesting,
   configureRetentionPolicy,
   createWorkspaceBackup,
+  getRetentionPolicy,
+  previewRetentionPurge,
   restoreWorkspaceBackup,
   runRetentionPurgeJob,
-  seedRetentionRowForTesting,
 } from "../services/backup-restore.service";
 import {
   clearCheckpointDeltasForTesting,
@@ -32,6 +33,51 @@ import {
   seedAuditEntry,
   simulateSafetyPolicy,
 } from "../services/ops-analytics.service";
+import { readEventReplay } from "../services/ws-event-log.service";
+import { createCursor } from "../ws/cursor";
+
+const retentionNow = Date.now();
+const retentionOld = Math.floor((retentionNow - 40 * 86_400_000) / 1000);
+
+function retentionJob(
+  id: string,
+  status = "completed",
+  owner: string | null = null,
+  retryAt: number | null = null,
+) {
+  const key = `ret-test-${id}`;
+  sqlite
+    .query(
+      "INSERT INTO jobs (id, type, status, created_at, completed_at, execution_owner, retry_next_at) VALUES (?, 'context_build', ?, ?, ?, ?, ?)",
+    )
+    .run(key, status, retentionOld, retentionOld, owner, retryAt);
+  sqlite
+    .query(
+      "INSERT INTO job_logs (id, job_id, level, message, timestamp) VALUES (?, ?, 'info', 'retained work history', ?)",
+    )
+    .run(key, key, retentionOld);
+  return key;
+}
+
+function retentionEvent(id: string, captureState = "captured") {
+  const key = `ret-test-${id}`;
+  sqlite
+    .query(
+      "INSERT INTO ws_event_log (id, channel, cursor, sequence, message_type, payload, created_at, stream_capture_state) VALUES (?, 'agents', ?, 1, 'agent.status', '{}', ?, ?)",
+    )
+    .run(key, key, retentionOld, captureState);
+  return key;
+}
+
+function retentionAudit(id: string, action = "agent.update") {
+  const key = `ret-test-${id}`;
+  sqlite
+    .query(
+      "INSERT INTO audit_logs (id, action, resource, resource_type, outcome, created_at) VALUES (?, ?, 'agent', 'agent', 'success', ?)",
+    )
+    .run(key, action, retentionOld);
+  return key;
+}
 
 describe("P3 Operational Resilience & Developer Experience Suite", () => {
   beforeEach(() => {
@@ -39,6 +85,12 @@ describe("P3 Operational Resilience & Developer Experience Suite", () => {
     clearBackupRestoreForTesting();
     clearCheckpointDeltasForTesting();
     clearOpsAnalyticsForTesting();
+    sqlite.exec("DELETE FROM job_logs WHERE id LIKE 'ret-test-%'");
+    sqlite.exec("DELETE FROM jobs WHERE id LIKE 'ret-test-%'");
+    sqlite.exec("DELETE FROM ws_event_log WHERE id LIKE 'ret-test-%'");
+    sqlite.exec(
+      "DELETE FROM audit_logs WHERE id LIKE 'ret-test-%' OR action LIKE 'retention.%'",
+    );
   });
 
   test("Workspace Backups & Restore: runs SQLite integrity_check, redacts secrets, and fails closed on corrupt or tampered backups (bd-96zfn, bd-4gn6m)", () => {
@@ -74,44 +126,336 @@ describe("P3 Operational Resilience & Developer Experience Suite", () => {
     expect(corruptRestore.reason).toContain("failed SQLite integrity check");
   });
 
-  test("Data Retention Purge Job: purges expired sessions/logs in two steps while protecting critical audit records (bd-2qmrc)", () => {
-    const now = Date.now();
-    const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
-
-    configureRetentionPolicy({
-      sessionTtlDays: 30,
-      eventLogTtlDays: 14,
-      jobLogTtlDays: 30,
-      auditEventTtlDays: 30,
-      allowAuditPurge: false,
+  test("retention previews real rows and preserves live work, capture receipts and audit records", () => {
+    configureRetentionPolicy({ auditEventTtlDays: 30 });
+    const terminal = retentionJob("terminal");
+    retentionJob("running", "running");
+    retentionJob("owned", "completed", "worker-attempt");
+    retentionJob("retry", "failed", null, Math.floor(retentionNow / 1000));
+    retentionJob("recently-completed");
+    sqlite
+      .query(
+        "UPDATE jobs SET completed_at = ? WHERE id = 'ret-test-recently-completed'",
+      )
+      .run(Math.floor(retentionNow / 1000));
+    retentionEvent("settled");
+    for (const state of ["pending", "blocked", "quarantined", "future_state"])
+      retentionEvent(state, state);
+    retentionAudit("audit");
+    const preview = previewRetentionPurge({ nowMs: retentionNow });
+    expect(preview.markedCounts).toEqual({
+      job_logs: 1,
+      event_logs: 1,
+      audit_events: 0,
     });
-
-    seedRetentionRowForTesting({
-      id: "sess-old",
-      category: "sessions",
-      createdAtMs: fortyDaysAgo,
+    expect(preview.protectedCounts).toEqual({
+      job_logs: 4,
+      event_logs: 4,
+      audit_events: 1,
     });
-    seedRetentionRowForTesting({
-      id: "evt-recent",
-      category: "event_logs",
-      createdAtMs: now - 1000,
-    });
-    seedRetentionRowForTesting({
-      id: "aud-old",
-      category: "audit_events",
-      createdAtMs: fortyDaysAgo,
-    });
+    expect(preview.sessionPurgeSupported).toBe(false);
+    expect(preview.eventLogScope).toBe("settled_websocket_replay");
+    expect(
+      sqlite.query("SELECT id FROM job_logs WHERE id = ?").get(terminal),
+    ).not.toBeNull();
 
-    // Step 1: mark only
-    const step1 = runRetentionPurgeJob({ nowMs: now, twoStepFinalize: false });
-    expect(step1.markedCount).toBe(1);
-    expect(step1.purgedCount).toBe(0);
-    expect(step1.protectedAuditCount).toBe(1);
+    // A new eligible row after preview must not join the approved batch.
+    const later = retentionJob("inserted-after-preview");
+    const result = runRetentionPurgeJob({
+      planId: preview.id,
+      confirmation: "purge",
+      nowMs: retentionNow,
+    });
+    expect(result.purgedCount).toBe(2);
+    expect(
+      sqlite.query("SELECT id FROM job_logs WHERE id = ?").get(terminal),
+    ).toBeNull();
+    expect(
+      sqlite.query("SELECT id FROM jobs WHERE id = ?").get(terminal),
+    ).not.toBeNull();
+    expect(
+      sqlite.query("SELECT id FROM job_logs WHERE id = ?").get(later),
+    ).not.toBeNull();
+    expect(
+      sqlite
+        .query("SELECT id FROM ws_event_log WHERE id = 'ret-test-pending'")
+        .get(),
+    ).not.toBeNull();
+    expect(
+      sqlite
+        .query("SELECT id FROM audit_logs WHERE id = 'ret-test-audit'")
+        .get(),
+    ).not.toBeNull();
+    expect(
+      runRetentionPurgeJob({
+        planId: preview.id,
+        confirmation: "purge",
+        nowMs: retentionNow,
+      }),
+    ).toEqual(result);
+    expect(
+      sqlite
+        .query(
+          "SELECT count(*) AS count FROM audit_logs WHERE action = 'retention.purge'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
+  });
 
-    // Step 2: finalize purge
-    const step2 = runRetentionPurgeJob({ nowMs: now, twoStepFinalize: true });
-    expect(step2.purgedCount).toBe(1);
-    expect(step2.remainingCount).toBe(2); // recent event + protected audit
+  test("retention refuses a stale batch without partially deleting other candidates", () => {
+    const jobId = retentionJob("reactivated");
+    const eventId = retentionEvent("still-eligible");
+    const preview = previewRetentionPurge({ nowMs: retentionNow });
+    sqlite
+      .query(
+        "UPDATE jobs SET status = 'running', execution_owner = 'new-attempt' WHERE id = ?",
+      )
+      .run(jobId);
+    expect(() =>
+      runRetentionPurgeJob({
+        planId: preview.id,
+        confirmation: "purge",
+        nowMs: retentionNow,
+      }),
+    ).toThrow("candidates changed");
+    expect(
+      sqlite.query("SELECT id FROM job_logs WHERE id = ?").get(jobId),
+    ).not.toBeNull();
+    expect(
+      sqlite.query("SELECT id FROM ws_event_log WHERE id = ?").get(eventId),
+    ).not.toBeNull();
+
+    const newPreview = previewRetentionPurge({ nowMs: retentionNow });
+    sqlite
+      .query(
+        "UPDATE ws_event_log SET payload = '{\"changed\":true}' WHERE id = ?",
+      )
+      .run(eventId);
+    expect(() =>
+      runRetentionPurgeJob({
+        planId: newPreview.id,
+        confirmation: "purge",
+        nowMs: retentionNow,
+      }),
+    ).toThrow("candidates changed");
+  });
+
+  test("purged WebSocket cursors require resync even when the last stored event is removed", () => {
+    const oldId = retentionEvent("replay-old");
+    const freshId = retentionEvent("replay-fresh");
+    const oldCursor = createCursor(1, retentionOld * 1000);
+    const freshCursor = createCursor(2, retentionNow);
+    sqlite
+      .query(
+        "UPDATE ws_event_log SET channel = 'retention-replay', cursor = ? WHERE id = ?",
+      )
+      .run(oldCursor, oldId);
+    sqlite
+      .query(
+        "UPDATE ws_event_log SET channel = 'retention-replay', cursor = ?, created_at = ? WHERE id = ?",
+      )
+      .run(freshCursor, Math.floor(retentionNow / 1000), freshId);
+    const request = {
+      connectionId: "retention-replay-test",
+      channel: "retention-replay",
+      fromCursor: oldCursor,
+    };
+    expect(readEventReplay(request).cursorExpired).toBe(false);
+    const preview = previewRetentionPurge({ nowMs: retentionNow });
+    expect(preview.markedCount).toBe(1);
+    runRetentionPurgeJob({
+      planId: preview.id,
+      confirmation: "purge",
+      nowMs: retentionNow,
+    });
+    const afterPurge = readEventReplay(request);
+    expect(afterPurge.cursorExpired).toBe(true);
+    expect(afterPurge.messages.map((message) => message.id)).toEqual([freshId]);
+
+    sqlite
+      .query("UPDATE ws_event_log SET created_at = ? WHERE id = ?")
+      .run(retentionOld, freshId);
+    const lastPreview = previewRetentionPurge({ nowMs: retentionNow });
+    runRetentionPurgeJob({
+      planId: lastPreview.id,
+      confirmation: "purge",
+      nowMs: retentionNow,
+    });
+    const empty = readEventReplay({ ...request, fromCursor: freshCursor });
+    expect(empty.messages).toEqual([]);
+    expect(empty.cursorExpired).toBe(true);
+  });
+
+  test("retention policy and plans survive service reload, reject stale policy, expire and bind the operator", async () => {
+    configureRetentionPolicy({ jobLogTtlDays: 31 });
+    retentionJob("durable");
+    const preview = previewRetentionPurge({
+      nowMs: retentionNow,
+      actor: "operator-a",
+    });
+    const reloaded = await import(
+      new URL(
+        "../services/backup-restore.service.ts?retention-reload",
+        import.meta.url,
+      ).href
+    );
+    expect(reloaded.getRetentionPolicy().jobLogTtlDays).toBe(31);
+    expect(() =>
+      runRetentionPurgeJob({
+        planId: preview.id,
+        confirmation: "purge",
+        nowMs: retentionNow,
+        actor: "operator-b",
+      }),
+    ).toThrow("current operator");
+    expect(() =>
+      runRetentionPurgeJob({
+        planId: preview.id,
+        confirmation: "purge",
+        nowMs: retentionNow + 15 * 60_000,
+        actor: "operator-a",
+      }),
+    ).toThrow("expired");
+    expect(
+      reloaded.runRetentionPurgeJob({
+        planId: preview.id,
+        confirmation: "purge",
+        nowMs: retentionNow,
+        actor: "operator-a",
+      }).purgedCount,
+    ).toBe(1);
+    const changed = previewRetentionPurge({ nowMs: retentionNow });
+    configureRetentionPolicy({ jobLogTtlDays: 32 });
+    expect(getRetentionPolicy().jobLogTtlDays).toBe(32);
+    expect(() =>
+      runRetentionPurgeJob({
+        planId: changed.id,
+        confirmation: "purge",
+        nowMs: retentionNow,
+      }),
+    ).toThrow("policy changed");
+  });
+
+  test("audit deletion requires saved opt-in and never removes retention receipts", () => {
+    retentionAudit("ordinary");
+    retentionAudit("receipt", "retention.purge");
+    configureRetentionPolicy({ auditEventTtlDays: 30 });
+    expect(previewRetentionPurge({ nowMs: retentionNow }).markedCount).toBe(0);
+    configureRetentionPolicy({ auditEventTtlDays: 30, allowAuditPurge: true });
+    const preview = previewRetentionPurge({ nowMs: retentionNow });
+    expect(preview.markedCounts.audit_events).toBe(1);
+    expect(preview.protectedCounts.audit_events).toBe(1);
+    const result = runRetentionPurgeJob({
+      planId: preview.id,
+      confirmation: "purge",
+      nowMs: retentionNow,
+    });
+    expect(result.purgedCounts.audit_events).toBe(1);
+    expect(
+      sqlite
+        .query("SELECT id FROM audit_logs WHERE id = 'ret-test-ordinary'")
+        .get(),
+    ).toBeNull();
+    expect(
+      sqlite
+        .query("SELECT id FROM audit_logs WHERE id = 'ret-test-receipt'")
+        .get(),
+    ).not.toBeNull();
+    expect(
+      sqlite
+        .query("SELECT action FROM audit_logs WHERE id = ?")
+        .get(result.auditReceiptId),
+    ).toEqual({ action: "retention.purge" });
+  });
+
+  test("retention bounds batches and uses strict cutoff timestamps", () => {
+    sqlite.transaction(() => {
+      for (let index = 0; index < 501; index++)
+        retentionEvent(`batch-${index}`);
+      retentionEvent("boundary");
+      sqlite
+        .query(
+          "UPDATE ws_event_log SET created_at = ? WHERE id = 'ret-test-boundary'",
+        )
+        .run((retentionNow - 14 * 86_400_000) / 1000);
+    })();
+    const preview = previewRetentionPurge({ nowMs: retentionNow });
+    expect(preview.markedCount).toBe(500);
+    expect(preview.eligibleCounts.event_logs).toBe(501);
+    expect(preview.moreAvailable).toBe(true);
+    expect(
+      runRetentionPurgeJob({
+        planId: preview.id,
+        confirmation: "purge",
+        nowMs: retentionNow,
+      }).purgedCount,
+    ).toBe(500);
+    expect(previewRetentionPurge({ nowMs: retentionNow }).markedCount).toBe(1);
+    expect(
+      sqlite
+        .query("SELECT id FROM ws_event_log WHERE id = 'ret-test-boundary'")
+        .get(),
+    ).not.toBeNull();
+  });
+
+  test("retention rolls back every deletion when its durable audit receipt cannot be written", () => {
+    const id = retentionJob("audit-failure");
+    const preview = previewRetentionPurge({ nowMs: retentionNow });
+    sqlite.exec(
+      "CREATE TEMP TRIGGER retention_audit_failure BEFORE INSERT ON audit_logs WHEN NEW.action = 'retention.purge' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END",
+    );
+    try {
+      expect(() =>
+        runRetentionPurgeJob({
+          planId: preview.id,
+          confirmation: "purge",
+          nowMs: retentionNow,
+        }),
+      ).toThrow("audit unavailable");
+      expect(
+        sqlite.query("SELECT id FROM job_logs WHERE id = ?").get(id),
+      ).not.toBeNull();
+    } finally {
+      sqlite.exec("DROP TRIGGER retention_audit_failure");
+    }
+    expect(
+      runRetentionPurgeJob({
+        planId: preview.id,
+        confirmation: "purge",
+        nowMs: retentionNow,
+      }).purgedCount,
+    ).toBe(1);
+  });
+
+  test("retention routes require an exact reviewed plan and explicit confirmation", async () => {
+    const id = retentionJob("route");
+    const missing = await app.request("/backups/retention/purge", {
+      method: "POST",
+    });
+    expect(missing.status).toBe(400);
+    const policy = await app.request("/backups/retention/policy");
+    expect((await policy.json()).data.allowAuditPurge).toBe(false);
+    const previewResponse = await app.request("/backups/retention/preview", {
+      method: "POST",
+    });
+    expect(previewResponse.status).toBe(200);
+    const preview = (await previewResponse.json()).data;
+    const missingConfirmation = await app.request("/backups/retention/purge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ planId: preview.id }),
+    });
+    expect(missingConfirmation.status).toBe(400);
+    expect(
+      sqlite.query("SELECT id FROM job_logs WHERE id = ?").get(id),
+    ).not.toBeNull();
+    const purged = await app.request("/backups/retention/purge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ planId: preview.id, confirmation: "purge" }),
+    });
+    expect(purged.status).toBe(200);
+    expect((await purged.json()).data.purgedCount).toBe(1);
   });
 
   test("Incremental Checkpoint Streaming & Checkpoint Diff Viewer: computes deltas, reconstructs chains, and diffs checkpoints (bd-1qxhc, bd-qby4w)", () => {

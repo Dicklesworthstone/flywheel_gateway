@@ -14,9 +14,12 @@ import {
   configureRetentionPolicy,
   createWorkspaceBackup,
   exportWorkspaceBackup,
+  getRetentionPolicy,
   InvalidBackupError,
   importWorkspaceBackup,
   listWorkspaceBackups,
+  previewRetentionPurge,
+  RetentionPlanError,
   RetentionPolicyConfigSchema,
   restoreWorkspaceBackup,
   runRetentionPurgeJob,
@@ -158,19 +161,49 @@ backups.post("/:id/restore", async (c) => {
   return sendResource(c, "workspace_restore", res);
 });
 
+backups.get("/retention/policy", (c) => {
+  return sendResource(c, "retention_policy", getRetentionPolicy());
+});
+
 backups.put("/retention/policy", async (c) => {
-  const body = await c.req.json().catch(() => ({}));
+  const body = await c.req.json().catch(() => null);
   const parsed = RetentionPolicyConfigSchema.safeParse(body);
   if (!parsed.success) {
     return sendValidationError(c, transformZodError(parsed.error));
   }
-  const policy = configureRetentionPolicy(parsed.data);
+  const policy = configureRetentionPolicy(parsed.data, c.get("auth")?.userId);
   return sendResource(c, "retention_policy", policy);
 });
 
-backups.post("/retention/purge", (c) => {
-  const result = runRetentionPurgeJob();
-  return sendResource(c, "retention_purge_result", result);
+backups.post("/retention/preview", (c) => {
+  return sendResource(
+    c,
+    "retention_preview",
+    previewRetentionPurge({ actor: c.get("auth")?.userId }),
+  );
+});
+
+backups.post("/retention/purge", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = z
+    .strictObject({
+      planId: z.string().regex(/^ret_[0-9A-HJKMNP-TV-Z]{26}$/),
+      confirmation: z.literal("purge"),
+    })
+    .safeParse(body);
+  if (!parsed.success)
+    return sendValidationError(c, transformZodError(parsed.error));
+  try {
+    const result = runRetentionPurgeJob({
+      ...parsed.data,
+      actor: c.get("auth")?.userId,
+    });
+    return sendResource(c, "retention_purge_result", result);
+  } catch (error) {
+    if (error instanceof RetentionPlanError)
+      return sendError(c, "RETENTION_PLAN_CONFLICT", error.message, 409);
+    throw error;
+  }
 });
 
 // ============================================================================

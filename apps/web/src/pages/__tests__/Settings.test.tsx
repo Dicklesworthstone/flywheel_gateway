@@ -15,6 +15,24 @@ const { cleanup, fireEvent, render, waitFor } = await import(
 
 const originalFetch = globalThis.fetch;
 const clients = new Set<QueryClient>();
+const retentionPolicy = {
+  sessionTtlDays: 30,
+  eventLogTtlDays: 14,
+  jobLogTtlDays: 30,
+  auditEventTtlDays: 365,
+  allowAuditPurge: false,
+};
+const retentionPreview = {
+  id: "ret_01J00000000000000000000000",
+  expiresAt: "2026-12-10T00:15:00.000Z",
+  markedCount: 2,
+  markedCounts: { job_logs: 1, event_logs: 1, audit_events: 0 },
+  eligibleCounts: { job_logs: 1, event_logs: 1, audit_events: 0 },
+  protectedCounts: { job_logs: 1, event_logs: 3, audit_events: 12 },
+  batchLimit: 500,
+  moreAvailable: false,
+  protectedStores: ["Cost accounting"],
+};
 const snapshot = {
   id: "bkp_01J00000000000000000000000",
   scope: "instance",
@@ -84,6 +102,8 @@ function connect(
       const handled = await handle(request);
       if (handled) return handled;
       if (request.url === "/api/instance-backups") return response([snapshot]);
+      if (request.url === "/api/backups/retention/policy")
+        return response(retentionPolicy);
       return response([]);
     },
   ) as unknown as typeof fetch;
@@ -345,31 +365,148 @@ describe("Settings instance snapshots and workspace archives", () => {
     ).toBeNull();
   });
 
-  test("labels the existing retention simulator as a preview", async () => {
-    const requests = connect(({ url }) =>
-      url === "/api/backups/retention/purge"
-        ? response({
-            markedCount: 2,
-            purgedCount: 2,
-            protectedAuditCount: 1,
-            remainingCount: 1,
-          })
+  test("previews real retention and requires explicit review before sending the exact purge plan", async () => {
+    const requests = connect(({ url }) => {
+      if (url === "/api/backups/retention/preview")
+        return response(retentionPreview);
+      if (url === "/api/backups/retention/purge")
+        return response({
+          planId: retentionPreview.id,
+          purgedCount: 2,
+          auditReceiptId: "audit-retention-1",
+        });
+      return undefined;
+    });
+    const view = renderSettings();
+    const previewButton = view.getByRole("button", {
+      name: "Preview database retention",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(previewButton.disabled).toBe(false));
+    fireEvent.click(previewButton);
+    await view.findByText(/Preview: 2 database records selected/);
+    expect(
+      requests.some(
+        (request) => request.url === "/api/backups/retention/purge",
+      ),
+    ).toBe(false);
+    const purgeButton = view.getByRole("button", {
+      name: "Purge reviewed batch",
+    }) as HTMLButtonElement;
+    expect(purgeButton.disabled).toBe(true);
+    fireEvent.click(
+      view.getByLabelText(
+        "I reviewed this batch and want to permanently delete these records.",
+      ),
+    );
+    expect(purgeButton.disabled).toBe(false);
+    fireEvent.click(purgeButton);
+    await view.findByText(
+      /Purged 2 database records. Audit receipt: audit-retention-1/,
+    );
+    const purges = requests.filter(
+      (request) => request.url === "/api/backups/retention/purge",
+    );
+    expect(purges).toHaveLength(1);
+    expect(JSON.parse(String(purges[0]?.init?.body))).toEqual({
+      planId: retentionPreview.id,
+      confirmation: "purge",
+    });
+    expect(purgeButton.disabled).toBe(true);
+  });
+
+  test("saves the audit opt-in and discards a preview when policy fields change", async () => {
+    const requests = connect(({ url, init }) => {
+      if (url === "/api/backups/retention/preview")
+        return response(retentionPreview);
+      if (url === "/api/backups/retention/policy" && init?.method === "PUT")
+        return response(JSON.parse(String(init.body)));
+      return undefined;
+    });
+    const view = renderSettings();
+    const previewButton = view.getByRole("button", {
+      name: "Preview database retention",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(previewButton.disabled).toBe(false));
+    fireEvent.click(previewButton);
+    await view.findByText(/Preview: 2 database records selected/);
+    fireEvent.change(view.getByLabelText("Job log retention (days)"), {
+      target: { value: "60" },
+    });
+    fireEvent.click(
+      view.getByLabelText(
+        "Allow deletion of expired audit records, including security events",
+      ),
+    );
+    expect(
+      view.queryByRole("button", { name: "Purge reviewed batch" }),
+    ).toBeNull();
+    expect(previewButton.disabled).toBe(true);
+    fireEvent.click(
+      view.getByRole("button", { name: "Save retention policy" }),
+    );
+    await waitFor(() => expect(previewButton.disabled).toBe(false));
+    const saved = requests.find(
+      (request) =>
+        request.url === "/api/backups/retention/policy" &&
+        request.init?.method === "PUT",
+    );
+    expect(JSON.parse(String(saved?.init?.body))).toEqual({
+      ...retentionPolicy,
+      jobLogTtlDays: 60,
+      allowAuditPurge: true,
+    });
+    expect(
+      requests.some(
+        (request) => request.url === "/api/backups/retention/purge",
+      ),
+    ).toBe(false);
+  });
+
+  test("shows a rejected stale purge without claiming data was removed", async () => {
+    connect(({ url }) => {
+      if (url === "/api/backups/retention/preview")
+        return response(retentionPreview);
+      if (url === "/api/backups/retention/purge")
+        return errorResponse(
+          "Retention candidates changed; create a new preview. No records were purged",
+        );
+      return undefined;
+    });
+    const view = renderSettings();
+    const previewButton = view.getByRole("button", {
+      name: "Preview database retention",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(previewButton.disabled).toBe(false));
+    fireEvent.click(previewButton);
+    await view.findByText(/Preview: 2 database records selected/);
+    fireEvent.click(
+      view.getByLabelText(
+        "I reviewed this batch and want to permanently delete these records.",
+      ),
+    );
+    fireEvent.click(view.getByRole("button", { name: "Purge reviewed batch" }));
+    await view.findByText(
+      /Retention purge failed: Retention candidates changed/,
+    );
+    expect(view.queryByText(/Purged 2 database records/)).toBeNull();
+  });
+
+  test("disables retention writes when the saved policy cannot be loaded", async () => {
+    connect(({ url }) =>
+      url === "/api/backups/retention/policy"
+        ? errorResponse("Database unavailable", 503)
         : undefined,
     );
     const view = renderSettings();
-    fireEvent.click(
-      view.getByRole("button", { name: "Evaluate retention preview" }),
-    );
-    await view.findByText(/Retention preview: 2 marked, 2 preview rows purged/);
-    expect(view.getByText(/Retention preview: 2 marked/).textContent).toContain(
-      "No database records or snapshot files were removed.",
+    await view.findByText(
+      "Could not load retention policy: Database unavailable",
     );
     expect(
-      requests.some(
-        (request) =>
-          request.url === "/api/backups/retention/purge" &&
-          request.init?.method === "POST",
-      ),
+      (
+        view.getByRole("button", {
+          name: "Preview database retention",
+        }) as HTMLButtonElement
+      ).disabled,
     ).toBe(true);
   });
 
@@ -383,7 +520,7 @@ describe("Settings instance snapshots and workspace archives", () => {
     for (const name of [
       "Create Instance Snapshot",
       "Create backup",
-      "Evaluate retention preview",
+      "Preview database retention",
     ]) {
       expect(
         (view.getByRole("button", { name }) as HTMLButtonElement).disabled,

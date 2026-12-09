@@ -33,6 +33,39 @@ interface CostCapPolicyItem {
   fallbackModel: string;
 }
 
+interface RetentionPolicy {
+  sessionTtlDays: number;
+  eventLogTtlDays: number;
+  jobLogTtlDays: number;
+  auditEventTtlDays: number;
+  allowAuditPurge: boolean;
+}
+
+type RetentionCounts = Record<
+  "job_logs" | "event_logs" | "audit_events",
+  number
+>;
+
+interface RetentionPreview {
+  id: string;
+  expiresAt: string;
+  markedCount: number;
+  markedCounts: RetentionCounts;
+  eligibleCounts: RetentionCounts;
+  protectedCounts: RetentionCounts;
+  batchLimit: number;
+  moreAvailable: boolean;
+  protectedStores: string[];
+}
+
+const defaultRetentionPolicy: RetentionPolicy = {
+  sessionTtlDays: 30,
+  eventLogTtlDays: 14,
+  jobLogTtlDays: 30,
+  auditEventTtlDays: 365,
+  allowAuditPurge: false,
+};
+
 export function SettingsPage() {
   const queryClient = useQueryClient();
   const theme = useUiStore((state) => state.theme);
@@ -48,6 +81,10 @@ export function SettingsPage() {
   const [supportBundleInfo, setSupportBundleInfo] = useState<string | null>(
     null,
   );
+  const [retentionDraft, setRetentionDraft] = useState<RetentionPolicy | null>(
+    null,
+  );
+  const [retentionConfirmed, setRetentionConfirmed] = useState(false);
 
   const { data: healthData } = useQuery({
     queryKey: ["settings", "health-detailed", mockMode],
@@ -190,31 +227,97 @@ export function SettingsPage() {
     staleTime: 30_000,
   });
 
-  const purgeRetentionMutation = useMutation({
-    mutationFn: async () => {
-      if (mockMode)
-        throw new Error("Turn off demo mode to evaluate retention.");
-      const res = await fetch("/api/backups/retention/purge", {
+  const retentionPolicyQuery = useQuery({
+    queryKey: ["settings", "retention-policy", mockMode],
+    enabled: !mockMode,
+    queryFn: async (): Promise<RetentionPolicy> => {
+      const res = await fetch("/api/backups/retention/policy");
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+      return body.data ?? body;
+    },
+  });
+  const retentionPolicy =
+    retentionDraft ?? retentionPolicyQuery.data ?? defaultRetentionPolicy;
+  const retentionDirty = retentionDraft !== null;
+
+  const previewRetentionMutation = useMutation({
+    mutationFn: async (): Promise<RetentionPreview> => {
+      if (mockMode) throw new Error("Turn off demo mode to preview retention.");
+      const res = await fetch("/api/backups/retention/preview", {
         method: "POST",
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
-      return (body.data ?? body) as {
-        markedCount: number;
-        purgedCount: number;
-        protectedAuditCount: number;
-        remainingCount: number;
-      };
+      return body.data ?? body;
     },
-    onSuccess: () => {
+  });
+
+  const saveRetentionMutation = useMutation({
+    mutationFn: async (policy: RetentionPolicy): Promise<RetentionPolicy> => {
+      if (mockMode)
+        throw new Error("Turn off demo mode to save retention policy.");
+      const res = await fetch("/api/backups/retention/policy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(policy),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+      return body.data ?? body;
+    },
+    onSuccess: (policy) => {
+      queryClient.setQueryData(
+        ["settings", "retention-policy", mockMode],
+        policy,
+      );
+      setRetentionDraft(null);
       addToast({
-        type: "info",
-        title: "Retention preview evaluated",
+        type: "success",
+        title: "Retention policy saved",
         message:
-          "Preview data only. No database records or snapshot files were removed.",
+          "Create a new preview to review the eligible database records.",
       });
     },
   });
+
+  const purgeRetentionMutation = useMutation({
+    mutationFn: async (planId: string) => {
+      if (mockMode)
+        throw new Error("Turn off demo mode to purge retention records.");
+      const res = await fetch("/api/backups/retention/purge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ planId, confirmation: "purge" }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+      return (body.data ?? body) as {
+        planId: string;
+        purgedCount: number;
+        auditReceiptId: string;
+      };
+    },
+    onSuccess: (result) => {
+      setRetentionConfirmed(false);
+      addToast({
+        type: "success",
+        title: "Retention batch purged",
+        message: `${result.purgedCount} database records removed; audit receipt retained.`,
+      });
+    },
+  });
+
+  const retentionBusy =
+    previewRetentionMutation.isPending ||
+    saveRetentionMutation.isPending ||
+    purgeRetentionMutation.isPending;
+  function updateRetentionDraft(patch: Partial<RetentionPolicy>) {
+    setRetentionDraft({ ...retentionPolicy, ...patch });
+    setRetentionConfirmed(false);
+    previewRetentionMutation.reset();
+    purgeRetentionMutation.reset();
+  }
 
   const rotateSecretMutation = useMutation({
     mutationFn: async (secretName: string) => {
@@ -603,31 +706,225 @@ export function SettingsPage() {
           <h3>Data retention</h3>
         </div>
         <p className="muted">
-          Retention evaluation uses preview data; it does not delete database
-          records or snapshot files.
+          Review real database records in batches before permanently deleting
+          them. Policies apply to this gateway instance. Event retention covers
+          settled WebSocket replay logs. Sessions, agents, checkpoints, job
+          execution records, cost accounting, SSE events and webhook receipts
+          stay protected. Retention audit receipts are always preserved.
         </p>
-        {purgeRetentionMutation.error && (
+        {retentionPolicyQuery.error && (
           <p role="alert">
-            Retention preview failed: {purgeRetentionMutation.error.message}
+            Could not load retention policy:{" "}
+            {retentionPolicyQuery.error.message}
+          </p>
+        )}
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            saveRetentionMutation.mutate(retentionPolicy);
+          }}
+        >
+          <fieldset
+            disabled={mockMode || retentionBusy || !retentionPolicyQuery.data}
+          >
+            <legend>Retention policy</legend>
+            <label>
+              Job log retention (days)
+              <input
+                type="number"
+                min={1}
+                max={3650}
+                required
+                value={retentionPolicy.jobLogTtlDays}
+                onChange={(event) =>
+                  updateRetentionDraft({
+                    jobLogTtlDays: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
+            <label>
+              WebSocket replay retention (days)
+              <input
+                type="number"
+                min={1}
+                max={3650}
+                required
+                value={retentionPolicy.eventLogTtlDays}
+                onChange={(event) =>
+                  updateRetentionDraft({
+                    eventLogTtlDays: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
+            <label>
+              Audit log retention (days)
+              <input
+                type="number"
+                min={30}
+                max={3650}
+                required
+                value={retentionPolicy.auditEventTtlDays}
+                onChange={(event) =>
+                  updateRetentionDraft({
+                    auditEventTtlDays: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={retentionPolicy.allowAuditPurge}
+                onChange={(event) =>
+                  updateRetentionDraft({
+                    allowAuditPurge: event.target.checked,
+                  })
+                }
+              />
+              Allow deletion of expired audit records, including security events
+            </label>
+            <button type="submit" disabled={!retentionDirty}>
+              Save retention policy
+            </button>
+          </fieldset>
+        </form>
+        {saveRetentionMutation.error && (
+          <p role="alert">
+            Retention policy could not be saved:{" "}
+            {saveRetentionMutation.error.message}
+          </p>
+        )}
+        {retentionDirty && (
+          <p>Save policy changes before previewing a purge.</p>
+        )}
+        {previewRetentionMutation.error && (
+          <p role="alert">
+            Retention preview failed: {previewRetentionMutation.error.message}
           </p>
         )}
         <button
           type="button"
-          disabled={purgeRetentionMutation.isPending || mockMode}
-          onClick={() => purgeRetentionMutation.mutate()}
+          disabled={
+            retentionBusy ||
+            mockMode ||
+            retentionDirty ||
+            !retentionPolicyQuery.data
+          }
+          onClick={() => {
+            setRetentionConfirmed(false);
+            previewRetentionMutation.reset();
+            purgeRetentionMutation.reset();
+            previewRetentionMutation.mutate();
+          }}
         >
-          {purgeRetentionMutation.isPending
-            ? "Evaluating..."
-            : "Evaluate retention preview"}
+          {previewRetentionMutation.isPending
+            ? "Reading database..."
+            : "Preview database retention"}
         </button>
-        {purgeRetentionMutation.data && (
-          <p role="status">
-            Retention preview: {purgeRetentionMutation.data.markedCount} marked,{" "}
-            {purgeRetentionMutation.data.purgedCount} preview rows purged,{" "}
-            {purgeRetentionMutation.data.protectedAuditCount} protected,{" "}
-            {purgeRetentionMutation.data.remainingCount} remaining. No database
-            records or snapshot files were removed.
+        {previewRetentionMutation.data && (
+          <div>
+            <output>
+              Preview: {previewRetentionMutation.data.markedCount} database
+              records selected. This preview expires at{" "}
+              {new Date(
+                previewRetentionMutation.data.expiresAt,
+              ).toLocaleString()}
+              .
+            </output>
+            <table>
+              <thead>
+                <tr>
+                  <th>Record type</th>
+                  <th>Selected</th>
+                  <th>Eligible</th>
+                  <th>Expired but protected</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(
+                  [
+                    ["job_logs", "Job logs"],
+                    ["event_logs", "Settled WebSocket replay logs"],
+                    ["audit_events", "Audit logs"],
+                  ] as const
+                ).map(([category, label]) => (
+                  <tr key={category}>
+                    <th scope="row">{label}</th>
+                    <td>
+                      {previewRetentionMutation.data.markedCounts[category]}
+                    </td>
+                    <td>
+                      {previewRetentionMutation.data.eligibleCounts[category]}
+                    </td>
+                    <td>
+                      {previewRetentionMutation.data.protectedCounts[category]}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {previewRetentionMutation.data.moreAvailable && (
+              <p>
+                More records are eligible. Each preview selects at most{" "}
+                {previewRetentionMutation.data.batchLimit} records; review
+                another batch after this one.
+              </p>
+            )}
+            <p>
+              Active jobs and unfinished captures are protected. If the policy
+              or selected records change, the purge is rejected and a new
+              preview is required.
+            </p>
+            <label>
+              <input
+                type="checkbox"
+                checked={retentionConfirmed}
+                disabled={
+                  mockMode ||
+                  retentionBusy ||
+                  !!purgeRetentionMutation.data ||
+                  previewRetentionMutation.data.markedCount === 0
+                }
+                onChange={(event) =>
+                  setRetentionConfirmed(event.target.checked)
+                }
+              />
+              I reviewed this batch and want to permanently delete these
+              records.
+            </label>
+            <button
+              type="button"
+              disabled={
+                mockMode ||
+                retentionBusy ||
+                !retentionConfirmed ||
+                !!purgeRetentionMutation.data ||
+                previewRetentionMutation.data.markedCount === 0
+              }
+              onClick={() => {
+                const preview = previewRetentionMutation.data;
+                if (preview && retentionConfirmed)
+                  purgeRetentionMutation.mutate(preview.id);
+              }}
+            >
+              {purgeRetentionMutation.isPending
+                ? "Purging reviewed records..."
+                : "Purge reviewed batch"}
+            </button>
+          </div>
+        )}
+        {purgeRetentionMutation.error && (
+          <p role="alert">
+            Retention purge failed: {purgeRetentionMutation.error.message}
           </p>
+        )}
+        {purgeRetentionMutation.data && (
+          <output>
+            Purged {purgeRetentionMutation.data.purgedCount} database records.
+            Audit receipt: {purgeRetentionMutation.data.auditReceiptId}.
+          </output>
         )}
       </div>
 
