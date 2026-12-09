@@ -2,6 +2,7 @@ import type {
   HandoffFallbackBehavior,
   HandoffReason,
   HandoffUrgency,
+  ResourceTransferReceipt,
   TaskPhase,
 } from "@flywheel/shared/types";
 import { useEffect, useRef, useState } from "react";
@@ -10,6 +11,7 @@ import {
   type HandoffAgentSummary,
   type HandoffDeliveryReceipt,
   HandoffRequestError,
+  type HandoffResourceManifest,
   useHandoffs,
 } from "../../hooks/useHandoffs";
 import { StatusPill, type Tone } from "../ui/StatusPill";
@@ -60,7 +62,74 @@ function sameWorkspace(source: HandoffAgent, target: HandoffAgent): boolean {
   );
 }
 
-function DeliveryReceipt({ receipt }: { receipt: HandoffDeliveryReceipt }) {
+function transferOutcome(receipt: ResourceTransferReceipt): string {
+  // Older gateway records contain only success and rolledBack.
+  switch ("status" in receipt ? receipt.status : undefined) {
+    case "transferring":
+      return "Transfer started (ownership unconfirmed)";
+    case "transferred":
+      return "Transfer recorded";
+    case "failed":
+      return "Transfer failed";
+    case "rolling_back":
+      return "Rollback started (ownership unconfirmed)";
+    case "rolled_back":
+      return "Returned to source";
+    case "uncertain":
+      return "Ownership uncertain";
+    case undefined:
+      if (receipt.rolledBack) return "Returned to source";
+      return receipt.success ? "Transfer recorded" : "Transfer failed";
+    default:
+      return "Unrecognized outcome";
+  }
+}
+
+function RequestedResources({ manifest }: { manifest: HandoffResourceManifest }) {
+  const { fileReservations, checkpoints, pendingMessages, activeSubscriptions } =
+    manifest;
+  const total =
+    fileReservations.length + checkpoints.length +
+    pendingMessages.length + activeSubscriptions.length;
+  if (!total) return <p>No resources requested for this handoff.</p>;
+
+  return (
+    <details>
+      <summary>Requested resources ({total})</summary>
+      <ul>
+        {fileReservations.map((item) => (
+          <li key={`reservation:${item.reservationId}`}>
+            File reservation <code>{item.reservationId}</code> · {item.mode} ·{" "}
+            {item.patterns.join(", ")} · expires {time(item.expiresAt)}
+          </li>
+        ))}
+        {checkpoints.map((item) => (
+          <li key={`checkpoint:${item.checkpointId}`}>
+            Checkpoint <code>{item.checkpointId}</code> · {item.description}
+          </li>
+        ))}
+        {pendingMessages.map((item) => (
+          <li key={`message:${item.messageId}`}>
+            Message <code>{item.messageId}</code> · {item.subject}
+          </li>
+        ))}
+        {activeSubscriptions.map((item) => (
+          <li key={`subscription:${item.subscriptionId}`}>
+            Subscription <code>{item.subscriptionId}</code> · {item.channel}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+function DeliveryReceipt({
+  receipt,
+  completed,
+}: {
+  receipt: HandoffDeliveryReceipt;
+  completed: boolean;
+}) {
   return (
     <div
       style={{
@@ -84,12 +153,13 @@ function DeliveryReceipt({ receipt }: { receipt: HandoffDeliveryReceipt }) {
       )}
       {receipt.status === "verified" && (
         <p>
-          The receiving agent has the handoff context. Send its next prompt when
-          ready to continue.
+          {completed
+            ? "The receiving agent has the handoff context. Send its next prompt when ready to continue."
+            : "The receiving agent has the context. Inspect the resource outcomes and both agents before resuming work."}
         </p>
       )}
       <p className="muted">
-        Source {receipt.sourcePaused ? "paused" : "not paused"} · Receiver{" "}
+        When recorded: source {receipt.sourcePaused ? "paused" : "not paused"} · Receiver{" "}
         {receipt.targetPaused ? "paused" : "not paused"}
         {receipt.deliveredAt ? ` · Verified ${time(receipt.deliveredAt)}` : ""}
       </p>
@@ -187,6 +257,8 @@ export function HandoffPanel({
   const expired = detail ? Date.parse(detail.expiresAt) <= Date.now() : false;
   const canAccept = Boolean(
     receiving &&
+      handoffs.context.data?.context &&
+      !handoffs.context.isError &&
       source?.handoffCapabilities?.receive &&
       source.handoffCapabilities.ready &&
       detailSource?.handoffCapabilities?.capture &&
@@ -787,6 +859,11 @@ export function HandoffPanel({
                     </details>
                   </>
                 )}
+                {handoffs.context.data?.resourceManifest ? (
+                  <RequestedResources manifest={handoffs.context.data.resourceManifest} />
+                ) : context && detail.phase === "pending" ? (
+                  <p className="muted">Resource manifest unavailable.</p>
+                ) : null}
                 {handoffs.context.error && (
                   <p role="alert">
                     Could not load context: {handoffs.context.error.message}
@@ -802,6 +879,20 @@ export function HandoffPanel({
                     .
                   </p>
                 )}
+                {detail.transferReceipts && detail.transferReceipts.length > 0 && (
+                  <section aria-label="Resource outcomes">
+                    <h5>Resource outcomes</h5>
+                    <ul>
+                      {detail.transferReceipts.map((entry, index) => (
+                        <li key={`${entry.resourceType}:${entry.resourceId}:${index}`}>
+                          {entry.resourceType} <code>{entry.resourceId}</code> ·{" "}
+                          {transferOutcome(entry)}
+                          {entry.error && <div>{entry.error}</div>}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
                 {detail.error && (
                   <p role="alert">
                     {detail.error.code}: {detail.error.message}
@@ -816,7 +907,7 @@ export function HandoffPanel({
                   <p>Receiver notes: {detail.acknowledgment.receiverNotes}</p>
                 )}
                 {receipt ? (
-                  <DeliveryReceipt receipt={receipt} />
+                  <DeliveryReceipt receipt={receipt} completed={detail.phase === "complete"} />
                 ) : (
                   detail.phase === "complete" && (
                     <output>
@@ -831,7 +922,9 @@ export function HandoffPanel({
                       <p className="muted">
                         {expired
                           ? "This request has expired."
-                          : "Both agents must be ready for verified context transfer in this workspace. Refresh their status before accepting."}
+                          : !context || handoffs.context.isError
+                            ? "Review the handoff context before accepting."
+                            : "Both agents must be ready for verified context transfer in this workspace. Refresh their status before accepting."}
                       </p>
                     )}
                     <label style={fieldStyle}>

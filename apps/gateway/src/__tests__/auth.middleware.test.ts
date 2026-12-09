@@ -111,6 +111,38 @@ describe("authMiddleware", () => {
     expect(res.status).toBe(200);
   });
 
+  it("requires an agent operator to inspect or act on handoffs", async () => {
+    const { handoffs } = await import("../routes/handoffs");
+    const app = new Hono()
+      .use("*", authMiddleware())
+      .route("/handoffs", handoffs);
+    const reader = createJwt(
+      { sub: "reader", workspaceIds: ["workspace-a"] },
+      TEST_JWT_SECRET,
+    );
+
+    for (const [method, path] of [
+      ["GET", "/handoffs/example/context"],
+      ["GET", "/handoffs/example"],
+      ["GET", "/handoffs/example/audit"],
+      ["GET", "/handoffs/broadcast/workspace-a"],
+      ["POST", "/handoffs/example/accept"],
+      ["POST", "/handoffs/example/cancel"],
+      ["POST", "/handoffs"],
+    ] as const) {
+      const result = await app.request(path, {
+        method,
+        headers: { Authorization: `Bearer ${reader}` },
+      });
+      expect(result.status).toBe(403);
+    }
+    expect((await app.request("/handoffs/example/context")).status).toBe(401);
+    const allowed = await app.request("/handoffs/stats", {
+      headers: { Authorization: `Bearer ${TEST_ADMIN_KEY}` },
+    });
+    expect(allowed.status).toBe(200);
+  });
+
   it("protects recorded prompts, exports and mutations with the agent operator boundary", async () => {
     const { history } = await import("../routes/history");
     const { agents, db, history: historyTable } = await import("../db");

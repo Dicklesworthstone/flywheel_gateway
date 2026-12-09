@@ -6,6 +6,7 @@ import type {
   HandoffAgent,
   HandoffDeliveryReceipt,
   HandoffDetail,
+  HandoffResourceManifest,
 } from "../../../hooks/useHandoffs";
 import { useUiStore } from "../../../stores/ui";
 import { HandoffPanel } from "../HandoffPanel";
@@ -120,6 +121,8 @@ function server(
     participants?: HandoffAgent[];
     uncertain?: boolean;
     createError?: string;
+    manifest?: HandoffResourceManifest;
+    contextError?: string;
   } = {},
 ) {
   const participants = options.participants ?? [
@@ -204,10 +207,19 @@ function server(
           { error: { message: `Unknown endpoint: ${path}` } },
           { status: 404 },
         );
+      if (method === "GET" && match?.[2] === "context" && options.contextError)
+        return Response.json(
+          { error: { message: options.contextError } },
+          { status: 503 },
+        );
       if (method === "GET")
         return response(
           match?.[2] === "context"
-            ? { context: contexts.get(record.id), sizeBytes: 512 }
+            ? {
+                context: contexts.get(record.id),
+                sizeBytes: 512,
+                resourceManifest: options.manifest,
+              }
             : record,
         );
       if (match?.[2] === "accept") {
@@ -754,6 +766,69 @@ describe("Agent handoff workflow", () => {
     expect(
       api.requests.filter((request) => request.method === "POST"),
     ).toHaveLength(1);
+  });
+
+  test("shows requested reservations and checkpoints to the receiver before acceptance", async () => {
+    const api = server({
+      records: [handoff()],
+      manifest: {
+        fileReservations: [{
+          reservationId: "reservation-a",
+          mode: "exclusive",
+          patterns: ["src/payment/**"],
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }],
+        checkpoints: [{
+          checkpointId: "checkpoint-a",
+          description: "Before API refactor",
+          createdAt: new Date().toISOString(),
+        }],
+        pendingMessages: [],
+        activeSubscriptions: [],
+      },
+    });
+    const view = renderPanel(api.participants, "receiver");
+    fireEvent.click(await view.findByText("Requested resources (2)"));
+    expect(view.getByText("reservation-a").closest("li")?.textContent).toContain("exclusive");
+    expect(view.getByText("reservation-a").closest("li")?.textContent).toContain("src/payment/**");
+    expect(view.getByText("checkpoint-a").closest("li")?.textContent).toContain("Before API refactor");
+    expect(api.requests.some((request) => request.method === "POST")).toBe(false);
+  });
+
+  test("keeps acceptance unavailable when the request context cannot be read", async () => {
+    const api = server({ records: [handoff()], contextError: "Storage unavailable" });
+    const view = renderPanel(api.participants, "receiver");
+    await view.findByText(/Could not load context: Storage unavailable/);
+    const accept = view.getByRole("button", { name: "Accept handoff" }) as HTMLButtonElement;
+    expect(accept.disabled).toBe(true);
+    expect(api.requests.some((request) => request.method === "POST")).toBe(false);
+  });
+
+  test("shows individual outcomes for interrupted and legacy resource transfers", async () => {
+    const interrupted = {
+      resourceId: "checkpoint-b",
+      resourceType: "checkpoint",
+      success: true,
+      status: "uncertain" as const,
+      error: "Owner changed while returning the checkpoint",
+    };
+    const api = server({
+      records: [handoff({
+        phase: "failed",
+        deliveryReceipt: receipt(),
+        transferReceipts: [
+          { resourceId: "reservation-a", resourceType: "reservation", success: true, rolledBack: true },
+          interrupted,
+        ],
+      })],
+    });
+    const view = renderPanel(api.participants, "receiver");
+    const rows = within(await view.findByRole("region", { name: "Resource outcomes" }));
+    expect(rows.getByText("reservation-a").closest("li")?.textContent).toContain("Returned to source");
+    const checkpoint = rows.getByText("checkpoint-b").closest("li");
+    expect(checkpoint?.textContent).toContain("Ownership uncertain");
+    expect(checkpoint?.textContent).toContain(interrupted.error);
+    expect(view.queryByText(/Send its next prompt/)).toBeNull();
   });
 
   test("requires a rejection reason and sends the selected receiver identity", async () => {

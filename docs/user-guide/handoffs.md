@@ -20,7 +20,7 @@ the workspace.
    reason, urgency, current phase, progress, and expiration as needed.
 4. Submit the request. The receiver must accept before the transfer begins.
 
-Select the receiver to review an incoming request and its context. Accept it,
+Select the receiver to review an incoming request and its context. Expand **Requested resources** to inspect reservation IDs, file patterns, expiration times, and checkpoint descriptions before accepting. Accept it,
 reject it with a reason, or let the source cancel it. An unsuccessful action
 keeps the form and error visible so the operator can correct the problem.
 
@@ -59,6 +59,8 @@ for operator review. A cancellation that races an import can therefore leave a
 cancelled handoff with an uncertain delivery receipt. The phase alone is not
 enough to decide whether context reached the receiver.
 
+The **Resource outcomes** section lists each recorded transfer and rollback by resource ID. An interrupted transfer or rollback can leave ownership unconfirmed. Check the current owner of that reservation or checkpoint before resuming work.
+
 Handoff records and receipts survive Gateway restarts. An interrupted transfer
 whose local owner has exited is marked failed for review; the Gateway does not
 automatically repeat its external operations. Transfers owned by another live
@@ -66,7 +68,7 @@ or remote process are not taken over automatically.
 
 ## API access
 
-The dashboard uses the existing authenticated handoff API:
+When authentication is enabled, the handoff API requires an admin credential, matching access to the managed agents.
 
 | Operation | Endpoint |
 | --- | --- |

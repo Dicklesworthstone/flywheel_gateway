@@ -9,6 +9,7 @@ import type {
 } from "@flywheel/shared/types";
 import { Hono } from "hono";
 import { z } from "zod";
+import { requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
   acceptAndDeliverHandoff,
@@ -38,6 +39,7 @@ import {
 import { stripUndefined, transformZodError } from "../utils/validation";
 
 export const handoffs = new Hono();
+handoffs.use("*", requireAdminMiddleware());
 
 // ============================================================================
 // Static Routes (must be defined before parameterized routes)
@@ -471,6 +473,7 @@ handoffs.get("/:handoffId/context", async (c) => {
   return sendResource(c, "handoff_context", {
     handoffId,
     context: handoff.request.context,
+    resourceManifest: handoff.request.resourceManifest,
     sizeBytes: calculateContextSize(handoff.request.context),
   });
 });

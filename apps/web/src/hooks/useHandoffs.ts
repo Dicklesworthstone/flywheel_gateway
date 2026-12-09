@@ -5,6 +5,8 @@ import type {
   HandoffPhase,
   HandoffReason,
   HandoffUrgency,
+  ResourceManifest,
+  ResourceTransferReceipt,
   TaskPhase,
 } from "@flywheel/shared/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -56,7 +58,23 @@ export interface HandoffSummary {
   fallback?: HandoffFallbackOutcome;
 }
 
+/** Date fields arrive as ISO strings in the context response. */
+export interface HandoffResourceManifest
+  extends Pick<ResourceManifest, "pendingMessages" | "activeSubscriptions"> {
+  fileReservations: Array<
+    Omit<ResourceManifest["fileReservations"][number], "expiresAt"> & {
+      expiresAt: string;
+    }
+  >;
+  checkpoints: Array<
+    Omit<ResourceManifest["checkpoints"][number], "createdAt"> & {
+      createdAt: string;
+    }
+  >;
+}
+
 export interface HandoffDetail extends HandoffSummary {
+  transferReceipts?: ResourceTransferReceipt[];
   beadId?: string;
   updatedAt: string;
   completedAt?: string;
@@ -293,7 +311,11 @@ export function useHandoffs(
     retry: false,
     staleTime: Infinity,
     queryFn: ({ signal }) =>
-      request<{ context: HandoffContext; sizeBytes: number }>(
+      request<{
+        context: HandoffContext;
+        sizeBytes: number;
+        resourceManifest?: HandoffResourceManifest;
+      }>(
         `handoffs/${encodeURIComponent(selectedHandoffId!)}/context`,
         { signal },
       ),

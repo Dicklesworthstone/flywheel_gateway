@@ -84,8 +84,7 @@ export function canSubscribe(
     case "workspace:reservations":
     case "workspace:conflicts":
     case "workspace:graph":
-    case "workspace:git":
-    case "workspace:handoffs": {
+    case "workspace:git": {
       if (!auth.workspaceIds.includes(channel.workspaceId)) {
         return {
           allowed: false,
@@ -94,6 +93,10 @@ export function canSubscribe(
       }
       return { allowed: true };
     }
+
+    // Handoff events can include operator notes and failure reasons.
+    case "workspace:handoffs":
+      return { allowed: false, reason: "Admin access required" };
 
     // User channels: require being that user
     case "user:mail":
@@ -201,8 +204,7 @@ export function canPublish(
     case "workspace:reservations":
     case "workspace:conflicts":
     case "workspace:graph":
-    case "workspace:git":
-    case "workspace:handoffs": {
+    case "workspace:git": {
       if (!auth.workspaceIds.includes(channel.workspaceId)) {
         return {
           allowed: false,
@@ -211,6 +213,9 @@ export function canPublish(
       }
       return { allowed: true };
     }
+
+    case "workspace:handoffs":
+      return { allowed: false, reason: "Admin access required" };
 
     // User channels: can send mail to any user, notifications only to self
     case "user:mail": {

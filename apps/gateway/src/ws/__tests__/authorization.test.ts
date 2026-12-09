@@ -3,7 +3,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { canSubscribe } from "../authorization";
+import { canPublish, canSubscribe } from "../authorization";
 import type { Channel } from "../channels";
 import type { AuthContext } from "../hub";
 
@@ -90,6 +90,22 @@ describe("canSubscribe", () => {
       allowed: false,
       reason: "Not a member of workspace ws-2",
     });
+  });
+
+  test("reserves handoff events for operators, including in a member's workspace", () => {
+    const member: AuthContext = {
+      userId: "viewer",
+      workspaceIds: ["ws-1"],
+      isAdmin: false,
+    };
+    const channel: Channel = { type: "workspace:handoffs", workspaceId: "ws-1" };
+    for (const authorize of [canSubscribe, canPublish]) {
+      expect(authorize(member, channel)).toEqual({
+        allowed: false,
+        reason: "Admin access required",
+      });
+      expect(authorize({ ...member, isAdmin: true }, channel).allowed).toBe(true);
+    }
   });
 
   test("enforces user scoping for user channels", () => {
