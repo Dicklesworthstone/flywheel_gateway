@@ -45,6 +45,13 @@ const snapshot = {
   encryption: "none",
   containsPrivateData: true,
 };
+const backupSchedule = {
+  enabled: false,
+  intervalMinutes: 1440,
+  nextRunAt: null,
+  lastAttempt: null,
+  lastSuccessfulBackupId: null,
+};
 const staged = {
   stageId: "stage_01J00000000000000000000000",
   backupId: snapshot.id,
@@ -101,6 +108,7 @@ function connect(
       requests.push(request);
       const handled = await handle(request);
       if (handled) return handled;
+      if (request.url === "/api/instance-backups/schedule") return response(backupSchedule);
       if (request.url === "/api/instance-backups") return response([snapshot]);
       if (request.url === "/api/backups/retention/policy")
         return response(retentionPolicy);
@@ -137,6 +145,54 @@ afterEach(() => {
 });
 
 describe("Settings instance snapshots and workspace archives", () => {
+  test("saves a recurring snapshot interval and shows the confirmed backup receipt", async () => {
+    const ready = {
+      ...backupSchedule,
+      enabled: true,
+      intervalMinutes: 60,
+      nextRunAt: "2026-12-10T01:00:00.000Z",
+      lastAttempt: {
+        backupId: snapshot.id,
+        status: "ready",
+        startedAt: "2026-12-10T00:00:00.000Z",
+        finishedAt: "2026-12-10T00:00:03.000Z",
+        error: null,
+      },
+      lastSuccessfulBackupId: snapshot.id,
+    };
+    const requests = connect(({ url, init }) => {
+      if (url !== "/api/instance-backups/schedule") return undefined;
+      return response(init?.method === "PUT" ? ready : backupSchedule);
+    });
+    const view = renderSettings();
+    const checkbox = await view.findByLabelText("Enable scheduled snapshots");
+    const save = view.getByRole("button", {
+      name: "Save snapshot schedule",
+    }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.click(checkbox);
+    fireEvent.change(view.getByLabelText("Interval in minutes"), {
+      target: { value: "14" },
+    });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(view.getByLabelText("Interval in minutes"), {
+      target: { value: "60" },
+    });
+    fireEvent.click(save);
+    await view.findByText(/Last scheduled snapshot ready/);
+    expect(view.getByText(/Next snapshot/)).toBeDefined();
+    expect(view.getByText(snapshot.id)).toBeDefined();
+    const writes = requests.filter(
+      ({ url, init }) =>
+        url === "/api/instance-backups/schedule" && init?.method === "PUT",
+    );
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(String(writes[0]?.init?.body))).toEqual({
+      enabled: true,
+      intervalMinutes: 60,
+    });
+  });
+
   test("creates an explicit instance snapshot without a workspace claim", async () => {
     let created = false;
     const requests = connect(({ url, init }) => {

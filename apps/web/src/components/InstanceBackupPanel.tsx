@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useUiStore } from "../stores/ui";
 import { StatusPill } from "./ui/StatusPill";
 
@@ -45,6 +45,163 @@ async function readResponse<T>(response: Response): Promise<T> {
 
 function shellValue(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+interface BackupSchedule {
+  enabled: boolean;
+  intervalMinutes: number;
+  nextRunAt: string | null;
+  lastSuccessfulBackupId: string | null;
+  lastAttempt: {
+    startedAt: string;
+    finishedAt: string | null;
+    status: "running" | "ready" | "failed" | "interrupted";
+    error: string | null;
+  } | null;
+}
+
+const scheduleKey = ["settings", "instance-backup-schedule"] as const;
+const scheduleUrl = "/api/instance-backups/schedule";
+
+async function readSchedule(response: Response): Promise<BackupSchedule> {
+  const policy = await readResponse<BackupSchedule>(response);
+  if (
+    typeof policy?.enabled !== "boolean" ||
+    !Number.isInteger(policy.intervalMinutes)
+  ) {
+    throw new Error("Invalid snapshot schedule response");
+  }
+  return policy;
+}
+
+function BackupScheduleSettings() {
+  const client = useQueryClient();
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [intervalValue, setIntervalValue] = useState<string | null>(null);
+  const schedule = useQuery({
+    queryKey: scheduleKey,
+    queryFn: async ({ signal }) =>
+      readSchedule(await fetch(scheduleUrl, { signal })),
+    refetchInterval: 30_000,
+  });
+  const update = useMutation({
+    mutationFn: async (
+      policy: Pick<BackupSchedule, "enabled" | "intervalMinutes">,
+    ) =>
+      readSchedule(
+        await fetch(scheduleUrl, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(policy),
+        }),
+      ),
+    onSuccess: async (saved) => {
+      await client.cancelQueries({ queryKey: scheduleKey });
+      client.setQueryData(scheduleKey, saved);
+      setEnabled(null);
+      setIntervalValue(null);
+    },
+  });
+  const policy = schedule.data;
+  const latest = policy?.lastSuccessfulBackupId;
+  useEffect(() => {
+    if (latest)
+      void client.invalidateQueries({
+        queryKey: ["settings", "instance-backups", false],
+      });
+  }, [client, latest]);
+
+  if (!policy) {
+    if (schedule.error)
+      return (
+        <p role="alert">
+          Could not load snapshot schedule. {schedule.error.message}{" "}
+          <button type="button" onClick={() => void schedule.refetch()}>
+            Retry schedule
+          </button>
+        </p>
+      );
+    return <p>Loading snapshot schedule…</p>;
+  }
+  const selected = enabled ?? policy.enabled;
+  const minutes = intervalValue ?? String(policy.intervalMinutes);
+  const intervalMinutes = Number(minutes);
+  const valid =
+    Number.isInteger(intervalMinutes) &&
+    intervalMinutes >= 15 &&
+    intervalMinutes <= 10080;
+  const changed =
+    selected !== policy.enabled || intervalMinutes !== policy.intervalMinutes;
+
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (changed && valid && !update.isPending)
+          update.mutate({ enabled: selected, intervalMinutes });
+      }}
+    >
+      <fieldset disabled={update.isPending}>
+        <legend>Scheduled instance snapshots</legend>
+        <label>
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={(event) => setEnabled(event.target.checked)}
+          />
+          Enable scheduled snapshots
+        </label>
+        <label>
+          Interval in minutes
+          <input
+            type="number"
+            min={15}
+            max={10080}
+            step={1}
+            required
+            value={minutes}
+            onChange={(event) => setIntervalValue(event.target.value)}
+          />
+        </label>
+        <button type="submit" disabled={!changed || !valid}>
+          Save snapshot schedule
+        </button>
+        <p>
+          Completed snapshots remain on disk until an administrator removes
+          them.
+        </p>
+        <p>
+          {policy.enabled && policy.nextRunAt
+            ? "Next snapshot " + new Date(policy.nextRunAt).toLocaleString()
+            : "Schedule disabled"}
+        </p>
+        {policy.lastAttempt && (
+          <p role="status">
+            Last scheduled snapshot {policy.lastAttempt.status} ·{" "}
+            {new Date(
+              policy.lastAttempt.finishedAt ?? policy.lastAttempt.startedAt,
+            ).toLocaleString()}
+            {policy.lastAttempt.error && " · " + policy.lastAttempt.error}
+          </p>
+        )}
+        {latest && (
+          <p>
+            Last successful snapshot <code>{latest}</code>
+          </p>
+        )}
+        {schedule.error && (
+          <p role="alert">
+            Could not refresh snapshot schedule. {schedule.error.message}
+          </p>
+        )}
+        {update.error && (
+          <p role="alert">
+            Could not save snapshot schedule. {update.error.message}
+          </p>
+        )}
+      </fieldset>
+    </form>
+  );
 }
 
 export function InstanceBackupPanel() {
@@ -213,6 +370,7 @@ export function InstanceBackupPanel() {
           Refresh snapshots
         </button>
       </div>
+      {!mockMode && <BackupScheduleSettings />}
       {snapshots.isLoading && <p>Loading snapshots…</p>}
       {!snapshots.isLoading && !snapshots.error && items.length === 0 && (
         <p className="muted">No instance snapshots have been created.</p>
