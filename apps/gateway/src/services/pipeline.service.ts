@@ -1633,6 +1633,76 @@ function getAgentTaskJournal(
   return journal;
 }
 
+/** When a restored container has already expired, its body never executes.
+ * Finish the original pending account admissions without opening an agent or
+ * borrowing an attempt from a completed branch or a different loop iteration.
+ */
+function settleExpiredAccountAdmissions(
+  run: PipelineRun,
+  state: RunExecutionState,
+  step: PipelineStep,
+  path: string[],
+  now: number,
+): void {
+  const key = JSON.stringify(path);
+  if (step.config.type === "agent_task") {
+    const journal = state.agentTasks?.[key];
+    if (
+      step.status !== "pending" ||
+      !isAgentTaskJournal(journal) ||
+      journal.stepId !== step.id ||
+      !journal.failover ||
+      journal.failover.deadline > now ||
+      journal.attempts.some((attempt) => attempt.dispatched || !attempt.stopped)
+    )
+      return;
+    const preparing = journal.attempts.at(-1);
+    if (preparing?.status === "preparing") {
+      preparing.status = "failed";
+      preparing.code = "AGENT_TASK_TIMEOUT";
+    }
+    step.status = "failed";
+    step.completedAt = new Date(now);
+    step.result = {
+      success: false,
+      error: {
+        code: "AGENT_TASK_TIMEOUT",
+        message:
+          "The agent task's shared account admission and execution deadline expired",
+        details: { agentAttempts: copyAgentTaskAttempts(journal.attempts) },
+      },
+      durationMs: step.result?.durationMs ?? 0,
+      retryCount: step.result?.retryCount ?? 0,
+    };
+    return;
+  }
+  const visit = (id: string, childPath: string[]) => {
+    const child = run.steps.find((candidate) => candidate.id === id);
+    if (child)
+      settleExpiredAccountAdmissions(run, state, child, childPath, now);
+  };
+  if (step.config.type === "parallel") {
+    const frame = state.parallelFrames?.[key];
+    for (const id of step.config.config.steps) {
+      const branch = frame?.branches[JSON.stringify(id)];
+      if (branch && !branch.completed.includes(id))
+        visit(id, [...path, id, id]);
+    }
+  } else if (step.config.type === "conditional") {
+    const id = state.conditionalFrames?.[key]?.activeStepId;
+    if (id) visit(id, [...path, id]);
+  } else if (step.config.type === "loop") {
+    const frame = state.loopFrames?.[key];
+    if (frame?.activeStepId) {
+      visit(frame.activeStepId, [
+        ...path,
+        String(frame.nextIteration),
+        frame.activeStepId,
+      ]);
+    }
+  }
+}
+
 function assertAgentTasksResumable(
   run: PipelineRun,
   state: RunExecutionState | undefined,
@@ -6547,6 +6617,20 @@ async function executeStep(
       : step.timeout === undefined
         ? undefined
         : startTime + step.timeout;
+  if (
+    checkpoint &&
+    containerAdmission?.version === 2 &&
+    deadline !== undefined &&
+    deadline <= startTime
+  ) {
+    settleExpiredAccountAdmissions(
+      run,
+      checkpoint,
+      step,
+      [...scope.path, step.id],
+      startTime,
+    );
+  }
   const inheritedDeadline = Math.min(
     deadline ?? Infinity,
     scope.deadline ?? Infinity,

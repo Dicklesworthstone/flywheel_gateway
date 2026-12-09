@@ -4347,6 +4347,9 @@ describe("Pipeline agent tasks", () => {
         await waitUntil(
           () => storedTaskState(run.id).executionSettled === true,
         );
+        const pausedTask = run.steps.find((step) => step.id === "task");
+        expect(pausedTask?.status).toBe("pending");
+        expect(pausedTask?.result?.error?.code).toBe("AGENT_TASK_PAUSED");
         await Bun.sleep(60);
         _evictPipelineCacheForTesting();
         const resumed = (await resumeRun(run.id))!;
@@ -4371,6 +4374,126 @@ describe("Pipeline agent tasks", () => {
         finishRead?.(candidates[0]!);
       });
     }
+
+    test("a cold restart settles expired admitted accounts without starting queued branches", async () => {
+      const database = join(
+        mkdtempSync(join(tmpdir(), "parallel-account-deadline-")),
+        "state.db",
+      );
+      const cwd = fileURLToPath(new URL("../../", import.meta.url));
+      const task = fallbackPipeline().steps[0]!;
+      const definition = executionPipeline([
+        {
+          id: "group",
+          name: "Bounded group",
+          type: "parallel",
+          timeout: 1000,
+          config: {
+            type: "parallel",
+            config: { maxConcurrency: 1, steps: ["done", "choice", "queued"] },
+          },
+        },
+        markerStep("done"),
+        {
+          id: "choice",
+          name: "Choose account",
+          type: "conditional",
+          config: {
+            type: "conditional",
+            config: { condition: "true", thenSteps: ["task"] },
+          },
+        },
+        task,
+        markerStep("queued"),
+      ]);
+      const child = async (source: string) => {
+        const prelude = `
+          import { spyOn } from "bun:test";
+          import * as accounts from "./src/caam/account.service.ts";
+          import * as agents from "./src/services/agent.ts";
+          import * as p from "./src/services/pipeline.service.ts";
+          import { sqlite } from "./src/db";
+          const result = value => { console.log("RESULT " + JSON.stringify(value)); process.exit(0); };
+          setTimeout(() => { throw new Error("Child timed out"); }, 5000);
+        `;
+        const processHandle = Bun.spawn(
+          [process.execPath, "-e", prelude + source],
+          {
+            cwd,
+            env: {
+              ...process.env,
+              DB_FILE_NAME: database,
+              LOG_LEVEL: "silent",
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        const [code, output, error] = await Promise.all([
+          processHandle.exited,
+          new Response(processHandle.stdout).text(),
+          new Response(processHandle.stderr).text(),
+        ]);
+        if (code !== 0) throw new Error(`Child failed: ${error}\n${output}`);
+        const line = output
+          .split("\n")
+          .find((line) => line.startsWith("RESULT "));
+        if (!line) throw new Error(`Missing child receipt in ${output}`);
+        return JSON.parse(line.slice(7));
+      };
+      const owner = await child(`
+        spyOn(accounts, "resolveIsolatedAccountCandidates").mockResolvedValue(${JSON.stringify(candidates)});
+        let admitted;
+        const ready = new Promise(resolve => { admitted = resolve; });
+        spyOn(accounts, "revalidateIsolatedAccountCandidate").mockImplementation(() => {
+          admitted();
+          return new Promise(() => {});
+        });
+        const pipeline = p.createPipeline(${JSON.stringify(definition)});
+        const run = await p.runPipeline(pipeline.id);
+        await ready;
+        const state = JSON.parse(sqlite.query("SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?").get(run.id).execution_state);
+        result({ id: run.id, deadline: Object.values(state.agentTasks)[0].failover.deadline });
+      `);
+      const recovered = await child(`
+        const calls = ["resolveIsolatedAccountCandidates", "revalidateIsolatedAccountCandidate"].map(method => spyOn(accounts, method));
+        calls.push(spyOn(agents, "spawnAgent"), spyOn(agents, "sendMessage"));
+        const restored = p.recoverInterruptedPipelineRuns();
+        const before = p.getRun(${JSON.stringify(owner.id)}).status;
+        await Bun.sleep(Math.max(0, ${owner.deadline} - Date.now()) + 1);
+        const run = await p.resumeRun(${JSON.stringify(owner.id)});
+        while (run.status === "running") await Bun.sleep(1);
+        const saved = p.getRun(run.id);
+        result({ restored, before, status: saved.status, code: saved.error.code,
+          steps: saved.steps.map(s => [s.id, s.status]), task: saved.steps.find(s => s.id === "task").result.error,
+          calls: calls.map(mock => mock.mock.calls.length),
+        });
+      `);
+      expect(recovered).toMatchObject({
+        restored: 1,
+        before: "paused",
+        status: "failed",
+        code: "STEP_TIMEOUT",
+        task: {
+          code: "AGENT_TASK_TIMEOUT",
+          details: {
+            agentAttempts: [
+              {
+                accountId: primary,
+                status: "failed",
+                code: "AGENT_TASK_TIMEOUT",
+                dispatched: false,
+                stopped: true,
+              },
+            ],
+          },
+        },
+        calls: [0, 0, 0, 0],
+      });
+      expect(recovered.steps).toContainEqual(["done", "completed"]);
+      expect(recovered.steps).toContainEqual(["task", "failed"]);
+      expect(recovered.steps).toContainEqual(["queued", "pending"]);
+    }, 15_000);
 
     test("rejects corrupt private policy snapshots instead of resetting identities or attempt budget", async () => {
       let finishRead:
