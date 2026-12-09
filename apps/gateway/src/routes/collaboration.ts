@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { createCursor, decodeCursor } from "@flywheel/shared/api/pagination";
-import type { HandoffDeliveryReceipt, HandoffPhase } from "@flywheel/shared/types";
+import type { HandoffDeliveryReceipt, HandoffPhase, ReservationWaitEvidence } from "@flywheel/shared/types";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { sqlite } from "../db";
@@ -23,10 +23,10 @@ import { getGraphBridgeService } from "../services/graph-bridge";
 import { getGraphEventsService } from "../services/graph-events";
 import {
   getReservationStats,
-  listConflicts,
   listReservations,
   reconcileReservationConflicts,
 } from "../services/reservation.service";
+import { reservationDeadlocks, reservationWaits } from "../services/reservation-waits.service";
 import {
   sendInternalError,
   sendResource,
@@ -87,6 +87,7 @@ export interface ConflictNode {
   severity: ConflictSeverity;
   detectedAt: string;
   resolution?: string;
+  waits?: ReservationWaitEvidence[];
 }
 
 export interface MessageEvent {
@@ -246,41 +247,27 @@ async function gatherReservations(
 async function gatherConflicts(
   reservations: ReservationNode[],
   projectIds: string[],
+  observations: Conflict[],
 ): Promise<ConflictNode[]> {
   const conflicts: ConflictNode[] = [];
   const reservationById = new Map(reservations.map((r) => [r.id, r]));
+  const waitsByProject = reservationWaits(observations, reservations);
 
   for (const projectId of projectIds) {
-    let cursor: string | undefined;
-    do {
-      const page = await listConflicts({
-        projectId,
-        status: "open",
-        limit: 100,
-        ...(cursor && { startingAfter: cursor }),
-      });
-      for (const c of page.conflicts) {
-        const holderId = c.conflict.existingReservation.requesterId;
-        const waiterId = c.requesterId;
-        const resNode = reservationById.get(c.existingReservationId);
-        // Expired/released reservations stop blocking immediately, including
-        // between cleanup ticks. Historical conflict records are not live edges.
-        if (!resNode) continue;
-        if (!resNode.waiters.includes(waiterId)) {
-          resNode.waiters.push(waiterId);
-        }
-        conflicts.push({
-          id: c.conflictId,
-          projectId,
-          conflictType: "contention",
-          involvedAgents: [holderId, waiterId],
-          involvedResources: [c.overlappingPattern],
-          severity: "warning",
-          detectedAt: c.detectedAt.toISOString(),
-        });
+    const waits = waitsByProject.get(projectId) ?? [];
+    for (const wait of waits) {
+      const lease = reservationById.get(wait.reservationId)!;
+      if (!lease.waiters.includes(wait.waiterId)) {
+        lease.waiters.push(wait.waiterId);
       }
-      cursor = page.hasMore ? page.nextCursor : undefined;
-    } while (cursor);
+      conflicts.push({
+        id: wait.conflictId, projectId, conflictType: "contention",
+        involvedAgents: [wait.holderId, wait.waiterId],
+        involvedResources: [wait.overlappingPattern], severity: "warning",
+        detectedAt: wait.detectedAt,
+      });
+    }
+    conflicts.push(...reservationDeadlocks(projectId, waits));
 
     const assignments = await getBranchAssignments(projectId);
     const owners = new Map(assignments.map((a) => [a.branchName, a.agentId]));
@@ -712,11 +699,12 @@ async function buildCollabGraphData(
   ].sort();
   const selectedProjects = projectId ? [projectId] : projectIds;
   const reservations = await gatherReservations(selectedProjects);
-  const conflicts = await gatherConflicts(reservations, selectedProjects);
+  const conflicts = await gatherConflicts(reservations, selectedProjects, activeConflicts);
   const conflictIds = new Set(conflicts.map((conflict) => conflict.id));
   for (const conflict of activeConflicts) {
     if (
       (projectId && conflict.projectId !== projectId) ||
+      (conflict.type === "reservation_overlap" && conflict.metadata["reservationConflict"] !== undefined) ||
       conflictIds.has(conflict.id)
     )
       continue;

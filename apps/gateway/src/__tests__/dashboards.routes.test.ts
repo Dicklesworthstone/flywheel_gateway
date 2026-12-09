@@ -47,6 +47,7 @@ import {
   _clearAllReservations,
   _getReservationStore,
   createReservation,
+  transferReservation,
 } from "../services/reservation.service";
 import { getHub } from "../ws/hub";
 
@@ -713,6 +714,51 @@ describe("Collaboration Graph Routes (/collaboration)", () => {
     clearConflictState();
     delete process.env["JWT_SECRET"];
     delete process.env["GATEWAY_ADMIN_KEY"];
+  });
+
+  it("projects circular reservation waits from current holders and isolates projects, tails and expired leases", async () => {
+    const projectId = "cycle/project";
+    const reserve = (agentId: string, pattern: string, project = projectId) =>
+      createReservation({ projectId: project, agentId, patterns: [pattern], mode: "exclusive", ttl: 300 });
+    const first = (await reserve("A", "a.ts")).reservation!;
+    const second = (await reserve("B", "b.ts")).reservation!;
+    const third = (await reserve("C", "c.ts")).reservation!;
+    await reserve("outsider", "a.ts");
+    await reserve("A", "b.ts");
+    await reserve("B", "c.ts");
+    await reserve("C", "a.ts", "different-project");
+    const app = createApp();
+    const graph = async () => (await (await app.request("/collaboration/graph")).json()).data;
+    const deadlocks = (data: Awaited<ReturnType<typeof graph>>) =>
+      data.conflicts.filter((c: { conflictType: string }) => c.conflictType === "deadlock");
+    expect(deadlocks(await graph())).toEqual([]);
+    await reserve("C", "a.ts");
+    const blocked = await graph();
+    const cycles = deadlocks(blocked);
+    expect(cycles).toHaveLength(1);
+    expect(cycles[0]).toMatchObject({
+      projectId, severity: "critical", involvedAgents: ["A", "B", "C"],
+      involvedResources: ["a.ts", "b.ts", "c.ts"],
+      waits: [
+        { holderId: "B", waiterId: "A", reservationId: second.id, patterns: ["b.ts"] },
+        { holderId: "C", waiterId: "B", reservationId: third.id, patterns: ["c.ts"] },
+        { holderId: "A", waiterId: "C", reservationId: first.id, patterns: ["a.ts"] },
+      ],
+    });
+    expect(blocked.stats.blockedAgents).toBe(3);
+    await reserve("B", "c.ts");
+    expect(deadlocks(await graph())[0].id).toBe(cycles[0].id);
+
+    expect((await transferReservation({
+      projectId, reservationId: second.id, sourceAgentId: "B", targetAgentId: "D",
+    })).transferred).toBe(true);
+    const moved = await graph();
+    expect(deadlocks(moved)).toEqual([]);
+    expect(moved.conflicts.find((c: { involvedResources: string[] }) => c.involvedResources.includes("b.ts")).involvedAgents).toEqual(["D", "A"]);
+    await reserve("D", "c.ts");
+    expect(deadlocks(await graph())[0].involvedAgents).toEqual(["A", "C", "D"]);
+    sqlite.query("UPDATE file_reservations SET expires_at = ? WHERE id = ?").run(Date.now() - 1, first.id);
+    expect(deadlocks(await graph())).toEqual([]);
   });
 
   it("reflects live reservations, conflicts, agents, and edges in /collaboration/graph", async () => {

@@ -9,6 +9,15 @@
 // Core Types
 // ============================================================================
 
+/** An unresolved reservation request joined to the lease that currently blocks it. */
+export interface ReservationWaitEvidence {
+  reservationId: string;
+  holderId: string;
+  waiterId: string;
+  patterns: string[];
+  expiresAt: string;
+}
+
 /**
  * Resolution strategy types.
  * Each strategy represents a different approach to resolving resource conflicts.
