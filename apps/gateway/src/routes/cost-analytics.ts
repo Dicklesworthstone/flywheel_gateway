@@ -134,7 +134,12 @@ const RecommendationStatusSchema = z.object({
   ]),
   implementedBy: z.string().optional(),
   rejectedReason: z.string().optional(),
-  actualSavingsUnits: z.number().int().optional(),
+  actualSavingsUnits: z
+    .number()
+    .int()
+    .min(0)
+    .max(Number.MAX_SAFE_INTEGER)
+    .optional(),
 });
 
 const RateCardSchema = z.object({

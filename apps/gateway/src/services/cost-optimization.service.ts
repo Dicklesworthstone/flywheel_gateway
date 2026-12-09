@@ -5,7 +5,7 @@
  * Identifies opportunities for model switches, caching, batching, and consolidation.
  */
 
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
 import { db } from "../db/connection";
 import { costRecords, optimizationRecommendations } from "../db/schema";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
@@ -142,7 +142,10 @@ async function analyzeModelOptimization(
   const since = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
   const recommendations: OptimizationRecommendation[] = [];
 
-  const conditions = [gte(costRecords.timestamp, since)];
+  const conditions = [
+    gte(costRecords.timestamp, since),
+    lte(costRecords.timestamp, new Date()),
+  ];
   if (filter?.organizationId) {
     conditions.push(eq(costRecords.organizationId, filter.organizationId));
   }
@@ -176,12 +179,12 @@ async function analyzeModelOptimization(
     }
 
     const bestAlternative = alternatives[0]!;
-    const savingsPercent =
+    const assumedDiscountPercent =
       ((modelTier.relativeCost - bestAlternative.relativeCost) /
         modelTier.relativeCost) *
       100;
     const estimatedSavings = Math.round(
-      usage.totalCost * (savingsPercent / 100),
+      usage.totalCost * (assumedDiscountPercent / 100),
     );
 
     // Only recommend if savings are significant
@@ -194,15 +197,19 @@ async function analyzeModelOptimization(
     recommendations.push({
       id: generateRecommendationId(),
       category: "model_optimization",
-      title: `Switch ${taskDesc} tasks to ${bestAlternative.model}`,
-      description: `Analysis shows ${usage.requestCount} ${taskDesc} tasks last ${daysBack} days used ${usage.model}. These tasks have ${usage.successRate?.toFixed(0) ?? "N/A"}% success rate with ${bestAlternative.model} at ${savingsPercent.toFixed(0)}% lower cost.`,
+      title: `Evaluate ${bestAlternative.model} for ${taskDesc} tasks`,
+      description: `The ${usage.requestCount} ${taskDesc} tasks recorded over ${daysBack} days used ${usage.model}, with ${usage.successRate?.toFixed(0) ?? "N/A"}% observed success on that model. This scenario assumes ${assumedDiscountPercent.toFixed(0)}% lower cost using configured relative model costs. Performance on ${bestAlternative.model} has not been measured by this analysis.`,
       currentCostUnits: usage.totalCost,
       optimizedCostUnits: usage.totalCost - estimatedSavings,
       estimatedSavingsUnits: estimatedSavings,
-      savingsPercent,
-      confidence: usage.successRate && usage.successRate > 90 ? 0.85 : 0.7,
-      implementation: `Update agent configuration to route ${taskDesc} tasks to ${bestAlternative.model}`,
-      risk: "low",
+      savingsPercent: (estimatedSavings / usage.totalCost) * 100,
+      confidence: 0.5,
+      implementation: `Benchmark ${bestAlternative.model} on representative ${taskDesc} tasks and verify current pricing before routing eligible work to it`,
+      prerequisites: [
+        "Validate the alternative model's quality and success rate on this workload",
+        "Verify current token pricing and equivalent usage for both models",
+      ],
+      risk: "medium",
       affectedModels: [usage.model, bestAlternative.model],
       ...(filter?.organizationId && { organizationId: filter.organizationId }),
       ...(filter?.projectId && { projectId: filter.projectId }),
@@ -227,7 +234,10 @@ async function analyzeCachingOpportunities(
   const since = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
   const recommendations: OptimizationRecommendation[] = [];
 
-  const conditions = [gte(costRecords.timestamp, since)];
+  const conditions = [
+    gte(costRecords.timestamp, since),
+    lte(costRecords.timestamp, new Date()),
+  ];
   if (filter?.organizationId) {
     conditions.push(eq(costRecords.organizationId, filter.organizationId));
   }
@@ -261,14 +271,14 @@ async function analyzeCachingOpportunities(
       analysis.totalPromptTokens > 100000 &&
       analysis.avgPromptTokens > 1000
     ) {
-      // Estimate 50% of prompt tokens could be cached at 90% discount
+      // A scenario, not a measurement of reusable prompt prefixes or provider pricing.
       const potentialCachedTokens = analysis.totalPromptTokens * 0.5;
       const currentCostForThose =
         (potentialCachedTokens / analysis.totalPromptTokens) *
         analysis.totalPromptCost;
-      const savingsPercent = 75; // Cached tokens typically 75-90% cheaper
+      const assumedDiscountPercent = 75;
       const estimatedSavings = Math.round(
-        currentCostForThose * (savingsPercent / 100),
+        currentCostForThose * (assumedDiscountPercent / 100),
       );
 
       if (estimatedSavings < 5000) continue;
@@ -277,14 +287,18 @@ async function analyzeCachingOpportunities(
         id: generateRecommendationId(),
         category: "caching",
         title: `Enable prompt caching for ${analysis.model}`,
-        description: `Detected ${analysis.requestCount.toLocaleString()} requests with ${(analysis.avgPromptTokens).toFixed(0)} avg prompt tokens. Only ${(cacheRate * 100).toFixed(1)}% are currently cached. Enabling prompt caching could save up to ${savingsPercent}% on cacheable tokens.`,
+        description: `Recorded ${analysis.requestCount.toLocaleString()} requests with ${analysis.avgPromptTokens.toFixed(0)} average prompt tokens; ${(cacheRate * 100).toFixed(1)}% are cached. This estimate assumes 50% of uncached prompt cost is eligible for reuse at a ${assumedDiscountPercent}% discount. Reusable prefixes and provider cache pricing must be verified.`,
         currentCostUnits: analysis.totalPromptCost,
         optimizedCostUnits: analysis.totalPromptCost - estimatedSavings,
         estimatedSavingsUnits: estimatedSavings,
-        savingsPercent,
-        confidence: 0.8,
+        savingsPercent: (estimatedSavings / analysis.totalPromptCost) * 100,
+        confidence: 0.5,
         implementation:
           "Enable cache_control in API calls for system prompts and common context",
+        prerequisites: [
+          "Confirm reusable prompt prefixes and cache duration for this workload",
+          "Verify provider cache-read discounts and cache-write costs",
+        ],
         risk: "low",
         affectedModels: [analysis.model],
         ...(filter?.organizationId && {
@@ -314,6 +328,7 @@ async function analyzeConsolidation(
 
   const conditions = [
     gte(costRecords.timestamp, since),
+    lte(costRecords.timestamp, new Date()),
     sql`${costRecords.agentId} IS NOT NULL`,
   ];
   if (filter?.organizationId) {
@@ -329,7 +344,7 @@ async function analyzeConsolidation(
       agentId: costRecords.agentId,
       totalCost: sql<number>`sum(${costRecords.totalCostUnits})`,
       requestCount: sql<number>`count(*)`,
-      distinctDays: sql<number>`count(distinct date(${costRecords.timestamp}))`,
+      distinctDays: sql<number>`count(distinct date(${costRecords.timestamp}, 'unixepoch'))`,
     })
     .from(costRecords)
     .where(and(...conditions))
@@ -346,19 +361,24 @@ async function analyzeConsolidation(
       0,
     );
     const estimatedSavings = Math.round(totalCostOfLowUtil * 0.3);
+    if (estimatedSavings <= 0) return recommendations;
 
     recommendations.push({
       id: generateRecommendationId(),
       category: "consolidation",
       title: `Consolidate ${lowUtilizationAgents.length} low-utilization agents`,
-      description: `Found ${lowUtilizationAgents.length} agents with <10% utilization. Consolidating to fewer agents could reduce overhead and improve resource efficiency.`,
+      description: `Found ${lowUtilizationAgents.length} agents active on fewer than 10% of UTC days or with fewer than 10 requests over ${daysBack} days. This scenario assumes 30% of their recorded cost is avoidable overhead; low activity alone does not establish savings.`,
       currentCostUnits: totalCostOfLowUtil,
       optimizedCostUnits: totalCostOfLowUtil - estimatedSavings,
       estimatedSavingsUnits: estimatedSavings,
-      savingsPercent: 30,
-      confidence: 0.7,
+      savingsPercent: (estimatedSavings / totalCostOfLowUtil) * 100,
+      confidence: 0.5,
       implementation:
         "Migrate workloads from low-utilization agents and retire unused instances",
+      prerequisites: [
+        "Measure removable overhead; consolidating the same billable tokens alone does not reduce API cost",
+        "Verify workload isolation and reliability before retiring agents",
+      ],
       risk: "medium",
       effortHours: 4,
       affectedAgents: lowUtilizationAgents
@@ -386,7 +406,10 @@ async function analyzeScheduling(
   const since = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
   const recommendations: OptimizationRecommendation[] = [];
 
-  const conditions = [gte(costRecords.timestamp, since)];
+  const conditions = [
+    gte(costRecords.timestamp, since),
+    lte(costRecords.timestamp, new Date()),
+  ];
   if (filter?.organizationId) {
     conditions.push(eq(costRecords.organizationId, filter.organizationId));
   }
@@ -397,13 +420,13 @@ async function analyzeScheduling(
   // Analyze usage by hour of day
   const hourlyUsage = await db
     .select({
-      hour: sql<number>`strftime('%H', ${costRecords.timestamp})`,
+      hour: sql<string>`strftime('%H', ${costRecords.timestamp}, 'unixepoch')`,
       totalCost: sql<number>`sum(${costRecords.totalCostUnits})`,
       requestCount: sql<number>`count(*)`,
     })
     .from(costRecords)
     .where(and(...conditions))
-    .groupBy(sql`strftime('%H', ${costRecords.timestamp})`);
+    .groupBy(sql`strftime('%H', ${costRecords.timestamp}, 'unixepoch')`);
 
   if (hourlyUsage.length < 12) {
     return recommendations;
@@ -427,20 +450,24 @@ async function analyzeScheduling(
   // If peak hours have significantly more cost, suggest off-peak scheduling
   if (peakCost > offPeakCost * 2 && peakCost > 50000) {
     const potentialShift = peakCost * 0.3; // Assume 30% could be shifted
-    const estimatedSavings = Math.round(potentialShift * 0.5); // Batch API is 50% cheaper
+    const estimatedSavings = Math.round(potentialShift * 0.5); // Assumed batch discount
 
     recommendations.push({
       id: generateRecommendationId(),
       category: "scheduling",
       title: "Shift non-urgent tasks to off-peak hours",
-      description: `Peak hours (${peakHours.map((h) => h.hour).join(", ")}) account for ${((peakCost / (peakCost + offPeakCost)) * 100).toFixed(0)}% of costs. Shifting non-urgent tasks to off-peak hours and using batch API could reduce costs.`,
+      description: `Peak hours (${peakHours.map((h) => `${h.hour}:00`).join(", ")} UTC) account for ${((peakCost / (peakCost + offPeakCost)) * 100).toFixed(0)}% of recorded costs. This estimate assumes 30% of peak spend can move to an eligible batch API with a 50% discount. Changing execution time alone does not imply lower API prices.`,
       currentCostUnits: peakCost,
       optimizedCostUnits: peakCost - estimatedSavings,
       estimatedSavingsUnits: estimatedSavings,
-      savingsPercent: 50,
+      savingsPercent: (estimatedSavings / peakCost) * 100,
       confidence: 0.65,
       implementation:
         "Configure batch queue for non-urgent tasks to process during off-peak hours with batch API",
+      prerequisites: [
+        "Confirm batch API support and its current discount for the selected models",
+        "Verify that at least 30% of peak workload can tolerate batch latency",
+      ],
       risk: "low",
       ...(filter?.organizationId && { organizationId: filter.organizationId }),
       ...(filter?.projectId && { projectId: filter.projectId }),
@@ -654,7 +681,8 @@ export async function getOptimizationSummary(filter?: {
       totalPotentialSavings += rec.estimatedSavingsUnits;
       pendingRecommendations.push(rec);
     } else if (rec.status === "implemented") {
-      implementedSavings += rec.actualSavingsUnits ?? rec.estimatedSavingsUnits;
+      // Implementation is a workflow state; it does not verify a cost reduction.
+      implementedSavings += rec.actualSavingsUnits ?? 0;
     }
   }
 
@@ -679,6 +707,15 @@ export async function updateRecommendationStatus(
     actualSavingsUnits?: number;
   },
 ): Promise<OptimizationRecommendation | undefined> {
+  if (
+    details?.actualSavingsUnits !== undefined &&
+    (!Number.isSafeInteger(details.actualSavingsUnits) ||
+      details.actualSavingsUnits < 0)
+  ) {
+    throw new RangeError(
+      "Actual savings must be nonnegative safe integer units",
+    );
+  }
   const now = new Date();
 
   const updateFields: Record<string, unknown> = {
@@ -690,9 +727,10 @@ export async function updateRecommendationStatus(
     updateFields["implementedAt"] = now;
     if (details?.implementedBy)
       updateFields["implementedBy"] = details.implementedBy;
-    if (details?.actualSavingsUnits !== undefined)
+    if (details?.actualSavingsUnits !== undefined) {
       updateFields["actualSavingsUnits"] = details.actualSavingsUnits;
-    updateFields["validatedAt"] = now;
+      updateFields["validatedAt"] = now;
+    }
   } else if (status === "rejected") {
     if (details?.rejectedReason)
       updateFields["rejectedReason"] = details.rejectedReason;

@@ -1,16 +1,32 @@
 /**
- * Unit tests for Cost Analytics Services - Pure function tests.
+ * Cost analytics formatting, budget boundaries, and persisted optimization evidence.
  *
- * Tests budget period calculations and cost formatting utilities.
- * These tests don't require database access.
+ * Recommendation tests use the same SQLite timestamps and accounting as production.
  */
 
-import { describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setSystemTime,
+  test,
+} from "bun:test";
+import { db, sqlite } from "../db/connection";
+import { agents, costRecords, optimizationRecommendations } from "../db/schema";
+import type { OptimizationRecommendation } from "../models/cost";
+import { costAnalytics } from "../routes/cost-analytics";
 
 import {
   getBudgetPeriodBoundaries,
   getDaysRemainingInPeriod,
 } from "../services/budget.service";
+import {
+  generateRecommendations,
+  getOptimizationSummary,
+  getRecommendations,
+  updateRecommendationStatus,
+} from "../services/cost-optimization.service";
 import {
   dollarsToUnits,
   formatCostUnits,
@@ -340,5 +356,336 @@ describe("Cost Models", () => {
         );
       }
     }
+  });
+});
+
+describe("Optimization recommendations from persisted cost evidence", () => {
+  const originalTimezone = process.env["TZ"];
+  const scope = {
+    organizationId: "optimizer-org",
+    projectId: "optimizer-project",
+  };
+
+  beforeEach(() => {
+    expect(sqlite.filename).toBe(":memory:");
+    sqlite.exec("BEGIN");
+    db.delete(costRecords).run();
+    db.delete(optimizationRecommendations).run();
+    setSystemTime(new Date("2026-03-31T12:00:00Z"));
+  });
+
+  afterEach(() => {
+    sqlite.exec("ROLLBACK");
+    setSystemTime();
+    if (originalTimezone === undefined) delete process.env["TZ"];
+    else process.env["TZ"] = originalTimezone;
+  });
+
+  function agent(): string {
+    const id = crypto.randomUUID();
+    db.insert(agents)
+      .values({
+        id,
+        repoUrl: "https://example.test/optimizer",
+        task: "Optimizer fixture",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .run();
+    return id;
+  }
+
+  function cost(overrides: Partial<typeof costRecords.$inferInsert> = {}) {
+    db.insert(costRecords)
+      .values({
+        id: crypto.randomUUID(),
+        timestamp: new Date("2026-03-20T12:00:00Z"),
+        ...scope,
+        model: "optimizer-test-model",
+        provider: "openai",
+        promptTokens: 1,
+        completionTokens: 0,
+        promptCostUnits: 1_000,
+        completionCostUnits: 0,
+        totalCostUnits: 1_000,
+        success: true,
+        ...overrides,
+      })
+      .run();
+  }
+
+  function findRecommendation(
+    recommendations: OptimizationRecommendation[],
+    category: OptimizationRecommendation["category"],
+  ): OptimizationRecommendation {
+    const recommendation = recommendations.find(
+      (row) => row.category === category,
+    );
+    if (!recommendation)
+      throw new Error(`Expected a ${category} recommendation`);
+    return recommendation;
+  }
+
+  function peakUsage() {
+    for (let hour = 0; hour < 24; hour++) {
+      const amount = hour >= 9 && hour <= 14 ? 100_000 : 1_000;
+      cost({
+        timestamp: new Date(Date.UTC(2026, 2, 20, hour)),
+        totalCostUnits: amount,
+        promptCostUnits: amount,
+      });
+    }
+  }
+
+  test("does not call agents idle when Unix timestamps show activity on ten separate days", async () => {
+    for (let index = 0; index < 3; index++) {
+      const agentId = agent();
+      for (let day = 20; day < 30; day++) {
+        cost({ agentId, timestamp: new Date(Date.UTC(2026, 2, day, 12)) });
+      }
+    }
+    const recommendations = await generateRecommendations({
+      ...scope,
+      daysBack: 30,
+    });
+    expect(
+      recommendations.filter((row) => row.category === "consolidation"),
+    ).toHaveLength(0);
+  });
+
+  test("counts distinct UTC days even when both dates fall on one local day", async () => {
+    process.env["TZ"] = "America/New_York";
+    for (let index = 0; index < 3; index++) {
+      const agentId = agent();
+      for (let request = 0; request < 10; request++) {
+        cost({
+          agentId,
+          timestamp: new Date(
+            request < 5 ? "2026-03-20T23:59:59Z" : "2026-03-21T00:00:00Z",
+          ),
+        });
+      }
+    }
+    const recommendations = await generateRecommendations({
+      ...scope,
+      daysBack: 20,
+    });
+    expect(
+      recommendations.filter((row) => row.category === "consolidation"),
+    ).toHaveLength(0);
+  });
+
+  test("consolidates only genuinely sparse in-scope activity and labels the overhead assumption", async () => {
+    const sparseAgents = [agent(), agent(), agent()];
+    for (const agentId of sparseAgents) {
+      for (let request = 0; request < 10; request++) cost({ agentId });
+    }
+    for (const organizationId of ["outside-org", scope.organizationId]) {
+      const agentId = agent();
+      cost({
+        agentId,
+        organizationId,
+        projectId: "outside-project",
+        totalCostUnits: 9_000_000,
+      });
+    }
+    const recommendations = await generateRecommendations({
+      ...scope,
+      daysBack: 30,
+    });
+    const recommendation = findRecommendation(recommendations, "consolidation");
+    expect(recommendation.affectedAgents?.sort()).toEqual(sparseAgents.sort());
+    expect(recommendation).toMatchObject({
+      currentCostUnits: 30_000,
+      estimatedSavingsUnits: 9_000,
+      optimizedCostUnits: 21_000,
+      savingsPercent: 30,
+    });
+    expect(recommendation.description).toContain("fewer than 10 requests");
+    expect(recommendation.description).toContain("assumes 30%");
+    expect(recommendation.prerequisites?.join(" ")).toContain(
+      "same billable tokens alone does not reduce API cost",
+    );
+  });
+
+  test("recovers peak UTC hours and reports the actual 15% aggregate batch scenario", async () => {
+    process.env["TZ"] = "America/Los_Angeles";
+    peakUsage();
+    cost({ totalCostUnits: 9_000_000, organizationId: "outside-org" });
+    cost({ totalCostUnits: 9_000_000, projectId: "outside-project" });
+    cost({
+      totalCostUnits: 9_000_000,
+      timestamp: new Date("2026-02-01T12:00:00Z"),
+    });
+    cost({
+      totalCostUnits: 9_000_000,
+      timestamp: new Date("2026-04-01T12:00:00Z"),
+    });
+    const recommendations = await generateRecommendations({
+      ...scope,
+      daysBack: 30,
+    });
+    const recommendation = findRecommendation(recommendations, "scheduling");
+    expect(recommendation).toMatchObject({
+      currentCostUnits: 600_000,
+      estimatedSavingsUnits: 90_000,
+      optimizedCostUnits: 510_000,
+      savingsPercent: 15,
+    });
+    for (const hour of ["09", "10", "11", "12", "13", "14"]) {
+      expect(recommendation.description).toContain(`${hour}:00`);
+    }
+    expect(recommendation.description).toContain("UTC");
+    expect(recommendation.description).toContain("assumes 30%");
+    expect(recommendation.description).toContain(
+      "Changing execution time alone does not imply lower API prices",
+    );
+    expect(
+      await getRecommendations({ ...scope, category: "scheduling" }),
+    ).toMatchObject([
+      {
+        id: recommendation.id,
+        estimatedSavingsUnits: 90_000,
+        savingsPercent: 15,
+      },
+    ]);
+  });
+
+  test("does not infer scheduling savings from sparse or balanced hourly observations", async () => {
+    for (let hour = 0; hour < 11; hour++) {
+      cost({
+        timestamp: new Date(Date.UTC(2026, 2, 20, hour)),
+        totalCostUnits: 100_000,
+      });
+    }
+    expect(
+      (await generateRecommendations(scope)).filter(
+        (row) => row.category === "scheduling",
+      ),
+    ).toHaveLength(0);
+    for (let hour = 11; hour < 24; hour++) {
+      cost({
+        timestamp: new Date(Date.UTC(2026, 2, 20, hour)),
+        totalCostUnits: 100_000,
+      });
+    }
+    expect(
+      (await generateRecommendations(scope)).filter(
+        (row) => row.category === "scheduling",
+      ),
+    ).toHaveLength(0);
+  });
+
+  test("reports 37.5% caching savings from the stated half-at-75% scenario", async () => {
+    for (let request = 0; request < 60; request++) {
+      cost({
+        promptTokens: 2_000,
+        promptCostUnits: 2_000,
+        totalCostUnits: 2_000,
+      });
+    }
+    const recommendation = findRecommendation(
+      await generateRecommendations(scope),
+      "caching",
+    );
+    expect(recommendation).toMatchObject({
+      currentCostUnits: 120_000,
+      estimatedSavingsUnits: 45_000,
+      optimizedCostUnits: 75_000,
+      savingsPercent: 37.5,
+    });
+    expect(recommendation.description).toContain("assumes 50%");
+    expect(recommendation.prerequisites?.join(" ")).toContain(
+      "cache-write costs",
+    );
+  });
+
+  test("does not attribute current-model success to an untested cheaper alternative", async () => {
+    for (let request = 0; request < 20; request++) {
+      cost({
+        model: "gpt-4o",
+        taskType: "classification",
+        totalCostUnits: 100_000,
+        success: request < 10,
+      });
+    }
+    const recommendation = findRecommendation(
+      await generateRecommendations(scope),
+      "model_optimization",
+    );
+    expect(recommendation.description).toContain(
+      "gpt-4o, with 50% observed success on that model",
+    );
+    expect(recommendation.description).toContain(
+      "Performance on gpt-4o-mini has not been measured",
+    );
+    expect(recommendation.risk).toBe("medium");
+    expect(recommendation.savingsPercent).toBe(
+      (recommendation.estimatedSavingsUnits / recommendation.currentCostUnits) *
+        100,
+    );
+  });
+
+  test("implementation alone is not measured savings; explicit zero and actual amounts are validated", async () => {
+    peakUsage();
+    const recommendation = findRecommendation(
+      await generateRecommendations(scope),
+      "scheduling",
+    );
+    const implemented = await updateRecommendationStatus(
+      recommendation.id,
+      "implemented",
+    );
+    expect(implemented?.validatedAt).toBeUndefined();
+    expect(implemented?.actualSavingsUnits).toBeUndefined();
+    expect((await getOptimizationSummary(scope)).implementedSavingsUnits).toBe(
+      0,
+    );
+    const zero = await updateRecommendationStatus(
+      recommendation.id,
+      "implemented",
+      { actualSavingsUnits: 0 },
+    );
+    expect(zero?.actualSavingsUnits).toBe(0);
+    expect(zero?.validatedAt).toEqual(new Date());
+    const measured = await updateRecommendationStatus(
+      recommendation.id,
+      "implemented",
+      { actualSavingsUnits: 12_345 },
+    );
+    expect(measured?.actualSavingsUnits).toBe(12_345);
+    expect((await getOptimizationSummary(scope)).implementedSavingsUnits).toBe(
+      12_345,
+    );
+  });
+
+  test("rejects negative, fractional, and unsafe measured savings before changing stored evidence", async () => {
+    peakUsage();
+    const recommendation = findRecommendation(
+      await generateRecommendations(scope),
+      "scheduling",
+    );
+    for (const amount of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(
+        updateRecommendationStatus(recommendation.id, "implemented", {
+          actualSavingsUnits: amount,
+        }),
+      ).rejects.toThrow("nonnegative safe integer");
+      const response = await costAnalytics.request(
+        `/recommendations/${recommendation.id}/status`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            status: "implemented",
+            actualSavingsUnits: amount,
+          }),
+        },
+      );
+      expect(response.status).toBe(400);
+    }
+    expect(
+      await getRecommendations({ ...scope, category: "scheduling" }),
+    ).toMatchObject([{ status: "pending" }]);
   });
 });
