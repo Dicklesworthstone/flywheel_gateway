@@ -41,6 +41,12 @@ interface BudgetStatus {
   budgetName: string;
   period?: "daily" | "weekly" | "monthly" | "yearly";
   amountUnits?: number;
+  baseAmountUnits?: number;
+  rolloverUnits?: number;
+  effectiveAmountUnits?: number;
+  rollover?: boolean;
+  formattedBase?: string;
+  formattedRollover?: string;
   formattedBudget?: string;
   periodStart: string;
   periodEnd: string;
@@ -263,6 +269,7 @@ function newBudgetDraft() {
     period: "monthly" as EditableBudget["period"],
     thresholds: "50, 75, 90, 100",
     action: "alert" as EditableBudget["actionOnExceed"],
+    rollover: false,
     enabled: true,
   };
 }
@@ -411,6 +418,7 @@ export function CostControls({ onChange }: { onChange?: () => void }) {
         amountUnits: dollarUnits(budgetDraft.amount),
         alertThresholds: [...new Set(thresholds)].sort((a, b) => a - b),
         actionOnExceed: budgetDraft.action,
+        rollover: budgetDraft.rollover,
         enabled: budgetDraft.enabled,
         ...(!budgetId &&
           budgetDraft.projectId.trim() && {
@@ -548,6 +556,7 @@ export function CostControls({ onChange }: { onChange?: () => void }) {
             period: budget.period,
             thresholds: budget.alertThresholds.join(", "),
             action: budget.actionOnExceed,
+            rollover: budget.rollover,
             enabled: budget.enabled,
           }
         : newBudgetDraft(),
@@ -738,6 +747,27 @@ export function CostControls({ onChange }: { onChange?: () => void }) {
                 <option value="block">Block new work</option>
               </select>
             </label>
+            <label className="cost-controls__check">
+              <input
+                type="checkbox"
+                checked={budgetDraft.rollover}
+                aria-describedby="budget-rollover-help"
+                onChange={(event) =>
+                  setBudgetDraft({
+                    ...budgetDraft,
+                    rollover: event.target.checked,
+                  })
+                }
+              />
+              Carry unused allowance forward
+            </label>
+            <p id="budget-rollover-help" className="muted">
+              Unused allowance accumulates at each UTC period boundary. Excess
+              spending uses available carry without borrowing from future
+              periods. Changing the amount, period, scope, dates, enabled state,
+              or this option resets carry; spending in the current period still
+              counts.
+            </p>
             <label className="cost-controls__check">
               <input
                 type="checkbox"
@@ -1397,24 +1427,45 @@ function CostAnalyticsOverview() {
               const fallbackBudgetUsd =
                 budget.usedPercent > 0
                   ? ((budget.usedUnits / budget.usedPercent) * 100) / 100000
-                  : (budget.amountUnits ?? 0) / 100000;
+                  : (budget.effectiveAmountUnits ?? budget.amountUnits ?? 0) /
+                    100000;
               return (
-                <BudgetGauge
-                  key={budget.budgetId}
-                  name={budget.budgetName}
-                  period={budget.period ?? "monthly"}
-                  usedPercent={budget.usedPercent}
-                  formattedBudget={
-                    budget.formattedBudget ?? `$${fallbackBudgetUsd.toFixed(2)}`
-                  }
-                  formattedUsed={budget.formattedUsed ?? "$0.00"}
-                  formattedRemaining={budget.formattedRemaining ?? "$0.00"}
-                  {...(budget.daysUntilExhausted !== undefined && {
-                    daysUntilExhausted: budget.daysUntilExhausted,
-                  })}
-                  projectedExceed={budget.projectedExceed}
-                  burnRateFormatted={`$${((budget.burnRateUnitsPerDay ?? 0) / 100000).toFixed(2)}`}
-                />
+                <div key={budget.budgetId} className="cost-dashboard__budget">
+                  <BudgetGauge
+                    name={budget.budgetName}
+                    period={budget.period ?? "monthly"}
+                    usedPercent={budget.usedPercent}
+                    formattedBudget={
+                      budget.formattedBudget ??
+                      `$${fallbackBudgetUsd.toFixed(2)}`
+                    }
+                    formattedUsed={budget.formattedUsed ?? "$0.00"}
+                    formattedRemaining={budget.formattedRemaining ?? "$0.00"}
+                    {...(budget.daysUntilExhausted !== undefined && {
+                      daysUntilExhausted: budget.daysUntilExhausted,
+                    })}
+                    projectedExceed={budget.projectedExceed}
+                    burnRateFormatted={`$${((budget.burnRateUnitsPerDay ?? 0) / 100000).toFixed(2)}`}
+                  />
+                  {budget.rollover && (
+                    <p className="cost-dashboard__budget-allowance">
+                      Base{" "}
+                      {budget.formattedBase ??
+                        money(
+                          (budget.baseAmountUnits ?? budget.amountUnits ?? 0) /
+                            100000,
+                        )}
+                      {" + "}carried{" "}
+                      {budget.formattedRollover ??
+                        money((budget.rolloverUnits ?? 0) / 100000)}
+                      {" = "}allowance{" "}
+                      {budget.formattedBudget ?? money(fallbackBudgetUsd)}
+                      <span>
+                        UTC periods · unused allowance carries forward
+                      </span>
+                    </p>
+                  )}
+                </div>
               );
             })}
           </div>

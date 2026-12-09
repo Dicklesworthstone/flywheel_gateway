@@ -1,8 +1,17 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  setSystemTime,
+  test,
+} from "bun:test";
 import { createRequire } from "node:module";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactElement } from "react";
+import { BudgetStatusSchema } from "../../../../../gateway/src/api/schemas";
 import { sqlite } from "../../../../../gateway/src/db";
 import { costAnalytics } from "../../../../../gateway/src/routes/cost-analytics";
 import { costCaps } from "../../../../../gateway/src/routes/cost-caps";
@@ -10,6 +19,7 @@ import {
   clearBudgetData,
   createBudget,
   getBudget,
+  getBudgetStatus,
   listBudgets,
   shouldBlockOperation,
 } from "../../../../../gateway/src/services/budget.service";
@@ -98,6 +108,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setSystemTime();
   cleanup();
   client?.clear();
   globalThis.fetch = originalFetch;
@@ -146,6 +157,7 @@ describe("cost controls against the persisted gateway APIs", () => {
     change(view, "Budget workspace ID", "release");
     change(view, "Budget amount (USD)", "12.34567");
     change(view, "Budget action at limit", "block");
+    fireEvent.click(view.getByLabelText("Carry unused allowance forward"));
     change(view, "Budget alert thresholds (%)", "100, 50, 50, 90");
     submit(view, "Budget settings");
     await waitFor(() =>
@@ -159,6 +171,7 @@ describe("cost controls against the persisted gateway APIs", () => {
       amountUnits: 1_234_567,
       actionOnExceed: "block",
       enabled: true,
+      rollover: true,
       alertThresholds: [50, 90, 100],
     });
     await upsertRateCard({
@@ -218,6 +231,13 @@ describe("cost controls against the persisted gateway APIs", () => {
     await ready(view);
     change(view, "Budget to edit", budget.id);
     expect(
+      (
+        view.getByLabelText(
+          "Carry unused allowance forward",
+        ) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    expect(
       (view.getByLabelText("Budget workspace ID") as HTMLInputElement).disabled,
     ).toBe(true);
     expect(view.queryByText("Organization scope: org-a") !== null).toBe(true);
@@ -237,6 +257,104 @@ describe("cost controls against the persisted gateway APIs", () => {
       effectiveDate.toISOString(),
     );
     expect(updated?.expiresAt?.toISOString()).toBe(expiresAt.toISOString());
+  });
+
+  test("shows base plus carry from actual usage and resets it only for policy edits", async () => {
+    setSystemTime(new Date("2026-01-01T12:00:00Z"));
+    const budget = await createBudget({
+      name: "Daily rollover",
+      projectId: "carry-workspace",
+      period: "daily",
+      amountUnits: 1_000_000,
+      rollover: true,
+      actionOnExceed: "block",
+    });
+    await upsertRateCard({
+      model: "rollover-ui-model",
+      provider: "openai",
+      promptCostPer1kTokens: 100_000,
+      completionCostPer1kTokens: 100_000,
+      effectiveDate: new Date("2020-01-01T00:00:00Z"),
+    });
+    await recordCost({
+      projectId: "carry-workspace",
+      provider: "openai",
+      model: "rollover-ui-model",
+      promptTokens: 4_000,
+      completionTokens: 0,
+      success: true,
+    });
+    setSystemTime(new Date("2026-01-02T23:00:00Z"));
+    await recordCost({
+      projectId: "carry-workspace",
+      provider: "openai",
+      model: "rollover-ui-model",
+      promptTokens: 12_000,
+      completionTokens: 0,
+      success: true,
+    });
+    const response = await app.request(
+      `/api/cost-analytics/budgets/${budget.id}/status`,
+    );
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(BudgetStatusSchema.safeParse(payload.data).success).toBe(true);
+    expect(payload.data).toMatchObject({
+      amountUnits: 1_000_000,
+      baseAmountUnits: 1_000_000,
+      rolloverUnits: 600_000,
+      effectiveAmountUnits: 1_600_000,
+      formattedBase: "$10.00",
+      formattedRollover: "$6.00",
+      formattedBudget: "$16.00",
+      usedPercent: 75,
+      remainingUnits: 400_000,
+      periodTimezone: "UTC",
+    });
+    expect(
+      await shouldBlockOperation({ projectId: "carry-workspace" }),
+    ).toEqual({ blocked: false });
+    const view = render(<CostDashboard />);
+    await ready(view);
+    await waitFor(() =>
+      expect(
+        view.queryByText(
+          /Base \$10\.00 \+ carried \$6\.00 = allowance \$16\.00/,
+        ) !== null,
+      ).toBe(true),
+    );
+    expect(view.queryByText("75%") !== null).toBe(true);
+    change(view, "Budget to edit", budget.id);
+    expect(
+      view.queryByText(
+        /Changing the amount, period, scope, dates, enabled state/,
+      ) !== null,
+    ).toBe(true);
+    change(view, "Budget name", "Renamed rollover");
+    submit(view, "Budget settings");
+    await waitFor(() =>
+      expect(view.queryByText(/Budget saved\./) !== null).toBe(true),
+    );
+    expect((await getBudgetStatus(budget.id))?.rolloverUnits).toBe(600_000);
+    change(view, "Budget amount (USD)", "20");
+    submit(view, "Budget settings");
+    await waitFor(async () =>
+      expect((await getBudgetStatus(budget.id))?.effectiveAmountUnits).toBe(
+        2_000_000,
+      ),
+    );
+    expect(await getBudgetStatus(budget.id)).toMatchObject({
+      rolloverUnits: 0,
+      usedUnits: 1_200_000,
+      remainingUnits: 800_000,
+    });
+    await waitFor(() =>
+      expect(
+        view.queryByText(
+          /Base \$20\.00 \+ carried \$0\.00 = allowance \$20\.00/,
+        ) !== null,
+      ).toBe(true),
+    );
   });
 
   test("renders a real cap in the full dashboard and preserves the latest advanced policy on edit", async () => {

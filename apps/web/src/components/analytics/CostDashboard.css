@@ -100,6 +100,17 @@
   gap: 1rem;
 }
 
+.cost-dashboard__budget-allowance {
+  margin: 0.5rem 0 0;
+  color: var(--ink-muted);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.cost-dashboard__budget-allowance span {
+  display: block;
+}
+
 /* Charts Section */
 .cost-dashboard__charts {
   display: flex;
