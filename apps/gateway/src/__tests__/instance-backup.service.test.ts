@@ -17,6 +17,8 @@ import { Hono } from "hono";
 import { sqlite } from "../db";
 import type { AuthContext } from "../middleware/auth";
 import { instanceBackups } from "../routes/instance-backups";
+import { createMinimalContext } from "../services/handoff-context.service";
+import { getHandoff, initiateHandoff } from "../services/handoff.service";
 import {
   type InstanceBackupManifest,
   InstanceBackupService,
@@ -109,6 +111,165 @@ afterEach(() => {
 });
 
 describe("Protected instance database snapshots and staged recovery", () => {
+  test("a restored gateway cannot accept a copied offer or broadcast replacement offers on startup", async () => {
+    const { service, database, backupDirectory } = fixture();
+    const initiated = await initiateHandoff({
+      sourceAgentId: "restore-source-" + crypto.randomUUID(),
+      targetAgentId: "receiver",
+      projectId: "recovery",
+      reason: "session_limit",
+      context: createMinimalContext("Save work", "Verified progress"),
+      resourceManifest: {
+        fileReservations: [],
+        checkpoints: [],
+        pendingMessages: [],
+        activeSubscriptions: [],
+      },
+      preferences: { fallbackBehavior: "broadcast" },
+    });
+    expect(initiated.success).toBe(true);
+    const base = getHandoff(initiated.handoffId!)!;
+    const { sql } = sqlite
+      .query<{ sql: string }, []>(
+        "SELECT sql FROM sqlite_schema WHERE name = 'handoff_records'",
+      )
+      .get()!;
+    database.exec(sql);
+    const insert = database.query(`INSERT INTO handoff_records
+      (id, phase, source_agent_id, target_agent_id, project_id, record_json,
+       revision, owner_id, owner_pid, owner_hostname, created_at, updated_at)
+      VALUES (?, ?, ?, 'receiver', 'recovery', ?, 3, 'original-owner', ?, 'remote-host', 100, 100)`);
+    const receipt = {
+      handoffId: "transfer",
+      sourceAgentId: base.request.sourceAgentId,
+      targetAgentId: "receiver",
+      status: "uncertain",
+      contextDigest: "digest",
+      safetyCheckpointId: "safety-copy",
+      sourcePaused: true,
+      targetPaused: true,
+    };
+    for (const phase of [
+      "initiate",
+      "pending",
+      "transfer",
+      "failed",
+      "rejected",
+      "cancelled",
+      "complete",
+    ] as const) {
+      const record = {
+        ...base,
+        id: phase,
+        phase,
+        request: { ...base.request, handoffId: phase },
+      };
+      if (phase === "cancelled")
+        record.auditTrail = [
+          ...base.auditTrail,
+          {
+            event: "phase_transition",
+            timestamp: new Date(),
+            details: { from: "pending", reason: "timeout" },
+          },
+        ];
+      if (phase === "transfer")
+        Object.assign(record, {
+          deliveryReceipt: receipt,
+          transferReceipts: [
+            { resourceId: "reservation", status: "uncertain" },
+          ],
+        });
+      insert.run(
+        phase,
+        phase,
+        base.request.sourceAgentId,
+        JSON.stringify(record),
+        process.pid,
+      );
+    }
+    const completed = database
+      .query("SELECT * FROM handoff_records WHERE id = 'complete'")
+      .get();
+    const backup = service.create({ scope: "instance" });
+    const stage = service.stage(backup.id);
+    expect(stage.quarantine.quarantined["handoff_records"]).toBe(6);
+    const archived = new Database(snapshotPath(backupDirectory, backup.id), {
+      readonly: true,
+    });
+    opened.push(archived);
+    for (const original of [database, archived]) {
+      expect(
+        original
+          .query(
+            "SELECT phase, revision, owner_id FROM handoff_records WHERE id = 'transfer'",
+          )
+          .get(),
+      ).toEqual({ phase: "transfer", revision: 3, owner_id: "original-owner" });
+    }
+    const serviceUrl = new URL(
+      "../services/handoff.service.ts",
+      import.meta.url,
+    );
+    const dbUrl = new URL("../db/index.ts", import.meta.url);
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "--eval",
+        `
+      import { acceptAndDeliverHandoff, getHandoff, reconcileHandoffFallbacks } from ${JSON.stringify(serviceUrl.pathname)};
+      import { sqlite } from ${JSON.stringify(dbUrl.pathname)};
+      await reconcileHandoffFallbacks();
+      const accepted = await acceptAndDeliverHandoff({ handoffId: "pending", receivingAgentId: "receiver" });
+      console.log(JSON.stringify({
+        accepted: accepted.success,
+        count: sqlite.query("SELECT count(*) AS n FROM handoff_records").get().n,
+        restored: getHandoff("transfer"),
+        owner: sqlite.query("SELECT owner_id, owner_pid, owner_hostname, revision FROM handoff_records WHERE id = 'transfer'").get(),
+        completed: sqlite.query("SELECT * FROM handoff_records WHERE id = 'complete'").get(),
+        decisions: ["initiate","pending","transfer","failed","rejected","cancelled"].map(id => getHandoff(id).fallback.status)
+      }));
+    `,
+      ],
+      {
+        env: {
+          ...process.env,
+          ...stage.startup.environment,
+          NODE_ENV: "production",
+          BUN_TEST: "0",
+          LOG_LEVEL: "silent",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect(stderr).toBe("");
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({
+      accepted: false,
+      count: 7,
+      completed,
+      restored: {
+        phase: "failed",
+        deliveryReceipt: receipt,
+        transferReceipts: [{ resourceId: "reservation", status: "uncertain" }],
+        error: { code: "SNAPSHOT_RECOVERY_REVIEW_REQUIRED" },
+      },
+      owner: {
+        owner_id: null,
+        owner_pid: null,
+        owner_hostname: null,
+        revision: 4,
+      },
+      decisions: Array(6).fill("escalated"),
+    });
+  });
+
   test("captures committed WAL data, reloads manifests, and restores original rows into a new database", () => {
     const { database, backupDirectory, service } = fixture();
     const backup = service.create({ scope: "instance", label: "before edits" });
