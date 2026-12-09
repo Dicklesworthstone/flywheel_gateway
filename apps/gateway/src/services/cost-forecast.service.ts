@@ -5,7 +5,7 @@
  * Implements linear regression, exponential smoothing, and ensemble approaches.
  */
 
-import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../db/connection";
 import { costForecasts, costRecords } from "../db/schema";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
@@ -25,13 +25,115 @@ import type {
 const DEFAULT_HORIZON_DAYS = 30;
 
 /** Minimum historical days required for forecasting */
-const _MIN_HISTORICAL_DAYS = 7;
+const MIN_HISTORICAL_DAYS = 7;
 
 /** Default historical days to use for training */
 const DEFAULT_HISTORICAL_DAYS = 90;
 
-/** Confidence level for prediction intervals */
-const _CONFIDENCE_LEVEL = 0.95;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const VALIDATION_DAYS = 7;
+
+type ForecastScope = { organizationId?: string; projectId?: string };
+type HistoricalDay = { date: Date; costUnits: number };
+
+export class ForecastError extends Error {
+  constructor(
+    message: string,
+    readonly code:
+      | "INVALID_FORECAST_OPTIONS"
+      | "INSUFFICIENT_COST_HISTORY"
+      | "INVALID_COST_HISTORY"
+      | "INVALID_FORECAST_DATA",
+    readonly status: 400 | 422 = 422,
+  ) {
+    super(message);
+    this.name = "ForecastError";
+  }
+}
+
+function startOfUtcDay(date: Date): Date {
+  return new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
+  );
+}
+
+function validateOptions(
+  horizonDays: number,
+  historicalDays: number,
+  methodology: ForecastMethodology,
+): void {
+  if (!Number.isInteger(horizonDays) || horizonDays < 1 || horizonDays > 90) {
+    throw new ForecastError(
+      "Forecast horizon must be an integer between 1 and 90 days",
+      "INVALID_FORECAST_OPTIONS",
+      400,
+    );
+  }
+  if (
+    !Number.isInteger(historicalDays) ||
+    historicalDays < MIN_HISTORICAL_DAYS ||
+    historicalDays > 365
+  ) {
+    throw new ForecastError(
+      "Historical window must be an integer between 7 and 365 days",
+      "INVALID_FORECAST_OPTIONS",
+      400,
+    );
+  }
+  if (!["linear", "exponential", "ensemble"].includes(methodology)) {
+    throw new ForecastError(
+      "Forecast methodology must be linear, exponential, or ensemble",
+      "INVALID_FORECAST_OPTIONS",
+      400,
+    );
+  }
+}
+
+function validateDailyCost(costUnits: number, minimumCost: number): void {
+  if (
+    !Number.isSafeInteger(costUnits) ||
+    costUnits < 0 ||
+    !Number.isSafeInteger(minimumCost) ||
+    minimumCost < 0
+  ) {
+    throw new ForecastError(
+      "Cost history contains invalid or out-of-range cost amounts",
+      "INVALID_COST_HISTORY",
+    );
+  }
+}
+
+function errorMetrics(actual: number[], predicted: number[]) {
+  let sumAbsPercent = 0;
+  let sumSquaredError = 0;
+  let percentageErrorDays = 0;
+  let validatedDays = 0;
+
+  for (let i = 0; i < actual.length; i++) {
+    const observed = actual[i];
+    const estimate = predicted[i];
+    if (observed === undefined || estimate === undefined) continue;
+    validatedDays++;
+    sumSquaredError += (observed - estimate) ** 2;
+    // Percentage error is undefined at zero actual spend. Those days still
+    // contribute to RMSE, so forecasting spend on an idle day is not free.
+    if (observed > 0) {
+      percentageErrorDays++;
+      sumAbsPercent += Math.abs((observed - estimate) / observed);
+    }
+  }
+
+  return {
+    validatedDays,
+    percentageErrorDays,
+    ...(validatedDays > 0 && {
+      rmse: Math.sqrt(sumSquaredError / validatedDays),
+    }),
+    ...(percentageErrorDays > 0 && {
+      mape: (sumAbsPercent / percentageErrorDays) * 100,
+    }),
+  };
+}
 
 // ============================================================================
 // Statistical Helpers
@@ -317,6 +419,77 @@ function forecastEnsemble(
   });
 }
 
+function runForecast(
+  historicalData: HistoricalDay[],
+  horizonDays: number,
+  methodology: ForecastMethodology,
+): DailyForecast[] {
+  switch (methodology) {
+    case "linear":
+      return forecastLinear(historicalData, horizonDays);
+    case "exponential":
+      return forecastExponential(historicalData, horizonDays);
+    default:
+      return forecastEnsemble(historicalData, horizonDays);
+  }
+}
+
+function hydrateDailyForecasts(value: unknown): DailyForecast[] {
+  if (!Array.isArray(value)) {
+    throw new ForecastError(
+      "Stored forecast has invalid daily data",
+      "INVALID_FORECAST_DATA",
+    );
+  }
+  return value.map((point: unknown) => {
+    if (!point || typeof point !== "object") {
+      throw new ForecastError(
+        "Stored forecast has invalid daily data",
+        "INVALID_FORECAST_DATA",
+      );
+    }
+    const data = point as Record<string, unknown>;
+    const rawDate = data["date"];
+    const date =
+      rawDate instanceof Date || typeof rawDate === "string"
+        ? new Date(rawDate)
+        : new Date(Number.NaN);
+    const predictedCostUnits = data["predictedCostUnits"];
+    const lowerBoundUnits = data["lowerBoundUnits"];
+    const upperBoundUnits = data["upperBoundUnits"];
+    const confidence = data["confidence"];
+    if (
+      !Number.isFinite(date.getTime()) ||
+      typeof predictedCostUnits !== "number" ||
+      !Number.isSafeInteger(predictedCostUnits) ||
+      predictedCostUnits < 0 ||
+      typeof lowerBoundUnits !== "number" ||
+      !Number.isSafeInteger(lowerBoundUnits) ||
+      lowerBoundUnits < 0 ||
+      lowerBoundUnits > predictedCostUnits ||
+      typeof upperBoundUnits !== "number" ||
+      !Number.isSafeInteger(upperBoundUnits) ||
+      upperBoundUnits < predictedCostUnits ||
+      typeof confidence !== "number" ||
+      !Number.isFinite(confidence) ||
+      confidence < 0 ||
+      confidence > 1
+    ) {
+      throw new ForecastError(
+        "Forecast contains invalid dates or out-of-range predictions",
+        "INVALID_FORECAST_DATA",
+      );
+    }
+    return {
+      date,
+      predictedCostUnits,
+      lowerBoundUnits,
+      upperBoundUnits,
+      confidence,
+    };
+  });
+}
+
 // ============================================================================
 // Main Forecast Generation
 // ============================================================================
@@ -337,10 +510,17 @@ export async function generateForecast(options: {
   const horizonDays = options.horizonDays ?? DEFAULT_HORIZON_DAYS;
   const historicalDays = options.historicalDays ?? DEFAULT_HISTORICAL_DAYS;
   const methodology = options.methodology ?? "ensemble";
+  validateOptions(horizonDays, historicalDays, methodology);
 
-  // Fetch historical data
-  const since = new Date(Date.now() - historicalDays * 24 * 60 * 60 * 1000);
-  const conditions = [gte(costRecords.timestamp, since)];
+  // Train on completed UTC days only: [today - historicalDays, today).
+  // Including today's partial usage would create an artificial falling trend.
+  const now = new Date();
+  const today = startOfUtcDay(now);
+  const since = new Date(today.getTime() - historicalDays * DAY_MS);
+  const conditions = [
+    gte(costRecords.timestamp, since),
+    lt(costRecords.timestamp, today),
+  ];
 
   if (options.organizationId) {
     conditions.push(eq(costRecords.organizationId, options.organizationId));
@@ -351,32 +531,53 @@ export async function generateForecast(options: {
 
   const dailyData = await db
     .select({
-      date: sql<string>`date(${costRecords.timestamp})`,
+      date: sql<string>`date(${costRecords.timestamp}, 'unixepoch')`,
       costUnits: sql<number>`sum(${costRecords.totalCostUnits})`,
+      minimumCost: sql<number>`min(${costRecords.totalCostUnits})`,
     })
     .from(costRecords)
     .where(and(...conditions))
-    .groupBy(sql`date(${costRecords.timestamp})`)
-    .orderBy(sql`date(${costRecords.timestamp})`);
+    .groupBy(sql`date(${costRecords.timestamp}, 'unixepoch')`)
+    .orderBy(sql`date(${costRecords.timestamp}, 'unixepoch')`);
 
-  const historicalData = dailyData.map((row) => ({
-    date: new Date(row.date),
-    costUnits: row.costUnits,
-  }));
-
-  // Generate forecasts based on methodology
-  let dailyForecasts: DailyForecast[];
-  switch (methodology) {
-    case "linear":
-      dailyForecasts = forecastLinear(historicalData, horizonDays);
-      break;
-    case "exponential":
-      dailyForecasts = forecastExponential(historicalData, horizonDays);
-      break;
-    default:
-      dailyForecasts = forecastEnsemble(historicalData, horizonDays);
-      break;
+  const firstObservedDay = dailyData[0];
+  if (!firstObservedDay) {
+    throw new ForecastError(
+      "At least 7 completed UTC days of cost history are required; no cost records were observed in this window",
+      "INSUFFICIENT_COST_HISTORY",
+    );
   }
+  const firstDate = new Date(`${firstObservedDay.date}T00:00:00.000Z`);
+  const observedDays = (today.getTime() - firstDate.getTime()) / DAY_MS;
+  if (!Number.isInteger(observedDays) || observedDays < MIN_HISTORICAL_DAYS) {
+    throw new ForecastError(
+      `At least 7 completed UTC days of cost history are required; only ${observedDays} days have been observed`,
+      "INSUFFICIENT_COST_HISTORY",
+    );
+  }
+
+  const costsByDate = new Map<string, number>();
+  for (const row of dailyData) {
+    validateDailyCost(row.costUnits, row.minimumCost);
+    costsByDate.set(row.date, row.costUnits);
+  }
+  // Missing days after the first observed record represent zero recorded spend.
+  // Do not invent a pre-observation baseline, and keep idle days in the series
+  // so seven sporadic charges are not treated as seven consecutive days.
+  const historicalData: HistoricalDay[] = Array.from(
+    { length: observedDays },
+    (_, index) => {
+      const date = new Date(firstDate.getTime() + index * DAY_MS);
+      return {
+        date,
+        costUnits: costsByDate.get(date.toISOString().slice(0, 10)) ?? 0,
+      };
+    },
+  );
+  // The final training day is yesterday, so all methods start at today UTC.
+  const dailyForecasts = hydrateDailyForecasts(
+    runForecast(historicalData, horizonDays, methodology),
+  );
 
   // Calculate totals and confidence intervals
   const totalForecastUnits = dailyForecasts.reduce(
@@ -391,6 +592,16 @@ export async function generateForecast(options: {
     (sum, f) => sum + f.upperBoundUnits,
     0,
   );
+  if (
+    !Number.isSafeInteger(totalForecastUnits) ||
+    !Number.isSafeInteger(confidenceLower) ||
+    !Number.isSafeInteger(confidenceUpper)
+  ) {
+    throw new ForecastError(
+      "Forecast total exceeds the supported cost range",
+      "INVALID_FORECAST_DATA",
+    );
+  }
 
   // Detect trend and seasonality
   const values = historicalData.map((d) => d.costUnits);
@@ -406,7 +617,11 @@ export async function generateForecast(options: {
       const recentMean = mean(recent);
       const earlierMean = mean(earlier);
       const change =
-        earlierMean > 0 ? (recentMean - earlierMean) / earlierMean : 0;
+        earlierMean > 0
+          ? (recentMean - earlierMean) / earlierMean
+          : recentMean > 0
+            ? 1
+            : 0;
       if (change > 0.1) {
         trendDirection = "up";
         trendStrength = Math.min(1, change);
@@ -418,29 +633,21 @@ export async function generateForecast(options: {
   }
 
   // Calculate accuracy metrics (based on validation if enough data)
-  let mape = 0;
-  let rmse = 0;
-  if (historicalData.length > 14) {
-    // Use last 7 days for validation
-    const trainData = historicalData.slice(0, -7);
-    const testData = historicalData.slice(-7);
-    const testForecasts = forecastEnsemble(trainData, 7);
-
-    let sumAbsPercent = 0;
-    let sumSquaredError = 0;
-    for (let i = 0; i < testData.length && i < testForecasts.length; i++) {
-      const testItem = testData[i];
-      const forecastItem = testForecasts[i];
-      if (!testItem || !forecastItem) continue;
-      const actual = testItem.costUnits;
-      const predicted = forecastItem.predictedCostUnits;
-      if (actual > 0) {
-        sumAbsPercent += Math.abs((actual - predicted) / actual);
-      }
-      sumSquaredError += (actual - predicted) ** 2;
-    }
-    mape = (sumAbsPercent / testData.length) * 100;
-    rmse = Math.sqrt(sumSquaredError / testData.length);
+  let accuracyMetrics: CostForecast["accuracyMetrics"] = {};
+  if (historicalData.length >= MIN_HISTORICAL_DAYS + VALIDATION_DAYS) {
+    // Backtest the requested method against held-out complete days. An absent
+    // error metric means unvalidated, not a perfect 0% error forecast.
+    const trainData = historicalData.slice(0, -VALIDATION_DAYS);
+    const testData = historicalData.slice(-VALIDATION_DAYS);
+    const testForecasts = runForecast(trainData, VALIDATION_DAYS, methodology);
+    const metrics = errorMetrics(
+      testData.map((day) => day.costUnits),
+      testForecasts.map((day) => day.predictedCostUnits),
+    );
+    accuracyMetrics = {
+      ...(metrics.mape !== undefined && { mape: metrics.mape }),
+      ...(metrics.rmse !== undefined && { rmse: metrics.rmse }),
+    };
   }
 
   // Generate unique ID
@@ -454,7 +661,7 @@ export async function generateForecast(options: {
 
   const forecast: CostForecast = {
     id,
-    forecastDate: new Date(),
+    forecastDate: now,
     horizonDays,
     ...(options.organizationId !== undefined && {
       organizationId: options.organizationId,
@@ -467,15 +674,12 @@ export async function generateForecast(options: {
       upper: confidenceUpper,
     },
     methodology,
-    accuracyMetrics: {
-      mape,
-      rmse,
-    },
+    accuracyMetrics,
     historicalDaysUsed: historicalData.length,
     seasonalityDetected,
     trendDirection,
     trendStrength,
-    createdAt: new Date(),
+    createdAt: now,
   };
 
   // Store forecast in database
@@ -490,8 +694,8 @@ export async function generateForecast(options: {
     totalForecastUnits: forecast.totalForecastUnits,
     confidenceLower: forecast.confidenceInterval95.lower,
     confidenceUpper: forecast.confidenceInterval95.upper,
-    mape: forecast.accuracyMetrics.mape,
-    rmse: forecast.accuracyMetrics.rmse,
+    mape: forecast.accuracyMetrics.mape ?? null,
+    rmse: forecast.accuracyMetrics.rmse ?? null,
     historicalDaysUsed: forecast.historicalDaysUsed,
     seasonalityDetected: forecast.seasonalityDetected,
     trendDirection: forecast.trendDirection,
@@ -517,7 +721,7 @@ function mapForecastRow(row: typeof costForecasts.$inferSelect): CostForecast {
     id: row.id,
     forecastDate: row.forecastDate,
     horizonDays: row.horizonDays,
-    dailyForecasts: row.dailyForecasts as DailyForecast[],
+    dailyForecasts: hydrateDailyForecasts(row.dailyForecasts),
     totalForecastUnits: row.totalForecastUnits,
     confidenceInterval95: {
       lower: row.confidenceLower,
@@ -525,8 +729,8 @@ function mapForecastRow(row: typeof costForecasts.$inferSelect): CostForecast {
     },
     methodology: row.methodology as ForecastMethodology,
     accuracyMetrics: {
-      mape: row.mape ?? 0,
-      rmse: row.rmse ?? 0,
+      ...(row.mape !== null && { mape: row.mape }),
+      ...(row.rmse !== null && { rmse: row.rmse }),
     },
     historicalDaysUsed: row.historicalDaysUsed,
     seasonalityDetected: row.seasonalityDetected,
@@ -546,26 +750,25 @@ function mapForecastRow(row: typeof costForecasts.$inferSelect): CostForecast {
 /**
  * Get the latest forecast.
  */
-export async function getLatestForecast(filter?: {
-  organizationId?: string;
-  projectId?: string;
-}): Promise<CostForecast | undefined> {
-  const conditions = [];
-
-  if (filter?.organizationId) {
-    conditions.push(eq(costForecasts.organizationId, filter.organizationId));
-  }
-  if (filter?.projectId) {
-    conditions.push(eq(costForecasts.projectId, filter.projectId));
-  }
-
-  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+export async function getLatestForecast(
+  filter?: ForecastScope,
+): Promise<CostForecast | undefined> {
+  // Forecasts aggregate a particular scope. A project forecast cannot stand in
+  // for an organization-wide or global forecast merely because it is newer.
+  const conditions = [
+    filter?.organizationId
+      ? eq(costForecasts.organizationId, filter.organizationId)
+      : isNull(costForecasts.organizationId),
+    filter?.projectId
+      ? eq(costForecasts.projectId, filter.projectId)
+      : isNull(costForecasts.projectId),
+  ];
 
   const rows = await db
     .select()
     .from(costForecasts)
-    .where(whereClause)
-    .orderBy(desc(costForecasts.createdAt))
+    .where(and(...conditions))
+    .orderBy(desc(costForecasts.createdAt), desc(costForecasts.id))
     .limit(1);
 
   const row = rows[0];
@@ -579,10 +782,7 @@ export async function getLatestForecast(filter?: {
  */
 export async function getForecastById(
   forecastId: string,
-  filter?: {
-    organizationId?: string;
-    projectId?: string;
-  },
+  filter?: ForecastScope,
 ): Promise<CostForecast | undefined> {
   const conditions = [eq(costForecasts.id, forecastId)];
 
@@ -660,47 +860,50 @@ export function getForecastForDate(
   forecast: CostForecast,
   date: Date,
 ): DailyForecast | undefined {
-  const targetDate = new Date(
-    date.getFullYear(),
-    date.getMonth(),
-    date.getDate(),
+  const targetDate = startOfUtcDay(date).getTime();
+  return forecast.dailyForecasts.find(
+    (point) => startOfUtcDay(point.date).getTime() === targetDate,
   );
-  return forecast.dailyForecasts.find((f) => {
-    const forecastDate = new Date(
-      f.date.getFullYear(),
-      f.date.getMonth(),
-      f.date.getDate(),
-    );
-    return forecastDate.getTime() === targetDate.getTime();
-  });
 }
 
 /**
  * Calculate forecast accuracy for a completed period.
  */
-export async function calculateForecastAccuracy(forecastId: string): Promise<
+export async function calculateForecastAccuracy(
+  forecastId: string,
+  filter?: ForecastScope,
+): Promise<
   | {
       forecastId: string;
       validatedDays: number;
-      mape: number;
-      rmse: number;
-      accuracy: number;
+      percentageErrorDays: number;
+      mape?: number;
+      rmse?: number;
+      accuracy?: number;
     }
   | undefined
 > {
-  const rows = await db
-    .select()
-    .from(costForecasts)
-    .where(eq(costForecasts.id, forecastId))
-    .limit(1);
-
-  const forecast = rows[0];
+  const forecast = await getForecastById(forecastId, filter);
   if (!forecast) return undefined;
 
-  const dailyForecasts = forecast.dailyForecasts as DailyForecast[];
+  const today = startOfUtcDay(new Date());
+  const completedDays = forecast.dailyForecasts.filter(
+    (point) => startOfUtcDay(point.date).getTime() + DAY_MS <= today.getTime(),
+  );
+  if (completedDays.length === 0) {
+    return { forecastId, validatedDays: 0, percentageErrorDays: 0 };
+  }
 
-  // Get actual costs for forecast period
-  const conditions = [];
+  // Only completed UTC days count. The exclusive end prevents a midnight
+  // charge from being counted in two days, or today's partial spend entering
+  // yesterday's accuracy calculation.
+  const times = completedDays.map((point) =>
+    startOfUtcDay(point.date).getTime(),
+  );
+  const conditions = [
+    gte(costRecords.timestamp, new Date(Math.min(...times))),
+    lt(costRecords.timestamp, new Date(Math.max(...times) + DAY_MS)),
+  ];
   if (forecast.organizationId) {
     conditions.push(eq(costRecords.organizationId, forecast.organizationId));
   }
@@ -708,55 +911,33 @@ export async function calculateForecastAccuracy(forecastId: string): Promise<
     conditions.push(eq(costRecords.projectId, forecast.projectId));
   }
 
-  const now = new Date();
-  let validatedDays = 0;
-  let sumAbsPercent = 0;
-  let sumSquaredError = 0;
-
-  for (const df of dailyForecasts) {
-    const forecastDate = new Date(df.date);
-    if (forecastDate > now) break;
-
-    const nextDay = new Date(forecastDate);
-    nextDay.setDate(nextDay.getDate() + 1);
-
-    const dayConditions = [
-      ...conditions,
-      gte(costRecords.timestamp, forecastDate),
-      lte(costRecords.timestamp, nextDay),
-    ];
-
-    const actual = await db
-      .select({
-        costUnits: sql<number>`sum(${costRecords.totalCostUnits})`,
-      })
-      .from(costRecords)
-      .where(and(...dayConditions));
-
-    const actualUnits = actual[0]?.costUnits ?? 0;
-    if (actualUnits > 0) {
-      validatedDays++;
-      sumAbsPercent += Math.abs(
-        (actualUnits - df.predictedCostUnits) / actualUnits,
-      );
-      sumSquaredError += (actualUnits - df.predictedCostUnits) ** 2;
-    }
+  const actualDays = await db
+    .select({
+      date: sql<string>`date(${costRecords.timestamp}, 'unixepoch')`,
+      costUnits: sql<number>`sum(${costRecords.totalCostUnits})`,
+      minimumCost: sql<number>`min(${costRecords.totalCostUnits})`,
+    })
+    .from(costRecords)
+    .where(and(...conditions))
+    .groupBy(sql`date(${costRecords.timestamp}, 'unixepoch')`);
+  const costsByDate = new Map<string, number>();
+  for (const row of actualDays) {
+    validateDailyCost(row.costUnits, row.minimumCost);
+    costsByDate.set(row.date, row.costUnits);
   }
-
-  if (validatedDays === 0) {
-    return undefined;
-  }
-
-  const mape = (sumAbsPercent / validatedDays) * 100;
-  const rmse = Math.sqrt(sumSquaredError / validatedDays);
-  const accuracy = Math.max(0, 100 - mape);
+  const metrics = errorMetrics(
+    completedDays.map(
+      (point) => costsByDate.get(point.date.toISOString().slice(0, 10)) ?? 0,
+    ),
+    completedDays.map((point) => point.predictedCostUnits),
+  );
 
   return {
     forecastId,
-    validatedDays,
-    mape,
-    rmse,
-    accuracy,
+    ...metrics,
+    ...(metrics.mape !== undefined && {
+      accuracy: Math.max(0, 100 - metrics.mape),
+    }),
   };
 }
 

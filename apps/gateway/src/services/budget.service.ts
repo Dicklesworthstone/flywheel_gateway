@@ -5,8 +5,13 @@
  */
 
 import { and, desc, eq, gt, gte, isNull, lt, lte, or, sql } from "drizzle-orm";
-import { db } from "../db/connection";
-import { budgetAlerts, budgets, costRecords } from "../db/schema";
+import { db, sqlite } from "../db/connection";
+import {
+  budgetAlerts,
+  budgets,
+  costRecords,
+  gatewayKvStore,
+} from "../db/schema";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import type {
   Budget,
@@ -22,7 +27,7 @@ import { logger } from "./logger";
 // ============================================================================
 
 /**
- * Get the current period boundaries for a budget.
+ * Calendar periods use UTC on every worker, including across DST changes.
  */
 export function getBudgetPeriodBoundaries(
   period: BudgetPeriod,
@@ -32,30 +37,38 @@ export function getBudgetPeriodBoundaries(
 
   switch (period) {
     case "daily": {
-      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const start = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+      );
       const end = new Date(start);
-      end.setDate(end.getDate() + 1);
+      end.setUTCDate(end.getUTCDate() + 1);
       return { start, end };
     }
     case "weekly": {
-      const dayOfWeek = now.getDay();
+      const dayOfWeek = now.getUTCDay();
       const start = new Date(
-        now.getFullYear(),
-        now.getMonth(),
-        now.getDate() - dayOfWeek,
+        Date.UTC(
+          now.getUTCFullYear(),
+          now.getUTCMonth(),
+          now.getUTCDate() - dayOfWeek,
+        ),
       );
       const end = new Date(start);
-      end.setDate(end.getDate() + 7);
+      end.setUTCDate(end.getUTCDate() + 7);
       return { start, end };
     }
     case "monthly": {
-      const start = new Date(now.getFullYear(), now.getMonth(), 1);
-      const end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+      const start = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
+      );
+      const end = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+      );
       return { start, end };
     }
     case "yearly": {
-      const start = new Date(now.getFullYear(), 0, 1);
-      const end = new Date(now.getFullYear() + 1, 0, 1);
+      const start = new Date(Date.UTC(now.getUTCFullYear(), 0, 1));
+      const end = new Date(Date.UTC(now.getUTCFullYear() + 1, 0, 1));
       return { start, end };
     }
   }
@@ -74,6 +87,125 @@ export function getDaysRemainingInPeriod(period: BudgetPeriod): number {
 // ============================================================================
 // Budget CRUD
 // ============================================================================
+
+const ROLLOVER_NAMESPACE = "budget_rollover_epochs";
+const DAY_MS = 86_400_000;
+
+interface RolloverEpoch {
+  version: 1;
+  policy: string;
+  startedAt: number;
+}
+
+/** Policy changes reset carry; descriptive and alert-only edits preserve it. */
+function rolloverPolicy(budget: Budget): string {
+  return JSON.stringify([
+    budget.organizationId ?? null,
+    budget.projectId ?? null,
+    budget.period,
+    budget.amountUnits,
+    budget.rollover,
+    budget.enabled,
+    Math.floor(budget.effectiveDate.getTime() / 1000),
+    budget.expiresAt ? Math.floor(budget.expiresAt.getTime() / 1000) : null,
+  ]);
+}
+
+function validateBudget(budget: Budget): void {
+  if (!Number.isSafeInteger(budget.amountUnits) || budget.amountUnits <= 0) {
+    throw new RangeError("Budget amount must be a positive safe integer");
+  }
+  if (
+    !Number.isFinite(budget.effectiveDate.getTime()) ||
+    (budget.expiresAt &&
+      (!Number.isFinite(budget.expiresAt.getTime()) ||
+        budget.expiresAt <= budget.effectiveDate))
+  ) {
+    throw new RangeError("Budget expiration must be after its effective date");
+  }
+}
+
+function writeRolloverEpoch(budget: Budget, now: Date): RolloverEpoch {
+  const epoch: RolloverEpoch = {
+    version: 1,
+    policy: rolloverPolicy(budget),
+    // Backdating a budget never creates grants for time before this policy existed.
+    startedAt: Math.max(now.getTime(), budget.effectiveDate.getTime()),
+  };
+  db.insert(gatewayKvStore)
+    .values({
+      namespace: ROLLOVER_NAMESPACE,
+      key: budget.id,
+      valueJson: JSON.stringify(epoch),
+      updatedAt: now.getTime(),
+    })
+    .onConflictDoUpdate({
+      target: [gatewayKvStore.namespace, gatewayKvStore.key],
+      set: { valueJson: JSON.stringify(epoch), updatedAt: now.getTime() },
+    })
+    .run();
+  return epoch;
+}
+
+/** Read inside the same transaction as the budget and usage; persistence is required. */
+function readRolloverEpoch(budget: Budget, now: Date): RolloverEpoch {
+  const row = db
+    .select()
+    .from(gatewayKvStore)
+    .where(
+      and(
+        eq(gatewayKvStore.namespace, ROLLOVER_NAMESPACE),
+        eq(gatewayKvStore.key, budget.id),
+      ),
+    )
+    .get();
+  // Legacy budgets have no trustworthy history of policy changes. Start now.
+  if (!row) return writeRolloverEpoch(budget, now);
+  const epoch: RolloverEpoch = JSON.parse(row.valueJson);
+  if (
+    epoch.version !== 1 ||
+    epoch.policy !== rolloverPolicy(budget) ||
+    !Number.isSafeInteger(epoch.startedAt) ||
+    !Number.isFinite(new Date(epoch.startedAt).getTime())
+  ) {
+    throw new Error(
+      `Budget ${budget.id} has invalid rollover accounting state`,
+    );
+  }
+  return epoch;
+}
+
+function budgetFromRow(row: typeof budgets.$inferSelect): Budget {
+  return {
+    id: row.id,
+    name: row.name,
+    ...(row.organizationId && { organizationId: row.organizationId }),
+    ...(row.projectId && { projectId: row.projectId }),
+    period: row.period as BudgetPeriod,
+    amountUnits: row.amountUnits,
+    alertThresholds: JSON.parse(row.alertThresholds) as number[],
+    actionOnExceed: row.actionOnExceed as BudgetAction,
+    rollover: row.rollover,
+    effectiveDate: row.effectiveDate,
+    ...(row.expiresAt && { expiresAt: row.expiresAt }),
+    enabled: row.enabled,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function readBudget(budgetId: string): Budget | undefined {
+  const row = db.select().from(budgets).where(eq(budgets.id, budgetId)).get();
+  return row ? budgetFromRow(row) : undefined;
+}
+
+function isBudgetActive(budget: Budget, now: Date): boolean {
+  return (
+    budget.enabled &&
+    budget.effectiveDate <= now &&
+    (!budget.expiresAt || budget.expiresAt > now)
+  );
+}
 
 /**
  * Generate a unique budget ID.
@@ -112,22 +244,30 @@ export async function createBudget(input: BudgetInput): Promise<Budget> {
     updatedAt: now,
   };
 
-  await db.insert(budgets).values({
-    id: budget.id,
-    name: budget.name,
-    organizationId: budget.organizationId ?? null,
-    projectId: budget.projectId ?? null,
-    period: budget.period,
-    amountUnits: budget.amountUnits,
-    alertThresholds: JSON.stringify(budget.alertThresholds),
-    actionOnExceed: budget.actionOnExceed,
-    rollover: budget.rollover,
-    effectiveDate: budget.effectiveDate,
-    expiresAt: budget.expiresAt ?? null,
-    enabled: budget.enabled,
-    createdAt: budget.createdAt,
-    updatedAt: budget.updatedAt,
-  });
+  validateBudget(budget);
+  sqlite
+    .transaction(() => {
+      db.insert(budgets)
+        .values({
+          id: budget.id,
+          name: budget.name,
+          organizationId: budget.organizationId ?? null,
+          projectId: budget.projectId ?? null,
+          period: budget.period,
+          amountUnits: budget.amountUnits,
+          alertThresholds: JSON.stringify(budget.alertThresholds),
+          actionOnExceed: budget.actionOnExceed,
+          rollover: budget.rollover,
+          effectiveDate: budget.effectiveDate,
+          expiresAt: budget.expiresAt ?? null,
+          enabled: budget.enabled,
+          createdAt: budget.createdAt,
+          updatedAt: budget.updatedAt,
+        })
+        .run();
+      writeRolloverEpoch(budget, now);
+    })
+    .immediate();
 
   logger.info(
     { budgetId: id, name: budget.name, amountUnits: budget.amountUnits },
@@ -141,31 +281,7 @@ export async function createBudget(input: BudgetInput): Promise<Budget> {
  * Get a budget by ID.
  */
 export async function getBudget(budgetId: string): Promise<Budget | undefined> {
-  const rows = await db
-    .select()
-    .from(budgets)
-    .where(eq(budgets.id, budgetId))
-    .limit(1);
-
-  const row = rows[0];
-  if (!row) return undefined;
-
-  return {
-    id: row.id,
-    name: row.name,
-    ...(row.organizationId && { organizationId: row.organizationId }),
-    ...(row.projectId && { projectId: row.projectId }),
-    period: row.period as BudgetPeriod,
-    amountUnits: row.amountUnits,
-    alertThresholds: JSON.parse(row.alertThresholds) as number[],
-    actionOnExceed: row.actionOnExceed as BudgetAction,
-    rollover: row.rollover,
-    effectiveDate: row.effectiveDate,
-    ...(row.expiresAt && { expiresAt: row.expiresAt }),
-    enabled: row.enabled,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  };
+  return readBudget(budgetId);
 }
 
 /**
@@ -175,49 +291,59 @@ export async function updateBudget(
   budgetId: string,
   updates: Partial<BudgetInput>,
 ): Promise<Budget | undefined> {
-  const existing = await getBudget(budgetId);
-  if (!existing) {
-    return undefined;
-  }
-
-  const now = new Date();
-  const updateFields: Record<string, unknown> = { updatedAt: now };
-
-  if (updates.name !== undefined) updateFields["name"] = updates.name;
-  if (updates.organizationId !== undefined)
-    updateFields["organizationId"] = updates.organizationId ?? null;
-  if (updates.projectId !== undefined)
-    updateFields["projectId"] = updates.projectId ?? null;
-  if (updates.period !== undefined) updateFields["period"] = updates.period;
-  if (updates.amountUnits !== undefined)
-    updateFields["amountUnits"] = updates.amountUnits;
-  if (updates.alertThresholds !== undefined)
-    updateFields["alertThresholds"] = JSON.stringify(updates.alertThresholds);
-  if (updates.actionOnExceed !== undefined)
-    updateFields["actionOnExceed"] = updates.actionOnExceed;
-  if (updates.rollover !== undefined)
-    updateFields["rollover"] = updates.rollover;
-  if (updates.effectiveDate !== undefined)
-    updateFields["effectiveDate"] = updates.effectiveDate;
-  if (updates.expiresAt !== undefined)
-    updateFields["expiresAt"] = updates.expiresAt ?? null;
-  if (updates.enabled !== undefined) updateFields["enabled"] = updates.enabled;
-
-  await db.update(budgets).set(updateFields).where(eq(budgets.id, budgetId));
-
-  return getBudget(budgetId);
+  return sqlite
+    .transaction(() => {
+      const existing = readBudget(budgetId);
+      if (!existing) return undefined;
+      const now = new Date();
+      const next = { ...existing, ...updates, updatedAt: now };
+      validateBudget(next);
+      db.update(budgets)
+        .set({
+          name: next.name,
+          organizationId: next.organizationId ?? null,
+          projectId: next.projectId ?? null,
+          period: next.period,
+          amountUnits: next.amountUnits,
+          alertThresholds: JSON.stringify(next.alertThresholds),
+          actionOnExceed: next.actionOnExceed,
+          rollover: next.rollover,
+          effectiveDate: next.effectiveDate,
+          expiresAt: next.expiresAt ?? null,
+          enabled: next.enabled,
+          updatedAt: now,
+        })
+        .where(eq(budgets.id, budgetId))
+        .run();
+      if (rolloverPolicy(existing) !== rolloverPolicy(next)) {
+        writeRolloverEpoch(next, now);
+      } else {
+        readRolloverEpoch(next, now);
+      }
+      return readBudget(budgetId);
+    })
+    .immediate();
 }
 
 /**
  * Delete a budget.
  */
 export async function deleteBudget(budgetId: string): Promise<boolean> {
-  const existing = await getBudget(budgetId);
-  if (!existing) {
-    return false;
-  }
-  await db.delete(budgets).where(eq(budgets.id, budgetId));
-  return true;
+  return sqlite
+    .transaction(() => {
+      if (!readBudget(budgetId)) return false;
+      db.delete(budgets).where(eq(budgets.id, budgetId)).run();
+      db.delete(gatewayKvStore)
+        .where(
+          and(
+            eq(gatewayKvStore.namespace, ROLLOVER_NAMESPACE),
+            eq(gatewayKvStore.key, budgetId),
+          ),
+        )
+        .run();
+      return true;
+    })
+    .immediate();
 }
 
 /**
@@ -248,25 +374,7 @@ export async function listBudgets(filter?: {
     .where(whereClause)
     .orderBy(desc(budgets.createdAt));
 
-  return rows.map((row) => {
-    const budget: Budget = {
-      id: row.id,
-      name: row.name,
-      period: row.period as BudgetPeriod,
-      amountUnits: row.amountUnits,
-      alertThresholds: JSON.parse(row.alertThresholds) as number[],
-      actionOnExceed: row.actionOnExceed as BudgetAction,
-      rollover: row.rollover,
-      effectiveDate: row.effectiveDate,
-      enabled: row.enabled,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
-    if (row.organizationId) budget.organizationId = row.organizationId;
-    if (row.projectId) budget.projectId = row.projectId;
-    if (row.expiresAt) budget.expiresAt = row.expiresAt;
-    return budget;
-  });
+  return rows.map(budgetFromRow);
 }
 
 // ============================================================================
@@ -333,47 +441,142 @@ export function calculateBurnRateAndProjection(
   };
 }
 
-/**
- * Get the current status of a budget.
- */
-export async function getBudgetStatus(
-  budgetId: string,
-): Promise<BudgetStatus | undefined> {
-  const budget = await getBudget(budgetId);
-  if (!budget) {
-    return undefined;
-  }
-
-  const { start: periodStart, end: periodEnd } = getBudgetPeriodBoundaries(
-    budget.period,
-  );
-
-  // Calculate current usage
+function scopedUsageConditions(budget: Budget, start: Date, end: Date) {
   const conditions = [
-    gte(costRecords.timestamp, periodStart),
-    lt(costRecords.timestamp, periodEnd),
+    gte(costRecords.timestamp, start),
+    lt(costRecords.timestamp, end),
   ];
-
   if (budget.organizationId) {
     conditions.push(eq(costRecords.organizationId, budget.organizationId));
   }
   if (budget.projectId) {
     conditions.push(eq(costRecords.projectId, budget.projectId));
   }
+  return and(...conditions);
+}
 
-  const usageResult = await db
+function safeUnits(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(
+      "Budget accounting requires nonnegative safe integer units",
+    );
+  }
+  return value;
+}
+
+// SQLite INTEGER affinity also accepts REAL/TEXT values. Check each input, not
+// just its sum: refunds, corrupt fractions, or opposite signs must not mint carry.
+const invalidUsageCount = sql<number>`coalesce(sum(case
+  when typeof(${costRecords.totalCostUnits}) <> 'integer'
+    or ${costRecords.totalCostUnits} < 0
+    or ${costRecords.totalCostUnits} > ${Number.MAX_SAFE_INTEGER}
+  then 1 else 0 end), 0)`;
+
+function validateUsage(result: {
+  totalCost: number;
+  invalidCount: number;
+}): number {
+  if (result.invalidCount !== 0) {
+    throw new RangeError("Budget accounting contains invalid cost records");
+  }
+  return safeUnits(result.totalCost);
+}
+
+function readUsage(budget: Budget, start: Date, end: Date): number {
+  const result = db
     .select({
       totalCost: sql<number>`coalesce(sum(${costRecords.totalCostUnits}), 0)`,
+      invalidCount: invalidUsageCount,
     })
     .from(costRecords)
-    .where(and(...conditions));
+    .where(scopedUsageConditions(budget, start, end))
+    .get();
+  return result ? validateUsage(result) : 0;
+}
 
-  const usedUnits = usageResult[0]?.totalCost ?? 0;
-  const usedPercent =
-    budget.amountUnits > 0 ? (usedUnits / budget.amountUnits) * 100 : 0;
-  const remainingUnits = Math.max(0, budget.amountUnits - usedUnits);
+function periodIndex(period: BudgetPeriod, start: Date): number {
+  switch (period) {
+    case "daily":
+      return Math.floor(start.getTime() / DAY_MS);
+    case "weekly":
+      return Math.floor((start.getTime() / DAY_MS + 4) / 7);
+    case "monthly":
+      return start.getUTCFullYear() * 12 + start.getUTCMonth();
+    case "yearly":
+      return start.getUTCFullYear();
+  }
+}
 
-  const now = new Date();
+/**
+ * Recompute from the durable policy epoch and actual usage, including late records.
+ * Empty periods are counted arithmetically, so years offline never require a daily
+ * loop. An overspent period uses all carry but does not borrow future allowance.
+ */
+function readRolloverUnits(
+  budget: Budget,
+  epoch: RolloverEpoch,
+  periodStart: Date,
+): number {
+  if (!budget.rollover || !budget.enabled) return 0;
+  const epochStart = getBudgetPeriodBoundaries(
+    budget.period,
+    new Date(epoch.startedAt),
+  ).start;
+  if (epochStart >= periodStart) return 0;
+
+  const periodExpression = {
+    daily: sql<string>`date(${costRecords.timestamp}, 'unixepoch')`,
+    weekly: sql<string>`date(${costRecords.timestamp}, 'unixepoch', '-' || strftime('%w', ${costRecords.timestamp}, 'unixepoch') || ' days')`,
+    monthly: sql<string>`date(${costRecords.timestamp}, 'unixepoch', 'start of month')`,
+    yearly: sql<string>`date(${costRecords.timestamp}, 'unixepoch', 'start of year')`,
+  }[budget.period];
+  const usage = db
+    .select({
+      periodStart: periodExpression,
+      totalCost: sql<number>`sum(${costRecords.totalCostUnits})`,
+      invalidCount: invalidUsageCount,
+    })
+    .from(costRecords)
+    .where(scopedUsageConditions(budget, epochStart, periodStart))
+    .groupBy(periodExpression)
+    .orderBy(periodExpression)
+    .all();
+
+  const amount = BigInt(budget.amountUnits);
+  let nextPeriod = periodIndex(budget.period, epochStart);
+  let carry = 0n;
+  for (const period of usage) {
+    const index = periodIndex(
+      budget.period,
+      new Date(`${period.periodStart}T00:00:00.000Z`),
+    );
+    carry += BigInt(index - nextPeriod + 1) * amount;
+    carry -= BigInt(validateUsage(period));
+    if (carry < 0n) carry = 0n;
+    nextPeriod = index + 1;
+  }
+  carry +=
+    BigInt(periodIndex(budget.period, periodStart) - nextPeriod) * amount;
+  return safeUnits(Number(carry));
+}
+
+/** Caller holds a transaction covering policy, epoch, and all usage reads. */
+function readBudgetStatus(budget: Budget, now: Date): BudgetStatus {
+  validateBudget(budget);
+  const { start: periodStart, end: periodEnd } = getBudgetPeriodBoundaries(
+    budget.period,
+    now,
+  );
+  const epoch = readRolloverEpoch(budget, now);
+  const rolloverUnits = isBudgetActive(budget, now)
+    ? readRolloverUnits(budget, epoch, periodStart)
+    : 0;
+  const effectiveAmountUnits = safeUnits(budget.amountUnits + rolloverUnits);
+  const usedUnits = readUsage(budget, periodStart, periodEnd);
+
+  const usedPercent = (usedUnits / effectiveAmountUnits) * 100;
+  const remainingUnits = Math.max(0, effectiveAmountUnits - usedUnits);
+
   const {
     burnRateUnitsPerDay,
     projectedEndOfPeriodUnits,
@@ -381,7 +584,7 @@ export async function getBudgetStatus(
     daysUntilExhausted,
   } = calculateBurnRateAndProjection(
     usedUnits,
-    budget.amountUnits,
+    effectiveAmountUnits,
     periodStart,
     periodEnd,
     budget.period,
@@ -394,25 +597,11 @@ export async function getBudgetStatus(
     new Date(periodStart.getTime() - 1),
   );
 
-  const prevConditions = [
-    gte(costRecords.timestamp, prevPeriodBoundaries.start),
-    lt(costRecords.timestamp, prevPeriodBoundaries.end),
-  ];
-  if (budget.organizationId) {
-    prevConditions.push(eq(costRecords.organizationId, budget.organizationId));
-  }
-  if (budget.projectId) {
-    prevConditions.push(eq(costRecords.projectId, budget.projectId));
-  }
-
-  const prevUsageResult = await db
-    .select({
-      totalCost: sql<number>`coalesce(sum(${costRecords.totalCostUnits}), 0)`,
-    })
-    .from(costRecords)
-    .where(and(...prevConditions));
-
-  const previousPeriodUnits = prevUsageResult[0]?.totalCost;
+  const previousPeriodUnits = readUsage(
+    budget,
+    prevPeriodBoundaries.start,
+    prevPeriodBoundaries.end,
+  );
   const changePercent =
     previousPeriodUnits && previousPeriodUnits > 0
       ? ((usedUnits - previousPeriodUnits) / previousPeriodUnits) * 100
@@ -441,6 +630,11 @@ export async function getBudgetStatus(
     budget,
     periodStart,
     periodEnd,
+    baseAmountUnits: budget.amountUnits,
+    rolloverUnits,
+    effectiveAmountUnits,
+    rolloverStartedAt: new Date(epoch.startedAt),
+    periodTimezone: "UTC",
     usedUnits,
     usedPercent,
     remainingUnits,
@@ -460,21 +654,35 @@ export async function getBudgetStatus(
   return budgetStatus;
 }
 
+/** Get one consistent policy/usage snapshot, initializing legacy epochs once. */
+export async function getBudgetStatus(
+  budgetId: string,
+): Promise<BudgetStatus | undefined> {
+  return sqlite
+    .transaction(() => {
+      const budget = readBudget(budgetId);
+      return budget ? readBudgetStatus(budget, new Date()) : undefined;
+    })
+    .immediate();
+}
+
 /**
  * Get status for all active budgets.
  */
 export async function getAllBudgetStatuses(): Promise<BudgetStatus[]> {
-  const activeBudgets = await listBudgets({ enabled: true });
-  const statuses: BudgetStatus[] = [];
-
-  for (const budget of activeBudgets) {
-    const status = await getBudgetStatus(budget.id);
-    if (status) {
-      statuses.push(status);
-    }
-  }
-
-  return statuses;
+  return sqlite
+    .transaction(() => {
+      const now = new Date();
+      return db
+        .select()
+        .from(budgets)
+        .where(eq(budgets.enabled, true))
+        .all()
+        .map(budgetFromRow)
+        .filter((budget) => isBudgetActive(budget, now))
+        .map((budget) => readBudgetStatus(budget, now));
+    })
+    .immediate();
 }
 
 // ============================================================================
@@ -500,69 +708,75 @@ function generateAlertId(): string {
 export async function checkBudgetThresholds(
   budgetId: string,
 ): Promise<{ alertCreated: boolean; threshold?: number }> {
-  const status = await getBudgetStatus(budgetId);
-  if (!status) {
-    return { alertCreated: false };
-  }
+  return sqlite
+    .transaction(() => {
+      const now = new Date();
+      const budget = readBudget(budgetId);
+      if (!budget || !isBudgetActive(budget, now)) {
+        return { alertCreated: false };
+      }
+      const status = readBudgetStatus(budget, now);
 
-  const log = getLogger();
+      const log = getLogger();
 
-  // Find the highest threshold that was crossed but not yet alerted for this period
-  for (const threshold of [...status.budget.alertThresholds].sort(
-    (a, b) => b - a,
-  )) {
-    if (status.usedPercent < threshold) {
-      continue;
-    }
+      // Find the highest threshold that was crossed but not yet alerted for this period
+      for (const threshold of [...status.budget.alertThresholds].sort(
+        (a, b) => b - a,
+      )) {
+        if (status.usedPercent < threshold) {
+          continue;
+        }
 
-    // Check if we already alerted for this threshold in this period
-    const alertCreated = db.transaction((tx) => {
-      const existingAlert = tx
-        .select()
-        .from(budgetAlerts)
-        .where(
-          and(
-            eq(budgetAlerts.budgetId, budgetId),
-            eq(budgetAlerts.threshold, threshold),
-            gte(budgetAlerts.periodStart, status.periodStart),
-            lte(budgetAlerts.periodEnd, status.periodEnd),
-          ),
-        )
-        .get();
-      if (existingAlert) return false;
-      tx.insert(budgetAlerts)
-        .values({
-          id: generateAlertId(),
-          budgetId,
-          threshold,
-          usedPercent: status.usedPercent,
-          usedUnits: status.usedUnits,
-          budgetUnits: status.budget.amountUnits,
-          periodStart: status.periodStart,
-          periodEnd: status.periodEnd,
-          acknowledged: false,
-          createdAt: new Date(),
-        })
-        .run();
-      return true;
-    });
+        // Check if we already alerted for this threshold in this period
+        const alertCreated = db.transaction((tx) => {
+          const existingAlert = tx
+            .select()
+            .from(budgetAlerts)
+            .where(
+              and(
+                eq(budgetAlerts.budgetId, budgetId),
+                eq(budgetAlerts.threshold, threshold),
+                gte(budgetAlerts.periodStart, status.periodStart),
+                lte(budgetAlerts.periodEnd, status.periodEnd),
+              ),
+            )
+            .get();
+          if (existingAlert) return false;
+          tx.insert(budgetAlerts)
+            .values({
+              id: generateAlertId(),
+              budgetId,
+              threshold,
+              usedPercent: status.usedPercent,
+              usedUnits: status.usedUnits,
+              budgetUnits: status.effectiveAmountUnits,
+              periodStart: status.periodStart,
+              periodEnd: status.periodEnd,
+              acknowledged: false,
+              createdAt: new Date(),
+            })
+            .run();
+          return true;
+        });
 
-    if (alertCreated) {
-      log.info({
-        type: "budget:threshold_crossed",
-        correlationId: getCorrelationId(),
-        budgetId,
-        budgetName: status.budget.name,
-        threshold,
-        usedPercent: status.usedPercent,
-        usedUnits: status.usedUnits,
-      });
+        if (alertCreated) {
+          log.info({
+            type: "budget:threshold_crossed",
+            correlationId: getCorrelationId(),
+            budgetId,
+            budgetName: status.budget.name,
+            threshold,
+            usedPercent: status.usedPercent,
+            usedUnits: status.usedUnits,
+          });
 
-      return { alertCreated: true, threshold };
-    }
-  }
+          return { alertCreated: true, threshold };
+        }
+      }
 
-  return { alertCreated: false };
+      return { alertCreated: false };
+    })
+    .immediate();
 }
 
 /**
@@ -689,24 +903,29 @@ export async function shouldBlockOperation(filter: {
   reason?: string;
   budgetId?: string;
 }> {
-  const matchingBudgets = await getApplicableBudgets(filter);
+  return sqlite
+    .transaction(() => {
+      const now = new Date();
+      const matchingBudgets = readApplicableBudgets(filter, now);
 
-  for (const budget of matchingBudgets) {
-    if (budget.actionOnExceed !== "block") {
-      continue;
-    }
+      for (const budget of matchingBudgets) {
+        if (budget.actionOnExceed !== "block") {
+          continue;
+        }
 
-    const status = await getBudgetStatus(budget.id);
-    if (status && status.usedPercent >= 100) {
-      return {
-        blocked: true,
-        reason: `Budget "${budget.name}" exceeded (${status.usedPercent.toFixed(1)}% used)`,
-        budgetId: budget.id,
-      };
-    }
-  }
+        const status = readBudgetStatus(budgetFromRow(budget), now);
+        if (status.usedUnits >= status.effectiveAmountUnits) {
+          return {
+            blocked: true,
+            reason: `Budget "${budget.name}" exceeded (${status.usedPercent.toFixed(1)}% used)`,
+            budgetId: budget.id,
+          };
+        }
+      }
 
-  return { blocked: false };
+      return { blocked: false };
+    })
+    .immediate();
 }
 
 /**
@@ -722,45 +941,50 @@ export async function shouldThrottleOperation(filter: {
   budgetId?: string;
   limits?: Array<{ budgetId: string; delayMs: number }>;
 }> {
-  const matchingBudgets = await getApplicableBudgets(filter);
-  let strongest: {
-    throttle: boolean;
-    delayMs?: number;
-    reason?: string;
-    budgetId?: string;
-  } = { throttle: false };
-  const limits: Array<{ budgetId: string; delayMs: number }> = [];
+  return sqlite
+    .transaction(() => {
+      const now = new Date();
+      const matchingBudgets = readApplicableBudgets(filter, now);
+      let strongest: {
+        throttle: boolean;
+        delayMs?: number;
+        reason?: string;
+        budgetId?: string;
+      } = { throttle: false };
+      const limits: Array<{ budgetId: string; delayMs: number }> = [];
 
-  for (const budget of matchingBudgets) {
-    if (budget.actionOnExceed !== "throttle") {
-      continue;
-    }
+      for (const budget of matchingBudgets) {
+        if (budget.actionOnExceed !== "throttle") {
+          continue;
+        }
 
-    const status = await getBudgetStatus(budget.id);
-    if (status && status.usedPercent >= 90) {
-      // Progressive throttling: 1s at 90%, 5s at 95%, 30s at 100%
-      let delayMs = 0;
-      if (status.usedPercent >= 100) {
-        delayMs = 30000;
-      } else if (status.usedPercent >= 95) {
-        delayMs = 5000;
-      } else {
-        delayMs = 1000;
+        const status = readBudgetStatus(budgetFromRow(budget), now);
+        if (status.usedPercent >= 90) {
+          // Progressive throttling: 1s at 90%, 5s at 95%, 30s at 100%
+          let delayMs = 0;
+          if (status.usedPercent >= 100) {
+            delayMs = 30000;
+          } else if (status.usedPercent >= 95) {
+            delayMs = 5000;
+          } else {
+            delayMs = 1000;
+          }
+          limits.push({ budgetId: budget.id, delayMs });
+
+          if (delayMs > (strongest.delayMs ?? 0)) {
+            strongest = {
+              throttle: true,
+              delayMs,
+              reason: `Budget "${budget.name}" at ${status.usedPercent.toFixed(1)}%`,
+              budgetId: budget.id,
+            };
+          }
+        }
       }
-      limits.push({ budgetId: budget.id, delayMs });
 
-      if (delayMs > (strongest.delayMs ?? 0)) {
-        strongest = {
-          throttle: true,
-          delayMs,
-          reason: `Budget "${budget.name}" at ${status.usedPercent.toFixed(1)}%`,
-          budgetId: budget.id,
-        };
-      }
-    }
-  }
-
-  return { ...strongest, ...(limits.length > 0 && { limits }) };
+      return { ...strongest, ...(limits.length > 0 && { limits }) };
+    })
+    .immediate();
 }
 
 /** Global limits apply alongside scoped limits, but never across unrelated scopes. */
@@ -768,7 +992,16 @@ export async function getApplicableBudgets(filter: {
   organizationId?: string;
   projectId?: string;
 }): Promise<Array<typeof budgets.$inferSelect>> {
-  const now = new Date();
+  return readApplicableBudgets(filter, new Date());
+}
+
+function readApplicableBudgets(
+  filter: {
+    organizationId?: string;
+    projectId?: string;
+  },
+  now: Date,
+): Array<typeof budgets.$inferSelect> {
   return db
     .select()
     .from(budgets)
@@ -790,7 +1023,8 @@ export async function getApplicableBudgets(filter: {
             )
           : isNull(budgets.projectId),
       ),
-    );
+    )
+    .all();
 }
 
 // ============================================================================
@@ -803,4 +1037,7 @@ export async function getApplicableBudgets(filter: {
 export async function clearBudgetData(): Promise<void> {
   await db.delete(budgetAlerts);
   await db.delete(budgets);
+  await db
+    .delete(gatewayKvStore)
+    .where(eq(gatewayKvStore.namespace, ROLLOVER_NAMESPACE));
 }

@@ -27,6 +27,7 @@ import {
 } from "../services/budget.service";
 import {
   calculateForecastAccuracy,
+  ForecastError,
   generateForecast,
   generateScenarios,
   getForecastById,
@@ -497,6 +498,7 @@ costAnalytics.post("/budgets", async (c) => {
         period: budget.period,
         amountUnits: budget.amountUnits,
         formattedAmount: formatCostUnits(budget.amountUnits),
+        rollover: budget.rollover,
         enabled: budget.enabled,
       },
       `/cost-analytics/budgets/${budget.id}`,
@@ -597,6 +599,7 @@ costAnalytics.put("/budgets/:budgetId", async (c) => {
       period: updated.period,
       amountUnits: updated.amountUnits,
       formattedAmount: formatCostUnits(updated.amountUnits),
+      rollover: updated.rollover,
       enabled: updated.enabled,
     });
   } catch (error) {
@@ -637,6 +640,17 @@ costAnalytics.get("/budgets/:budgetId/status", async (c) => {
     return sendResource(c, "budgetStatus", {
       budgetId: status.budget.id,
       budgetName: status.budget.name,
+      period: status.budget.period,
+      periodTimezone: status.periodTimezone,
+      amountUnits: status.budget.amountUnits,
+      baseAmountUnits: status.baseAmountUnits,
+      rolloverUnits: status.rolloverUnits,
+      effectiveAmountUnits: status.effectiveAmountUnits,
+      rollover: status.budget.rollover,
+      rolloverStartedAt: status.rolloverStartedAt.toISOString(),
+      formattedBase: formatCostUnits(status.baseAmountUnits),
+      formattedRollover: formatCostUnits(status.rolloverUnits),
+      formattedBudget: formatCostUnits(status.effectiveAmountUnits),
       periodStart: status.periodStart.toISOString(),
       periodEnd: status.periodEnd.toISOString(),
       usedUnits: status.usedUnits,
@@ -669,8 +683,16 @@ costAnalytics.get("/budget-statuses", async (c) => {
       budgetId: status.budget.id,
       budgetName: status.budget.name,
       period: status.budget.period,
+      periodTimezone: status.periodTimezone,
       amountUnits: status.budget.amountUnits,
-      formattedBudget: formatCostUnits(status.budget.amountUnits),
+      baseAmountUnits: status.baseAmountUnits,
+      rolloverUnits: status.rolloverUnits,
+      effectiveAmountUnits: status.effectiveAmountUnits,
+      rollover: status.budget.rollover,
+      rolloverStartedAt: status.rolloverStartedAt.toISOString(),
+      formattedBase: formatCostUnits(status.baseAmountUnits),
+      formattedRollover: formatCostUnits(status.rolloverUnits),
+      formattedBudget: formatCostUnits(status.effectiveAmountUnits),
       periodStart: status.periodStart.toISOString(),
       periodEnd: status.periodEnd.toISOString(),
       usedUnits: status.usedUnits,
@@ -766,12 +788,19 @@ costAnalytics.post("/budget-alerts/:alertId/acknowledge", async (c) => {
 // Forecast Routes
 // ============================================================================
 
+function handleForecastError(error: unknown, c: Context) {
+  if (error instanceof ForecastError) {
+    return sendError(c, error.code, error.message, error.status);
+  }
+  return handleError(error, c);
+}
+
 /**
  * POST /cost-analytics/forecasts - Generate a new forecast
  */
 costAnalytics.post("/forecasts", async (c) => {
   try {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json().catch(() => null);
     const validated = ForecastOptionsSchema.parse(body);
 
     const forecast = await generateForecast({
@@ -798,11 +827,13 @@ costAnalytics.post("/forecasts", async (c) => {
         methodology: forecast.methodology,
         trendDirection: forecast.trendDirection,
         confidence95: forecast.confidenceInterval95,
+        historicalDaysUsed: forecast.historicalDaysUsed,
+        accuracyMetrics: forecast.accuracyMetrics,
       },
       `/cost-analytics/forecasts/${forecast.id}`,
     );
   } catch (error) {
-    return handleError(error, c);
+    return handleForecastError(error, c);
   }
 });
 
@@ -849,7 +880,7 @@ costAnalytics.get("/forecasts/latest", async (c) => {
       createdAt: forecast.createdAt.toISOString(),
     });
   } catch (error) {
-    return handleError(error, c);
+    return handleForecastError(error, c);
   }
 });
 
@@ -885,7 +916,7 @@ costAnalytics.get("/forecasts/:forecastId/scenarios", async (c) => {
 
     return sendList(c, items, { total: items.length });
   } catch (error) {
-    return handleError(error, c);
+    return handleForecastError(error, c);
   }
 });
 
@@ -895,7 +926,12 @@ costAnalytics.get("/forecasts/:forecastId/scenarios", async (c) => {
 costAnalytics.get("/forecasts/:forecastId/accuracy", async (c) => {
   try {
     const forecastId = c.req.param("forecastId");
-    const accuracy = await calculateForecastAccuracy(forecastId);
+    const organizationId = c.req.query("organizationId");
+    const projectId = c.req.query("projectId");
+    const accuracy = await calculateForecastAccuracy(forecastId, {
+      ...(organizationId && { organizationId }),
+      ...(projectId && { projectId }),
+    });
 
     if (!accuracy) {
       return sendNotFound(c, "forecast", forecastId);
@@ -903,7 +939,7 @@ costAnalytics.get("/forecasts/:forecastId/accuracy", async (c) => {
 
     return sendResource(c, "forecastAccuracy", accuracy);
   } catch (error) {
-    return handleError(error, c);
+    return handleForecastError(error, c);
   }
 });
 

@@ -210,6 +210,13 @@ export interface BudgetStatus {
   periodStart: Date;
   periodEnd: Date;
 
+  // Allowance: base plus cumulative unused allowance from completed UTC periods.
+  baseAmountUnits: number;
+  rolloverUnits: number;
+  effectiveAmountUnits: number;
+  rolloverStartedAt: Date;
+  periodTimezone: "UTC";
+
   // Usage
   usedUnits: number;
   usedPercent: number;
@@ -299,8 +306,8 @@ export interface CostForecast {
   // Methodology
   methodology: ForecastMethodology;
   accuracyMetrics: {
-    mape: number; // Mean Absolute Percentage Error
-    rmse: number; // Root Mean Square Error
+    mape?: number; // Mean Absolute Percentage Error, when actual spend is nonzero
+    rmse?: number; // Root Mean Square Error, when a holdout period is available
   };
 
   // Historical basis
