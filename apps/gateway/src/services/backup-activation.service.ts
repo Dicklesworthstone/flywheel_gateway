@@ -18,16 +18,9 @@ const REVIEW_REASON =
 
 const QUARANTINED_RUNS =
   "SELECT id FROM pipeline_runs WHERE status = 'paused' AND error_code = ?";
+const PENDING_WEBHOOK_WAITS = `accepted_at IS NULL AND run_id IN (${QUARANTINED_RUNS})`;
 
 export function stageHasCopiedApprovalGates(database: Database): boolean {
-  if (
-    !database
-      .query(
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pipeline_approval_gates'",
-      )
-      .get()
-  )
-    return false;
   return Boolean(
     database
       .query(
@@ -35,6 +28,19 @@ export function stageHasCopiedApprovalGates(database: Database): boolean {
       )
       .get(REVIEW_CODE),
   );
+}
+
+export function stageHasCopiedWebhookWaits(
+  database: Database,
+  rotatedCount: number,
+): boolean {
+  const row = database
+    .query<{ total: number; active: number }, [string]>(
+      `SELECT count(*) AS total, count(*) FILTER (WHERE active <> 0) AS active
+     FROM pipeline_webhook_waits WHERE ${PENDING_WEBHOOK_WAITS}`,
+    )
+    .get(REVIEW_CODE)!;
+  return row.total !== rotatedCount || row.active !== 0;
 }
 
 type SavedJson = string | Uint8Array;
@@ -322,6 +328,21 @@ export function quarantineStagedDatabase(
         `DELETE FROM pipeline_approval_gates WHERE run_id IN (${QUARANTINED_RUNS})`,
         REVIEW_CODE,
       );
+      if (tables.has("pipeline_webhook_waits")) {
+        // The executor reopens a wait by invocation. Rotate even suspended IDs:
+        // a sender may still hold the old callback when the run resumes.
+        const pending = database
+          .query<{ wait_id: string }, [string]>(
+            `SELECT wait_id FROM pipeline_webhook_waits WHERE ${PENDING_WEBHOOK_WAITS}`,
+          )
+          .all(REVIEW_CODE);
+        const rotate = database.query(
+          "UPDATE pipeline_webhook_waits SET active = 0, wait_id = ? WHERE wait_id = ?",
+        );
+        for (const wait of pending)
+          rotate.run(crypto.randomUUID(), wait.wait_id);
+        quarantined["pipeline_webhook_waits"] = pending.length;
+      }
     }
     update(
       "approval_requests",

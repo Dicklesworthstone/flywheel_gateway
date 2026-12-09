@@ -34,6 +34,7 @@ import {
   quarantineStagedDatabase,
   recoveryQuarantineInstructions,
   stageHasCopiedApprovalGates,
+  stageHasCopiedWebhookWaits,
 } from "./backup-activation.service";
 import { withScheduledSnapshotReader } from "./instance-backup-schedule";
 
@@ -802,10 +803,26 @@ export class InstanceBackupService {
             "Staged database schema or migration history differs from the running gateway",
           );
         }
-        if (stageHasCopiedApprovalGates(archived)) {
+        if (
+          hasTable(archived, "pipeline_approval_gates") &&
+          stageHasCopiedApprovalGates(archived)
+        ) {
           throw new InstanceBackupError(
             "BACKUP_INTEGRITY_FAILED",
             "This recovery contains pre-snapshot approval gates. Stage a fresh copy before cutover.",
+            422,
+          );
+        }
+        if (
+          hasTable(archived, "pipeline_webhook_waits") &&
+          stageHasCopiedWebhookWaits(
+            archived,
+            stage.quarantine.quarantined["pipeline_webhook_waits"] ?? 0,
+          )
+        ) {
+          throw new InstanceBackupError(
+            "BACKUP_INTEGRITY_FAILED",
+            "This recovery contains pre-snapshot pipeline callback IDs. Stage a fresh copy before cutover.",
             422,
           );
         }

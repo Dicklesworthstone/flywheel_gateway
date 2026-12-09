@@ -474,6 +474,103 @@ describe("Protected instance database snapshots and staged recovery", () => {
     }
   });
 
+  test("staging rotates pending pipeline webhook IDs while preserving deadlines and accepted receipts", () => {
+    const { database, service, backupDirectory } = fixture();
+    database.exec(`
+      CREATE TABLE pipeline_runs (id TEXT PRIMARY KEY, status TEXT, error_code TEXT, error_message TEXT);
+      INSERT INTO pipeline_runs (id,status) VALUES ('live','running'),('paused','paused'),('terminal','completed');
+    `);
+    database.exec(
+      readFileSync(
+        new URL(
+          "../db/migrations/0034_pipeline_webhook_waits.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+    const put = database.query(
+      "INSERT INTO pipeline_webhook_waits VALUES (?, ?, 'hook', ?, 100, 20000, ?, ?, ?, ?)",
+    );
+    const tokenHash = createHash("sha256").update("saved-token").digest("hex");
+    put.run("live", "pending", crypto.randomUUID(), tokenHash, 1, null, null);
+    put.run(
+      "paused",
+      "inactive",
+      crypto.randomUUID(),
+      tokenHash,
+      0,
+      null,
+      null,
+    );
+    put.run(
+      "live",
+      "accepted",
+      crypto.randomUUID(),
+      tokenHash,
+      1,
+      150,
+      '{"received":true}',
+    );
+    put.run(
+      "terminal",
+      "completed",
+      crypto.randomUUID(),
+      tokenHash,
+      0,
+      140,
+      '{"ok":true}',
+    );
+    const rows = (db: Database) =>
+      db
+        .query<{ invocation_key: string; wait_id: string; active: number }, []>(
+          "SELECT * FROM pipeline_webhook_waits ORDER BY invocation_key",
+        )
+        .all();
+    const original = rows(database);
+    const backup = service.create({ scope: "instance" });
+    const archived = new Database(snapshotPath(backupDirectory, backup.id), {
+      readonly: true,
+    });
+    opened.push(archived);
+    const seen = new Set(original.map((wait) => wait.wait_id));
+    for (let i = 0; i < 2; i++) {
+      const stage = service.stage(backup.id);
+      const staged = new Database(stage.databasePath, { readonly: true });
+      opened.push(staged);
+      expect(stage.quarantine.quarantined["pipeline_webhook_waits"]).toBe(2);
+      for (const wait of rows(staged)) {
+        const previous = original.find(
+          (row) => row.invocation_key === wait.invocation_key,
+        )!;
+        if (["pending", "inactive"].includes(wait.invocation_key)) {
+          expect(wait.wait_id).toMatch(/^[0-9a-f-]{36}$/);
+          expect(seen.has(wait.wait_id)).toBe(false);
+          seen.add(wait.wait_id);
+          expect(wait).toEqual({
+            ...previous,
+            wait_id: wait.wait_id,
+            active: 0,
+          });
+        } else {
+          expect(wait).toEqual(previous);
+        }
+      }
+      expect(service.verifyStage(stage.stageId).stageId).toBe(stage.stageId);
+      // Earlier stages can include paused callbacks that are already inactive,
+      // but still retain the callback ID known to the original sender.
+      const path = join(dirname(stage.databasePath), "manifest.json");
+      const manifest = JSON.parse(readFileSync(path, "utf8"));
+      delete manifest.quarantine.quarantined.pipeline_webhook_waits;
+      writeFileSync(path, JSON.stringify(manifest));
+      expect(() => service.verifyStage(stage.stageId)).toThrow(
+        /stage a fresh copy/i,
+      );
+    }
+    expect(rows(archived)).toEqual(original);
+    expect(rows(database)).toEqual(original);
+  });
+
   test("a restored gateway cannot accept a copied offer or broadcast replacement offers on startup", async () => {
     const { service, database, backupDirectory } = fixture();
     const initiated = await initiateHandoff({
