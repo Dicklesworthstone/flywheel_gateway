@@ -968,6 +968,7 @@ test.each([
     };
     const target = failure === "missing" ? "missing" : "receiver";
     const handoffId = await fixture.create({ targetAgentId: target });
+    const checkpointsBefore = sqlite.query("SELECT id, agent_id FROM checkpoints ORDER BY id").all();
     const response = await fixture.accept(handoffId, target);
     const body = await response.json();
     assert.equal(response.status, 409, JSON.stringify({ failure, body }));
@@ -982,7 +983,7 @@ test.each([
     driver.getState = originalGetState;
     driver.applyCheckpoint = originalImport;
     assert.equal(imports, 0);
-    assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints").get().count, 1);
+    assert.deepEqual(sqlite.query("SELECT id, agent_id FROM checkpoints ORDER BY id").all(), checkpointsBefore);
     assert.deepEqual(await capture(), sourceBefore);
     assert.deepEqual(await captureAgentCheckpointState("receiver", { requireDriverCheckpoint: true }), before);
     assert.equal((await getAgent("source")).state, "idle");
@@ -1268,7 +1269,10 @@ test("handoff HTTP interrupted delivery retains uncertainty and refuses replay a
         assert.equal(body.data.deliveryReceipt.targetPaused, true);
         assert.ok(body.data.deliveryReceipt.safetyCheckpointId);
         assert.equal(sqlite.query("SELECT agent_id FROM file_reservations").get().agent_id, "receiver");
-        assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM checkpoints WHERE agent_id = 'receiver'").get().count, 2);
+        const persisted = JSON.parse(sqlite.query("SELECT record_json FROM handoff_records WHERE id = ?").get(rows[0].id).record_json);
+        const expectedCheckpoints = [...persisted.request.resourceManifest.checkpoints.map(item => item.checkpointId),
+          body.data.deliveryReceipt.safetyCheckpointId].sort();
+        assert.deepEqual(sqlite.query("SELECT id FROM checkpoints WHERE agent_id = 'receiver' ORDER BY id").all().map(row => row.id), expectedCheckpoints);
         for (const id of ["source", "receiver"]) {
           assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(id).status, "paused");
         }
