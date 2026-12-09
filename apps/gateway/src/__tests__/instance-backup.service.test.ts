@@ -341,6 +341,139 @@ describe("Protected instance database snapshots and staged recovery", () => {
     );
   });
 
+  test.each([
+    false,
+    true,
+  ])("staging revokes pre-snapshot pipeline votes and preserves hard execution budgets (durable gates: %p)", (withGates) => {
+    const { database, service, backupDirectory } = fixture();
+    database.exec(`
+      CREATE TABLE pipeline_runs (id TEXT PRIMARY KEY, status TEXT, error_code TEXT, error_message TEXT);
+      CREATE TABLE pipeline_run_snapshots (run_id TEXT PRIMARY KEY, definition TEXT, execution_state TEXT);
+      INSERT INTO pipeline_runs (id,status) VALUES ('waiting','running'),('suspended','paused'),('finished','completed');
+    `);
+    const records = [
+      {
+        userId: "first-reviewer",
+        decision: "approved",
+        timestamp: new Date().toISOString(),
+      },
+    ];
+    const invocationKey = '["review"]';
+    const admission = {
+      records,
+      invocationKey,
+      deadline: 9_000,
+      stepDeadline: 12_000,
+    };
+    const saved = {
+      approvals: { review: admission },
+      tree: { rootRunId: "retained" },
+    };
+    const legacySaved = {
+      ...saved,
+      approvals: { review: { records, deadline: 9_000 } },
+    };
+    const original = (id: string) =>
+      id === "suspended" && withGates ? legacySaved : saved;
+    const definition = {
+      steps: [
+        {
+          id: "review",
+          timeout: 12_000,
+          config: { type: "approval", config: { timeout: 9_000 } },
+        },
+      ],
+    };
+    for (const id of ["waiting", "suspended", "finished"]) {
+      database
+        .query("INSERT INTO pipeline_run_snapshots VALUES (?, ?, ?)")
+        .run(id, JSON.stringify(definition), JSON.stringify(original(id)));
+    }
+    const gates = (db: Database) =>
+      db.query("SELECT * FROM pipeline_approval_gates ORDER BY run_id").all();
+    if (withGates) {
+      database.exec(
+        readFileSync(
+          new URL(
+            "../db/migrations/0035_pipeline_approval_gates.sql",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      );
+      for (const id of ["waiting", "suspended", "finished"]) {
+        database
+          .query(
+            "INSERT INTO pipeline_approval_gates VALUES (?, 'review', ?, ?, 0, ?, 2, 9000, ?, ?)",
+          )
+          .run(
+            id,
+            id + "-gate",
+            invocationKey,
+            '["first-reviewer","second-reviewer"]',
+            Number(id === "waiting"),
+            JSON.stringify(records),
+          );
+      }
+    }
+    const originalGates = withGates ? gates(database) : [];
+    const approvals = (db: Database, id: string) =>
+      JSON.parse(
+        db
+          .query<{ execution_state: string }, [string]>(
+            "SELECT execution_state FROM pipeline_run_snapshots WHERE run_id = ?",
+          )
+          .get(id)!.execution_state,
+      );
+    const backup = service.create({ scope: "instance" });
+    const stage = service.stage(backup.id);
+    const staged = new Database(stage.databasePath);
+    const archived = new Database(snapshotPath(backupDirectory, backup.id), {
+      readonly: true,
+    });
+    opened.push(staged, archived);
+    expect(service.verifyStage(stage.stageId).integrityVerified).toBe(true);
+    for (const id of ["waiting", "suspended"]) {
+      expect(approvals(staged, id)).toEqual({
+        approvals: {
+          review: { records: [], invocationKey, stepDeadline: 12_000 },
+        },
+        tree: saved.tree,
+      });
+      expect(approvals(database, id)).toEqual(original(id));
+      expect(approvals(archived, id)).toEqual(original(id));
+    }
+    expect(approvals(staged, "finished")).toEqual(saved);
+    if (withGates) {
+      expect(stage.quarantine.quarantined["pipeline_approval_gates"]).toBe(2);
+      expect(gates(staged)).toEqual(
+        originalGates.filter(
+          (row) => (row as { run_id: string }).run_id === "finished",
+        ),
+      );
+      expect(gates(database)).toEqual(originalGates);
+      expect(gates(archived)).toEqual(originalGates);
+      // An already-published stage from before this fix can have a correct
+      // checksum and still carry reusable consent. Reverification must fail.
+      staged.exec(
+        "INSERT INTO pipeline_approval_gates SELECT 'waiting',step_id,gate_id,invocation_key,requires_id,approvers,quorum,deadline,active,votes FROM pipeline_approval_gates WHERE run_id = 'finished'",
+      );
+      const path = join(dirname(stage.databasePath), "manifest.json");
+      const manifest = JSON.parse(readFileSync(path, "utf8"));
+      manifest.checksumSha256 = createHash("sha256")
+        .update(readFileSync(stage.databasePath))
+        .digest("hex");
+      writeFileSync(path, JSON.stringify(manifest));
+      expect(() => service.verifyStage(stage.stageId)).toThrow(
+        /stage a fresh copy/i,
+      );
+    } else {
+      expect(
+        stage.quarantine.quarantined["pipeline_approval_gates"],
+      ).toBeUndefined();
+    }
+  });
+
   test("a restored gateway cannot accept a copied offer or broadcast replacement offers on startup", async () => {
     const { service, database, backupDirectory } = fixture();
     const initiated = await initiateHandoff({

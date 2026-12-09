@@ -84,7 +84,7 @@ Staging deliberately changes operational state so a restart does not automatical
 - Pipeline triggers, schedules, runbooks, automatic context management, and outbound alert delivery are disabled.
 - Saved agent IDs are detached from external backends. Restore agents explicitly from verified checkpoints.
 - Open handoff offers are cancelled, interrupted transfers are marked failed, and outstanding fallback offers require operator review. Review the preserved delivery receipt, safety checkpoint and current resource owners before issuing a fresh handoff.
-- Pending or reusable operation approvals are invalidated. Active pipeline approval gates require fresh decisions and deadlines.
+- Resuming a quarantined pipeline requires fresh approval votes. Its approval-policy timeout starts again, and the original hard execution deadline still applies. Verification asks you to stage a fresh copy if a previously staged database still contains reusable approval gates.
 - Uncertain recovery attempts remain interrupted, requiring explicit acknowledgement.
 - In-flight automatic context actions retain their checkpoint and replacement evidence and require review before automation can be enabled again.
 - Completed execution results, checkpoints, and audit evidence remain available.

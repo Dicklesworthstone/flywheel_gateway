@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { Buffer } from "node:buffer";
 import type { HandoffRecord } from "@flywheel/shared/types";
+import {
+  legacyApprovalStepDeadline,
+  type PipelineStep,
+} from "../models/pipeline";
 import { quarantineBackupSchedule } from "./instance-backup-schedule";
 
 export interface StagedRecoveryQuarantine {
@@ -11,6 +15,99 @@ export interface StagedRecoveryQuarantine {
 const REVIEW_CODE = "SNAPSHOT_RECOVERY_REVIEW_REQUIRED";
 const REVIEW_REASON =
   "Recovered from a database snapshot. Review effects performed after the snapshot before explicitly restarting this work.";
+
+const QUARANTINED_RUNS =
+  "SELECT id FROM pipeline_runs WHERE status = 'paused' AND error_code = ?";
+
+export function stageHasCopiedApprovalGates(database: Database): boolean {
+  if (
+    !database
+      .query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pipeline_approval_gates'",
+      )
+      .get()
+  )
+    return false;
+  return Boolean(
+    database
+      .query(
+        `SELECT 1 FROM pipeline_approval_gates WHERE run_id IN (${QUARANTINED_RUNS}) LIMIT 1`,
+      )
+      .get(REVIEW_CODE),
+  );
+}
+
+type SavedJson = string | Uint8Array;
+
+function decodeSavedJson(value: SavedJson): string {
+  return typeof value === "string"
+    ? value
+    : Buffer.from(value).toString("utf8");
+}
+
+function quarantineApprovalCheckpoints(
+  database: Database,
+  runId: string,
+  approvals: object,
+  definition: SavedJson | undefined,
+  hasGates: boolean,
+) {
+  const gates = hasGates
+    ? database
+        .query<
+          { step_id: string; invocation_key: string; deadline: number | null },
+          [string]
+        >(
+          "SELECT step_id, invocation_key, deadline FROM pipeline_approval_gates WHERE run_id = ?",
+        )
+        .all(runId)
+    : [];
+  const retained = new Map<
+    string,
+    { records: never[]; invocationKey: string; stepDeadline: number }
+  >();
+  let steps: PipelineStep[] | undefined;
+  type SavedApproval = {
+    invocationKey?: string;
+    stepDeadline?: number;
+    deadline?: number;
+  };
+  for (const [stepId, checkpoint] of Object.entries(
+    approvals as Record<string, SavedApproval>,
+  )) {
+    let invocationKey = checkpoint.invocationKey;
+    let stepDeadline = checkpoint.stepDeadline;
+    if (invocationKey === undefined) {
+      const gate = gates.find((row) => row.step_id === stepId);
+      if (!gate || gate.deadline === null) continue;
+      // Older executor snapshots stored only the earlier of the policy and
+      // execution deadlines in the durable gate. Use the frozen definition.
+      steps ??= definition ? JSON.parse(decodeSavedJson(definition)).steps : [];
+      const step = steps?.find((entry) => entry.id === stepId);
+      if (step?.config.type !== "approval")
+        throw new Error(
+          "Cannot recover the execution deadline of a saved pipeline approval",
+        );
+      invocationKey = gate.invocation_key;
+      stepDeadline = legacyApprovalStepDeadline(
+        gate.deadline,
+        checkpoint.deadline,
+        step.config.config.timeout,
+        step.timeout,
+      );
+    }
+    if (stepDeadline === undefined) continue;
+    if (
+      typeof invocationKey !== "string" ||
+      !Number.isSafeInteger(stepDeadline)
+    )
+      throw new Error(
+        "Cannot quarantine an invalid pipeline approval deadline",
+      );
+    retained.set(stepId, { records: [], invocationKey, stepDeadline });
+  }
+  return Object.fromEntries(retained);
+}
 
 function quarantineHandoffs(database: Database): number {
   const now = new Date();
@@ -172,19 +269,18 @@ export function quarantineStagedDatabase(
       if (tables.has("pipeline_run_snapshots")) {
         const snapshots = database
           .query(
-            "SELECT run_id, execution_state FROM pipeline_run_snapshots WHERE run_id IN (SELECT id FROM pipeline_runs WHERE status = 'paused' AND error_code = ?)",
+            `SELECT * FROM pipeline_run_snapshots WHERE run_id IN (${QUARANTINED_RUNS})`,
           )
           .all(REVIEW_CODE) as Array<{
           run_id: string;
-          execution_state: string | Uint8Array;
+          execution_state: SavedJson;
+          definition?: SavedJson;
         }>;
         let changed = 0;
         for (const snapshot of snapshots) {
-          const encoded =
-            typeof snapshot.execution_state === "string"
-              ? snapshot.execution_state
-              : Buffer.from(snapshot.execution_state).toString("utf8");
-          const state: unknown = JSON.parse(encoded);
+          const state: unknown = JSON.parse(
+            decodeSavedJson(snapshot.execution_state),
+          );
           if (
             !state ||
             typeof state !== "object" ||
@@ -198,10 +294,19 @@ export function quarantineStagedDatabase(
               "Cannot quarantine an invalid pipeline execution snapshot",
             );
           }
-          // The immutable backup retains previous decisions. A newly activated
-          // recovery must obtain fresh consent and fresh gate deadlines.
+          // Reopening requires fresh consent and a fresh approval-policy clock.
+          // The original hard execution budget continues to limit the step.
           if (Object.keys(state.approvals).length === 0) continue;
-          state.approvals = {};
+          const retained = quarantineApprovalCheckpoints(
+            database,
+            snapshot.run_id,
+            state.approvals,
+            snapshot.definition,
+            tables.has("pipeline_approval_gates"),
+          );
+          if (JSON.stringify(retained) === JSON.stringify(state.approvals))
+            continue;
+          state.approvals = retained;
           changed += database
             .query(
               "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
@@ -210,6 +315,13 @@ export function quarantineStagedDatabase(
         }
         quarantined["pipeline_run_snapshots"] = changed;
       }
+      // Reopening an existing invocation preserves even inactive or quorum-
+      // reached gate rows. A staged run must create an entirely new gate.
+      update(
+        "pipeline_approval_gates",
+        `DELETE FROM pipeline_approval_gates WHERE run_id IN (${QUARANTINED_RUNS})`,
+        REVIEW_CODE,
+      );
     }
     update(
       "approval_requests",

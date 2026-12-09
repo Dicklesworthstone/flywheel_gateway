@@ -33,6 +33,7 @@ import { sqlite } from "../db";
 import {
   quarantineStagedDatabase,
   recoveryQuarantineInstructions,
+  stageHasCopiedApprovalGates,
 } from "./backup-activation.service";
 import { withScheduledSnapshotReader } from "./instance-backup-schedule";
 
@@ -799,6 +800,13 @@ export class InstanceBackupService {
           throw new InstanceBackupError(
             "BACKUP_SCHEMA_INCOMPATIBLE",
             "Staged database schema or migration history differs from the running gateway",
+          );
+        }
+        if (stageHasCopiedApprovalGates(archived)) {
+          throw new InstanceBackupError(
+            "BACKUP_INTEGRITY_FAILED",
+            "This recovery contains pre-snapshot approval gates. Stage a fresh copy before cutover.",
+            422,
           );
         }
       } finally {
