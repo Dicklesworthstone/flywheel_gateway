@@ -359,9 +359,12 @@ function pruneVerifiedSnapshots(
         }
         anchorChecked = true;
       }
+      // An operator may have replaced the archived bytes without changing
+      // their size. Only retire the bytes recorded by the scheduler.
+      if (status !== "missing") backups.scheduledSnapshotState(proof, true);
       // Fence the filesystem change against a policy edit, a newer recovery
       // point, and competing workers. No database write lock is held while
-      // hashing the anchor or scanning the retained set.
+      // hashing either recovery point or scanning the retained set.
       const active = db
         .transaction(() => {
           const current = currentPolicy();

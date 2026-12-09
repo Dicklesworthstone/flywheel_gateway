@@ -261,6 +261,26 @@ test("a failed creation cannot prune, and an active staging reader fences retire
   });
 });
 
+test("retention preserves an older scheduled snapshot whose bytes changed without changing its size", () => {
+  const { db, backups, directory } = fixture();
+  updateBackupSchedule(db, { enabled: true, intervalMinutes: 15, keepLastScheduled: 1 }, 0);
+  runDueBackupSchedule(db, backups, 900_000);
+  const previous = getBackupSchedule(db).lastSuccessfulBackupId!;
+  const file = join(directory, previous, "database.sqlite");
+  const bytes = readFileSync(file);
+  bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+  writeFileSync(file, bytes);
+
+  runDueBackupSchedule(db, backups, 1_800_000);
+  const state = getBackupSchedule(db);
+  expect(state.lastAttempt?.status).toBe("ready");
+  expect(state.lastSuccessfulBackupId).not.toBe(previous);
+  expect(state.lastRetention?.removedCount).toBe(0);
+  expect(state.lastRetention?.error).toContain("checksum");
+  expect(readFileSync(file)).toEqual(bytes);
+  expect(existsSync(join(directory, state.lastSuccessfulBackupId!, "database.sqlite"))).toBe(true);
+});
+
 test("retention checks the newest bytes and resumes an interrupted directory retirement", () => {
   const { db, backups, directory } = fixture();
   updateBackupSchedule(db, { enabled: true, intervalMinutes: 15 }, 0);
