@@ -324,7 +324,10 @@ let httpMeasurementDatabase: Database | undefined;
 function getHttpMeasurementDatabase(): Database {
   if (!sqlite.filename || sqlite.filename === ":memory:") return sqlite;
   if (httpMeasurementDatabase) return httpMeasurementDatabase;
-  const connection = new Database(sqlite.filename, { create: false });
+  const connection = new Database(sqlite.filename, {
+    readwrite: true,
+    create: false,
+  });
   try {
     connection.exec("PRAGMA busy_timeout = 0");
     connection.exec("PRAGMA foreign_keys = ON");
