@@ -20,7 +20,9 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   statfsSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -29,6 +31,7 @@ import { ulid } from "ulid";
 import { z } from "zod";
 import { sqlite } from "../db";
 import { quarantineStagedDatabase } from "./backup-activation.service";
+import { withScheduledSnapshotReader } from "./instance-backup-schedule";
 
 export const CreateInstanceBackupSchema = z
   .object({
@@ -65,6 +68,10 @@ const ManifestSchema = z
   .strict();
 
 export type InstanceBackupManifest = z.infer<typeof ManifestSchema>;
+export type ScheduledSnapshotReceipt = Pick<
+  InstanceBackupManifest,
+  "id" | "checksumSha256" | "snapshotBytes"
+>;
 
 export interface StagedDatabaseRecovery {
   stageId: string;
@@ -395,7 +402,10 @@ export class InstanceBackupService {
     }
   }
   get(id: string): InstanceBackupManifest {
-    const path = join(this.directory(id), "manifest.json");
+    return this.readManifest(this.directory(id), id);
+  }
+  private readManifest(directory: string, id: string): InstanceBackupManifest {
+    const path = join(directory, "manifest.json");
     let fd: number;
     try {
       fd = openPrivateFile(path);
@@ -457,6 +467,105 @@ export class InstanceBackupService {
         b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
     );
   }
+  /** Only a SQLite receipt written for a verified scheduler claim authorizes retirement. */
+  scheduledSnapshotState(
+    receipt: ScheduledSnapshotReceipt,
+    verifyChecksum = false,
+  ): "ready" | "retiring" | "missing" {
+    const root = this.root();
+    const id = checkedBackupId(receipt.id);
+    const visible = join(root, id);
+    const retired = join(root, ".retiring-" + id);
+    const present = (directory: string): boolean => {
+      try {
+        ensurePrivateDirectory(directory, false);
+        return true;
+      } catch (error) {
+        if (isMissing(error)) return false;
+        throw error;
+      }
+    };
+    const live = present(visible);
+    const retiring = present(retired);
+    if (live && retiring)
+      throw new InstanceBackupError(
+        "BACKUP_STORAGE_UNSAFE",
+        "Both active and retiring snapshot directories exist",
+      );
+    if (!live && !retiring) return "missing";
+    const directory = live ? visible : retired;
+    const names = readdirSync(directory);
+    if (
+      names.some(
+        (name) => name !== "database.sqlite" && name !== "manifest.json",
+      )
+    ) {
+      throw new InstanceBackupError(
+        "BACKUP_STORAGE_UNSAFE",
+        "Snapshot directory contains files outside the verified backup",
+      );
+    }
+    if (retiring && names.length === 0) return "retiring";
+    const manifest = this.readManifest(directory, id);
+    if (
+      manifest.checksumSha256 !== receipt.checksumSha256 ||
+      manifest.snapshotBytes !== receipt.snapshotBytes
+    ) {
+      throw new InstanceBackupError(
+        "BACKUP_INTEGRITY_FAILED",
+        "Snapshot no longer matches its scheduled backup receipt",
+        422,
+      );
+    }
+    if (live || names.includes("database.sqlite")) {
+      const path = join(directory, "database.sqlite");
+      const fd = openPrivateFile(path);
+      try {
+        if (fstatSync(fd).size !== receipt.snapshotBytes) {
+          throw new InstanceBackupError(
+            "BACKUP_INTEGRITY_FAILED",
+            "Scheduled snapshot size differs from its verified receipt",
+            422,
+          );
+        }
+      } finally {
+        closeSync(fd);
+      }
+      if (
+        verifyChecksum &&
+        fingerprintFile(path).checksumSha256 !== receipt.checksumSha256
+      ) {
+        throw new InstanceBackupError(
+          "BACKUP_INTEGRITY_FAILED",
+          "Scheduled recovery point failed checksum verification",
+          422,
+        );
+      }
+    }
+    return live ? "ready" : "retiring";
+  }
+  retireScheduledSnapshot(receipt: ScheduledSnapshotReceipt): boolean {
+    const state = this.scheduledSnapshotState(receipt);
+    if (state === "missing") return false;
+    const root = this.root();
+    const retired = join(root, ".retiring-" + receipt.id);
+    if (state === "ready") {
+      renameSync(join(root, receipt.id), retired);
+      syncDirectory(root);
+    }
+    // Remove only inspected files. Keep the manifest until the data unlink is
+    // durable, so an interrupted retirement can verify the receipt and resume.
+    const names = readdirSync(retired);
+    if (names.includes("database.sqlite")) {
+      unlinkSync(join(retired, "database.sqlite"));
+      syncDirectory(retired);
+    }
+    if (names.includes("manifest.json"))
+      unlinkSync(join(retired, "manifest.json"));
+    rmdirSync(retired);
+    syncDirectory(root);
+    return true;
+  }
   create(
     input: z.input<typeof CreateInstanceBackupSchema>,
     reservedId?: string,
@@ -471,7 +580,10 @@ export class InstanceBackupService {
       page_size: number;
     };
     assertSpace(root, pageCount.page_count * pageSize.page_size);
-    const id = reservedId === undefined ? "bkp_" + ulid() : BackupIdSchema.parse(reservedId);
+    const id =
+      reservedId === undefined
+        ? "bkp_" + ulid()
+        : BackupIdSchema.parse(reservedId);
     const directory = join(root, id);
     mkdirSync(directory, { mode: 0o700 });
     const snapshotPath = join(directory, "database.sqlite");
@@ -529,6 +641,16 @@ export class InstanceBackupService {
     }
   }
   stage(id: string): StagedDatabaseRecovery {
+    if (hasTable(this.options.database, "gateway_kv_store")) {
+      return withScheduledSnapshotReader(
+        this.options.database,
+        checkedBackupId(id),
+        () => this.stageSnapshot(id),
+      );
+    }
+    return this.stageSnapshot(id);
+  }
+  private stageSnapshot(id: string): StagedDatabaseRecovery {
     const manifest = this.get(id);
     const snapshotPath = join(this.directory(id), "database.sqlite");
     let archived: ReturnType<typeof databaseIdentity>;

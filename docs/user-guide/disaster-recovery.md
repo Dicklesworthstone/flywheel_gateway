@@ -35,7 +35,7 @@ Creation uses SQLite's consistent snapshot operation, including committed WAL da
 
 Administrators can save a policy with `PUT /instance-backups/schedule` and a body such as `{"enabled":true,"intervalMinutes":1440}`. The schedule starts disabled. Intervals range from 15 minutes to 7 days. The first snapshot becomes due one interval after enabling the schedule. The gateway checks every 30 seconds while running. After downtime it captures one overdue snapshot and schedules the next interval from that attempt.
 
-`GET /instance-backups/schedule` reports the next due time, latest attempt and last successful backup ID. Scheduled snapshots use the same protected directory and verification as manual snapshots. Allow space for each snapshot. Administrators manage retention separately. Disabling the schedule prevents future attempts and lets any already claimed snapshot finish. A staged recovery starts with automatic instance snapshots disabled.
+`GET /instance-backups/schedule` reports the next due time, latest attempt and last successful backup ID. Scheduled snapshots use the same protected directory and verification as manual snapshots. Disabling the schedule prevents future attempts and lets an already claimed snapshot finish. A staged recovery starts with automatic instance snapshots and scheduled snapshot retention disabled.
 
 ## Prepare a recovery
 
@@ -91,6 +91,10 @@ Review and re-enable these capabilities individually. Resuming an interrupted op
 
 Snapshots and staged databases consume additional disk space. Creation and staging check available space before writing, and interrupted attempts never receive a ready manifest.
 
-The retention preview in Settings does not prune real instance snapshot files or database records. This release does not automatically delete instance recovery artifacts. Manage retention through your existing protected storage procedures, keeping at least the required recovery point and rollback database.
+To keep a fixed number of verified scheduled snapshots, set **Keep scheduled snapshots** in Settings or include `"keepLastScheduled": 7` in the schedule policy. Choose 1 through 1000. The default is `null`, which keeps every snapshot. An omitted field preserves the current policy. Changing the count preserves the next scheduled run.
+
+After a successful scheduled run, the gateway checks the newest recovery point against its SHA-256 receipt before pruning older eligible snapshots. Only ready snapshots recorded by this gateway's scheduler since retention support was installed are eligible. Manual snapshots, older untracked snapshots, staged recovery copies and incomplete attempts remain under your storage procedures. A staging operation holds its source until it finishes. Cleanup can resume after an interruption. Allow space for the next full snapshot before older ones are removed.
+
+The schedule response includes `lastRetention.checkedAt`, `removedCount` and `error` after a cleanup. A cleanup error preserves the snapshot creation receipt. Check the backup directory and its permissions when an error is reported. The session and event retention preview in Settings applies to a separate database-record policy.
 
 A SHA-256 checksum detects changed snapshot bytes relative to the manifest. It is not a cryptographic signature; protect the manifest and snapshot together from unauthorized modification.
