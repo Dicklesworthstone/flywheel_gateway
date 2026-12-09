@@ -289,18 +289,22 @@ Content-Type: application/json
 {"waitId":"<webhookWait.id>","payload":{"answer":42}}
 ```
 
-On acceptance, the step completes with `reason: "webhook_received"` and the
-payload is available to later steps at `step_{stepId}_output.payload`. The
-callback is consumed once. A duplicate, expired, cancelled, or stale callback
-returns `409 WEBHOOK_NOT_PENDING`; an incorrect configured secret returns `403`.
-Each loop iteration and each pause/resume creates a new wait ID, so callers must
-read the current run before delivering a new result. A timeout fails the step
-with `WEBHOOK_WAIT_TIMEOUT` and is not automatically retried.
+Any gateway sharing the run database can accept the callback. A successful
+response confirms that the payload is durable. The executor then completes the
+step with `reason: "webhook_received"` and makes the payload available at
+`step_{stepId}_output.payload`. Retrying the same wait ID and JSON payload
+returns `200` with `duplicate: true`, including after the run completes. A
+different payload for that ID, an expired or cancelled wait, or a stale ID
+returns `409 WEBHOOK_NOT_PENDING`. An incorrect configured secret returns `403`.
+
+Each loop iteration gets its own wait ID. Explicitly pausing and resuming a
+pending wait rotates its ID while preserving its deadline. An interrupted run
+requires explicit resume to consume a saved callback or reopen a pending wait.
+A deadline reached without a callback fails the step with `WEBHOOK_WAIT_TIMEOUT`.
 
 Pipeline and run responses omit the secret and report `webhookTokenConfigured`.
-Updating an existing step without a token preserves its configured secret; set
-`webhookToken` to an empty string to remove that optional credential. Waiters are
-active within the gateway process; callbacks are not queued before a step starts.
+Updating an existing step without a token preserves its configured secret. Set
+`webhookToken` to an empty string to remove that optional credential.
 
 ## Background Jobs
 

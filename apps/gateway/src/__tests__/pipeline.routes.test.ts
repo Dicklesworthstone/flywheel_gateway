@@ -1793,7 +1793,11 @@ describe("Pipeline webhook waits", () => {
         }),
       });
     const responses = await Promise.all([deliver(), deliver()]);
-    expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(responses.map((r) => r.status)).toEqual([200, 200]);
+    const acknowledgements = await Promise.all(responses.map((r) => r.json()));
+    expect(acknowledgements.filter((body) => body.data.duplicate)).toHaveLength(
+      1,
+    );
     await waitUntil(() => run.status !== "running");
     expect(run.status).toBe("completed");
     expect(run.context["answer"]).toBe(42);
@@ -1806,6 +1810,174 @@ describe("Pipeline webhook waits", () => {
     );
     expect((await finished.json()).data.steps[0].status).toBe("completed");
   });
+
+  test("a failed receipt write leaves the wait open for an authenticated retry", async () => {
+    const run = await runPipeline(createPipeline(input()).id);
+    const wait = run.steps[0]!.webhookWait!;
+    const post = (payload: unknown, token = secret) =>
+      app.request(wait.callbackPath, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Pipeline-Webhook-Token": token,
+        },
+        body: JSON.stringify({ waitId: wait.id, payload }),
+      });
+    sqlite.exec(`CREATE TRIGGER fail_callback_receipt BEFORE UPDATE OF accepted_at ON pipeline_webhook_waits
+      BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END`);
+    try {
+      expect((await post({ answer: 7 })).status).toBe(500);
+      expect(run.steps[0]!.webhookWait!.id).toBe(wait.id);
+      expect(run.context["answer"]).toBeUndefined();
+    } finally {
+      sqlite.exec("DROP TRIGGER fail_callback_receipt");
+    }
+    expect((await post({ answer: 7, metadata: null })).status).toBe(200);
+    await waitUntil(() => run.status === "completed");
+    expect((await post({ metadata: null, answer: 7 }, "wrong")).status).toBe(
+      403,
+    );
+    const retry = await post({ metadata: null, answer: 7 });
+    expect(retry.status).toBe(200);
+    expect((await retry.json()).data.duplicate).toBe(true);
+    expect((await post({ answer: 8 })).status).toBe(409);
+    expect(run.context["answer"]).toBe(7);
+  });
+
+  test("another gateway acknowledges the callback before its owner crashes; explicit resume consumes it once", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "flywheel-webhook-receipt-"));
+    const cwd = fileURLToPath(new URL("../../", import.meta.url));
+    const env = {
+      ...process.env,
+      DB_FILE_NAME: join(directory, "gateway.db"),
+      GATEWAY_ADMIN_KEY: "integration-admin",
+      LOG_LEVEL: "silent",
+    };
+    const ownerReady = join(directory, "owner.json");
+    const marker = join(directory, "effects");
+    const definition = input(60_000);
+    const effect = (id: string, value: string) => ({
+      id,
+      name: id,
+      type: "script" as const,
+      config: {
+        type: "script" as const,
+        config: {
+          script: `printf ${value} >> "$EFFECTS"`,
+          env: { EFFECTS: marker },
+        },
+      },
+    });
+    definition.steps.unshift(effect("before", "a"));
+    definition.steps.push(effect("after", "b"));
+    const spawn = (source: string) =>
+      Bun.spawn([process.execPath, "-e", source], {
+        cwd,
+        env,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+    const waitForFile = async (
+      path: string,
+      child: ReturnType<typeof spawn>,
+    ) => {
+      const deadline = Date.now() + 8000;
+      while (!existsSync(path)) {
+        if (child.exitCode !== null)
+          throw new Error(await new Response(child.stderr).text());
+        if (Date.now() > deadline)
+          throw new Error(`Timed out waiting for ${path}`);
+        await Bun.sleep(5);
+      }
+      return JSON.parse(readFileSync(path, "utf8"));
+    };
+    const startGateway = (ready: string) =>
+      spawn(`
+      import { Hono } from "hono";
+      import { pipelines } from "./src/routes/pipelines.ts";
+      import { authMiddleware } from "./src/middleware/auth.ts";
+      import { recoverInterruptedPipelineRuns } from "./src/services/pipeline.service.ts";
+      import { writeFileSync } from "node:fs";
+      recoverInterruptedPipelineRuns();
+      const app = new Hono();
+      app.use("*", authMiddleware());
+      app.route("/pipelines", pipelines);
+      const server = Bun.serve({ hostname:"127.0.0.1", port:0, fetch:app.fetch });
+      writeFileSync(${JSON.stringify(ready)}, JSON.stringify(server.url.href));
+    `);
+    const owner = spawn(`
+      import { writeFileSync } from "node:fs";
+      import { createPipeline, runPipeline } from "./src/services/pipeline.service.ts";
+      const pipeline = createPipeline(${JSON.stringify(definition)});
+      const run = await runPipeline(pipeline.id);
+      while (!run.steps[1].webhookWait) await Bun.sleep(2);
+      writeFileSync(${JSON.stringify(ownerReady)}, JSON.stringify({
+        path: "/pipelines/" + pipeline.id + "/runs/" + run.id, wait: run.steps[1].webhookWait,
+      }));
+      // Stop the event loop before it can consume a receipt from the other gateway.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    `);
+    const children = [owner];
+    try {
+      const { path, wait } = await waitForFile(ownerReady, owner);
+      const receiverReady = join(directory, "receiver.json");
+      const receiver = startGateway(receiverReady);
+      children.push(receiver);
+      let base = await waitForFile(receiverReady, receiver);
+      const headers = {
+        Authorization: "Bearer integration-admin",
+        "Content-Type": "application/json",
+        "X-Pipeline-Webhook-Token": secret,
+      };
+      const read = async () => {
+        const response = await fetch(new URL(path, base), { headers });
+        expect(response.status).toBe(200);
+        return (await response.json()).data;
+      };
+      const post = () =>
+        fetch(new URL(wait.callbackPath, base), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ waitId: wait.id, payload: { answer: 42 } }),
+        });
+      expect((await read()).steps[1].webhookWait).toEqual(wait);
+      expect((await post()).status).toBe(200);
+      expect((await read()).steps[1].webhookWait).toBeUndefined();
+      expect(readFileSync(marker, "utf8")).toBe("a");
+      owner.kill("SIGKILL");
+      receiver.kill("SIGKILL");
+      await Promise.all([owner.exited, receiver.exited]);
+      const recoveryReady = join(directory, "recovery.json");
+      const recovery = startGateway(recoveryReady);
+      children.push(recovery);
+      base = await waitForFile(recoveryReady, recovery);
+      expect((await read()).status).toBe("paused");
+      expect((await (await post()).json()).data.duplicate).toBe(true);
+      expect(readFileSync(marker, "utf8")).toBe("a");
+      expect(
+        (
+          await fetch(new URL(path + "/resume", base), {
+            method: "POST",
+            headers,
+          })
+        ).status,
+      ).toBe(200);
+      const deadline = Date.now() + 3000;
+      let run = await read();
+      while (run.status === "running" && Date.now() < deadline) {
+        await Bun.sleep(5);
+        run = await read();
+      }
+      expect(run.status).toBe("completed");
+      expect(run.context.answer).toBe(42);
+      expect((await (await post()).json()).data.duplicate).toBe(true);
+      expect(readFileSync(marker, "utf8")).toBe("ab");
+    } finally {
+      for (const child of children)
+        if (child.exitCode === null) child.kill("SIGKILL");
+      await Promise.all(children.map((child) => child.exited));
+    }
+  }, 30_000);
 
   test("rejects wrong credentials, stale wait IDs, malformed JSON and mismatched pipeline paths", async () => {
     const pipeline = createPipeline(input());
@@ -1928,6 +2100,7 @@ describe("Pipeline webhook waits", () => {
     expect(resumed?.status).toBe("running");
     const current = run.steps[0]!.webhookWait!;
     expect(current.id).not.toBe(previous.id);
+    expect(current.expiresAt).toBe(previous.expiresAt);
     expect(submitWebhook(run.id, "callback", previous.id, {}, secret)).toBe(
       "not_pending",
     );
@@ -1937,6 +2110,21 @@ describe("Pipeline webhook waits", () => {
     await waitUntil(() => run.status !== "running");
     expect(run.status).toBe("completed");
     expect(run.context["answer"]).toBe(7);
+  });
+
+  test("resuming after a webhook deadline fails without granting extra time", async () => {
+    const run = await runPipeline(createPipeline(input(40)).id);
+    const previous = run.steps[0]!.webhookWait!;
+    pauseRun(run.id);
+    await Bun.sleep(55);
+    await resumeRun(run.id);
+    await waitUntil(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.code).toBe("WEBHOOK_WAIT_TIMEOUT");
+    expect(
+      submitWebhook(run.id, "callback", previous.id, { answer: 7 }, secret),
+    ).toBe("not_pending");
+    expect(run.context["answer"]).toBeUndefined();
   });
 
   test("loop iterations reject callbacks from previous iterations", async () => {

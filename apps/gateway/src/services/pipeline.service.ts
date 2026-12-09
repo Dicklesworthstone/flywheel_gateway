@@ -9,7 +9,7 @@
  * - Retry with exponential backoff
  */
 
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -81,6 +81,18 @@ import {
   ensurePipelineEventTables,
   recordPipelineEvents,
 } from "./pipeline-events.service";
+import {
+  describeWebhookWait,
+  ensurePipelineWebhookWaits,
+  interruptWebhookWait,
+  openWebhookWait,
+  readOpenWebhookWaits,
+  readWebhookWait,
+  recordWebhookDelivery,
+  suspendPendingWebhookWaits,
+  type WebhookDeliveryResult,
+} from "./pipeline-webhook-waits.service";
+export type { WebhookDeliveryResult } from "./pipeline-webhook-waits.service";
 import {
   nextPipelineSchedule,
   validatePipelineTrigger as validateScheduleTrigger,
@@ -438,20 +450,8 @@ const activeRunExecutions = new Map<string, Promise<void>>();
 /** Rotate bounded legacy migrations so invalid old schedules cannot starve later rows. */
 let scheduleArmCursor = "";
 
-export type WebhookDeliveryResult = "accepted" | "not_pending" | "unauthorized";
-
-/** Waiters are scoped to one run, step and execution of that step. */
-const pendingWebhooks = new Map<
-  string,
-  Map<
-    string,
-    (
-      waitId: string,
-      token: string | undefined,
-      payload: unknown,
-    ) => WebhookDeliveryResult
-  >
->();
+/** Wake the local owner immediately when this gateway records its callback. */
+const pendingWebhooks = new Map<string, Map<string, () => void>>();
 
 let pipelineTablesReady = false;
 let pipelinesHydrated = false;
@@ -553,6 +553,7 @@ function ensurePipelineTables(): void {
       CREATE INDEX IF NOT EXISTS pipeline_schedules_next_run_idx ON pipeline_schedules(next_run_at);
       CREATE INDEX IF NOT EXISTS pipeline_runs_pipeline_status_idx ON pipeline_runs(pipeline_id, status);
     `);
+  ensurePipelineWebhookWaits();
   ensurePipelineEventTables();
   pipelineTablesReady = true;
 }
@@ -1149,6 +1150,21 @@ function decodeStoredRun(
     };
   });
 
+  if (row["status"] === "running") {
+    for (const wait of readOpenWebhookWaits(runId)) {
+      const step = hydratedSteps.find(
+        (candidate) => candidate.id === wait.step_id,
+      );
+      if (step?.status === "running") {
+        step.webhookWait = describeWebhookWait(
+          pipelineId,
+          runId,
+          step.id,
+          wait,
+        );
+      }
+    }
+  }
   const triggerParams = parseJsonColumn<Record<string, unknown> | undefined>(
     row["trigger_params"],
     undefined,
@@ -4715,6 +4731,8 @@ async function executeWait(
   context: Record<string, unknown>,
   run: PipelineRun,
   step: PipelineStep,
+  invocationKey: string,
+  inheritedDeadline: number,
   signal?: AbortSignal,
 ): Promise<{ waitedMs: number; reason: string; payload?: unknown }> {
   const log = getLogger();
@@ -4765,97 +4783,89 @@ async function executeWait(
           "Webhook wait timeout must be between 1 and 2147483647 milliseconds",
         );
       }
+      if (signal?.aborted) throw new Error("Execution cancelled");
+      let runWaiters = pendingWebhooks.get(run.id);
+      if (runWaiters?.has(step.id)) {
+        throw new PipelineExecutionError(
+          "INVALID_WEBHOOK_WAIT",
+          "Concurrent executions of the same webhook wait are not supported",
+        );
+      }
+      const receipt = openWebhookWait(
+        run.id,
+        step.id,
+        invocationKey,
+        startTime,
+        Math.min(startTime + config.timeout, inheritedDeadline),
+        config.webhookToken,
+      );
+      const waitId = receipt.wait_id;
       return new Promise((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new Error("Execution cancelled"));
-          return;
-        }
-
-        const waitId = crypto.randomUUID();
-        const deadline = Date.now() + config.timeout;
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout>;
+        let timer: ReturnType<typeof setTimeout> | undefined;
         const cleanup = () => {
-          settled = true;
           clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
-          const runWaiters = pendingWebhooks.get(run.id);
-          if (runWaiters?.get(step.id) === deliver) {
-            runWaiters.delete(step.id);
-            if (runWaiters.size === 0) pendingWebhooks.delete(run.id);
-          }
+          runWaiters?.delete(step.id);
+          if (!runWaiters?.size) pendingWebhooks.delete(run.id);
           if (step.webhookWait?.id === waitId) step.webhookWait = undefined;
         };
-        const expire = () => {
-          if (settled) return;
+        const onAbort = () => {
           cleanup();
-          reject(
-            new PipelineExecutionError(
+          try {
+            interruptWebhookWait(waitId);
+            reject(new Error("Execution cancelled"));
+          } catch (error) {
+            reject(error);
+          }
+        };
+        const observe = () => {
+          const now = Date.now();
+          const row = readWebhookWait(waitId, now);
+          if (!row) throw new Error("Webhook wait is no longer active");
+          if (row.accepted_at !== null) {
+            // A timely delivery remains valid even when consumed after the deadline.
+            const output = {
+              waitedMs: row.accepted_at - row.started_at,
+              reason: "webhook_received",
+              payload: JSON.parse(row.payload_json!),
+            };
+            cleanup();
+            resolve(output);
+            return;
+          }
+          const remaining = row.deadline - now;
+          if (remaining <= 0) {
+            throw new PipelineExecutionError(
               "WEBHOOK_WAIT_TIMEOUT",
               "No webhook callback arrived before the wait deadline",
-            ),
-          );
-        };
-        const onAbort = () => {
-          if (settled) return;
-          cleanup();
-          reject(new Error("Execution cancelled"));
-        };
-        const deliver = (
-          requestedWaitId: string,
-          token: string | undefined,
-          payload: unknown,
-        ): WebhookDeliveryResult => {
-          if (settled || requestedWaitId !== waitId || signal?.aborted) {
-            return "not_pending";
+            );
           }
-          // A delayed timer must not extend the callback's validity window.
-          if (Date.now() >= deadline) {
-            expire();
-            return "not_pending";
-          }
-          if (config.webhookToken) {
-            const expected = Buffer.from(config.webhookToken);
-            const provided = Buffer.from(token ?? "");
-            if (
-              provided.length !== expected.length ||
-              !timingSafeEqual(provided, expected)
-            ) {
-              return "unauthorized";
-            }
-          }
-          // Consume before resolving so concurrent/retried requests cannot win twice.
-          cleanup();
-          resolve({
-            waitedMs: Date.now() - startTime,
-            reason: "webhook_received",
-            payload,
-          });
-          return "accepted";
+          if (!row.active) throw new Error("Webhook wait is no longer active");
+          // A callback may be committed through another gateway sharing this DB.
+          clearTimeout(timer);
+          timer = setTimeout(wake, Math.min(remaining, 250));
         };
-
-        let runWaiters = pendingWebhooks.get(run.id);
+        const wake = () => {
+          try {
+            observe();
+          } catch (error) {
+            cleanup();
+            reject(error);
+          }
+        };
         if (!runWaiters) {
           runWaiters = new Map();
           pendingWebhooks.set(run.id, runWaiters);
         }
-        if (runWaiters.has(step.id)) {
-          reject(
-            new PipelineExecutionError(
-              "INVALID_WEBHOOK_WAIT",
-              "Concurrent executions of the same webhook wait are not supported",
-            ),
-          );
-          return;
-        }
-        runWaiters.set(step.id, deliver);
-        step.webhookWait = {
-          id: waitId,
-          expiresAt: new Date(deadline).toISOString(),
-          callbackPath: `/pipelines/${encodeURIComponent(run.pipelineId)}/runs/${encodeURIComponent(run.id)}/steps/${encodeURIComponent(step.id)}/webhook`,
-        };
-        timer = setTimeout(expire, config.timeout);
+        runWaiters.set(step.id, wake);
+        step.webhookWait = describeWebhookWait(
+          run.pipelineId,
+          run.id,
+          step.id,
+          receipt,
+        );
         signal?.addEventListener("abort", onAbort, { once: true });
+        wake();
       });
     }
 
@@ -6742,6 +6752,8 @@ async function executeStep(
               scope.context,
               run,
               step,
+              invocationKey,
+              inheritedDeadline,
               stepSignal,
             );
           }
@@ -8500,6 +8512,7 @@ export async function resumeRun(
       run.status = "running";
       run.error = undefined;
       try {
+        suspendPendingWebhookWaits(runId);
         persistRunToDb(run);
       } catch (error) {
         replaceRun(previousRun);
@@ -8700,7 +8713,7 @@ function readRunViews(rows: Array<Record<string, unknown>>): PipelineRun[] {
   }
   return rows.map((row) => {
     const id = String(row["id"]);
-    // Pending webhook callbacks and in-flight local execution are runtime-only.
+    // Keep object identity for consumers observing the local executor.
     const live = localExecution(id);
     if (live) return live;
     const snapshot = row["snapshot_id"] != null ? row : undefined;
@@ -8812,9 +8825,10 @@ export function submitWebhook(
   payload: unknown,
   token?: string,
 ): WebhookDeliveryResult {
-  if (runs.get(runId)?.status !== "running") return "not_pending";
-  const deliver = pendingWebhooks.get(runId)?.get(stepId);
-  return deliver?.(waitId, token, payload) ?? "not_pending";
+  ensurePipelineTables();
+  const result = recordWebhookDelivery(runId, stepId, waitId, payload, token);
+  if (result !== "unauthorized") pendingWebhooks.get(runId)?.get(stepId)?.();
+  return result;
 }
 
 // ============================================================================
@@ -8841,6 +8855,7 @@ export async function clearAll(): Promise<void> {
     sqlite.query(`DELETE FROM pipeline_event_outbox`).run();
     sqlite.query(`DELETE FROM pipeline_event_projections`).run();
     sqlite.query(`DELETE FROM pipeline_trigger_receipts`).run();
+    sqlite.query(`DELETE FROM pipeline_webhook_waits`).run();
     sqlite.query(`DELETE FROM pipeline_run_snapshots`).run();
     sqlite.query(`DELETE FROM pipeline_step_results`).run();
     sqlite.query(`DELETE FROM pipeline_runs`).run();

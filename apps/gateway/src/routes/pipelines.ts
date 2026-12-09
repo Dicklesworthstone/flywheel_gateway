@@ -1138,6 +1138,7 @@ pipelines.post("/:id/runs/:runId/steps/:stepId/webhook", async (c) => {
       stepId,
       waitId: parsed.data.waitId,
       accepted: true,
+      ...(result === "duplicate" && { duplicate: true }),
     });
   } catch (error) {
     return handleError(error, c);

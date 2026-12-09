@@ -1318,6 +1318,25 @@ export const pipelineEventOutbox = sqliteTable(
   ],
 );
 
+export const pipelineWebhookWaits = sqliteTable(
+  "pipeline_webhook_waits",
+  {
+    runId: text("run_id")
+      .notNull()
+      .references(() => pipelineRuns.id, { onDelete: "cascade" }),
+    invocationKey: text("invocation_key").notNull(),
+    stepId: text("step_id").notNull(),
+    waitId: text("wait_id").notNull().unique(),
+    startedAt: integer("started_at").notNull(),
+    deadline: integer("deadline").notNull(),
+    tokenHash: text("token_hash"),
+    active: integer("active", { mode: "boolean" }).notNull(),
+    acceptedAt: integer("accepted_at"),
+    payloadJson: text("payload_json"),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.invocationKey] })],
+);
+
 /** One durable admission per pipeline, trigger kind and external delivery ID. */
 export const pipelineTriggerReceipts = sqliteTable(
   "pipeline_trigger_receipts",

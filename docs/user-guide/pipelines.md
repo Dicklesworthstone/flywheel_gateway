@@ -7,8 +7,8 @@ changes future runs, while an active run continues with its original steps.
 
 When multiple gateways share a database, any gateway can show a run's latest
 persisted status, step results, and approval votes. The history view includes
-runs started by other gateways. Send live approvals and webhook callbacks to
-the gateway executing the run.
+runs started by other gateways. Send live approvals to the gateway executing the
+run. Any gateway sharing the database can accept a webhook callback.
 
 ## Create and edit a workflow
 
@@ -194,8 +194,14 @@ Resume does not grant a new budget to the current branch or to later iterations.
 An unfinished script or outbound webhook may already have applied external changes.
 Resume rejects that invocation with `UNSAFE_LOOP_RESUME`. An unfinished agent task
 can resume only when its exact attempt journal proves no prompt was dispatched and
-all owned agents were stopped. Completed agent tasks are skipped. Incoming-webhook
-waits may restart with a new callback identity, and duration waits start a new wait.
+all owned agents were stopped. Completed agent tasks are skipped.
+
+An incoming webhook keeps its original deadline across outages and pauses. An
+explicit pause rotates a pending wait ID on resume. After an interruption,
+explicit resume consumes any callback durably received before the deadline.
+Retry the same wait ID and JSON payload if the HTTP response was lost. A
+matching retry returns success with `duplicate: true`, even after completion.
+Duration waits start a new wait.
 
 Loop bodies containing another loop or a parallel container, concurrent iterations,
 and `while`/`until` loops still require review and a new run after interruption. The

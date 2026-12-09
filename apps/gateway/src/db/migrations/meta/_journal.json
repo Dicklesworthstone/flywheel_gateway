@@ -239,6 +239,13 @@
       "when": 1796774400000,
       "tag": "0033_collaboration_handoffs",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1796774500000,
+      "tag": "0034_pipeline_webhook_waits",
+      "breakpoints": true
     }
   ]
 }
