@@ -1,4 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useUiStore } from "../stores/ui";
 import { StatusPill } from "./ui/StatusPill";
@@ -68,6 +73,100 @@ interface BackupSchedule {
 
 const scheduleKey = ["settings", "instance-backup-schedule"] as const;
 const scheduleUrl = "/api/instance-backups/schedule";
+const stageListKey = ["settings", "staged-instance-recoveries"] as const;
+
+interface StageSummary {
+  stageId: string;
+  backupId: string;
+  createdAt: string;
+}
+
+function StagedRecoveryHistory({
+  busy,
+  onVerify,
+}: {
+  busy: boolean;
+  onVerify: (stage: StageSummary) => void;
+}) {
+  const history = useInfiniteQuery({
+    queryKey: stageListKey,
+    initialPageParam: "",
+    queryFn: async ({ pageParam, signal }) => {
+      const search = new URLSearchParams({ limit: "50" });
+      if (pageParam) search.set("startingAfter", pageParam);
+      const response = await fetch(`/api/instance-backups/staged?${search}`, {
+        signal,
+      });
+      if (!response.ok) await readResponse(response);
+      const page = (await response.json()) as {
+        data: StageSummary[];
+        hasMore: boolean;
+        nextCursor?: string;
+      };
+      if (
+        !Array.isArray(page.data) ||
+        page.data.some(
+          (item) => !item?.stageId || !item.backupId || !item.createdAt,
+        ) ||
+        (page.hasMore && (!page.nextCursor || page.nextCursor === pageParam))
+      ) {
+        throw new Error("Invalid staged recovery inventory");
+      }
+      return page;
+    },
+    getNextPageParam: (page) => (page.hasMore ? page.nextCursor : undefined),
+  });
+  const stages = history.data?.pages.flatMap((page) => page.data) ?? [];
+  return (
+    <section aria-label="Staged recovery copies">
+      <h4>Staged recovery copies</h4>
+      <button
+        type="button"
+        disabled={history.isFetching}
+        onClick={() => void history.refetch()}
+      >
+        Refresh staged copies
+      </button>
+      {history.isLoading && <p>Loading staged copies…</p>}
+      {history.error && (
+        <p role="alert">
+          Could not load staged copies. {history.error.message}
+        </p>
+      )}
+      {history.isSuccess && stages.length === 0 && (
+        <p>No staged recovery copies.</p>
+      )}
+      {stages.length > 0 && (
+        <ul>
+          {stages.map((stage) => (
+            <li key={stage.stageId}>
+              <code>{stage.stageId}</code> ·{" "}
+              {new Date(stage.createdAt).toLocaleString()} · snapshot{" "}
+              <code>{stage.backupId}</code>{" "}
+              <button
+                type="button"
+                aria-label={`Verify staged copy ${stage.stageId}`}
+                disabled={busy}
+                onClick={() => onVerify(stage)}
+              >
+                Verify and view instructions
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {history.hasNextPage && (
+        <button
+          type="button"
+          disabled={history.isFetching}
+          onClick={() => void history.fetchNextPage()}
+        >
+          Load more staged copies
+        </button>
+      )}
+    </section>
+  );
+}
 
 async function readSchedule(response: Response): Promise<BackupSchedule> {
   const policy = await readResponse<BackupSchedule>(response);
@@ -321,10 +420,18 @@ export function InstanceBackupPanel() {
 
   const stage = useMutation({
     onMutate: () => setStagedRecovery(null),
-    mutationFn: async (backupId: string) => {
+    mutationFn: async ({
+      backupId,
+      stageId,
+    }: {
+      backupId: string;
+      stageId?: string;
+    }) => {
       if (mockMode) throw new Error("Turn off demo mode to stage recovery.");
       const response = await fetch(
-        `/api/instance-backups/${encodeURIComponent(backupId)}/restore`,
+        stageId
+          ? `/api/instance-backups/staged/${encodeURIComponent(stageId)}/verify`
+          : `/api/instance-backups/${encodeURIComponent(backupId)}/restore`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -332,13 +439,20 @@ export function InstanceBackupPanel() {
         },
       );
       const result = await readResponse<StagedRecovery>(response);
+      const environment = result?.startup?.environment;
       if (
-        result.status !== "staged" ||
+        result?.status !== "staged" ||
+        !result.stageId ||
+        (stageId !== undefined && stageId !== result.stageId) ||
         result.activated !== false ||
         result.integrityVerified !== true ||
         result.backupId !== backupId ||
         !result.databasePath ||
-        result.startup?.environment?.DB_FILE_NAME !== result.databasePath ||
+        environment?.DB_FILE_NAME !== result.databasePath ||
+        environment["DB_AUTO_MIGRATE"] !== "false" ||
+        environment["NTM_ENABLED"] !== "false" ||
+        environment["RUNBOOK_AUTO_RECOVERY_ENABLED"] !== "false" ||
+        Object.keys(environment).length !== 4 ||
         !Array.isArray(result.startup.instructions) ||
         !Array.isArray(result.quarantine?.instructions) ||
         !result.quarantine.quarantined
@@ -349,11 +463,15 @@ export function InstanceBackupPanel() {
       }
       return result;
     },
-    onSuccess: (result) => {
+    onSuccess: (result, request) => {
       setStagedRecovery(result);
+      if (!request.stageId)
+        void queryClient.invalidateQueries({ queryKey: stageListKey });
       addToast({
         type: "info",
-        title: "Recovery copy staged",
+        title: request.stageId
+          ? "Recovery copy verified"
+          : "Recovery copy staged",
         message:
           "The active database is unchanged. Follow the startup instructions to activate the staged copy.",
       });
@@ -386,7 +504,12 @@ export function InstanceBackupPanel() {
         <p role="alert">Snapshot creation failed: {create.error.message}</p>
       )}
       {stage.error && (
-        <p role="alert">Recovery staging failed: {stage.error.message}</p>
+        <p role="alert">
+          {stage.variables?.stageId
+            ? "Recovery verification failed"
+            : "Recovery staging failed"}
+          : {stage.error.message}
+        </p>
       )}
       <div
         style={{
@@ -472,15 +595,25 @@ export function InstanceBackupPanel() {
                   stage.isPending ||
                   snapshot.integrityCheck !== "ok"
                 }
-                onClick={() => stage.mutate(snapshot.id)}
+                onClick={() => stage.mutate({ backupId: snapshot.id })}
               >
-                {stage.isPending && stage.variables === snapshot.id
+                {stage.isPending &&
+                !stage.variables.stageId &&
+                stage.variables.backupId === snapshot.id
                   ? "Staging…"
                   : "Stage recovery"}
               </button>
             </div>
           ))}
         </div>
+      )}
+      {!mockMode && (
+        <StagedRecoveryHistory
+          busy={stage.isPending}
+          onVerify={({ stageId, backupId }) =>
+            stage.mutate({ stageId, backupId })
+          }
+        />
       )}
       {stagedRecovery && !mockMode && (
         <section

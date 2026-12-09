@@ -146,6 +146,75 @@ afterEach(() => {
 });
 
 describe("Settings instance snapshots and workspace archives", () => {
+  test("finds an existing staged copy after reload and verifies it before showing startup instructions", async () => {
+    const firstStage = "stage_01J00000000000000000000001";
+    let changed = false;
+    const requests = connect(({ url, init }) => {
+      if (url.startsWith("/api/instance-backups/staged?")) {
+        const next = new URL(url, "http://gateway.test").searchParams.get(
+          "startingAfter",
+        );
+        return Response.json(
+          next
+            ? {
+                data: [
+                  {
+                    stageId: staged.stageId,
+                    backupId: staged.backupId,
+                    createdAt: staged.createdAt,
+                  },
+                ],
+                hasMore: false,
+              }
+            : {
+                data: [
+                  {
+                    stageId: firstStage,
+                    backupId: staged.backupId,
+                    createdAt: staged.createdAt,
+                  },
+                ],
+                hasMore: true,
+                nextCursor: firstStage,
+              },
+        );
+      }
+      if (
+        url === "/api/instance-backups/staged/" + staged.stageId + "/verify" &&
+        init?.method === "POST"
+      ) {
+        return response(changed ? { ...staged, stageId: firstStage } : staged);
+      }
+      return undefined;
+    });
+    const view = renderSettings();
+    fireEvent.click(
+      await view.findByRole("button", { name: "Load more staged copies" }),
+    );
+    const verify = await view.findByRole("button", {
+      name: "Verify staged copy " + staged.stageId,
+    });
+    expect(requests.some((request) => request.init?.method === "POST")).toBe(
+      false,
+    );
+    expect(view.container.querySelector("pre")).toBeNull();
+    fireEvent.click(verify);
+    await view.findByText(staged.databasePath);
+    expect(view.container.querySelector("pre")?.textContent).toContain(
+      "export DB_FILE_NAME=",
+    );
+    expect(
+      requests.filter((request) => request.url.endsWith("/verify")),
+    ).toHaveLength(1);
+    expect(requests.some((request) => request.url.endsWith("/restore"))).toBe(
+      false,
+    );
+    changed = true;
+    fireEvent.click(verify);
+    await view.findByText(/Recovery verification failed/);
+    expect(view.container.querySelector("pre")).toBeNull();
+  });
+
   test("sets and clears scheduled retention and reports the confirmed cleanup", async () => {
     let keep: number | null = null;
     const writes: unknown[] = [];
