@@ -28,6 +28,7 @@ import {
   type ConditionalConfig,
   type CreatePipelineInput,
   DEFAULT_RETRY_POLICY,
+  legacyApprovalStepDeadline,
   type LoopConfig,
   type ParallelConfig,
   type Pipeline,
@@ -4199,13 +4200,12 @@ function restoredApprovalStepDeadline(
   const gate = readRunApprovalGates(runId).find(
     (row) => row.step_id === step.id && row.invocation_key === invocationKey,
   );
-  if (gate?.deadline == null) return;
-  if (admission.deadline === undefined || gate.deadline < admission.deadline)
-    return gate.deadline;
-  const policyTimeout = step.config.config.timeout;
-  if (policyTimeout !== undefined)
-    return admission.deadline - policyTimeout + step.timeout;
-  return gate.deadline;
+  return legacyApprovalStepDeadline(
+    gate?.deadline ?? null,
+    admission.deadline,
+    step.config.config.timeout,
+    step.timeout,
+  );
 }
 
 /**
@@ -4241,16 +4241,17 @@ async function executeApproval(
     run.executedStepIds.includes(stepId);
   if (!Object.hasOwn(state.approvals, stepId) || repeatedLoopStep) {
     Object.defineProperty(state.approvals, stepId, {
-      value: {
-        records: [],
-        ...(config.timeout && { deadline: Date.now() + config.timeout }),
-      },
+      value: { records: [] },
       writable: true,
       enumerable: true,
       configurable: true,
     });
   }
   const checkpoint = state.approvals[stepId]!;
+  // A staged recovery removes old votes and policy deadlines, retaining only
+  // the original hard execution budget for this invocation.
+  if (config.timeout && checkpoint.deadline === undefined)
+    checkpoint.deadline = Date.now() + config.timeout;
   const invocationKey = JSON.stringify([...scope.path, stepId]);
   checkpoint.invocationKey = invocationKey;
   if (stepDeadline !== undefined) checkpoint.stepDeadline = stepDeadline;

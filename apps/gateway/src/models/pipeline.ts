@@ -143,6 +143,21 @@ export interface ApprovalConfig {
   minApprovals?: number;
 }
 
+/** Older approval receipts persisted the earlier of the policy and execution deadlines. */
+export function legacyApprovalStepDeadline(
+  gateDeadline: number | null,
+  policyDeadline: number | undefined,
+  policyTimeout: number | undefined,
+  stepTimeout: number | undefined,
+): number | undefined {
+  if (stepTimeout === undefined || gateDeadline === null) return;
+  if (policyDeadline === undefined || gateDeadline < policyDeadline)
+    return gateDeadline;
+  return policyTimeout === undefined
+    ? gateDeadline
+    : policyDeadline - policyTimeout + stepTimeout;
+}
+
 /**
  * Configuration for a script step.
  * Runs a shell script.

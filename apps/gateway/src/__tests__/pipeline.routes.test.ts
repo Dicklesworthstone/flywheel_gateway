@@ -1797,6 +1797,57 @@ describe("Durable pipeline recovery", () => {
     }
   });
 
+  test("a quarantined approval starts a fresh policy clock within its retained hard deadline", async () => {
+    const gate = approvalStep();
+    gate.timeout = 60_000;
+    if (gate.config.type === "approval") {
+      gate.config.config.timeout = 10_000;
+      gate.config.config.onTimeout = "approve";
+    }
+    const pipeline = createPipeline(
+      executionPipeline([gate, markerStep("release")]),
+    );
+    const run = await runPipeline(pipeline.id);
+    await waitForPipeline(() => Boolean(run.steps[0]?.approvalGateId));
+    const readClocks = () =>
+      sqlite
+        .query<{ hard: number; policy: number }, [string]>(
+          `SELECT json_extract(execution_state, '$.approvals.gate.stepDeadline') AS hard,
+        json_extract(execution_state, '$.approvals.gate.deadline') AS policy
+        FROM pipeline_run_snapshots WHERE run_id = ?`,
+        )
+        .get(run.id)!;
+    const original = readClocks();
+    pauseRun(run.id);
+    await waitForPipeline(() => run.steps[0]?.status === "pending");
+    sqlite
+      .query(`UPDATE pipeline_run_snapshots SET execution_state =
+      json_remove(execution_state, '$.approvals.gate.deadline') WHERE run_id = ?`)
+      .run(run.id);
+    sqlite
+      .query("DELETE FROM pipeline_approval_gates WHERE run_id = ?")
+      .run(run.id);
+    _evictPipelineCacheForTesting();
+    const realNow = Date.now;
+    const clock = spyOn(Date, "now").mockImplementation(
+      () => realNow() + 20_000,
+    );
+    try {
+      const resumed = (await resumeRun(run.id))!;
+      await waitForPipeline(() => Boolean(resumed.steps[0]?.approvalGateId));
+      const fresh = readClocks();
+      expect(fresh.hard).toBe(original.hard);
+      expect(fresh.policy).toBeGreaterThan(original.policy);
+      expect(fresh.policy).toBeLessThan(original.hard);
+      expect(resumed.steps[0]?.approvals).toEqual([]);
+      expect(resumed.context["release"]).toBeUndefined();
+      cancelRun(run.id);
+      await waitForPipeline(() => resumed.status === "cancelled");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test("approval deadlines and votes survive pause without extending the deadline", async () => {
     const gate = approvalStep();
     if (gate.config.type === "approval") gate.config.config.timeout = 50;
