@@ -845,6 +845,14 @@ test("handoff HTTP acceptance verifies real context, transfers resources, and su
         assert.ok(Number.isFinite(Date.parse(body.data.deliveryReceipt.deliveredAt)));
         assert.match(body.data.deliveryReceipt.contextDigest, /^[a-f0-9]{64}$/);
         assert.ok(body.data.auditTrailCount >= 4);
+        const retry = await handoffs.request("/" + rows[0].id + "/accept", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ receivingAgentId: "receiver" }),
+        });
+        assert.equal(retry.status, 200);
+        assert.deepEqual((await retry.json()).data.deliveryReceipt, body.data.deliveryReceipt);
+        const afterRetry = await (await handoffs.request("/" + rows[0].id)).json();
+        assert.equal(afterRetry.data.auditTrailCount, body.data.auditTrailCount);
         assert.equal(sqlite.query("SELECT agent_id FROM file_reservations").get().agent_id, "receiver");
         const persisted = JSON.parse(sqlite.query("SELECT record_json FROM handoff_records WHERE id = ?").get(rows[0].id).record_json);
         const expectedCheckpointIds = [...persisted.request.resourceManifest.checkpoints.map(item => item.checkpointId),
@@ -884,6 +892,14 @@ test("handoff HTTP rejection offers a broadcast replacement that delivers verifi
     assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, "source");
     assert.deepEqual(await captureAgentCheckpointState("alternate", { requireDriverCheckpoint: true }), before);
     assert.equal((await getAgent("source")).state, "idle");
+    const invalid = await fixture.accept(replacementId, "unmanaged-agent");
+    assert.equal(invalid.status, 409);
+    const stillPending = await fixture.inspect(replacementId);
+    assert.equal(stillPending.phase, "pending");
+    assert.equal(stillPending.auditTrailCount, pending.auditTrailCount);
+    assert.equal(fixture.getHandoff(replacementId).acknowledgment, undefined);
+    assert.equal(fixture.getHandoff(replacementId).deliveryReceipt, undefined);
+    assert.equal((await fixture.getReservation(fixture.reservation.id)).agentId, "source");
     const accepted = await fixture.accept(replacementId, "alternate");
     const body = await accepted.json();
     assert.equal(accepted.status, 200, JSON.stringify(body));
@@ -903,7 +919,12 @@ test("handoff HTTP rejection offers a broadcast replacement that delivers verifi
     assert.equal(original.phase, "rejected");
     assert.equal(original.acknowledgment.rejectionReason, "At capacity");
     assert.equal(original.fallback.handoffId, replacementId);
-    assert.equal((await fixture.accept(replacementId, "alternate")).status, 409);
+    const duplicate = await fixture.accept(replacementId, "alternate");
+    assert.equal(duplicate.status, 200);
+    assert.deepEqual((await duplicate.json()).data.deliveryReceipt, body.data.deliveryReceipt);
+    const wrongReceiver = await fixture.accept(replacementId, "receiver");
+    assert.equal(wrongReceiver.status, 409);
+    assert.equal((await wrongReceiver.json()).error.details.deliveryReceipt, undefined);
     assert.deepEqual(await captureAgentCheckpointState("alternate", { requireDriverCheckpoint: true }), after);
     assert.equal(sqlite.query("SELECT COUNT(*) AS count FROM handoff_records").get().count, 2);
   `);

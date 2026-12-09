@@ -779,40 +779,70 @@ export interface DeliveredHandoffResult extends RespondHandoffResult {
   rollbackFailures?: string[];
 }
 
+function hasVerifiedDelivery(
+  record: HandoffRecord,
+  receiverId: string,
+  receipt: HandoffDeliveryReceipt | undefined,
+): receipt is HandoffDeliveryReceipt {
+  return (
+    receipt?.status === "verified" &&
+    receipt.handoffId === record.id &&
+    receipt.sourceAgentId === record.request.sourceAgentId &&
+    receipt.targetAgentId === receiverId &&
+    !!receipt.safetyCheckpointId &&
+    !!receipt.deliveredAt &&
+    /^[a-f0-9]{64}$/.test(receipt.contextDigest)
+  );
+}
+
 /** Accept, transfer owned resources, and verify live context under both agent leases. */
 export async function acceptAndDeliverHandoff(
   params: Parameters<typeof acceptHandoff>[0],
 ): Promise<DeliveredHandoffResult> {
-  let accepted: RespondHandoffResult;
-  try {
-    accepted = await acceptHandoff(params);
-  } catch (error) {
-    if (
-      !(error instanceof AgentError) ||
-      error.code !== "HANDOFF_STATE_CONFLICT"
-    )
-      throw error;
-    const current = getHandoff(params.handoffId);
+  const handoff = getHandoff(params.handoffId);
+  if (!handoff) {
     return {
       success: false,
       handoffId: params.handoffId,
-      phase: current?.phase ?? "cancelled",
-      error: error.message,
-      code: error.code,
-      ...(current?.deliveryReceipt && {
-        deliveryReceipt: current.deliveryReceipt,
-      }),
-    };
-  }
-  if (!accepted.success) {
-    const receipt = getHandoff(params.handoffId)?.deliveryReceipt;
-    return {
-      ...accepted,
+      phase: "cancelled",
       code: "HANDOFF_ACCEPT_FAILED",
-      ...(receipt && { deliveryReceipt: receipt }),
+      error: "Handoff not found",
     };
   }
-  const handoff = getHandoff(params.handoffId)!;
+  const receipt = handoff.deliveryReceipt;
+  if (
+    handoff.phase === "complete" &&
+    !handoff.error &&
+    handoff.acknowledgment?.receivingAgentId === params.receivingAgentId &&
+    hasVerifiedDelivery(handoff, params.receivingAgentId, receipt)
+  ) {
+    return {
+      success: true,
+      handoffId: handoff.id,
+      phase: handoff.phase,
+      deliveryReceipt: receipt,
+    };
+  }
+
+  // An open offer belongs to nobody until a compatible receiver has passed
+  // live preflight under both leases. Named receivers retain their configured
+  // failure/fallback behavior when unavailable.
+  const claimAfterPreflight =
+    handoff.phase === "pending" &&
+    handoff.request.targetAgentId === null &&
+    handoff.request.sourceAgentId !== params.receivingAgentId &&
+    Date.now() < handoff.request.expiresAt.getTime();
+  let receiverClaimed = false;
+  const claimReceiver = async () => {
+    const accepted = await acceptHandoff(params);
+    if (!accepted.success) {
+      throw new AgentError(
+        "HANDOFF_ACCEPT_FAILED",
+        accepted.error ?? "Handoff could not be accepted",
+      );
+    }
+    receiverClaimed = true;
+  };
   const request = structuredClone(handoff.request);
   let completionCommitted = false;
   let rollbackFailures: string[] = [];
@@ -820,18 +850,24 @@ export async function acceptAndDeliverHandoff(
     const current = getHandoff(handoff.id);
     return (
       !!current &&
-      handoffOwners.get(handoff.id)?.id === executor.id &&
       current.request.sourceAgentId === request.sourceAgentId &&
       current.request.projectId === request.projectId &&
-      current.acknowledgment?.receivingAgentId === params.receivingAgentId &&
       JSON.stringify(current.request.context) ===
         JSON.stringify(request.context) &&
-      ((current.phase === "transfer" &&
-        Date.now() < current.request.expiresAt.getTime()) ||
-        (completionCommitted && current.phase === "complete"))
+      (receiverClaimed
+        ? handoffOwners.get(handoff.id)?.id === executor.id &&
+          current.acknowledgment?.receivingAgentId === params.receivingAgentId &&
+          ((current.phase === "transfer" &&
+            Date.now() < current.request.expiresAt.getTime()) ||
+            (completionCommitted && current.phase === "complete"))
+        : claimAfterPreflight &&
+          current.phase === "pending" &&
+          current.request.targetAgentId === null &&
+          Date.now() < current.request.expiresAt.getTime())
     );
   };
   const recordReceipt = (receipt: HandoffDeliveryReceipt) => {
+    if (!receiverClaimed) return;
     const current = getHandoff(handoff.id);
     if (!current)
       throw new AgentError(
@@ -843,6 +879,7 @@ export async function acceptAndDeliverHandoff(
     persistHandoff(current);
   };
   try {
+    if (!claimAfterPreflight) await claimReceiver();
     await withManagedHandoff(
       {
         handoffId: handoff.id,
@@ -851,6 +888,7 @@ export async function acceptAndDeliverHandoff(
         projectId: request.projectId,
         context: request.context,
         canProceed,
+        ...(claimAfterPreflight && { claimReceiver }),
         onDeliveryReceipt: recordReceipt,
       },
       async (controls) => {
@@ -954,6 +992,19 @@ export async function acceptAndDeliverHandoff(
       }),
     };
   } catch (error) {
+    if (!receiverClaimed) {
+      if (!(error instanceof AgentError)) throw error;
+      const current = getHandoff(handoff.id);
+      return {
+        success: false,
+        handoffId: handoff.id,
+        phase: current?.phase ?? "cancelled",
+        code: error.code,
+        error: error.message,
+        ...(current?.acknowledgment?.receivingAgentId === params.receivingAgentId &&
+          current.deliveryReceipt && { deliveryReceipt: current.deliveryReceipt }),
+      };
+    }
     const receipt =
       error instanceof ManagedHandoffDeliveryError
         ? error.deliveryReceipt
@@ -1511,17 +1562,7 @@ export async function completeHandoff(params: {
     };
   }
 
-  const receipt = record.deliveryReceipt;
-  if (
-    !receipt ||
-    receipt.status !== "verified" ||
-    receipt.handoffId !== record.id ||
-    receipt.sourceAgentId !== record.request.sourceAgentId ||
-    receipt.targetAgentId !== receivingAgentId ||
-    !receipt.safetyCheckpointId ||
-    !receipt.deliveredAt ||
-    !/^[a-f0-9]{64}$/.test(receipt.contextDigest)
-  ) {
+  if (!hasVerifiedDelivery(record, receivingAgentId, record.deliveryReceipt)) {
     return {
       success: false,
       handoffId: params.handoffId,

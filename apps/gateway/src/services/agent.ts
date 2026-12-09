@@ -2257,6 +2257,8 @@ export async function withManagedHandoff<T>(
     context: HandoffContext;
     /** Synchronous authorization/expiry check before every live mutation. */
     canProceed?: () => boolean;
+    /** Claim an open offer after live checks and before any handoff mutation. */
+    claimReceiver?: () => Promise<void>;
     /** Persist each receipt before mutation, including uncertain import intent. */
     onDeliveryReceipt?: (receipt: HandoffDeliveryReceipt) => void;
   },
@@ -2418,6 +2420,11 @@ export async function withManagedHandoff<T>(
               "HANDOFF_CONTEXT_TOO_LARGE",
               "The complete handoff cannot fit in the receiving agent's context window",
             );
+          }
+          if (params.claimReceiver) {
+            await params.claimReceiver();
+            assertCurrent();
+            recordReceipt();
           }
           const safety = await createCheckpoint(targetAgentId, targetBefore, {
             description: `Before accepting handoff ${handoffId}`,
