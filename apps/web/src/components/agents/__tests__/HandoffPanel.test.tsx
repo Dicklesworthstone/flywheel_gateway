@@ -111,6 +111,7 @@ function response(data: unknown, status = 200) {
 interface RecordedRequest {
   path: string;
   method: string;
+  search?: string;
   body?: Record<string, unknown>;
 }
 
@@ -122,6 +123,7 @@ function server(
     uncertain?: boolean;
     createError?: string;
     manifest?: HandoffResourceManifest;
+    preview?: () => HandoffResourceManifest | Error;
     contextError?: string;
   } = {},
 ) {
@@ -140,7 +142,12 @@ function server(
       const body = init?.body
         ? (JSON.parse(String(init.body)) as Record<string, unknown>)
         : undefined;
-      requests.push({ path, method, ...(body && { body }) });
+      requests.push({
+        path,
+        method,
+        ...(path === "/api/handoffs/resources" && { search: url.search }),
+        ...(body && { body }),
+      });
       if (path.startsWith("/api/agents/")) {
         const agent = participants.find(
           (item) =>
@@ -153,6 +160,15 @@ function server(
               { error: { message: "Agent unavailable" } },
               { status: 404 },
             );
+      }
+      if (method === "GET" && path === "/api/handoffs/resources") {
+        const result = options.preview?.();
+        if (!result || result instanceof Error)
+          return Response.json(
+            { error: { message: result?.message ?? "Preview unavailable" } },
+            { status: 503 },
+          );
+        return response(result);
       }
       if (method === "GET" && path.startsWith("/api/handoffs/source/")) {
         const id = decodeURIComponent(
@@ -284,15 +300,17 @@ function renderPanel(participants: HandoffAgent[], agentId = "source") {
     },
   });
   clients.add(client);
-  return render(
+  const panel = (id: string) => (
     <QueryClientProvider client={client}>
       <HandoffPanel
-        agentId={agentId}
+        agentId={id}
         agents={participants}
         onInspectAgent={() => {}}
       />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(panel(agentId));
+  return { ...view, selectAgent: (id: string) => view.rerender(panel(id)) };
 }
 
 beforeEach(() => {
@@ -381,6 +399,8 @@ describe("Agent handoff workflow", () => {
     );
     const created = api.requests.find((request) => request.method === "POST");
     expect(created?.path).toBe("/api/handoffs");
+    expect(created?.body).not.toHaveProperty("reservationsToTransfer");
+    expect(created?.body).not.toHaveProperty("checkpointsToTransfer");
     expect(created?.body).toMatchObject({
       sourceAgentId: "source",
       targetAgentId: "receiver",
@@ -768,6 +788,197 @@ describe("Agent handoff workflow", () => {
     ).toHaveLength(1);
   });
 
+  test("offers only selected source reservations and checkpoints", async () => {
+    const manifest: HandoffResourceManifest = {
+      fileReservations: [
+        {
+          reservationId: "source-lock",
+          patterns: ["api/**"],
+          mode: "exclusive",
+          expiresAt: new Date().toISOString(),
+        },
+        {
+          reservationId: "other-lock",
+          patterns: ["web/**"],
+          mode: "shared",
+          expiresAt: new Date().toISOString(),
+        },
+      ],
+      checkpoints: [
+        {
+          checkpointId: "saved-context",
+          description: "Recovered session",
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      pendingMessages: [],
+      activeSubscriptions: [],
+    };
+    const api = server({ preview: () => manifest });
+    const view = renderPanel(api.participants);
+    await view.findByRole("option", { name: "receiver (sdk, idle)" });
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Task to continue"), {
+      target: { value: "Continue selected work" },
+    });
+    expect(
+      api.requests.some((item) => item.path === "/api/handoffs/resources"),
+    ).toBe(false);
+    fireEvent.change(view.getByLabelText("Resources to offer"), {
+      target: { value: "selected" },
+    });
+    const submit = view.getByRole("button", {
+      name: "Request handoff",
+    }) as HTMLButtonElement;
+    const chosen = await view.findByRole("checkbox", { name: /source-lock/ });
+    const previewQuery = new URLSearchParams(
+      api.requests.find((item) => item.path === "/api/handoffs/resources")
+        ?.search,
+    );
+    expect(previewQuery.get("projectId")).toBe("workspace-a");
+    expect(previewQuery.get("sourceAgentId")).toBe("source");
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(chosen);
+    fireEvent.click(view.getByRole("checkbox", { name: /saved-context/ }));
+    expect(api.requests.some((item) => item.method === "POST")).toBe(false);
+    fireEvent.click(submit);
+    await view.findByText(/Handoff requested\./);
+    expect(
+      api.requests.find((item) => item.method === "POST")?.body,
+    ).toMatchObject({
+      reservationsToTransfer: ["source-lock"],
+      checkpointsToTransfer: ["saved-context"],
+    });
+  });
+
+  test("sends an explicit empty selection for a context-only request", async () => {
+    const api = server();
+    const view = renderPanel(api.participants);
+    await view.findByRole("option", { name: "receiver (sdk, idle)" });
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Task to continue"), {
+      target: { value: "Share just the context" },
+    });
+    fireEvent.change(view.getByLabelText("Resources to offer"), {
+      target: { value: "none" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "Request handoff" }));
+    await view.findByText(/Handoff requested\./);
+    expect(
+      api.requests.find((item) => item.method === "POST")?.body,
+    ).toMatchObject({
+      reservationsToTransfer: [],
+      checkpointsToTransfer: [],
+    });
+    expect(
+      api.requests.some((item) => item.path === "/api/handoffs/resources"),
+    ).toBe(false);
+  });
+
+  test("drops the previous source's selections and receiver when changing agents", async () => {
+    const api = server({
+      preview: () => ({
+        fileReservations: [],
+        checkpoints: [
+          {
+            checkpointId: "first-only",
+            description: "First agent",
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        activeSubscriptions: [],
+        pendingMessages: [],
+      }),
+    });
+    const view = renderPanel(api.participants);
+    await view.findByRole("option", { name: "receiver (sdk, idle)" });
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Resources to offer"), {
+      target: { value: "selected" },
+    });
+    fireEvent.click(await view.findByRole("checkbox", { name: /first-only/ }));
+    view.selectAgent("receiver");
+    await view.findByRole("option", { name: "source (sdk, idle)" });
+    expect(
+      (view.getByLabelText("Resources to offer") as HTMLSelectElement).value,
+    ).toBe("all");
+    expect(
+      (view.getByLabelText("Receiving agent") as HTMLSelectElement).value,
+    ).toBe("");
+    expect(view.queryByRole("checkbox", { name: /first-only/ })).toBeNull();
+    expect(api.requests.some((request) => request.method === "POST")).toBe(
+      false,
+    );
+  });
+
+  test("blocks stale selections after a failed preview and a change of ownership", async () => {
+    const manifest: HandoffResourceManifest = {
+      fileReservations: [],
+      checkpoints: [
+        {
+          checkpointId: "old-checkpoint",
+          description: "Original owner",
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      pendingMessages: [],
+      activeSubscriptions: [],
+    };
+    let unavailable = false;
+    const api = server({
+      preview: () => (unavailable ? Error("Preview disconnected") : manifest),
+    });
+    const view = renderPanel(api.participants);
+    await view.findByRole("option", { name: "receiver (sdk, idle)" });
+    fireEvent.change(view.getByLabelText("Receiving agent"), {
+      target: { value: "receiver" },
+    });
+    fireEvent.change(view.getByLabelText("Task to continue"), {
+      target: { value: "Retain chosen checkpoint" },
+    });
+    fireEvent.change(view.getByLabelText("Resources to offer"), {
+      target: { value: "selected" },
+    });
+    fireEvent.click(
+      await view.findByRole("checkbox", { name: /old-checkpoint/ }),
+    );
+    const submit = view.getByRole("button", {
+      name: "Request handoff",
+    }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(false);
+    unavailable = true;
+    fireEvent.click(
+      view.getByRole("button", { name: "Reload source resources" }),
+    );
+    await view.findByText("Preview disconnected");
+    expect(submit.disabled).toBe(true);
+    unavailable = false;
+    manifest.checkpoints = [];
+    fireEvent.click(
+      view.getByRole("button", { name: "Reload source resources" }),
+    );
+    await view.findByText(
+      /Selected resources are no longer available: old-checkpoint/,
+    );
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(
+      view.getByRole("button", { name: "Remove unavailable selections" }),
+    );
+    expect(
+      view.queryByText(/Selected resources are no longer available/),
+    ).toBeNull();
+    expect(submit.disabled).toBe(true);
+    expect(api.requests.some((request) => request.method === "POST")).toBe(
+      false,
+    );
+  });
+
   test("sends partial resource transfer only after the source opts in", async () => {
     const api = server();
     const view = renderPanel(api.participants);
@@ -778,7 +989,9 @@ describe("Agent handoff workflow", () => {
     fireEvent.change(view.getByLabelText("Task to continue"), {
       target: { value: "Continue with available checkpoints" },
     });
-    const partial = view.getByLabelText("Allow partial resource transfer") as HTMLInputElement;
+    const partial = view.getByLabelText(
+      "Allow partial resource transfer",
+    ) as HTMLInputElement;
     expect(partial.checked).toBe(false);
     fireEvent.click(partial);
     fireEvent.click(view.getByRole("button", { name: "Request handoff" }));
@@ -807,9 +1020,15 @@ describe("Agent handoff workflow", () => {
       },
     };
     fireEvent.click(view.getByRole("button", { name: "Refresh handoffs" }));
-    const report = within(await view.findByRole("region", { name: "Partial resource transfer" }));
-    expect(report.getByText("file-lock").closest("li")?.textContent).toContain("Transferred");
-    expect(report.getByText("checkpoint-skipped").closest("li")?.textContent).toContain("Checkpoint retained by source");
+    const report = within(
+      await view.findByRole("region", { name: "Partial resource transfer" }),
+    );
+    expect(report.getByText("file-lock").closest("li")?.textContent).toContain(
+      "Transferred",
+    );
+    expect(
+      report.getByText("checkpoint-skipped").closest("li")?.textContent,
+    ).toContain("Checkpoint retained by source");
     expect(view.getByText("Context delivery verified")).toBeDefined();
   });
 
@@ -817,36 +1036,55 @@ describe("Agent handoff workflow", () => {
     const api = server({
       records: [handoff()],
       manifest: {
-        fileReservations: [{
-          reservationId: "reservation-a",
-          mode: "exclusive",
-          patterns: ["src/payment/**"],
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        }],
-        checkpoints: [{
-          checkpointId: "checkpoint-a",
-          description: "Before API refactor",
-          createdAt: new Date().toISOString(),
-        }],
+        fileReservations: [
+          {
+            reservationId: "reservation-a",
+            mode: "exclusive",
+            patterns: ["src/payment/**"],
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+        ],
+        checkpoints: [
+          {
+            checkpointId: "checkpoint-a",
+            description: "Before API refactor",
+            createdAt: new Date().toISOString(),
+          },
+        ],
         pendingMessages: [],
         activeSubscriptions: [],
       },
     });
     const view = renderPanel(api.participants, "receiver");
     fireEvent.click(await view.findByText("Requested resources (2)"));
-    expect(view.getByText("reservation-a").closest("li")?.textContent).toContain("exclusive");
-    expect(view.getByText("reservation-a").closest("li")?.textContent).toContain("src/payment/**");
-    expect(view.getByText("checkpoint-a").closest("li")?.textContent).toContain("Before API refactor");
-    expect(api.requests.some((request) => request.method === "POST")).toBe(false);
+    expect(
+      view.getByText("reservation-a").closest("li")?.textContent,
+    ).toContain("exclusive");
+    expect(
+      view.getByText("reservation-a").closest("li")?.textContent,
+    ).toContain("src/payment/**");
+    expect(view.getByText("checkpoint-a").closest("li")?.textContent).toContain(
+      "Before API refactor",
+    );
+    expect(api.requests.some((request) => request.method === "POST")).toBe(
+      false,
+    );
   });
 
   test("keeps acceptance unavailable when the request context cannot be read", async () => {
-    const api = server({ records: [handoff()], contextError: "Storage unavailable" });
+    const api = server({
+      records: [handoff()],
+      contextError: "Storage unavailable",
+    });
     const view = renderPanel(api.participants, "receiver");
     await view.findByText(/Could not load context: Storage unavailable/);
-    const accept = view.getByRole("button", { name: "Accept handoff" }) as HTMLButtonElement;
+    const accept = view.getByRole("button", {
+      name: "Accept handoff",
+    }) as HTMLButtonElement;
     expect(accept.disabled).toBe(true);
-    expect(api.requests.some((request) => request.method === "POST")).toBe(false);
+    expect(api.requests.some((request) => request.method === "POST")).toBe(
+      false,
+    );
   });
 
   test("shows individual outcomes for interrupted and legacy resource transfers", async () => {
@@ -858,18 +1096,29 @@ describe("Agent handoff workflow", () => {
       error: "Owner changed while returning the checkpoint",
     };
     const api = server({
-      records: [handoff({
-        phase: "failed",
-        deliveryReceipt: receipt(),
-        transferReceipts: [
-          { resourceId: "reservation-a", resourceType: "reservation", success: true, rolledBack: true },
-          interrupted,
-        ],
-      })],
+      records: [
+        handoff({
+          phase: "failed",
+          deliveryReceipt: receipt(),
+          transferReceipts: [
+            {
+              resourceId: "reservation-a",
+              resourceType: "reservation",
+              success: true,
+              rolledBack: true,
+            },
+            interrupted,
+          ],
+        }),
+      ],
     });
     const view = renderPanel(api.participants, "receiver");
-    const rows = within(await view.findByRole("region", { name: "Resource outcomes" }));
-    expect(rows.getByText("reservation-a").closest("li")?.textContent).toContain("Returned to source");
+    const rows = within(
+      await view.findByRole("region", { name: "Resource outcomes" }),
+    );
+    expect(
+      rows.getByText("reservation-a").closest("li")?.textContent,
+    ).toContain("Returned to source");
     const checkpoint = rows.getByText("checkpoint-b").closest("li");
     expect(checkpoint?.textContent).toContain("Ownership uncertain");
     expect(checkpoint?.textContent).toContain(interrupted.error);

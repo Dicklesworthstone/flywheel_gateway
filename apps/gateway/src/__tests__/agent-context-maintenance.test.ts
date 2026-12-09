@@ -1284,3 +1284,39 @@ test("handoff HTTP interrupted delivery retains uncertainty and refuses replay a
     },
   );
 });
+
+test.each(["selected lease", "context only"])(
+  "handoff HTTP preserves source resources outside the requested scope: %s",
+  async (scope) => {
+    await runContextScenario(`
+      await createHandoffTarget();
+      const fixture = await createHttpHandoffFixture();
+      const selected = ${JSON.stringify(scope)} === "selected lease";
+      const reservationIds = selected ? [fixture.reservation.id] : [];
+      const id = await fixture.create({
+        reservationsToTransfer: reservationIds,
+        checkpointsToTransfer: [],
+      });
+      const request = fixture.getHandoff(id).request;
+      assert.deepEqual(request.resourceManifest.checkpoints, []);
+      assert.deepEqual(
+        request.resourceManifest.fileReservations.map((item) => item.reservationId),
+        reservationIds,
+      );
+      const response = await fixture.accept(id);
+      const body = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(body));
+      const saved = fixture.getHandoff(id);
+      assert.equal(saved.phase, "complete");
+      assert.equal(saved.deliveryReceipt.status, "verified");
+      assert.equal(saved.acknowledgment.receivingAgentId, "receiver");
+      assert.equal(saved.acknowledgment.contextReceived.resourcesTransferred, reservationIds.length);
+      assert.equal(
+        (await fixture.getReservation(fixture.reservation.id)).agentId,
+        selected ? "receiver" : request.sourceAgentId,
+      );
+      assert.equal((await getCheckpoint(fixture.checkpoint.id)).agentId, request.sourceAgentId);
+    `);
+  },
+  30_000,
+);

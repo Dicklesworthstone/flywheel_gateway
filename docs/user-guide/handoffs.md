@@ -18,7 +18,7 @@ the workspace.
    workspace are excluded.
 3. Describe the task, conversation summary, next steps, and constraints. Set the
    reason, urgency, current phase, progress, and expiration as needed.
-4. Submit the request. The receiver must accept before the transfer begins.
+4. Choose **All source resources**, **Choose reservations and checkpoints**, or **Context only**. The picker shows the source's current reservations and checkpoints. Select the resources to offer, then submit the request. If ownership has changed, reload the list and review the selection. The receiver must accept before the transfer begins.
 
 Select the receiver to review an incoming request and its context. Expand **Requested resources** to inspect reservation IDs, file patterns, expiration times, and checkpoint descriptions before accepting. Accept it,
 reject it with a reason, or let the source cancel it. An unsuccessful action
@@ -70,6 +70,7 @@ When authentication is enabled, the handoff API requires an admin credential, ma
 
 | Operation | Endpoint |
 | --- | --- |
+| Preview source resources | `GET /handoffs/resources?sourceAgentId=…&projectId=…` |
 | Request a handoff | `POST /handoffs` |
 | Inspect its phase and receipt | `GET /handoffs/:handoffId` |
 | Review the packaged context | `GET /handoffs/:handoffId/context` |

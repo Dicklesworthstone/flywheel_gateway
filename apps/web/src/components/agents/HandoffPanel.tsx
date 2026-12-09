@@ -85,12 +85,22 @@ function transferOutcome(receipt: ResourceTransferReceipt): string {
   }
 }
 
-function RequestedResources({ manifest }: { manifest: HandoffResourceManifest }) {
-  const { fileReservations, checkpoints, pendingMessages, activeSubscriptions } =
-    manifest;
+function RequestedResources({
+  manifest,
+}: {
+  manifest: HandoffResourceManifest;
+}) {
+  const {
+    fileReservations,
+    checkpoints,
+    pendingMessages,
+    activeSubscriptions,
+  } = manifest;
   const total =
-    fileReservations.length + checkpoints.length +
-    pendingMessages.length + activeSubscriptions.length;
+    fileReservations.length +
+    checkpoints.length +
+    pendingMessages.length +
+    activeSubscriptions.length;
   if (!total) return <p>No resources requested for this handoff.</p>;
 
   return (
@@ -159,8 +169,8 @@ function DeliveryReceipt({
         </p>
       )}
       <p className="muted">
-        When recorded: source {receipt.sourcePaused ? "paused" : "not paused"} · Receiver{" "}
-        {receipt.targetPaused ? "paused" : "not paused"}
+        When recorded: source {receipt.sourcePaused ? "paused" : "not paused"} ·
+        Receiver {receipt.targetPaused ? "paused" : "not paused"}
         {receipt.deliveredAt ? ` · Verified ${time(receipt.deliveredAt)}` : ""}
       </p>
       {receipt.safetyCheckpointId && (
@@ -185,17 +195,52 @@ function DeliveryReceipt({
   );
 }
 
-export function HandoffPanel({
-  agentId,
-  agents,
-  onInspectAgent,
-}: {
+interface HandoffPanelProps {
   agentId: string;
   agents: HandoffAgentSummary[];
   onInspectAgent: (agentId: string) => void;
-}) {
+}
+
+export function HandoffPanel(props: HandoffPanelProps) {
+  return <AgentHandoffs key={props.agentId} {...props} />;
+}
+
+type ResourceMode = "all" | "selected" | "none";
+
+function AgentHandoffs({ agentId, agents, onInspectAgent }: HandoffPanelProps) {
+  const [resourceMode, setResourceMode] = useState<ResourceMode>("all");
+  const [reservationIds, setReservationIds] = useState<string[]>([]);
+  const [checkpointIds, setCheckpointIds] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const handoffs = useHandoffs(agentId, agents, selectedId);
+  const handoffs = useHandoffs(
+    agentId,
+    agents,
+    selectedId,
+    resourceMode === "selected",
+  );
+  const available = handoffs.resources.data;
+  const availableReservationIds = new Set(
+    available?.fileReservations.map((item) => item.reservationId),
+  );
+  const availableCheckpointIds = new Set(
+    available?.checkpoints.map((item) => item.checkpointId),
+  );
+  const staleReservationIds = reservationIds.filter(
+    (id) => !availableReservationIds.has(id),
+  );
+  const staleCheckpointIds = checkpointIds.filter(
+    (id) => !availableCheckpointIds.has(id),
+  );
+  const selectionReady =
+    resourceMode !== "selected" ||
+    Boolean(
+      available &&
+        !handoffs.resources.isError &&
+        !handoffs.resources.isFetching &&
+        (reservationIds.length || checkpointIds.length) &&
+        !staleReservationIds.length &&
+        !staleCheckpointIds.length,
+    );
   const [receiverId, setReceiverId] = useState("");
   const [task, setTask] = useState("");
   const [summary, setSummary] = useState("");
@@ -247,9 +292,10 @@ export function HandoffPanel({
   );
   const busy = handoffs.action.isPending;
   const detail = handoffs.detail.data;
-  const partial = detail?.acknowledgment?.status === "partial"
-    ? detail.acknowledgment.partialDetails
-    : undefined;
+  const partial =
+    detail?.acknowledgment?.status === "partial"
+      ? detail.acknowledgment.partialDetails
+      : undefined;
   const detailSource = participants.find(
     (agent) => agent.agentId === detail?.sourceAgentId,
   );
@@ -344,6 +390,14 @@ export function HandoffPanel({
       );
       return;
     }
+    if (!selectionReady) {
+      setActionError(
+        new Error(
+          "Review the selected resources before requesting the handoff.",
+        ),
+      );
+      return;
+    }
     if (!task.trim()) {
       setActionError(
         new Error(
@@ -381,6 +435,10 @@ export function HandoffPanel({
         targetAgentId: receiver.agentId,
         projectId: source.config.workspaceId,
         ...(beadId.trim() && { beadId: beadId.trim() }),
+        ...(resourceMode !== "all" && {
+          reservationsToTransfer: resourceMode === "none" ? [] : reservationIds,
+          checkpointsToTransfer: resourceMode === "none" ? [] : checkpointIds,
+        }),
         reason,
         urgency,
         context: {
@@ -404,7 +462,7 @@ export function HandoffPanel({
         },
         preferences: {
           requireAcknowledgment: true,
-          allowPartialTransfer,
+          allowPartialTransfer: resourceMode !== "none" && allowPartialTransfer,
           timeoutMs: Math.round(minutes * 60_000),
           fallbackBehavior,
         },
@@ -643,24 +701,149 @@ export function HandoffPanel({
                 : "Allow one replacement offer after rejection, expiry, or a fully reversed failed transfer. A receiver must accept the new offer. If it cannot complete, the gateway asks for operator review."}{" "}
               Uncertain delivery always requires review before continuing.
             </p>
-            <label>
-              <input
-                type="checkbox"
-                checked={allowPartialTransfer}
-                onChange={(event) => setAllowPartialTransfer(event.target.checked)}
-                aria-describedby="handoff-resource-policy"
-              />{" "}
-              Allow partial resource transfer
+            <label style={fieldStyle}>
+              Resources to offer
+              <select
+                value={resourceMode}
+                onChange={(event) =>
+                  setResourceMode(event.target.value as ResourceMode)
+                }
+              >
+                <option value="all">All source resources</option>
+                <option value="selected">
+                  Choose reservations and checkpoints
+                </option>
+                <option value="none">Context only</option>
+              </select>
             </label>
-            <p id="handoff-resource-policy" className="muted">
-              {allowPartialTransfer
-                ? "All file reservations must transfer together. The gateway may skip a checkpoint that remains with the source or an unsupported message or subscription. At least one requested resource must transfer for a partial handoff."
-                : "Every requested reservation and checkpoint must transfer before this handoff can complete."}
-            </p>
+            {resourceMode === "selected" && (
+              <fieldset>
+                <legend>Source resources</legend>
+                {handoffs.resources.isFetching && (
+                  <p role="status">Loading source resources…</p>
+                )}
+                {handoffs.resources.error && (
+                  <p role="alert">{handoffs.resources.error.message}</p>
+                )}
+                <button
+                  type="button"
+                  disabled={handoffs.resources.isFetching}
+                  onClick={() => void handoffs.resources.refetch()}
+                >
+                  Reload source resources
+                </button>
+                {available && !handoffs.resources.isError && (
+                  <>
+                    {available.fileReservations.map((item) => (
+                      <label
+                        key={item.reservationId}
+                        style={{ display: "block" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={reservationIds.includes(item.reservationId)}
+                          onChange={(event) =>
+                            setReservationIds(
+                              event.target.checked
+                                ? [...reservationIds, item.reservationId]
+                                : reservationIds.filter(
+                                    (id) => id !== item.reservationId,
+                                  ),
+                            )
+                          }
+                        />{" "}
+                        Reservation <code>{item.reservationId}</code> ·{" "}
+                        {item.patterns.join(", ")} · {item.mode}
+                      </label>
+                    ))}
+                    {available.checkpoints.map((item) => (
+                      <label
+                        key={item.checkpointId}
+                        style={{ display: "block" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checkpointIds.includes(item.checkpointId)}
+                          onChange={(event) =>
+                            setCheckpointIds(
+                              event.target.checked
+                                ? [...checkpointIds, item.checkpointId]
+                                : checkpointIds.filter(
+                                    (id) => id !== item.checkpointId,
+                                  ),
+                            )
+                          }
+                        />{" "}
+                        Checkpoint <code>{item.checkpointId}</code> ·{" "}
+                        {item.description}
+                      </label>
+                    ))}
+                    {!available.fileReservations.length &&
+                      !available.checkpoints.length && (
+                        <p>
+                          This agent has no reservations or checkpoints
+                          available. Choose Context only to hand off the task.
+                        </p>
+                      )}
+                    {(staleReservationIds.length > 0 ||
+                      staleCheckpointIds.length > 0) && (
+                      <div>
+                        <p role="alert">
+                          Selected resources are no longer available:{" "}
+                          {[...staleReservationIds, ...staleCheckpointIds].join(
+                            ", ",
+                          )}
+                          .
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReservationIds(
+                              reservationIds.filter((id) =>
+                                availableReservationIds.has(id),
+                              ),
+                            );
+                            setCheckpointIds(
+                              checkpointIds.filter((id) =>
+                                availableCheckpointIds.has(id),
+                              ),
+                            );
+                          }}
+                        >
+                          Remove unavailable selections
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </fieldset>
+            )}
+            {resourceMode === "none" ? (
+              <p>Only the task context will be offered to the receiver.</p>
+            ) : (
+              <>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={allowPartialTransfer}
+                    onChange={(event) =>
+                      setAllowPartialTransfer(event.target.checked)
+                    }
+                    aria-describedby="handoff-resource-policy"
+                  />{" "}
+                  Allow partial resource transfer
+                </label>
+                <p id="handoff-resource-policy" className="muted">
+                  {allowPartialTransfer
+                    ? "All file reservations must transfer together. The gateway may skip a checkpoint that remains with the source or an unsupported message or subscription. At least one requested resource must transfer for a partial handoff."
+                    : "Every requested reservation and checkpoint must transfer before this handoff can complete."}
+                </p>
+              </>
+            )}
             <button
               type="submit"
               className="primary-button"
-              disabled={!receiver || !task.trim()}
+              disabled={!receiver || !task.trim() || !selectionReady}
             >
               {busy ? "Submitting…" : "Request handoff"}
             </button>
@@ -884,7 +1067,9 @@ export function HandoffPanel({
                   </p>
                 )}
                 {handoffs.context.data?.resourceManifest ? (
-                  <RequestedResources manifest={handoffs.context.data.resourceManifest} />
+                  <RequestedResources
+                    manifest={handoffs.context.data.resourceManifest}
+                  />
                 ) : context && detail.phase === "pending" ? (
                   <p className="muted">Resource manifest unavailable.</p>
                 ) : null}
@@ -903,47 +1088,50 @@ export function HandoffPanel({
                     .
                   </p>
                 )}
-                {detail.transferReceipts && detail.transferReceipts.length > 0 && (
-                  <section aria-label="Resource outcomes">
-                    <h5>Resource outcomes</h5>
-                    <ul>
-                      {detail.transferReceipts.map((entry, index) => (
-                        <li key={`${entry.resourceType}:${entry.resourceId}:${index}`}>
-                          {entry.resourceType} <code>{entry.resourceId}</code> ·{" "}
-                          {transferOutcome(entry)}
-                          {entry.error && <div>{entry.error}</div>}
-                        </li>
-                      ))}
-                    </ul>
-                  </section>
-                )}
+                {detail.transferReceipts &&
+                  detail.transferReceipts.length > 0 && (
+                    <section aria-label="Resource outcomes">
+                      <h5>Resource outcomes</h5>
+                      <ul>
+                        {detail.transferReceipts.map((entry, index) => (
+                          <li
+                            key={`${entry.resourceType}:${entry.resourceId}:${index}`}
+                          >
+                            {entry.resourceType} <code>{entry.resourceId}</code>{" "}
+                            · {transferOutcome(entry)}
+                            {entry.error && <div>{entry.error}</div>}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
                 {detail.error && (
                   <p role="alert">
                     {detail.error.code}: {detail.error.message}
                   </p>
                 )}
                 {partial && (
-                    <section aria-label="Partial resource transfer">
-                      <h5>Partial resource transfer</h5>
-                      <p>
-                        Transferred {partial.accepted.length} ·{" "}
-                        Skipped {partial.rejected.length}
-                      </p>
-                      <ul>
-                        {partial.accepted.map((id) => (
-                          <li key={id}>Transferred <code>{id}</code></li>
-                        ))}
-                        {partial.rejected.map((id) => (
-                          <li key={id}>
-                            Skipped <code>{id}</code>
-                            {partial.reasons[id] && (
-                              <> · {partial.reasons[id]}</>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    </section>
-                  )}
+                  <section aria-label="Partial resource transfer">
+                    <h5>Partial resource transfer</h5>
+                    <p>
+                      Transferred {partial.accepted.length} · Skipped{" "}
+                      {partial.rejected.length}
+                    </p>
+                    <ul>
+                      {partial.accepted.map((id) => (
+                        <li key={id}>
+                          Transferred <code>{id}</code>
+                        </li>
+                      ))}
+                      {partial.rejected.map((id) => (
+                        <li key={id}>
+                          Skipped <code>{id}</code>
+                          {partial.reasons[id] && <> · {partial.reasons[id]}</>}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
                 {detail.acknowledgment?.rejectionReason && (
                   <p>
                     Rejection reason: {detail.acknowledgment.rejectionReason}
@@ -953,7 +1141,10 @@ export function HandoffPanel({
                   <p>Receiver notes: {detail.acknowledgment.receiverNotes}</p>
                 )}
                 {receipt ? (
-                  <DeliveryReceipt receipt={receipt} completed={detail.phase === "complete"} />
+                  <DeliveryReceipt
+                    receipt={receipt}
+                    completed={detail.phase === "complete"}
+                  />
                 ) : (
                   detail.phase === "complete" && (
                     <output>

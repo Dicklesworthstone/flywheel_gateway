@@ -27,7 +27,11 @@ import {
   buildContext,
   calculateContextSize,
 } from "../services/handoff-context.service";
-import { buildResourceManifest } from "../services/handoff-transfer.service";
+import {
+  buildSelectedResourceManifest,
+  HandoffResourceSelectionError,
+  previewHandoffResources,
+} from "../services/handoff-resource-selection.service";
 import {
   sendCreated,
   sendError,
@@ -242,12 +246,14 @@ const InitiateHandoffSchema = z.object({
   sourceAgentId: z.string().min(1),
   targetAgentId: z.string().min(1).nullable().optional(),
   projectId: z.string().min(1),
+  reservationsToTransfer: z.array(z.string().min(1)).optional(),
+  checkpointsToTransfer: z.array(z.string().min(1)).optional(),
   beadId: z.string().optional(),
   reason: HandoffReasonSchema,
   urgency: HandoffUrgencySchema.optional(),
   context: HandoffContextSchema,
   preferences: HandoffPreferencesSchema.optional(),
-});
+}).strict();
 
 const AcceptHandoffSchema = z.object({
   receivingAgentId: z.string().min(1),
@@ -361,9 +367,10 @@ handoffs.post("/", async (c) => {
     }
 
     // Build resource manifest
-    const resourceManifest = await buildResourceManifest(
+    const resourceManifest = await buildSelectedResourceManifest(
       data.projectId,
       data.sourceAgentId,
+      data,
     );
 
     // Initiate the handoff
@@ -416,8 +423,31 @@ handoffs.post("/", async (c) => {
     if (error instanceof z.ZodError) {
       return sendValidationError(c, transformZodError(error));
     }
+    if (error instanceof HandoffResourceSelectionError) {
+      return sendError(c, error.code, error.message, error.code === "HANDOFF_DUPLICATE_RESOURCE" ? 400 : 409);
+    }
     log.error({ error }, "Failed to initiate handoff");
     return sendError(c, "INTERNAL_ERROR", "Failed to initiate handoff", 500);
+  }
+});
+
+/** Preview source-owned inventory before choosing the scope of a handoff. */
+handoffs.get("/resources", async (c) => {
+  const query = z.object({
+    projectId: z.string().min(1),
+    sourceAgentId: z.string().min(1),
+  }).safeParse(c.req.query());
+  if (!query.success) return sendValidationError(c, transformZodError(query.error));
+  try {
+    const { fileReservations, checkpoints } = await previewHandoffResources(
+      query.data.projectId,
+      query.data.sourceAgentId,
+    );
+    return sendResource(c, "handoff_resources", { fileReservations, checkpoints });
+  } catch (error) {
+    if (error instanceof HandoffResourceSelectionError) return sendError(c, error.code, error.message, 409);
+    getLogger().error({ error }, "Failed to read handoff resource inventory");
+    return sendError(c, "INTERNAL_ERROR", "Failed to read handoff resource inventory", 500);
   }
 });
 

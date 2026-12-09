@@ -97,6 +97,8 @@ export interface HandoffDetail extends HandoffSummary {
 }
 
 export interface CreateHandoffInput {
+  reservationsToTransfer?: string[];
+  checkpointsToTransfer?: string[];
   sourceAgentId: string;
   targetAgentId: string;
   projectId: string;
@@ -185,6 +187,7 @@ export function useHandoffs(
   agentId: string,
   agents: HandoffAgentSummary[],
   selectedHandoffId: string | null,
+  previewResources = false,
 ) {
   const queryClient = useQueryClient();
   const mockMode = useUiStore((state) => state.mockMode);
@@ -260,6 +263,28 @@ export function useHandoffs(
     (agent) => agent.agentId === agentId,
   );
   const workspaceId = source?.config.workspaceId;
+  const resources = useQuery({
+    queryKey: ["handoffs", "resources", agentId, workspaceId],
+    enabled: enabled && previewResources && Boolean(workspaceId),
+    retry: false,
+    queryFn: async ({ signal }) => {
+      if (!workspaceId) throw new Error("The source workspace is unavailable.");
+      const query = new URLSearchParams({
+        sourceAgentId: agentId,
+        projectId: workspaceId,
+      });
+      const manifest = await request<
+        Pick<HandoffResourceManifest, "fileReservations" | "checkpoints">
+      >(`handoffs/resources?${query}`, { signal });
+      if (
+        !Array.isArray(manifest?.fileReservations) ||
+        !Array.isArray(manifest?.checkpoints)
+      ) {
+        throw new Error("The gateway returned an incomplete resource preview.");
+      }
+      return manifest;
+    },
+  });
   const history = useQuery({
     queryKey: ["handoffs", "history", agentId, workspaceId ?? ""],
     enabled,
@@ -319,10 +344,9 @@ export function useHandoffs(
         context: HandoffContext;
         sizeBytes: number;
         resourceManifest?: HandoffResourceManifest;
-      }>(
-        `handoffs/${encodeURIComponent(selectedHandoffId!)}/context`,
-        { signal },
-      ),
+      }>(`handoffs/${encodeURIComponent(selectedHandoffId!)}/context`, {
+        signal,
+      }),
   });
 
   const refresh = useCallback(async () => {
@@ -390,6 +414,7 @@ export function useHandoffs(
   return {
     mockMode,
     participants,
+    resources,
     source,
     history,
     detail,
