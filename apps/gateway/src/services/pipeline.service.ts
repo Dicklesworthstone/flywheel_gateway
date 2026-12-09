@@ -314,7 +314,15 @@ type ExecuteSteps = (
 ) => Promise<void>;
 
 interface RunExecutionState {
-  approvals: Record<string, { records: ApprovalRecord[]; deadline?: number }>;
+  approvals: Record<
+    string,
+    {
+      records: ApprovalRecord[];
+      deadline?: number;
+      invocationKey?: string;
+      stepDeadline?: number;
+    }
+  >;
   tree?: PipelineRunTree;
   agentTasks?: Record<string, AgentTaskJournal>;
   parallelFrames?: Record<string, ParallelExecutionFrame>;
@@ -4172,6 +4180,34 @@ async function executeParallel(
   }
 }
 
+/** Recover the hard step clock separately from the approval's timeout policy. */
+function restoredApprovalStepDeadline(
+  runId: string,
+  step: PipelineStep,
+  invocationKey: string,
+  state: RunExecutionState | undefined,
+): number | undefined {
+  if (step.config.type !== "approval" || step.timeout === undefined) return;
+  const admission = state?.approvals[step.id];
+  if (!admission) return;
+  if (admission.invocationKey !== undefined)
+    return admission.invocationKey === invocationKey
+      ? admission.stepDeadline
+      : undefined;
+
+  // Earlier gate receipts stored only the earlier of the hard and policy clocks.
+  const gate = readRunApprovalGates(runId).find(
+    (row) => row.step_id === step.id && row.invocation_key === invocationKey,
+  );
+  if (gate?.deadline == null) return;
+  if (admission.deadline === undefined || gate.deadline < admission.deadline)
+    return gate.deadline;
+  const policyTimeout = step.config.config.timeout;
+  if (policyTimeout !== undefined)
+    return admission.deadline - policyTimeout + step.timeout;
+  return gate.deadline;
+}
+
 /**
  * Execute an approval step.
  */
@@ -4180,6 +4216,7 @@ async function executeApproval(
   run: PipelineRun,
   config: ApprovalConfig,
   scope: StepExecutionScope,
+  stepDeadline: number | undefined,
   signal?: AbortSignal,
 ): Promise<{ approved: boolean; approvals: ApprovalRecord[] }> {
   const log = getLogger();
@@ -4214,6 +4251,9 @@ async function executeApproval(
     });
   }
   const checkpoint = state.approvals[stepId]!;
+  const invocationKey = JSON.stringify([...scope.path, stepId]);
+  checkpoint.invocationKey = invocationKey;
+  if (stepDeadline !== undefined) checkpoint.stepDeadline = stepDeadline;
   persistRunToDb(run);
   const effectiveDeadline = Math.min(
     checkpoint.deadline ?? Infinity,
@@ -4222,7 +4262,7 @@ async function executeApproval(
   const gate = openApprovalGate(
     runId,
     stepId,
-    JSON.stringify([...scope.path, stepId]),
+    invocationKey,
     [...approvers],
     minApprovals,
     Number.isFinite(effectiveDeadline) ? effectiveDeadline : undefined,
@@ -6653,7 +6693,12 @@ async function executeStep(
       ? (containerAdmission.deadline ?? undefined)
       : step.timeout === undefined
         ? undefined
-        : startTime + step.timeout;
+        : (restoredApprovalStepDeadline(
+            run.id,
+            step,
+            invocationKey,
+            checkpoint,
+          ) ?? startTime + step.timeout);
   if (
     checkpoint &&
     containerAdmission?.version === 2 &&
@@ -6825,6 +6870,7 @@ async function executeStep(
               Number.isFinite(inheritedDeadline)
                 ? { ...scope, deadline: inheritedDeadline }
                 : scope,
+              deadline,
               stepSignal,
             );
             if (!approval.approved) {
