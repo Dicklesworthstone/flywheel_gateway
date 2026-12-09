@@ -7416,6 +7416,67 @@ describe("Durable sub-pipeline recovery", () => {
     expect(childIds(child.id)).toEqual([childId]);
   });
 
+  for (const legacyReceipt of [false, true])
+    test(`resuming an expired parent step cannot continue past its admitted child (legacy=${legacyReceipt})`, async () => {
+      const directory = mkdtempSync(join(tmpdir(), "pipeline-expired-parent-"));
+      const marker = join(directory, "effect");
+      const child = gateChild(marker);
+      const parent = createPipeline(
+        executionPipeline([
+          { ...childStep(child.id), timeout: 30_000, continueOnFailure: true },
+          markerStep("after_expired_step"),
+        ]),
+      );
+      const run = await runPipeline(parent.id, { params: { item: "first" } });
+      await waitForPipeline(() => {
+        const id = childIds(child.id)[0];
+        return (
+          id !== undefined &&
+          Boolean(
+            getRun(id)?.steps.find((step) => step.id === "gate")
+              ?.approvalGateId,
+          )
+        );
+      });
+      const childId = childIds(child.id)[0]!;
+      const deadline = snapshot(run.id)["subPipelines"]['["child"]']!.deadline;
+      await pauseParent(run.id);
+      if (legacyReceipt) {
+        const parentState = snapshot(run.id);
+        const childState = snapshot(childId);
+        Reflect.deleteProperty(
+          parentState.subPipelines['["child"]']!,
+          "deadlineFromStep",
+        );
+        Reflect.deleteProperty(childState.parentInvocation, "deadlineFromStep");
+        const save = sqlite.query(
+          "UPDATE pipeline_run_snapshots SET execution_state = ? WHERE run_id = ?",
+        );
+        sqlite.transaction(() => {
+          save.run(JSON.stringify(parentState), run.id);
+          save.run(JSON.stringify(childState), childId);
+        })();
+      }
+      _evictPipelineCacheForTesting();
+      const realNow = Date.now.bind(Date);
+      const offset = deadline - realNow() + 10;
+      const clock = spyOn(Date, "now").mockImplementation(
+        () => realNow() + offset,
+      );
+      try {
+        const resumed = (await resumeRun(run.id))!;
+        await waitForPipeline(() => resumed.status !== "running");
+        expect(resumed.status).toBe("failed");
+        expect(resumed.error?.code).toBe("STEP_TIMEOUT");
+        expect(resumed.context["after_expired_step"]).toBeUndefined();
+        expect(getRun(childId)?.status).toBe("cancelled");
+        expect(childIds(child.id)).toEqual([childId]);
+        expect(readFileSync(marker, "utf8")).toBe("first|");
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
   test("an expired original deadline never resumes or replaces a paused child", async () => {
     const child = gateChild();
     const parent = createPipeline(executionPipeline([childStep(child.id, 80)]));

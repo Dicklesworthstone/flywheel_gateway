@@ -249,6 +249,8 @@ interface SubPipelineInvocation {
   startedAt: number;
   /** Includes any shorter enclosing deadline and never resets on Resume. */
   deadline: number;
+  /** A hard step deadline cannot be ignored by continueOnFailure. */
+  deadlineFromStep?: boolean;
   /** Immutable admission ancestry remains available after a detached root is deleted. */
   tree?: PipelineRunTree;
 }
@@ -2748,6 +2750,8 @@ function isSubPipelineInvocation(
     isLoopContext(invocation.inputs) &&
     isLoopContext(invocation.initialContext) &&
     typeof invocation.waitForCompletion === "boolean" &&
+    (invocation.deadlineFromStep === undefined ||
+      typeof invocation.deadlineFromStep === "boolean") &&
     Number.isSafeInteger(invocation.startedAt) &&
     invocation.startedAt > 0 &&
     Number.isSafeInteger(invocation.deadline) &&
@@ -6201,6 +6205,9 @@ async function executeSubPipeline(
           prepared.run,
         );
         prepared.executionState.tree = tree;
+        const childDeadline =
+          now.getTime() +
+          (config.waitForCompletion === false ? 300000 : timeout);
         const receipt: SubPipelineInvocation = {
           version: 1,
           parentRunId: parentRun.id,
@@ -6218,11 +6225,9 @@ async function executeSubPipeline(
           initialContext: JSON.parse(JSON.stringify(prepared.run.context)),
           waitForCompletion: config.waitForCompletion !== false,
           startedAt: now.getTime(),
-          deadline: Math.min(
-            now.getTime() +
-              (config.waitForCompletion === false ? 300000 : timeout),
-            scope.deadline ?? Infinity,
-          ),
+          deadline: Math.min(childDeadline, scope.deadline ?? Infinity),
+          deadlineFromStep:
+            scope.deadline !== undefined && scope.deadline <= childDeadline,
           tree: structuredClone(tree),
         };
         prepared.executionState.parentInvocation = structuredClone(receipt);
@@ -6242,12 +6247,29 @@ async function executeSubPipeline(
   }
   const receipt = invocation;
   const context = scope.context;
+  // Older receipts saved the minimum deadline without its source. A shortened
+  // wait or an equal explicit step budget identifies a hard deadline there.
+  const childBudget = receipt.waitForCompletion ? timeout : 300000;
+  const hardDeadline =
+    receipt.deadlineFromStep ??
+    (receipt.deadline < receipt.startedAt + childBudget ||
+      scope.deadline === receipt.deadline ||
+      (step.timeout !== undefined && step.timeout <= childBudget));
+  const enforceChildStepDeadline = () => {
+    if (hardDeadline && Date.now() >= receipt.deadline) {
+      throw new PipelineExecutionError(
+        "STEP_TIMEOUT",
+        `Step ${step.id} exceeded its admitted execution deadline`,
+      );
+    }
+  };
   let detached = false;
 
   try {
     // Cancellation can race child admission. A detached child is independent
     // only after its handoff succeeds, not merely because it was spawned.
     if (signal?.aborted) throw new Error("Sub-pipeline execution cancelled");
+    enforceChildStepDeadline();
     if (admittedChild) {
       // Synchronous admission can outlast the deadline before its timer runs.
       // The owned finally block settles a committed but never-started child.
@@ -6294,6 +6316,7 @@ async function executeSubPipeline(
     if (signal?.aborted) throw new Error("Sub-pipeline execution cancelled");
     if (config.waitForCompletion === false) {
       const { run, executionState } = readSubPipelineChild(receipt);
+      enforceChildStepDeadline();
       if (run.status === "paused" || executionState.cleanupError)
         throw subPipelineRecoveryError(
           "The admitted child has not started or still requires recovery; its handoff cannot be acknowledged.",
@@ -6328,6 +6351,7 @@ async function executeSubPipeline(
           throw subPipelineRecoveryError(
             "The child has no terminal cleanup receipt.",
           );
+        enforceChildStepDeadline();
         const result = {
           runId: currentRun.id,
           pipelineId: config.pipelineId,
@@ -6347,8 +6371,10 @@ async function executeSubPipeline(
         return result;
       }
       const remaining = receipt.deadline - Date.now();
-      if (remaining <= 0)
+      if (remaining <= 0) {
+        enforceChildStepDeadline();
         throw new Error(`Sub-pipeline timeout after ${timeout}ms`);
+      }
       await sleep(Math.min(100, remaining), signal);
     }
   } finally {
