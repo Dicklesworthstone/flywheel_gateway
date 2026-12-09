@@ -4,9 +4,11 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -124,11 +126,12 @@ describe("Protected instance database snapshots and staged recovery", () => {
       const app = new Hono();
       app.use("*", async (c, next) => { c.set("auth", { isAdmin: true }); await next(); });
       app.route("/instance-backups", instanceBackups);
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch });
       let ticks = 0;
       const timer = setInterval(() => ticks++, 1);
       async function post(path, body) {
         const previous = ticks;
-        const response = await app.request(path, {
+        const response = await fetch(new URL(path, server.url), {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
         });
         return { status: response.status, body: await response.json(), responsive: ticks > previous };
@@ -141,15 +144,20 @@ describe("Protected instance database snapshots and staged recovery", () => {
         sqlite.exec("UPDATE worker_probe SET value = 'after'");
         const stage = await post("/instance-backups/" + backup.body.data.id + "/restore", {});
         if (stage.status !== 200) throw new Error(JSON.stringify(stage));
+        const listing = await (await fetch(new URL("/instance-backups/staged?limit=1", server.url))).json();
+        const checked = await post("/instance-backups/staged/" + listing.data[0].stageId + "/verify", {});
+        if (checked.status !== 200) throw new Error(JSON.stringify(checked));
         const restored = new Database(stage.body.data.databasePath, { readonly: true });
         console.log(JSON.stringify({
           failed: [failed.status, failed.body.error.details.code], createResponsive: backup.responsive,
           stageResponsive: stage.responsive, original: sqlite.query("SELECT value FROM worker_probe").get().value,
           copy: restored.query("SELECT value FROM worker_probe").get().value,
           staged: stage.body.data.integrityVerified, activated: stage.body.data.activated,
+          summaryOnly: Object.keys(listing.data[0]).sort(), checkResponsive: checked.responsive,
+          recoveredInstructions: checked.body.data.startup.environment.DB_FILE_NAME === stage.body.data.databasePath,
         }));
         restored.close();
-      } finally { clearInterval(timer); }
+      } finally { clearInterval(timer); await server.stop(true); }
     `;
     const child = Bun.spawn([process.execPath, "--eval", program], {
       cwd: new URL("../..", import.meta.url).pathname,
@@ -179,8 +187,159 @@ describe("Protected instance database snapshots and staged recovery", () => {
       copy: "before",
       staged: true,
       activated: false,
+      summaryOnly: ["backupId", "createdAt", "stageId"],
+      checkResponsive: true,
+      recoveredInstructions: true,
     });
   }, 20_000);
+
+  test("reopens stages after restart, pages past interrupted copies, and verifies after original backup retirement", () => {
+    const { service, database, backupDirectory } = fixture();
+    expect(service.listStages(1)).toEqual({ items: [], hasMore: false });
+    const backup = service.create({ scope: "instance" });
+    const first = service.stage(backup.id);
+    const second = service.stage(backup.id);
+    const ids = [first.stageId, second.stageId].sort().reverse();
+    const root = join(backupDirectory, "staged");
+    mkdirSync(join(root, "stage_7ZZZZZZZZZZZZZZZZZZZZZZZZZ"), { mode: 0o700 });
+    const restarted = new InstanceBackupService({
+      database,
+      directory: backupDirectory,
+    });
+    const page = restarted.listStages(1);
+    expect(page.items.map((item) => item.stageId)).toEqual([ids[0]!]);
+    expect(page.hasMore).toBe(true);
+    // A keyset cursor remains valid after its boundary directory disappears.
+    renameSync(join(root, ids[0]!), join(root, "offline-copy"));
+    const next = restarted.listStages(1, page.nextCursor);
+    expect(next).toEqual({
+      items: [
+        {
+          stageId: ids[1],
+          backupId: backup.id,
+          createdAt: (first.stageId === ids[1] ? first : second).createdAt,
+        },
+      ],
+      hasMore: false,
+    });
+    renameSync(
+      join(backupDirectory, backup.id),
+      join(backupDirectory, "retired-original"),
+    );
+    const expected = first.stageId === ids[1] ? first : second;
+    expect(restarted.verifyStage(expected.stageId)).toEqual(expected);
+    // Older manifests have fewer instructions. Never execute or return
+    // arbitrary instructions read from a writable filesystem.
+    const manifest = join(dirname(expected.databasePath), "manifest.json");
+    const old = JSON.parse(readFileSync(manifest, "utf8"));
+    old.quarantine.instructions = [
+      old.quarantine.instructions[0],
+      "untrusted instruction",
+    ];
+    old.startup.instructions = ["untrusted startup instruction"];
+    writeFileSync(manifest, JSON.stringify(old));
+    const verified = restarted.verifyStage(expected.stageId);
+    expect(verified.quarantine.instructions).toEqual([
+      expected.quarantine.instructions[0]!,
+    ]);
+    expect(verified.startup.instructions.join(" ")).not.toContain("untrusted");
+    expect(verified.startup.environment).toEqual(expected.startup.environment);
+  });
+
+  test("stage verification rejects active databases, altered copies, unsafe paths and unsafe startup configuration", () => {
+    const { service, backupDirectory } = fixture();
+    const backup = service.create({ scope: "instance" });
+    const stage = service.stage(backup.id);
+    const path = stage.databasePath;
+    const fd = new Database(path, { readonly: true });
+    const active = new InstanceBackupService({
+      database: fd,
+      directory: backupDirectory,
+    });
+    expect(() => active.verifyStage(stage.stageId)).toThrow(/running database/);
+    fd.close();
+    const manifest = join(dirname(path), "manifest.json");
+    const saved = readFileSync(manifest, "utf8");
+    const invalid = JSON.parse(saved);
+    invalid.startup.environment.DB_FILE_NAME = "/tmp/untrusted";
+    writeFileSync(manifest, JSON.stringify(invalid));
+    expect(() => service.verifyStage(stage.stageId)).toThrow(
+      /manifest or startup/,
+    );
+    writeFileSync(manifest, saved);
+    const edit = new Database(path);
+    edit.exec("UPDATE documents SET body = 'modified'");
+    edit.close();
+    expect(() => service.verifyStage(stage.stageId)).toThrow(
+      /published checksum/,
+    );
+    const wal = new Database(path);
+    wal.exec(
+      "PRAGMA journal_mode = WAL; BEGIN IMMEDIATE; UPDATE documents SET body = 'in progress'",
+    );
+    try {
+      expect(() => service.verifyStage(stage.stageId)).toThrow(
+        /WAL or journal/,
+      );
+    } finally {
+      wal.exec("ROLLBACK");
+      wal.close();
+    }
+    expect(() => service.verifyStage(stage.stageId)).toThrow(/WAL mode/);
+    renameSync(path, path + ".saved");
+    symlinkSync(path + ".saved", path);
+    expect(() => service.verifyStage(stage.stageId)).toThrow(/symbolic links/);
+    expect(() => service.verifyStage("../" + stage.stageId)).toThrow(
+      /Invalid staged recovery ID/,
+    );
+  });
+
+  test("stage inventory and verification enforce administrator access, cursor validation, and request shape", async () => {
+    process.env["GATEWAY_ADMIN_KEY"] = "stage-admin";
+    const path = "/instance-backups/staged";
+    const verify = path + "/stage_01ARZ3NDEKTSV4RRFFQ69G5FAV/verify";
+    const reader = createApp(false);
+    const admin = createApp(true);
+    expect((await reader.request(path)).status).toBe(403);
+    expect((await reader.request(verify, { method: "POST" })).status).toBe(403);
+    expect((await admin.request(path + "?limit=0")).status).toBe(400);
+    expect((await admin.request(path + "?startingAfter=foreign")).status).toBe(
+      400,
+    );
+    expect(
+      (
+        await admin.request(verify, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ databasePath: "/tmp/other" }),
+        })
+      ).status,
+    ).toBe(400);
+  });
+
+  test("reverification refuses incompatible schema and foreign-key corruption even with a matching staged checksum", () => {
+    const { service, database } = fixture();
+    const backup = service.create({ scope: "instance" });
+    const stage = service.stage(backup.id);
+    database.exec("CREATE TABLE schema_drift(id INTEGER PRIMARY KEY)");
+    expect(() => service.verifyStage(stage.stageId)).toThrow(
+      /schema or migration history/,
+    );
+    const copy = new Database(stage.databasePath);
+    copy.exec(
+      "PRAGMA foreign_keys = OFF; INSERT INTO revisions VALUES ('broken', 'absent', 'orphan')",
+    );
+    copy.close();
+    const file = join(dirname(stage.databasePath), "manifest.json");
+    const manifest = JSON.parse(readFileSync(file, "utf8"));
+    manifest.checksumSha256 = createHash("sha256")
+      .update(readFileSync(stage.databasePath))
+      .digest("hex");
+    writeFileSync(file, JSON.stringify(manifest));
+    expect(() => service.verifyStage(stage.stageId)).toThrow(
+      /foreign_key_check/,
+    );
+  });
 
   test("a restored gateway cannot accept a copied offer or broadcast replacement offers on startup", async () => {
     const { service, database, backupDirectory } = fixture();

@@ -321,19 +321,23 @@ export function quarantineStagedDatabase(
 
   return {
     quarantined,
-    instructions: [
-      "Stop the original gateway before starting a gateway with the staged DB_FILE_NAME.",
-      "Use the same external configuration and secret-provider keys needed to read the recovered data.",
-      "Start with RUNBOOK_AUTO_RECOVERY_ENABLED=false and NTM_ENABLED=false.",
-      "Jobs and pipeline runs are paused; review completed external effects before explicitly resuming or creating replacement work.",
-      "Restore agents explicitly from verified checkpoints; saved session IDs have been detached from external backends.",
-      "Review historical handoff receipts and actual resource owners before creating a fresh offer. Open offers, interrupted transfers and outstanding fallback decisions have been quarantined.",
-      "Review and re-enable pipeline triggers, schedules, runbooks, context automation, and alert channels individually.",
-      "Review the snapshot directory and available space before re-enabling scheduled instance snapshots.",
-      "Webhook subscriptions are disabled. Review receiver effects before re-enabling subscriptions or explicitly redriving quarantined dead-letter deliveries; delivery IDs are preserved for receiver deduplication.",
-      "Pending gateway event captures are quarantined. Review them through /events/capture before explicitly retrying or discarding them with an audit reason.",
-      "Pending authorizations have been invalidated. Obtain new approval for any operation that still needs to run.",
-      "This database recovery does not rewind repository files, external processes, provider usage, or external secret stores.",
-    ],
+    instructions: recoveryQuarantineInstructions(),
   };
+}
+
+export function recoveryQuarantineInstructions(): string[] {
+  return [
+    "Stop the original gateway before starting a gateway with the staged DB_FILE_NAME.",
+    "Use the same external configuration and secret-provider keys needed to read the recovered data.",
+    "Start with RUNBOOK_AUTO_RECOVERY_ENABLED=false and NTM_ENABLED=false.",
+    "Jobs and pipeline runs are paused; review completed external effects before explicitly resuming or creating replacement work.",
+    "Restore agents explicitly from verified checkpoints; saved session IDs have been detached from external backends.",
+    "Review historical handoff receipts and actual resource owners before creating a fresh offer. Open offers, interrupted transfers and outstanding fallback decisions have been quarantined.",
+    "Review and re-enable pipeline triggers, schedules, runbooks, context automation, and alert channels individually.",
+    "Review the snapshot directory and available space before re-enabling scheduled instance snapshots.",
+    "Webhook subscriptions are disabled. Review receiver effects before re-enabling subscriptions or explicitly redriving quarantined dead-letter deliveries; delivery IDs are preserved for receiver deduplication.",
+    "Pending gateway event captures are quarantined. Review them through /events/capture before explicitly retrying or discarding them with an audit reason.",
+    "Pending authorizations have been invalidated. Obtain new approval for any operation that still needs to run.",
+    "This database recovery does not rewind repository files, external processes, provider usage, or external secret stores.",
+  ];
 }

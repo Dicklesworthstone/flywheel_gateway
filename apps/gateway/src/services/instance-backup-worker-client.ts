@@ -5,6 +5,7 @@ import {
   InstanceBackupError,
   type InstanceBackupManifest,
   stageInstanceBackup,
+  verifyStagedRecovery,
   type StagedDatabaseRecovery,
 } from "./instance-backup.service";
 
@@ -13,10 +14,11 @@ type CreateRequest = {
   input: Parameters<typeof createInstanceBackup>[0];
 };
 type StageRequest = { operation: "stage"; backupId: string };
-type BackupRequest = CreateRequest | StageRequest;
+type VerifyRequest = { operation: "verify"; stageId: string };
+type BackupRequest = CreateRequest | StageRequest | VerifyRequest;
 type Completed =
   | { operation: "create"; result: InstanceBackupManifest }
-  | { operation: "stage"; result: StagedDatabaseRecovery };
+  | { operation: "stage" | "verify"; result: StagedDatabaseRecovery };
 type WorkerFailure = {
   operation: "error";
   code: InstanceBackupError["code"];
@@ -42,6 +44,11 @@ export function executeManualBackup(request: BackupRequest): Completed {
       return {
         operation: "stage",
         result: stageInstanceBackup(request.backupId),
+      };
+    case "verify":
+      return {
+        operation: "verify",
+        result: verifyStagedRecovery(request.stageId),
       };
   }
 }
@@ -113,7 +120,7 @@ export function runManualBackup(
   request: CreateRequest,
 ): Promise<InstanceBackupManifest>;
 export function runManualBackup(
-  request: StageRequest,
+  request: StageRequest | VerifyRequest,
 ): Promise<StagedDatabaseRecovery>;
 export async function runManualBackup(
   request: BackupRequest,

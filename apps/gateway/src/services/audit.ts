@@ -23,6 +23,7 @@ export type AuditAction =
   | "backup.create"
   | "backup.schedule"
   | "backup.stage"
+  | "backup.verify_stage"
   | "ws.replay"
   | "auth.login"
   | "auth.logout"

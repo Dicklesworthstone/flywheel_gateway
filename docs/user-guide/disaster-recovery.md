@@ -60,6 +60,10 @@ The response is a staged recovery:
 }
 ```
 
+After a lost response, browser reload or gateway restart, list staged recoveries with `GET /instance-backups/staged?limit=50`. The response contains stage IDs, source backup IDs and creation times, with `hasMore` and an optional `nextCursor`. Pass the cursor as `startingAfter` for the next page. This inventory reads the published stage manifests.
+
+Use `POST /instance-backups/staged/:stageId/verify` to retrieve the startup instructions again. Verification checks the prepared database against its own staged checksum, SQLite integrity and foreign keys, and the running gateway's schema and migration history. This also works after retirement of the original backup. A running database, WAL or journal, modified bytes, or an unsafe manifest prevents verification. Keep all processes stopped on the copy you intend to activate.
+
 Use the actual path and startup environment returned in `data.startup`. The example path above is illustrative.
 
 Before staging, the gateway verifies the snapshot's bytes, schema, migration history, integrity, and foreign keys. It requires the current database schema and migration history to match; automatic schema migration during recovery is not supported. Even lazily created extension tables can change the schema, so a schema mismatch needs investigation using the matching gateway/database version.

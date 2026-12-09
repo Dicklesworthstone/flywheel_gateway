@@ -30,7 +30,10 @@ import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
 import { z } from "zod";
 import { sqlite } from "../db";
-import { quarantineStagedDatabase } from "./backup-activation.service";
+import {
+  quarantineStagedDatabase,
+  recoveryQuarantineInstructions,
+} from "./backup-activation.service";
 import { withScheduledSnapshotReader } from "./instance-backup-schedule";
 
 export const CreateInstanceBackupSchema = z
@@ -42,6 +45,7 @@ export const CreateInstanceBackupSchema = z
 export const StageInstanceBackupSchema = z.object({}).strict();
 
 const BackupIdSchema = z.string().regex(/^bkp_[0-9A-HJKMNP-TV-Z]{26}$/);
+export const StageIdSchema = z.string().regex(/^stage_[0-9A-HJKMNP-TV-Z]{26}$/);
 const ChecksumSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const ManifestSchema = z
   .object({
@@ -94,6 +98,57 @@ export interface StagedDatabaseRecovery {
   };
 }
 
+export type StagedRecoverySummary = Pick<
+  StagedDatabaseRecovery,
+  "stageId" | "backupId" | "createdAt"
+>;
+const StageManifestSchema = z.object({
+  stageId: StageIdSchema,
+  backupId: BackupIdSchema,
+  status: z.literal("staged"),
+  activated: z.literal(false),
+  integrityVerified: z.literal(true),
+  databasePath: z.string(),
+  checksumSha256: ChecksumSchema,
+  createdAt: z.string().datetime(),
+  quarantine: z.object({
+    quarantined: z.record(z.string(), z.number().int().nonnegative()),
+    instructions: z.array(z.string()),
+  }),
+  startup: z.object({
+    environment: z
+      .object({
+        DB_FILE_NAME: z.string(),
+        DB_AUTO_MIGRATE: z.literal("false"),
+        RUNBOOK_AUTO_RECOVERY_ENABLED: z.literal("false"),
+        NTM_ENABLED: z.literal("false"),
+      })
+      .strict(),
+    instructions: z.array(z.string()),
+  }),
+});
+
+function stagedStartup(
+  databasePath: string,
+  quarantineInstructions: string[],
+): StagedDatabaseRecovery["startup"] {
+  return {
+    environment: {
+      DB_FILE_NAME: databasePath,
+      DB_AUTO_MIGRATE: "false",
+      RUNBOOK_AUTO_RECOVERY_ENABLED: "false",
+      NTM_ENABLED: "false",
+    },
+    instructions: [
+      "Stop every gateway process that uses the original instance before starting a recovered instance.",
+      "Use the same gateway version and set the listed startup environment variables in the gateway service.",
+      "Keep the original database and snapshot for rollback. This operation has not changed the live database.",
+      "External configuration, credentials, working trees, and external agent processes are not restored.",
+      ...quarantineInstructions,
+    ],
+  };
+}
+
 export class InstanceBackupError extends Error {
   constructor(
     public readonly code:
@@ -102,6 +157,7 @@ export class InstanceBackupError extends Error {
       | "BACKUP_MANIFEST_INVALID"
       | "BACKUP_INTEGRITY_FAILED"
       | "BACKUP_SCHEMA_INCOMPATIBLE"
+      | "BACKUP_STAGE_ACTIVE"
       | "BACKUP_STORAGE_UNSAFE"
       | "BACKUP_STORAGE_FULL"
       | "BACKUP_OPERATION_FAILED",
@@ -566,6 +622,212 @@ export class InstanceBackupService {
     syncDirectory(root);
     return true;
   }
+  private readStage(stages: string, id: string): StagedDatabaseRecovery {
+    try {
+      const directory = ensurePrivateDirectory(join(stages, id), false);
+      const databasePath = join(directory, "database.sqlite");
+      const fd = openPrivateFile(join(directory, "manifest.json"));
+      try {
+        if (fstatSync(fd).size > 256 * 1024) {
+          throw new InstanceBackupError(
+            "BACKUP_MANIFEST_INVALID",
+            "Staged recovery manifest exceeds the supported size",
+          );
+        }
+        const parsed = StageManifestSchema.safeParse(
+          JSON.parse(readFileSync(fd, "utf8")),
+        );
+        if (
+          !parsed.success ||
+          parsed.data.stageId !== id ||
+          parsed.data.databasePath !== databasePath ||
+          parsed.data.startup.environment.DB_FILE_NAME !== databasePath
+        ) {
+          throw new InstanceBackupError(
+            "BACKUP_MANIFEST_INVALID",
+            "Invalid staged recovery manifest or startup environment",
+          );
+        }
+        const saved = parsed.data;
+        // Historical versions had fewer quarantine instructions. Only return
+        // instructions issued by this gateway and recorded for that stage.
+        const instructions = recoveryQuarantineInstructions().filter((line) =>
+          saved.quarantine.instructions.includes(line),
+        );
+        return {
+          ...saved,
+          databasePath,
+          quarantine: {
+            quarantined: saved.quarantine.quarantined,
+            instructions,
+          },
+          startup: stagedStartup(databasePath, instructions),
+        };
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      if (error instanceof InstanceBackupError) throw error;
+      if (isMissing(error))
+        throw new InstanceBackupError(
+          "BACKUP_NOT_FOUND",
+          "Staged recovery manifest not found",
+          404,
+        );
+      if (error instanceof SyntaxError)
+        throw new InstanceBackupError(
+          "BACKUP_MANIFEST_INVALID",
+          "Staged recovery manifest is not valid JSON",
+        );
+      throw error;
+    }
+  }
+  listStages(
+    limit: number,
+    startingAfter?: string,
+  ): { items: StagedRecoverySummary[]; hasMore: boolean; nextCursor?: string } {
+    const items: StagedRecoverySummary[] = [];
+    let stages: string;
+    try {
+      stages = ensurePrivateDirectory(join(this.root(), "staged"), false);
+    } catch (error) {
+      if (isMissing(error)) return { items, hasMore: false };
+      throw error;
+    }
+    const ids = readdirSync(stages, { withFileTypes: true })
+      .filter(
+        (entry) =>
+          entry.isDirectory() &&
+          StageIdSchema.safeParse(entry.name).success &&
+          (startingAfter === undefined || entry.name < startingAfter),
+      )
+      .map((entry) => entry.name)
+      .sort()
+      .reverse();
+    for (const id of ids) {
+      try {
+        const { stageId, backupId, createdAt } = this.readStage(stages, id);
+        if (items.length === limit)
+          return {
+            items,
+            hasMore: true,
+            nextCursor: items[items.length - 1]!.stageId,
+          };
+        items.push({ stageId, backupId, createdAt });
+      } catch (error) {
+        // One failed or interrupted staging operation cannot hide its siblings.
+        if (
+          error instanceof InstanceBackupError &&
+          [
+            "BACKUP_NOT_FOUND",
+            "BACKUP_MANIFEST_INVALID",
+            "BACKUP_STORAGE_UNSAFE",
+          ].includes(error.code)
+        )
+          continue;
+        throw error;
+      }
+    }
+    return { items, hasMore: false };
+  }
+  verifyStage(id: string): StagedDatabaseRecovery {
+    if (!StageIdSchema.safeParse(id).success)
+      throw new InstanceBackupError(
+        "INVALID_BACKUP_ID",
+        "Invalid staged recovery ID",
+        400,
+      );
+    try {
+      const stages = ensurePrivateDirectory(join(this.root(), "staged"), false);
+      const stage = this.readStage(stages, id);
+      const path = stage.databasePath;
+      const main = this.options.database
+        .query<{ file: string }, []>(
+          "SELECT file FROM pragma_database_list WHERE name = 'main'",
+        )
+        .get();
+      if (main?.file && realpathSync(main.file) === path) {
+        throw new InstanceBackupError(
+          "BACKUP_STAGE_ACTIVE",
+          "This staged copy is the running database",
+        );
+      }
+      const assertOffline = () => {
+        for (const suffix of ["-wal", "-shm", "-journal"]) {
+          try {
+            lstatSync(path + suffix);
+          } catch (error) {
+            if (isMissing(error)) continue;
+            throw error;
+          }
+          throw new InstanceBackupError(
+            "BACKUP_STAGE_ACTIVE",
+            "Staged database has a WAL or journal. Review the active database separately.",
+          );
+        }
+      };
+      assertOffline();
+      const fd = openPrivateFile(path);
+      try {
+        // Opening even a read-only WAL database can create sidecars. Check its
+        // file format first so a verification request leaves the copy untouched.
+        const header = Buffer.alloc(20);
+        if (readSync(fd, header, 0, header.length, 0) !== header.length) {
+          throw new InstanceBackupError(
+            "BACKUP_INTEGRITY_FAILED",
+            "Staged database is incomplete",
+            422,
+          );
+        }
+        if (header[18] === 2 || header[19] === 2)
+          throw new InstanceBackupError(
+            "BACKUP_STAGE_ACTIVE",
+            "Staged database uses WAL mode",
+          );
+      } finally {
+        closeSync(fd);
+      }
+      const archived = new Database(path, { readonly: true, strict: true });
+      try {
+        verifyDatabase(archived);
+        const identity = databaseIdentity(archived);
+        const live = databaseIdentity(this.options.database);
+        if (
+          identity.schemaSha256 !== live.schemaSha256 ||
+          identity.migrationSha256 !== live.migrationSha256
+        ) {
+          throw new InstanceBackupError(
+            "BACKUP_SCHEMA_INCOMPATIBLE",
+            "Staged database schema or migration history differs from the running gateway",
+          );
+        }
+      } finally {
+        archived.close();
+      }
+      if (fingerprintFile(path).checksumSha256 !== stage.checksumSha256) {
+        throw new InstanceBackupError(
+          "BACKUP_INTEGRITY_FAILED",
+          "Staged database differs from its published checksum",
+          422,
+        );
+      }
+      assertOffline();
+      return stage;
+    } catch (error) {
+      if (error instanceof InstanceBackupError) throw error;
+      if (isMissing(error))
+        throw new InstanceBackupError(
+          "BACKUP_NOT_FOUND",
+          "Staged database or recovery directory not found",
+          404,
+        );
+      throw new InstanceBackupError(
+        "BACKUP_INTEGRITY_FAILED",
+        "Staged database could not be opened and verified",
+        422,
+      );
+    }
+  }
   create(
     input: z.input<typeof CreateInstanceBackupSchema>,
     reservedId?: string,
@@ -753,21 +1015,7 @@ export class InstanceBackupService {
         checksumSha256: fingerprintFile(databasePath).checksumSha256,
         createdAt: new Date().toISOString(),
         quarantine,
-        startup: {
-          environment: {
-            DB_FILE_NAME: databasePath,
-            DB_AUTO_MIGRATE: "false",
-            RUNBOOK_AUTO_RECOVERY_ENABLED: "false",
-            NTM_ENABLED: "false",
-          },
-          instructions: [
-            "Stop every gateway process that uses the original instance before starting a recovered instance.",
-            "Use the same gateway version and set the listed startup environment variables in the gateway service.",
-            "Keep the original database and snapshot for rollback. This operation has not changed the live database.",
-            "External configuration, credentials, working trees, and external agent processes are not restored.",
-            ...quarantine.instructions,
-          ],
-        },
+        startup: stagedStartup(databasePath, quarantine.instructions),
       };
       publishJson(join(directory, "manifest.json"), result);
       syncDirectory(stages);
@@ -811,4 +1059,10 @@ export function getInstanceBackup(id: string): InstanceBackupManifest {
 }
 export function stageInstanceBackup(id: string): StagedDatabaseRecovery {
   return productionBackupService().stage(id);
+}
+export function listStagedRecoveries(limit: number, startingAfter?: string) {
+  return productionBackupService().listStages(limit, startingAfter);
+}
+export function verifyStagedRecovery(id: string): StagedDatabaseRecovery {
+  return productionBackupService().verifyStage(id);
 }
