@@ -249,6 +249,26 @@ describe("Rate Limit Middleware", () => {
   });
 
   describe("Key Generators", () => {
+    test("untrusted forwarded headers cannot evade IP rate limits by default", async () => {
+      delete process.env["TRUST_PROXY"];
+      const app = new Hono();
+      app.use("*", rateLimitMiddleware({ limit: 1, windowMs: 60_000 }, new InMemoryRateLimiter()));
+      app.get("/test", (c) => c.text(byIP(c)));
+      const first = await app.request("/test", { headers: { "X-Forwarded-For": "1.1.1.1" } });
+      const second = await app.request("/test", { headers: { "X-Forwarded-For": "2.2.2.2", "X-Real-IP": "3.3.3.3" } });
+      expect(first.status).toBe(200);
+      expect(await first.text()).toBe("ip:direct");
+      expect(second.status).toBe(429);
+    });
+
+    test("explicit TRUST_PROXY=false ignores forwarding headers", async () => {
+      process.env["TRUST_PROXY"] = "false";
+      const app = new Hono();
+      app.get("/test", (c) => c.text(byIP(c)));
+      const response = await app.request("/test", { headers: { "X-Real-IP": "1.1.1.1" } });
+      expect(await response.text()).toBe("ip:direct");
+    });
+
     test("byIP extracts from X-Forwarded-For header", async () => {
       const app = new Hono();
       app.get("/test", (c) => c.text(byIP(c)));

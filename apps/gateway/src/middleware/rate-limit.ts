@@ -308,7 +308,8 @@ export class InMemoryRateLimiter {
 
 /**
  * Rate limit by client IP address.
- * Handles X-Forwarded-For for proxied requests.
+ * Only accepts forwarded headers when TRUST_PROXY=true. A direct client can
+ * forge these headers to evade per-IP throttling, so the default is untrusted.
  */
 export function byIP(c: Context): string {
   // When TRUST_PROXY is explicitly disabled ("false"), do not trust spoofable
