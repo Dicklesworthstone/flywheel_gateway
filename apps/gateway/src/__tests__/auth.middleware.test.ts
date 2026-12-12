@@ -75,6 +75,28 @@ describe("authMiddleware", () => {
     expect(res.status).toBe(200);
   });
 
+
+  it("does not exempt lookalike public route prefixes", async () => {
+    const app = createApp();
+    for (const path of ["/healthcheck", "/openapi-private", "/docs-secret", "/redocuments"]) {
+      expect((await app.request(path)).status).toBe(401);
+    }
+    for (const path of ["/health", "/health/live", "/openapi", "/docs", "/redoc"]) {
+      expect((await app.request(path)).status).not.toBe(401);
+    }
+  });
+
+  it("rejects signed malformed payloads and invalid time claims", async () => {
+    const app = createApp();
+    for (const payload of [null, [], "hello", 123, { exp: "never" }, { nbf: "tomorrow" }, { iat: "yesterday" }, { exp: null }, { nbf: null }]) {
+      const token = createJwt(payload as Record<string, unknown>, TEST_JWT_SECRET);
+      const response = await app.request("/protected", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(response.status).toBe(401);
+    }
+  });
+
   it("rejects expired JWT bearer token", async () => {
     const app = createApp();
     const now = Math.floor(Date.now() / 1000);

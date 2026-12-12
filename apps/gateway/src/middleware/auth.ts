@@ -42,7 +42,9 @@ type VerifyResult =
   | { ok: false; reason: "invalid" | "expired" | "not_active" };
 
 function isExemptPath(path: string): boolean {
-  return AUTH_EXEMPT_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
+  return AUTH_EXEMPT_PATH_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
 }
 
 export function getBearerToken(
@@ -107,6 +109,15 @@ export async function verifyJwtHs256(
     return { ok: false, reason: "invalid" };
   }
 
+  // Parsed JSON must be objects, not arrays or null. Otherwise a signed
+  // malformed token can crash the auth middleware instead of returning 401.
+  if (
+    !header || typeof header !== "object" || Array.isArray(header) ||
+    !payload || typeof payload !== "object" || Array.isArray(payload)
+  ) {
+    return { ok: false, reason: "invalid" };
+  }
+
   if (header["alg"] !== "HS256") {
     return { ok: false, reason: "invalid" };
   }
@@ -133,12 +144,23 @@ export async function verifyJwtHs256(
 
   const nowSeconds = Math.floor(Date.now() / 1000);
   const exp = payload["exp"];
+  if (exp !== undefined && (typeof exp !== "number" || !Number.isFinite(exp))) {
+    return { ok: false, reason: "invalid" };
+  }
   if (typeof exp === "number" && nowSeconds >= exp) {
     return { ok: false, reason: "expired" };
   }
   const nbf = payload["nbf"];
+  if (nbf !== undefined && (typeof nbf !== "number" || !Number.isFinite(nbf))) {
+    return { ok: false, reason: "invalid" };
+  }
   if (typeof nbf === "number" && nowSeconds < nbf) {
     return { ok: false, reason: "not_active" };
+  }
+
+  const iat = payload["iat"];
+  if (iat !== undefined && (typeof iat !== "number" || !Number.isFinite(iat))) {
+    return { ok: false, reason: "invalid" };
   }
 
   return { ok: true, payload };
