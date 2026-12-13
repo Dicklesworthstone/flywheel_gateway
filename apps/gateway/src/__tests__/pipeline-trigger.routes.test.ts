@@ -1,13 +1,21 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { authMiddleware } from "../middleware/auth";
+import {
+  clearIdempotencyStore,
+  idempotencyMiddleware,
+} from "../middleware/idempotency";
 import type { CreatePipelineInput } from "../models/pipeline";
-import { pipelines } from "../routes/pipelines";
+import {
+  pipelines,
+  pipelineWebhookAuthorizationMiddleware,
+} from "../routes/pipelines";
 import {
   clearAll,
   createPipeline,
   getPipeline,
   listRuns,
+  updatePipeline,
 } from "../services/pipeline.service";
 
 const app = new Hono().route("/pipelines", pipelines);
@@ -69,6 +77,91 @@ function deliver(
 }
 
 describe("pipeline webhook HTTP admission", () => {
+  test("HTTP replay cannot bypass current webhook credentials or change delivery identity", async () => {
+    clearIdempotencyStore();
+    const target = new Hono();
+    target.use(
+      "/pipelines/:id/trigger/webhook",
+      pipelineWebhookAuthorizationMiddleware(),
+    );
+    target.use("*", idempotencyMiddleware());
+    target.route("/pipelines", pipelines);
+    const pipeline = createPipeline(input());
+    const key = crypto.randomUUID();
+    const request = (headers: Record<string, string> = {}) =>
+      deliver(pipeline.id, {
+        target,
+        headers: { "Idempotency-Key": key, ...headers },
+      });
+    try {
+      const first = await request();
+      expect(first.status).toBe(201);
+      const accepted = await first.json();
+      const replay = await request();
+      expect(replay.status).toBe(201);
+      expect(replay.headers.get("X-Idempotent-Replayed")).toBe("true");
+      expect((await replay.json()).data.id).toBe(accepted.data.id);
+
+      const changedCredential = await request({ "X-Source": "untrusted" });
+      expect(changedCredential.status).toBe(403);
+      expect(changedCredential.headers.get("X-Idempotent-Replayed")).toBeNull();
+      expect(
+        (await request({ "X-Pipeline-Delivery-Id": "event-2" })).status,
+      ).toBe(422);
+
+      const definition = input();
+      if (definition.trigger.config.type !== "webhook")
+        throw new Error("Expected webhook");
+      definition.trigger.config.config.secret = "rotated-trigger-secret";
+      updatePipeline(pipeline.id, {
+        expectedVersion: pipeline.version,
+        trigger: definition.trigger,
+      });
+      expect((await request()).status).toBe(403);
+
+      // A freshly authorized redelivery still resolves the durable run receipt.
+      const redelivery = await deliver(pipeline.id, {
+        target,
+        headers: { "X-Pipeline-Webhook-Token": "rotated-trigger-secret" },
+      });
+      expect(redelivery.status).toBe(200);
+      expect((await redelivery.json()).data.id).toBe(accepted.data.id);
+      expect(listRuns(pipeline.id).total).toBe(1);
+    } finally {
+      clearIdempotencyStore();
+    }
+  });
+
+  test("the production middleware rejects revoked triggers before returning cached receipts", async () => {
+    clearIdempotencyStore();
+    const { default: target } = await import("../index");
+    const pipeline = createPipeline(input());
+    const headers = { "Idempotency-Key": crypto.randomUUID() };
+    try {
+      const first = await deliver(pipeline.id, { target, headers });
+      expect(first.status).toBe(201);
+      const replay = await deliver(pipeline.id, { target, headers });
+      expect(replay.headers.get("X-Idempotent-Replayed")).toBe("true");
+      const changedSource = await deliver(pipeline.id, {
+        target,
+        headers: { ...headers, "X-Source": "invalid-source" },
+      });
+      expect(changedSource.status).toBe(403);
+
+      updatePipeline(pipeline.id, {
+        expectedVersion: pipeline.version,
+        enabled: false,
+      });
+      const disabled = await deliver(pipeline.id, { target, headers });
+      expect(disabled.status).toBe(409);
+      expect((await disabled.json()).error.code).toBe("TRIGGER_DISABLED");
+      expect(disabled.headers.get("X-Idempotent-Replayed")).toBeNull();
+      expect(listRuns(pipeline.id).total).toBe(1);
+    } finally {
+      clearIdempotencyStore();
+    }
+  });
+
   test("concurrent retries return the original run, with explicit replay status", async () => {
     const pipeline = createPipeline(input());
     const responses = await Promise.all([

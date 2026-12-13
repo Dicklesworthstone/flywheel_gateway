@@ -9,7 +9,7 @@
  */
 
 import { AgentRoutingOptionsSchema } from "@flywheel/shared/schemas";
-import { type Context, Hono } from "hono";
+import { type Context, Hono, type Next } from "hono";
 import { z } from "zod";
 import { getLogger } from "../middleware/correlation";
 import {
@@ -46,7 +46,10 @@ import {
   validatePipelineSteps,
 } from "../services/pipeline.service";
 import { PipelineScheduleError } from "../services/pipeline-scheduler.service";
-import { triggerWebhookPipeline } from "../services/pipeline-trigger.service";
+import {
+  authorizeWebhookPipelineReplay,
+  triggerWebhookPipeline,
+} from "../services/pipeline-trigger.service";
 import { ContextPackOptionsSchema } from "../types/context.types";
 import {
   sendError,
@@ -60,6 +63,21 @@ import { transformZodError } from "../utils/validation";
 import type { AuthContext } from "../ws/hub";
 
 const pipelines = new Hono<{ Variables: { auth?: AuthContext } }>();
+
+/** Mount before the global idempotency cache: a cached response must not bypass
+ * custom credentials, secret rotation, or a disabled/deleted trigger. */
+export function pipelineWebhookAuthorizationMiddleware() {
+  return async (c: Context, next: Next) => {
+    if (c.req.method === "POST" && c.req.header("Idempotency-Key")) {
+      try {
+        authorizeWebhookPipelineReplay(c.req.param("id")!, c.req.raw.headers);
+      } catch (error) {
+        return handleError(error, c);
+      }
+    }
+    await next();
+  };
+}
 
 // ============================================================================
 // Validation Schemas

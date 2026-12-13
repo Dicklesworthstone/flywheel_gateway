@@ -27,8 +27,8 @@ import { apiSecurityHeaders } from "./middleware/security-headers";
 import { sloMetricsMiddleware } from "./middleware/slo-metrics";
 import { routes } from "./routes";
 import { dashboardDataSourceMiddleware } from "./routes/dashboards";
+import { pipelineWebhookAuthorizationMiddleware } from "./routes/pipelines";
 import { initializeAgentService } from "./services/agent";
-import { startInstanceBackupScheduler, stopInstanceBackupScheduler } from "./services/instance-backup-scheduler.service";
 import { startAgentEvents } from "./services/agent-events";
 import {
   startAgentHealthScoreBroadcaster,
@@ -62,6 +62,10 @@ import {
   startCleanupJob as startHandoffCleanupJob,
   stopCleanupJob as stopHandoffCleanupJob,
 } from "./services/handoff.service";
+import {
+  startInstanceBackupScheduler,
+  stopInstanceBackupScheduler,
+} from "./services/instance-backup-scheduler.service";
 import { getJobService } from "./services/job.service";
 import { logger } from "./services/logger";
 import {
@@ -148,6 +152,10 @@ app.use("*", apiSecurityHeaders());
 app.use("*", authMiddleware());
 app.use("*", gatewayRateLimitMiddleware());
 app.use("*", maintenanceMiddleware());
+app.use(
+  "/pipelines/:id/trigger/webhook",
+  pipelineWebhookAuthorizationMiddleware(),
+);
 app.use(
   "*",
   idempotencyMiddleware({

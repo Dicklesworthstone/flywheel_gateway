@@ -1,7 +1,11 @@
 /** Authenticated, durable entry points into the existing pipeline run engine. */
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { BrIssue } from "@flywheel/flywheel-clients";
-import type { BeadEventTriggerConfig, PipelineRun } from "../models/pipeline";
+import type {
+  BeadEventTriggerConfig,
+  Pipeline,
+  PipelineRun,
+} from "../models/pipeline";
 import { type BrMutationEvent, onBrMutation } from "./br.service";
 import {
   admitBeadDelivery,
@@ -16,9 +20,11 @@ import { logger } from "./logger";
 import { getMaintenanceState } from "./maintenance.service";
 import {
   admitTriggeredPipelineRun,
+  getPipeline,
   getRun,
   PipelineTriggerError,
   parsePipelinePayloadPath,
+  validatePipelineTrigger,
 } from "./pipeline.service";
 
 export {
@@ -107,6 +113,65 @@ function secretMatches(actual: string | null, expected: string): boolean {
   );
 }
 
+function authorizeWebhook(pipeline: Pipeline, headers: Headers): void {
+  requireAdmission();
+  if (pipeline.trigger.config.type !== "webhook")
+    throw new PipelineTriggerError(
+      "INVALID_TRIGGER",
+      "Webhook configuration is missing",
+    );
+  const config = pipeline.trigger.config.config;
+  if (
+    config.secret &&
+    !secretMatches(headers.get("X-Pipeline-Webhook-Token"), config.secret)
+  ) {
+    throw new PipelineTriggerError(
+      "INVALID_WEBHOOK_CREDENTIALS",
+      "Webhook credentials did not match",
+      403,
+    );
+  }
+  new Headers(config.expectedHeaders).forEach((expected, key) => {
+    if (!secretMatches(headers.get(key), expected)) {
+      throw new PipelineTriggerError(
+        "INVALID_WEBHOOK_CREDENTIALS",
+        "Webhook credentials did not match",
+        403,
+      );
+    }
+  });
+}
+
+/** Read the current durable policy before HTTP replay can disclose a receipt.
+ * The transactional admission repeats these checks immediately before work. */
+export function authorizeWebhookPipelineReplay(
+  pipelineId: string,
+  headers: Headers,
+): void {
+  requireAdmission();
+  const pipeline = getPipeline(pipelineId);
+  if (!pipeline)
+    throw new PipelineTriggerError(
+      "PIPELINE_NOT_FOUND",
+      "Pipeline not found",
+      404,
+    );
+  if (!pipeline.enabled || !pipeline.trigger.enabled)
+    throw new PipelineTriggerError(
+      "TRIGGER_DISABLED",
+      "This pipeline trigger is disabled",
+      409,
+    );
+  if (pipeline.trigger.type !== "webhook")
+    throw new PipelineTriggerError(
+      "TRIGGER_TYPE_MISMATCH",
+      "This pipeline does not accept this trigger type",
+      409,
+    );
+  validatePipelineTrigger(pipeline.trigger);
+  authorizeWebhook(pipeline, headers);
+}
+
 function extractPayloadPath(payload: unknown, path: string): unknown {
   let value = payload;
   for (const part of parsePipelinePayloadPath(path)) {
@@ -136,37 +201,7 @@ export async function triggerWebhookPipeline(
     type: "webhook",
     deliveryId: input.deliveryId,
     payloadHash: hash,
-    authorize: (pipeline) => {
-      requireAdmission();
-      if (pipeline.trigger.config.type !== "webhook")
-        throw new PipelineTriggerError(
-          "INVALID_TRIGGER",
-          "Webhook configuration is missing",
-        );
-      const config = pipeline.trigger.config.config;
-      if (
-        config.secret &&
-        !secretMatches(
-          input.headers.get("X-Pipeline-Webhook-Token"),
-          config.secret,
-        )
-      ) {
-        throw new PipelineTriggerError(
-          "INVALID_WEBHOOK_CREDENTIALS",
-          "Webhook credentials did not match",
-          403,
-        );
-      }
-      new Headers(config.expectedHeaders).forEach((expected, key) => {
-        if (!secretMatches(input.headers.get(key), expected)) {
-          throw new PipelineTriggerError(
-            "INVALID_WEBHOOK_CREDENTIALS",
-            "Webhook credentials did not match",
-            403,
-          );
-        }
-      });
-    },
+    authorize: (pipeline) => authorizeWebhook(pipeline, input.headers),
     prepare: (pipeline) => {
       if (pipeline.trigger.config.type !== "webhook")
         throw new PipelineTriggerError(

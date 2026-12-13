@@ -171,6 +171,8 @@ async function generateFingerprint(request: Request): Promise<string> {
     // the handler. A changed selector must never start a second operation.
     ...[
       "x-pipeline-webhook-token",
+      "x-pipeline-delivery-id",
+      "x-agent-mail-registration-token",
       "x-session-id",
       "x-agent-id",
       "x-user-id",

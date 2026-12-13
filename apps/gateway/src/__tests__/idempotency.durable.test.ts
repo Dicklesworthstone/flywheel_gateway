@@ -139,6 +139,43 @@ test("workers sharing a database coalesce requests and an aborted waiter cannot 
   }
 });
 
+test("replay binds Agent Mail registration credentials without storing them in plaintext", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    const app = new Hono();
+    app.use("*", idempotencyMiddleware({}, new SqliteIdempotencyStore(db)));
+    let calls = 0;
+    app.post("/jobs", (c) => {
+      calls++;
+      return c.json({ accepted: true }, 201);
+    });
+    const key = crypto.randomUUID();
+    const headers = {
+      "X-Agent-Mail-Registration-Token": "private-agent-token",
+    };
+    expect((await post(app, key, { headers })).status).toBe(201);
+    expect((await post(app, key)).status).toBe(422);
+    expect(
+      (
+        await post(app, key, {
+          headers: {
+            "X-Agent-Mail-Registration-Token": "different-agent-token",
+          },
+        })
+      ).status,
+    ).toBe(422);
+    const replay = await post(app, key, { headers });
+    expect(replay.status).toBe(201);
+    expect(replay.headers.get("X-Idempotent-Replayed")).toBe("true");
+    expect(calls).toBe(1);
+    expect(
+      db.serialize().includes(Buffer.from("private-agent-token")),
+    ).toBe(false);
+  } finally {
+    db.close();
+  }
+});
+
 test("a failed response cannot repeat a committed operation after restart", async () => {
   const file = join(
     mkdtempSync(join(tmpdir(), "flywheel-failed-operation-")),
