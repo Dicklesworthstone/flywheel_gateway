@@ -4672,6 +4672,8 @@ export interface AgentRecoveryResult {
   replacementAgentId?: string;
   checkpointId?: string;
   phase?: AgentRecoveryPhase;
+  /** Manual rotation preserves an explicit source pause across the cutover. */
+  replacementPaused?: boolean;
 }
 
 export type AgentRecoveryPhase =
@@ -4889,6 +4891,26 @@ export async function recoverAgent(
   action: AgentRecoveryAction,
   options: AgentRecoveryOptions = {},
 ): Promise<AgentRecoveryResult> {
+  return replaceManagedAgent(agentId, action, options);
+}
+
+/**
+ * Rotate an idle session using the same owned, paused cutover as recovery.
+ * A fresh start resets conversation/tool context, never the account or billing.
+ */
+export async function rotateAgentSession(
+  agentId: string,
+  strategy: "fresh_start" | "checkpoint_and_restart",
+): Promise<AgentRecoveryResult> {
+  return replaceManagedAgent(agentId, "restart", {}, strategy);
+}
+
+async function replaceManagedAgent(
+  agentId: string,
+  action: AgentRecoveryAction,
+  options: AgentRecoveryOptions,
+  rotationStrategy?: "fresh_start" | "checkpoint_and_restart",
+): Promise<AgentRecoveryResult> {
   if (activeContextCompactions.has(agentId)) {
     throw new AgentError(
       "CONTEXT_COMPACTION_BUSY",
@@ -4919,16 +4941,17 @@ export async function recoverAgent(
     throw new AgentError("INVALID_REQUEST", "Unknown agent recovery action");
   }
   const replacesSession = action === "restart" || action === "downgrade_model";
+  const freshStart = rotationStrategy === "fresh_start";
+  const canRestoreSnapshot = Boolean(
+    driver.applyCheckpoint &&
+      (driver.captureCheckpointState ||
+        (driver.createCheckpoint && driver.getCheckpoint)),
+  );
   const assertWorkspaceCurrent = workspaceExecutionAdmission(
     record.agent.config.workspaceId ?? record.agent.config.workingDirectory,
     !replacesSession,
   );
-  if (
-    replacesSession &&
-    (!driver.createCheckpoint ||
-      !driver.getCheckpoint ||
-      !driver.applyCheckpoint)
-  ) {
+  if (replacesSession && !freshStart && !canRestoreSnapshot) {
     throw new AgentError(
       "AGENT_RECOVERY_UNSUPPORTED",
       `Driver ${driver.driverType} cannot restore a checkpoint into a replacement session`,
@@ -4949,6 +4972,7 @@ export async function recoverAgent(
   // Monitor timeouts also use lifecycle PAUSED. Only an explicit admission
   // pause should survive a successful interrupt of a stalled request.
   const wasPaused = pausedAgents.has(agentId);
+  const sourceConfig = structuredClone(record.agent.config);
   activeRecoveries.add(agentId);
   let replacementId: string | undefined;
   let replacementOwner: AgentRecord | undefined;
@@ -4965,7 +4989,8 @@ export async function recoverAgent(
     if (
       (!sourceRetired &&
         (agents.get(agentId) !== record ||
-          agentDrivers.get(agentId) !== driver)) ||
+          agentDrivers.get(agentId) !== driver ||
+          !isDeepStrictEqual(record.agent.config, sourceConfig))) ||
       (replacementOwner &&
         (agents.get(replacementOwner.agent.id) !== replacementOwner ||
           agentDrivers.get(replacementOwner.agent.id) !== driver))
@@ -4987,11 +5012,37 @@ export async function recoverAgent(
     result.phase = phase;
   };
   try {
-    await persistAgentPause(agentId);
-    assertOwnership();
+    if (rotationStrategy) {
+      const source = await getManagedAgent(agentId);
+      assertOwnership();
+      assertContextIdle(source);
+      assertNoContextRotationConsumer(agentId);
+      const state = await driver.getState(agentId);
+      assertOwnership();
+      if (!isDeepStrictEqual(state.config, sourceConfig)) {
+        throw new AgentError(
+          "AGENT_RECOVERY_CONFLICT",
+          "The source backend configuration changed before rotation",
+        );
+      }
+      if (
+        !canRestoreSnapshot &&
+        Object.values(source.tokenUsage).some((value) => value !== 0)
+      ) {
+        throw new AgentError(
+          "ROTATION_UNSUPPORTED",
+          `Driver ${driver.driverType} cannot preserve accumulated usage in a fresh session`,
+        );
+      }
+    }
     // The driver's interrupt contract must settle active work before returning.
     // In particular the SDK drains cancellation and its final usage receipts.
-    await driver.interrupt(agentId);
+    // Context rotation is idle-only and must never interrupt an active request.
+    if (!rotationStrategy) {
+      await persistAgentPause(agentId);
+      assertOwnership();
+      await driver.interrupt(agentId);
+    }
     const source = await getManagedAgent(agentId);
     assertOwnership();
     if (!["idle", "waiting_input"].includes(source.activityState)) {
@@ -5012,15 +5063,36 @@ export async function recoverAgent(
     }
 
     const captured = await captureAgentCheckpointState(agentId, {
-      requireDriverCheckpoint: true,
+      requireDriverCheckpoint: canRestoreSnapshot,
     });
+    assertOwnership();
+    if (
+      freshStart &&
+      !canRestoreSnapshot &&
+      Object.values(captured.tokenUsage).some((value) => value !== 0)
+    ) {
+      throw new AgentError(
+        "ROTATION_UNSUPPORTED",
+        `Driver ${driver.driverType} cannot preserve accumulated usage in a fresh session`,
+      );
+    }
     const checkpoint = await createCheckpoint(agentId, captured, {
-      description: `Before ${action} recovery`,
-      tags: ["recovery", action],
+      description: rotationStrategy
+        ? `Before ${rotationStrategy} rotation`
+        : `Before ${action} recovery`,
+      tags: rotationStrategy
+        ? ["rotation", rotationStrategy]
+        : ["recovery", action],
     });
     result.checkpointId = checkpoint.id;
     await reportProgress("checkpoint_persisted");
     const restored = await restoreCheckpoint(checkpoint.id, { verify: true });
+    if (rotationStrategy) {
+      assertOwnership();
+      assertNoContextRotationConsumer(agentId);
+      await persistAgentPause(agentId);
+      assertOwnership();
+    }
 
     replacementId = generateAgentId();
     result.replacementAgentId = replacementId;
@@ -5042,7 +5114,11 @@ export async function recoverAgent(
         maxTokens: source.config.maxTokens,
       }),
       timeout: record.timeout,
-      initialCheckpoint: restored,
+      ...(canRestoreSnapshot && {
+        initialCheckpoint: freshStart
+          ? { ...restored, conversationHistory: [], toolState: {} }
+          : restored,
+      }),
       recoveryDriver: driver,
       recoverySource: source.config,
       startPaused: true,
@@ -5057,12 +5133,35 @@ export async function recoverAgent(
       );
     }
     const ready = await getManagedAgent(replacement.agentId);
+    const effective = await driver.getState(replacement.agentId);
+    const withoutImportedContext = (config: AgentConfig) => {
+      const {
+        conversationHistory: _history,
+        toolState: _tools,
+        ...runtimeOptions
+      } = config.providerOptions ?? {};
+      return runtimeOptions;
+    };
     const expectedModel =
       action === "downgrade_model" ? targetModel : source.config.model;
     if (
       getAgentDriver(ready.id) !== driver ||
       ready.config.provider !== source.config.provider ||
       ready.config.model !== expectedModel ||
+      ready.config.accountId !== source.config.accountId ||
+      ready.config.systemPrompt !== source.config.systemPrompt ||
+      ready.config.maxTokens !== source.config.maxTokens ||
+      ready.config.temperature !== source.config.temperature ||
+      ready.config.workingDirectory !== source.config.workingDirectory ||
+      ready.config.workspaceId !==
+        (source.config.workspaceId ?? source.config.workingDirectory) ||
+      !isDeepStrictEqual(effective.config, ready.config) ||
+      !isDeepStrictEqual(
+        withoutImportedContext(ready.config),
+        withoutImportedContext(source.config),
+      ) ||
+      replacementOwner.timeout !== record.timeout ||
+      !isDeepStrictEqual(ready.tokenUsage, captured.tokenUsage) ||
       !["idle", "waiting_input"].includes(ready.activityState)
     ) {
       throw new AgentError(
@@ -5074,7 +5173,7 @@ export async function recoverAgent(
 
     const current = await getManagedAgent(agentId);
     const finalCapture = await captureAgentCheckpointState(agentId, {
-      requireDriverCheckpoint: true,
+      requireDriverCheckpoint: canRestoreSnapshot,
     });
     if (
       agents.get(agentId) !== record ||
@@ -5089,9 +5188,14 @@ export async function recoverAgent(
       );
     }
     assertOwnership();
+    if (rotationStrategy) assertNoContextRotationConsumer(agentId);
     await terminateAgent(agentId, true, assertOwnership);
     sourceRetired = true;
     await reportProgress("source_retired");
+    if (rotationStrategy && wasPaused) {
+      result.replacementPaused = true;
+      return result;
+    }
     await releaseAgentPause(replacement.agentId, assertOwnership);
     // activeRecoveries still closes prompt admission while this final receipt
     // settles, including after the durable ready status was written.

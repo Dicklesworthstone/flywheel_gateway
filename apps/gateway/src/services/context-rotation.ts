@@ -13,6 +13,7 @@ import type {
   TokenUsage,
 } from "@flywheel/agent-drivers";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
+import type { AgentRecoveryPhase } from "./agent";
 import { createCheckpoint, restoreCheckpoint } from "./checkpoint";
 import {
   type ContextAutomationPolicyUpdate,
@@ -90,6 +91,10 @@ export interface RotationResult {
   summary: string | undefined;
   /** Error message if failed */
   error: string | undefined;
+  /** Last completed cutover phase; a reserved replacement may not be live. */
+  phase?: AgentRecoveryPhase | undefined;
+  /** The source was explicitly paused, so its replacement remains paused. */
+  paused?: boolean | undefined;
 }
 
 /**

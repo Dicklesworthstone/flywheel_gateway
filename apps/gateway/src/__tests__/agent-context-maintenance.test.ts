@@ -7,12 +7,17 @@ import { fileURLToPath } from "node:url";
 /** Use the real SDK checkpoint/CAS implementation and real durable SQLite. */
 async function runContextScenario(
   scenario: string,
-  options: { databasePath?: string; afterExit?: string } = {},
+  options: {
+    databasePath?: string;
+    afterExit?: string;
+    accountBound?: boolean;
+  } = {},
 ): Promise<void> {
   const agentUrl = new URL("../services/agent.ts", import.meta.url).href;
   const checkpointUrl = new URL("../services/checkpoint.ts", import.meta.url)
     .href;
   const dbUrl = new URL("../db/index.ts", import.meta.url).href;
+  const contextRouteUrl = new URL("../routes/context.ts", import.meta.url).href;
   const handoffContextUrl = new URL(
     "../services/handoff-context.service.ts",
     import.meta.url,
@@ -43,11 +48,24 @@ async function runContextScenario(
         withManagedHandoff, getAgentHandoffCapabilities, _clearAgentsForTest } = lifecycle;
       const { createMinimalContext } = await import(${JSON.stringify(handoffContextUrl)});
       const { createCheckpoint, getCheckpoint, restoreCheckpoint } = await import(${JSON.stringify(checkpointUrl)});
+      const contextRouteUrl = ${JSON.stringify(contextRouteUrl)};
       const handoffRouteUrl = ${JSON.stringify(handoffRouteUrl)};
-      const { db, agents, checkpoints, sqlite } = await import(${JSON.stringify(dbUrl)});
+      const { db, agents, accountProfiles, checkpoints, sqlite } = await import(${JSON.stringify(dbUrl)});
+      const accountBound = ${Boolean(options.accountBound)};
+      const accountResolutions = [];
+      if (accountBound) await db.insert(accountProfiles).values({
+        id: "isolated-context-account", workspaceId: "context-workspace", provider: "claude",
+        name: "Rotation account", authMode: "device_code", credentialSource: "isolated",
+        status: "verified", authFilesPresent: true, lastVerifiedAt: new Date(),
+        createdAt: new Date(), updatedAt: new Date(),
+      });
       const driver = new ClaudeSDKDriver({
         ...createDriverOptions("sdk", { driverId: "context-owner" }), stallThresholdMs: 0,
-      }, { simulation: true });
+      }, { simulation: !accountBound, resolveAccountEnvironment: async binding => {
+        accountResolutions.push(binding);
+        return { set: { HOME: "/tmp/rotation-account", XDG_CONFIG_HOME: "/tmp/rotation-account/config",
+          CLAUDE_CONFIG_DIR: "/tmp/rotation-account/claude" }, unset: [] };
+      } });
       const registry = new DriverRegistry();
       registry.register({ type: "sdk", description: "Real SDK context fixture", supportedProviders: ["claude"],
         defaultCapabilities: driver.getCapabilities(), factory: async () => driver });
@@ -64,7 +82,8 @@ async function runContextScenario(
       }));
       const config = { id: "source", provider: "claude", model: "test-model", workingDirectory: "/tmp",
         workspaceId: "context-workspace", systemPrompt: "Keep all system constraints.", maxTokens: 10000,
-        providerOptions: { conversationHistory: history } };
+        temperature: 0.2, ...(accountBound && { accountId: "isolated-context-account" }),
+        providerOptions: { conversationHistory: history, toolPolicy: { mode: "review" } } };
       await driver.spawn(config);
       const initial = await driver.getCheckpoint("source", (await driver.createCheckpoint("source")).id);
       const billing = { promptTokens: 70000, completionTokens: 30000, totalTokens: 100000,
@@ -440,6 +459,151 @@ test("emergency rotation imports reduced real state before retiring source and p
     const safety = await restoreCheckpoint(result.checkpointId, { verify: true });
     assert.deepEqual(safety.conversationHistory, JSON.parse(JSON.stringify(before.conversationHistory)));
     assert.deepEqual(safety.tokenUsage, before.tokenUsage);
+  `);
+});
+
+test("manual rotation keeps the isolated account, owning backend, runtime policy, and billed history through paused cutover", async () => {
+  await runContextScenario(
+    `
+    const { context } = await import(contextRouteUrl);
+    const before = await capture();
+    const sourceTimeout = (await getAgent("source")).config.timeout;
+    let replacementId;
+    const originalSpawn = driver.spawn.bind(driver);
+    driver.spawn = async replacementConfig => {
+      replacementId = replacementConfig.id;
+      assert.equal(replacementConfig.accountId, config.accountId);
+      assert.equal(replacementConfig.temperature, config.temperature);
+      assert.deepEqual(replacementConfig.providerOptions.toolPolicy, config.providerOptions.toolPolicy);
+      return originalSpawn(replacementConfig);
+    };
+    driver.interrupt = async () => { throw new Error("Idle context rotation must not interrupt"); };
+    const originalTerminate = driver.terminate.bind(driver);
+    driver.terminate = async (id, graceful) => {
+      if (id === "source") {
+        assert.ok(replacementId);
+        assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(replacementId).status, "paused");
+        assert.equal(sqlite.query("SELECT status FROM agents WHERE id = 'source'").get().status, "paused");
+        await assert.rejects(sendMessage(replacementId, { content: "not before cutover" }),
+          error => ["AGENT_RECOVERY_BUSY", "AGENT_PAUSED"].includes(error.code));
+      }
+      return originalTerminate(id, graceful);
+    };
+    const response = await context.request("/source/context/rotate", { method: "POST", body: "{}" });
+    const body = await response.json();
+    assert.equal(response.status, 201, JSON.stringify(body));
+    assert.equal(body.data.newSessionId, replacementId);
+    assert.equal(body.data.phase, "replacement_activated");
+    assert.equal(body.data.paused, false);
+    const replacement = await getManagedAgent(replacementId);
+    assert.equal(getAgentDriver(replacementId), driver);
+    assert.equal(replacement.config.accountId, "isolated-context-account");
+    assert.equal((await getAgent(replacementId)).config.timeout, sourceTimeout);
+    assert.deepEqual(replacement.tokenUsage, billing);
+    const imported = await captureAgentCheckpointState(replacementId, { requireDriverCheckpoint: true });
+    assert.deepEqual(imported.conversationHistory, before.conversationHistory);
+    assert.deepEqual(imported.toolState, tools);
+    assert.deepEqual(accountResolutions, Array.from({ length: 2 }, () => ({
+      accountId: "isolated-context-account", workspaceId: "context-workspace", provider: "claude",
+    })));
+    await assert.rejects(getManagedAgent("source"), error => error.code === "AGENT_NOT_FOUND");
+  `,
+    { accountBound: true },
+  );
+});
+
+test("manual fresh start clears context while preserving billing and an explicit source pause", async () => {
+  await runContextScenario(`
+    const { context } = await import(contextRouteUrl);
+    await recoverAgent("source", "pause");
+    driver.interrupt = async () => { throw new Error("Paused context rotation must not interrupt"); };
+    const response = await context.request("/source/context/rotation/execute", {
+      method: "POST", body: JSON.stringify({ strategy: "fresh_start" }),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(body.data.success, true);
+    assert.equal(body.data.paused, true);
+    assert.equal(body.data.phase, "source_retired");
+    const replacementId = body.data.newAgentId;
+    const replacement = await getManagedAgent(replacementId);
+    assert.equal(getAgentDriver(replacementId), driver);
+    assert.deepEqual(replacement.tokenUsage, billing);
+    const imported = await captureAgentCheckpointState(replacementId, { requireDriverCheckpoint: true });
+    assert.deepEqual(imported.conversationHistory, []);
+    assert.deepEqual(imported.toolState, {});
+    const safety = await restoreCheckpoint(body.data.checkpointId, { verify: true });
+    assert.equal(safety.conversationHistory.length, history.length);
+    assert.deepEqual(safety.toolState, tools);
+    assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(replacementId).status, "paused");
+    await assert.rejects(sendMessage(replacementId, { content: "still paused" }), error => error.code === "AGENT_PAUSED");
+    await resumeAgent(replacementId);
+    assert.equal((await getAgent(replacementId)).state, "idle");
+  `);
+});
+
+test("failed manual cutover reports retained resource IDs and keeps both live sessions closed", async () => {
+  await runContextScenario(`
+    const { context } = await import(contextRouteUrl);
+    driver.terminate = async () => { throw new Error("Source retirement unavailable"); };
+    const response = await context.request("/source/context/rotate", { method: "POST", body: "{}" });
+    const body = await response.json();
+    assert.equal(response.status, 409, JSON.stringify(body));
+    assert.equal(body.error.code, "ROTATION_FAILED");
+    const receipt = body.error.details;
+    assert.equal(receipt.phase, "replacement_verified");
+    assert.ok(receipt.checkpointId);
+    assert.ok(receipt.newAgentId);
+    assert.deepEqual((await getManagedAgent(receipt.newAgentId)).tokenUsage, billing);
+    assert.equal(sqlite.query("SELECT status FROM agents WHERE id = ?").get(receipt.newAgentId).status, "paused");
+    await assert.rejects(sendMessage(receipt.newAgentId, { content: "not after failed cutover" }), error => error.code === "AGENT_PAUSED");
+    await assert.rejects(sendMessage("source", { content: "not after failed cutover" }));
+    assert.deepEqual((await capture()).conversationHistory, history);
+  `);
+});
+
+test("manual fresh start remains available without checkpoint import when the backend has no accumulated usage", async () => {
+  await runContextScenario(`
+    const { context } = await import(contextRouteUrl);
+    const zeroUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    await importSnapshot({ ...(await capture()), tokenUsage: zeroUsage });
+    driver.captureCheckpointState = undefined;
+    driver.createCheckpoint = undefined;
+    driver.getCheckpoint = undefined;
+    driver.applyCheckpoint = undefined;
+    const response = await context.request("/source/context/rotate", {
+      method: "POST", body: JSON.stringify({ strategy: "fresh_start" }),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 201, JSON.stringify(body));
+    assert.equal(getAgentDriver(body.data.newSessionId), driver);
+    assert.deepEqual((await getManagedAgent(body.data.newSessionId)).tokenUsage, zeroUsage);
+    assert.equal((await getAgent(body.data.newSessionId)).state, "idle");
+  `);
+});
+
+test("manual rotation rejects unsupported usage preservation and busy agents before pausing or interruption", async () => {
+  await runContextScenario(`
+    const { context } = await import(contextRouteUrl);
+    let interruptions = 0;
+    driver.interrupt = async () => { interruptions++; };
+    const getState = driver.getState.bind(driver);
+    driver.getState = async id => ({ ...(await getState(id)), activityState: "working" });
+    const busy = await context.request("/source/context/rotate", { method: "POST", body: "{}" });
+    assert.equal(busy.status, 409);
+    assert.equal(sqlite.query("SELECT status FROM agents WHERE id = 'source'").get().status, "ready");
+    driver.getState = getState;
+    driver.applyCheckpoint = undefined;
+    const unsupported = await context.request("/source/context/rotate", {
+      method: "POST", body: JSON.stringify({ strategy: "fresh_start" }),
+    });
+    const body = await unsupported.json();
+    assert.equal(unsupported.status, 409, JSON.stringify(body));
+    assert.match(body.error.message, /preserve accumulated usage/);
+    assert.equal(body.error.details.newAgentId, undefined);
+    assert.equal(sqlite.query("SELECT status FROM agents WHERE id = 'source'").get().status, "ready");
+    assert.equal(interruptions, 0);
+    assert.deepEqual((await capture()).tokenUsage, billing);
   `);
 });
 

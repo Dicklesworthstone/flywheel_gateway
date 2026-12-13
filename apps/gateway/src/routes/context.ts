@@ -9,13 +9,11 @@ import { type AuthContext, requireAdminMiddleware } from "../middleware/auth";
 import { getLogger } from "../middleware/correlation";
 import {
   AgentError,
-  captureAgentCheckpointState,
+  AgentRecoveryError,
   compactAgentContext,
   getAgentContextPackBinding,
-  getAgentContextRotationBlocker,
   getManagedAgent,
-  spawnAgent,
-  terminateAgent,
+  rotateAgentSession,
   withAgentContextMutation,
 } from "../services/agent";
 import {
@@ -36,10 +34,10 @@ import {
 } from "../services/context-automation.service";
 import { createStrategy } from "../services/context-budget.service";
 import {
-  executeRotation,
   getContextHealth,
   getRotationConfig,
   needsRotation,
+  type RotationResult,
   type RotationStrategy,
   setRotationConfig,
 } from "../services/context-rotation";
@@ -333,79 +331,46 @@ const RotateRequestSchema = z
 async function rotateManagedAgent(
   sessionId: string,
   strategy?: RotationStrategy,
-) {
-  return withAgentContextMutation(sessionId, async (assertCurrent) => {
-    const assertNoConsumer = () => {
-      const blocker = getAgentContextRotationBlocker(sessionId);
-      if (blocker) {
-        throw new AgentError(
-          "CONTEXT_ROTATION_IN_USE",
-          `Context rotation waits for the active consumer: ${blocker}`,
-        );
-      }
+): Promise<RotationResult> {
+  await getManagedAgent(sessionId);
+  const selectedStrategy = strategy ?? getRotationConfig(sessionId).strategy;
+  if (
+    selectedStrategy !== "fresh_start" &&
+    selectedStrategy !== "checkpoint_and_restart"
+  ) {
+    throw new AgentError(
+      "ROTATION_UNSUPPORTED",
+      `Rotation strategy ${selectedStrategy} is not supported by manual session rotation`,
+    );
+  }
+  const result: RotationResult = {
+    success: false,
+    strategy: selectedStrategy,
+    newAgentId: undefined,
+    checkpointId: undefined,
+    summary: undefined,
+    error: undefined,
+  };
+  try {
+    const receipt = await rotateAgentSession(sessionId, selectedStrategy);
+    return {
+      ...result,
+      success: true,
+      newAgentId: receipt.replacementAgentId,
+      checkpointId: receipt.checkpointId,
+      phase: receipt.phase,
+      paused: receipt.replacementPaused ?? false,
     };
-    const agent = await getManagedAgent(sessionId);
-    assertCurrent();
-    assertNoConsumer();
-    const selectedStrategy = strategy ?? getRotationConfig(sessionId).strategy;
-
-    // Only the SDK driver currently imports conversation history at spawn.
-    // Other drivers must not claim a restored session while discarding its state.
-    if (
-      selectedStrategy === "checkpoint_and_restart" &&
-      agent.driverType !== "sdk"
-    ) {
-      throw new AgentError(
-        "ROTATION_UNSUPPORTED",
-        `Driver ${agent.driverType} does not support restoring conversation history into a replacement agent`,
-      );
-    }
-
-    let snapshot: ReturnType<typeof captureAgentCheckpointState> | undefined;
-    const capture = () => {
-      snapshot ??= captureAgentCheckpointState(sessionId, {
-        requireDriverCheckpoint: selectedStrategy === "checkpoint_and_restart",
-      }).then((captured) => {
-        assertCurrent();
-        return captured;
-      });
-      return snapshot;
+  } catch (error) {
+    if (!(error instanceof AgentRecoveryError)) throw error;
+    return {
+      ...result,
+      newAgentId: error.recoveryResult.replacementAgentId,
+      checkpointId: error.recoveryResult.checkpointId,
+      phase: error.recoveryResult.phase,
+      error: error.message,
     };
-
-    return executeRotation(agent, selectedStrategy, {
-      spawnAgent,
-      validateReplacement: async (newAgentId) => {
-        const replacement = await getManagedAgent(newAgentId);
-        assertCurrent();
-        if (
-          replacement.driverType !== agent.driverType ||
-          replacement.config.provider !== agent.config.provider ||
-          ["error", "stalled"].includes(replacement.activityState)
-        ) {
-          throw new Error(
-            "Replacement agent is not ready on the source agent's driver and provider",
-          );
-        }
-      },
-      terminateAgent: async (agentId) => {
-        assertCurrent();
-        const current = await getManagedAgent(agentId);
-        assertCurrent();
-        if (
-          !["idle", "waiting_input"].includes(current.activityState) ||
-          current.lastActivityAt.getTime() !== agent.lastActivityAt.getTime()
-        ) {
-          throw new Error(
-            "Source agent changed during rotation; both agents were preserved",
-          );
-        }
-        assertNoConsumer();
-        await terminateAgent(agentId);
-      },
-      getConversationHistory: async () => (await capture()).conversationHistory,
-      getToolState: async () => (await capture()).toolState,
-    });
-  });
+  }
 }
 
 async function readRotationRequest(c: HonoContext) {
@@ -521,6 +486,8 @@ context.post("/:sessionId/context/rotate", async (c) => {
         newSessionId: result.newAgentId,
         checkpointId: result.checkpointId,
         strategy: result.strategy,
+        paused: result.paused ?? false,
+        phase: result.phase,
         reason: validated.reason ?? "manual",
         rotatedAt: new Date().toISOString(),
       },
