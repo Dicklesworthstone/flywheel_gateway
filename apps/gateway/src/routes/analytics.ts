@@ -244,7 +244,17 @@ analytics.get("/agents/:agentId/quality", async (c) => {
 analytics.get("/agents/:agentId/efficiency", async (c) => {
   try {
     const agentId = c.req.param("agentId");
-    const metrics = await getTokenEfficiencyMetrics(agentId);
+    const query = AnalyticsQuerySchema.safeParse({
+      period: c.req.query("period"),
+    });
+    if (!query.success) {
+      return sendValidationError(c, transformZodError(query.error));
+    }
+    const metrics = await getTokenEfficiencyMetrics(
+      agentId,
+      undefined,
+      query.data.period,
+    );
 
     const ctx = getLinkContext(c);
     return sendResource(c, "efficiency_metrics", {

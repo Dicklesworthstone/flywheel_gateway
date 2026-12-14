@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { db } from "../db";
 import { agents as agentsTable, history as historyTable } from "../db/schema";
+import { analytics } from "../routes/analytics";
 import {
   getAgentPerformanceSummary,
   getFleetAnalytics,
@@ -35,11 +36,16 @@ async function createTestAgent(id: string, model = "claude-3-sonnet") {
 
 async function createTestHistoryEntry(
   agentId: string,
-  outcome: "success" | "failure" | "timeout" | "pending",
+  outcome: "success" | "failure" | "timeout" | "pending" | "interrupted",
   durationMs: number,
   promptTokens = 100,
   responseTokens = 200,
   error?: string,
+  options: {
+    createdAt?: Date;
+    usage?: "provider" | "unavailable" | "incomplete" | "legacy";
+    model?: string;
+  } = {},
 ) {
   const id = `hist_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const now = new Date();
@@ -47,6 +53,16 @@ async function createTestHistoryEntry(
   const inputData: Record<string, unknown> = {
     prompt: "Test prompt",
     promptTokens,
+    metadata: {
+      ...(options.model && { model: options.model }),
+      ...(options.usage !== "legacy" && {
+        execution: {
+          usageSource:
+            options.usage === "unavailable" ? "unavailable" : "provider",
+          usageIncomplete: options.usage === "incomplete",
+        },
+      }),
+    },
   };
 
   const outputData: Record<string, unknown> = {
@@ -63,7 +79,7 @@ async function createTestHistoryEntry(
     input: inputData,
     output: outputData,
     durationMs,
-    createdAt: now,
+    createdAt: options.createdAt ?? now,
   });
 
   return id;
@@ -154,8 +170,7 @@ describe("Agent Analytics Service", () => {
 
       const metrics = await getSuccessRateMetrics("agent-1", "24h");
 
-      // With only current period data, trend depends on previous being 0
-      expect(["stable", "improving"]).toContain(metrics.trend);
+      expect(metrics.trend).toBe("stable");
     });
   });
 
@@ -270,18 +285,162 @@ describe("Agent Analytics Service", () => {
       expect(metrics.avgTokensPerTask).toBe(400); // 150+250
     });
 
-    it("should return zero for agent with no completed tasks", async () => {
+    it("should leave token usage unknown for agent with no completed tasks", async () => {
       await createTestAgent("agent-1");
 
       const metrics = await getTokenEfficiencyMetrics("agent-1");
 
-      expect(metrics.avgTokensPerTask).toBe(0);
-      expect(metrics.avgPromptTokens).toBe(0);
-      expect(metrics.avgCompletionTokens).toBe(0);
+      expect(metrics.avgTokensPerTask).toBeNull();
+      expect(metrics.avgPromptTokens).toBeNull();
+      expect(metrics.avgCompletionTokens).toBeNull();
+      expect(metrics.efficiencyScore).toBeNull();
+      expect(metrics.vsFleetAverage).toBeNull();
     });
   });
 
   describe("getAgentPerformanceSummary", () => {
+    it("uses completed turns consistently and reports pending and interrupted separately", async () => {
+      await createTestAgent("agent-cohort");
+      await createTestHistoryEntry("agent-cohort", "success", 0, 10, 20);
+      await createTestHistoryEntry("agent-cohort", "timeout", 2000, 30, 40);
+      await createTestHistoryEntry(
+        "agent-cohort",
+        "pending",
+        90000,
+        5000,
+        5000,
+      );
+      await createTestHistoryEntry(
+        "agent-cohort",
+        "interrupted",
+        80000,
+        5000,
+        5000,
+      );
+
+      const summary = await getAgentPerformanceSummary("agent-cohort", "1h");
+      expect(summary.productivity).toMatchObject({
+        tasksCompleted: 2,
+        successfulTasks: 1,
+        failedTasks: 1,
+        pendingTasks: 1,
+        interruptedTasks: 1,
+        avgDurationMs: 1000,
+        totalTokens: 100,
+        measuredTokenTasks: 2,
+      });
+      expect(summary.duration).toMatchObject({
+        measuredTasks: 2,
+        avgDuration: 1000,
+        median: 0,
+        p95: 2000,
+      });
+      expect(summary.efficiency).toMatchObject({
+        completedTasks: 2,
+        measuredTasks: 2,
+        avgTokensPerTask: 50,
+      });
+      expect(summary.successRate.successRate).toBe(50);
+      expect(summary.quality.errorsByCategory["timeout"]).toBe(1);
+    });
+
+    it("uses the requested period for agent and fleet token metrics and validates the route", async () => {
+      await createTestAgent("agent-period");
+      await createTestAgent("agent-peer");
+      await createTestHistoryEntry("agent-period", "success", 1000, 40, 60);
+      await createTestHistoryEntry("agent-peer", "timeout", 1000, 100, 200);
+      await createTestHistoryEntry(
+        "agent-period",
+        "success",
+        1000,
+        1000,
+        2000,
+        undefined,
+        {
+          createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+        },
+      );
+      const short = await getAgentPerformanceSummary("agent-period", "1h");
+      expect(short.efficiency).toMatchObject({
+        period: "1h",
+        completedTasks: 1,
+        measuredTasks: 1,
+        fleetMeasuredTasks: 2,
+        avgTokensPerTask: 100,
+        vsFleetAverage: -50,
+      });
+      const day = await getTokenEfficiencyMetrics(
+        "agent-period",
+        undefined,
+        "24h",
+      );
+      expect(day.avgTokensPerTask).toBe(1550);
+      expect(day.fleetMeasuredTasks).toBe(3);
+      const response = await analytics.request(
+        "/agents/agent-period/efficiency?period=1h",
+      );
+      expect(response.status).toBe(200);
+      expect((await response.json()).data).toMatchObject({
+        period: "1h",
+        avgTokensPerTask: 100,
+      });
+      const invalid = await analytics.request(
+        "/agents/agent-period/efficiency?period=never",
+      );
+      expect(invalid.status).toBe(400);
+    });
+
+    it("exposes missing usage and excludes legacy, incomplete and unavailable token values", async () => {
+      await createTestAgent("agent-usage");
+      for (const usage of ["legacy", "incomplete", "unavailable"] as const) {
+        await createTestHistoryEntry(
+          "agent-usage",
+          "success",
+          1000,
+          100,
+          200,
+          undefined,
+          { usage },
+        );
+      }
+      const unknown = await getAgentPerformanceSummary("agent-usage", "24h");
+      expect(unknown.efficiency).toMatchObject({
+        completedTasks: 3,
+        measuredTasks: 0,
+        unmeasuredTasks: 3,
+        avgTokensPerTask: null,
+      });
+      expect(unknown.productivity.measuredTokenTasks).toBe(0);
+      await createTestHistoryEntry("agent-usage", "success", 1000, 0, 0);
+      invalidateAllAnalytics();
+      const measured = await getTokenEfficiencyMetrics("agent-usage");
+      expect(measured).toMatchObject({
+        measuredTasks: 1,
+        unmeasuredTasks: 3,
+        avgTokensPerTask: 0,
+      });
+      expect(measured.vsFleetAverage).toBeNull();
+    });
+
+    it("does not infer a decline from an empty current period", async () => {
+      await createTestAgent("agent-empty");
+      await createTestHistoryEntry(
+        "agent-empty",
+        "success",
+        1000,
+        100,
+        200,
+        undefined,
+        {
+          createdAt: new Date(Date.now() - 90 * 60 * 1000),
+        },
+      );
+      const summary = await getAgentPerformanceSummary("agent-empty", "1h");
+      expect(summary.successRate.totalTasks).toBe(0);
+      expect(summary.successRate.trend).toBe("stable");
+      expect(summary.recommendations).toHaveLength(0);
+    });
+
     it("should return complete performance summary", async () => {
       await createTestAgent("agent-1", "claude-3-sonnet");
       await createTestHistoryEntry("agent-1", "success", 1000, 100, 200);
@@ -329,6 +488,40 @@ describe("Agent Analytics Service", () => {
   });
 
   describe("getModelComparisonReport", () => {
+    it("attributes turns to their recorded model and counts timeout failures without inventing costs", async () => {
+      await createTestAgent("agent-model", "current-model");
+      await createTestHistoryEntry(
+        "agent-model",
+        "success",
+        1000,
+        100,
+        200,
+        undefined,
+        { model: "historical-model" },
+      );
+      await createTestHistoryEntry(
+        "agent-model",
+        "timeout",
+        3000,
+        500,
+        500,
+        undefined,
+        { model: "historical-model", usage: "unavailable" },
+      );
+      await createTestHistoryEntry("agent-model", "pending", 100000, 500, 500);
+      const report = await getModelComparisonReport("24h");
+      expect(report.models).toHaveLength(1);
+      expect(report.models[0]).toMatchObject({
+        model: "historical-model",
+        tasksCompleted: 2,
+        successRate: 50,
+        avgDurationSeconds: 2,
+        measuredTokenTasks: 1,
+        avgTokensUsed: 300,
+        avgCostUnits: null,
+      });
+    });
+
     it("should compare models correctly", async () => {
       await createTestAgent("agent-1", "claude-3-sonnet");
       await createTestAgent("agent-2", "claude-3-opus");

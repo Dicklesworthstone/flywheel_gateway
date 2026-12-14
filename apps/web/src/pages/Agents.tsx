@@ -16,6 +16,7 @@ import {
   createNewSessionOptions,
   NewSessionFields,
 } from "../components/agents/NewSessionFields";
+import { AgentPerformancePanel } from "../components/analytics/AgentPerformancePanel";
 import {
   type AgentInfo,
   MobileAgentCard,
@@ -1624,6 +1625,8 @@ export function AgentsPage() {
           void queryClient.invalidateQueries({ queryKey: ["agents", "list"] });
         }}
       />
+
+      <AgentPerformancePanel agentId={activeAgentId} />
 
       {/* Wave 7 Session Lifecycle Inspector: Checkpoints, Output Search & Approvals */}
       <div className="grid grid--2" style={{ marginTop: 16 }}>

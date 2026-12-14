@@ -37,6 +37,7 @@ export interface SuccessRateMetric {
 export interface TaskDurationMetric {
   agentId: string;
   period: AnalyticsPeriod;
+  measuredTasks: number;
   median: number;
   p95: number;
   p99: number;
@@ -47,11 +48,16 @@ export interface TaskDurationMetric {
 export interface TokenEfficiencyMetric {
   agentId: string;
   model: string;
-  avgTokensPerTask: number;
-  avgPromptTokens: number;
-  avgCompletionTokens: number;
-  efficiencyScore: number;
-  vsFleetAverage: number;
+  period: AnalyticsPeriod;
+  completedTasks: number;
+  measuredTasks: number;
+  unmeasuredTasks: number;
+  fleetMeasuredTasks: number;
+  avgTokensPerTask: number | null;
+  avgPromptTokens: number | null;
+  avgCompletionTokens: number | null;
+  efficiencyScore: number | null;
+  vsFleetAverage: number | null;
 }
 
 export interface QualityMetric {
@@ -70,6 +76,9 @@ export interface ProductivityMetric {
   tasksCompleted: number;
   successfulTasks: number;
   failedTasks: number;
+  pendingTasks: number;
+  interruptedTasks: number;
+  measuredTokenTasks: number;
   avgDurationMs: number;
   totalTokens: number;
 }
@@ -79,8 +88,9 @@ export interface ModelPerformance {
   tasksCompleted: number;
   successRate: number;
   avgDurationSeconds: number;
-  avgTokensUsed: number;
-  avgCostUnits: number;
+  measuredTokenTasks: number;
+  avgTokensUsed: number | null;
+  avgCostUnits: number | null;
   qualityScore: number;
 }
 
@@ -146,6 +156,40 @@ function getPeriodDates(period: AnalyticsPeriod): { start: Date; end: Date } {
   const end = new Date();
   const start = new Date(end.getTime() - PERIOD_MS[period]);
   return { start, end };
+}
+
+function completedOutcome(outcome: unknown): boolean {
+  return (
+    outcome === "success" || outcome === "failure" || outcome === "timeout"
+  );
+}
+
+/** Only complete provider usage is a measurement; legacy estimates stay unknown. */
+function measuredTokenUsage(
+  input: Record<string, unknown> | null,
+  output: Record<string, unknown> | null,
+): { prompt: number; completion: number } | null {
+  const metadata = input?.["metadata"] as Record<string, unknown> | undefined;
+  const execution = metadata?.["execution"] as
+    | Record<string, unknown>
+    | undefined;
+  if (
+    execution?.["usageSource"] !== "provider" ||
+    execution["usageIncomplete"] !== false
+  )
+    return null;
+  const prompt = input?.["promptTokens"];
+  const completion = output?.["responseTokens"];
+  if (
+    typeof prompt !== "number" ||
+    !Number.isSafeInteger(prompt) ||
+    prompt < 0 ||
+    typeof completion !== "number" ||
+    !Number.isSafeInteger(completion) ||
+    completion < 0
+  )
+    return null;
+  return { prompt, completion };
 }
 
 function calculatePercentile(values: number[], percentile: number): number {
@@ -333,11 +377,13 @@ async function getFleetSuccessRates(
  * Uses a single batch query for efficiency (avoids N+1 pattern).
  * Results are cached for 30 seconds to reduce database load.
  */
-async function getFleetAverageTokensPerTask(): Promise<number> {
-  const cacheKey = generateCacheKey("fleet_avg_tokens", {});
+async function getFleetAverageTokensPerTask(
+  period: AnalyticsPeriod,
+): Promise<{ average: number | null; measuredTasks: number }> {
+  const cacheKey = generateCacheKey("fleet_avg_tokens", { period });
 
   return analyticsCache.getOrCompute(cacheKey, async () => {
-    const { start, end } = getPeriodDates("7d");
+    const { start, end } = getPeriodDates(period);
 
     // Single batch query for all history in the period
     const allHistory = await db
@@ -358,16 +404,18 @@ async function getFleetAverageTokensPerTask(): Promise<number> {
       const output = row.output as Record<string, unknown> | null;
       const outcome = output?.["outcome"] as string | undefined;
 
-      if (outcome === "success" || outcome === "failure") {
+      const usage = measuredTokenUsage(input, output);
+      if (completedOutcome(outcome) && usage) {
         totalTasks++;
-        totalTokens +=
-          ((input?.["promptTokens"] as number) ?? 0) +
-          ((output?.["responseTokens"] as number) ?? 0);
+        totalTokens += usage.prompt + usage.completion;
       }
     }
 
-    return totalTasks > 0 ? totalTokens / totalTasks : 0;
-  }) as Promise<number>;
+    return {
+      average: totalTasks > 0 ? totalTokens / totalTasks : null,
+      measuredTasks: totalTasks,
+    };
+  }) as Promise<{ average: number | null; measuredTasks: number }>;
 }
 
 // ============================================================================
@@ -400,6 +448,9 @@ export async function getProductivityMetrics(
 
     let successfulTasks = 0;
     let failedTasks = 0;
+    let pendingTasks = 0;
+    let interruptedTasks = 0;
+    let measuredTokenTasks = 0;
     let totalDuration = 0;
     let totalTokens = 0;
 
@@ -408,6 +459,10 @@ export async function getProductivityMetrics(
       const input = row.input as Record<string, unknown> | null;
       const outcome = output?.["outcome"] as string | undefined;
 
+      if (outcome === "pending") pendingTasks++;
+      if (outcome === "interrupted") interruptedTasks++;
+      if (!completedOutcome(outcome)) continue;
+
       if (outcome === "success") {
         successfulTasks++;
       } else if (outcome === "failure" || outcome === "timeout") {
@@ -415,9 +470,11 @@ export async function getProductivityMetrics(
       }
 
       totalDuration += row.durationMs;
-      totalTokens +=
-        ((input?.["promptTokens"] as number) ?? 0) +
-        ((output?.["responseTokens"] as number) ?? 0);
+      const usage = measuredTokenUsage(input, output);
+      if (usage) {
+        measuredTokenTasks++;
+        totalTokens += usage.prompt + usage.completion;
+      }
     }
 
     const tasksCompleted = successfulTasks + failedTasks;
@@ -428,6 +485,9 @@ export async function getProductivityMetrics(
       tasksCompleted,
       successfulTasks,
       failedTasks,
+      pendingTasks,
+      interruptedTasks,
+      measuredTokenTasks,
       avgDurationMs: tasksCompleted > 0 ? totalDuration / tasksCompleted : 0,
       totalTokens,
     };
@@ -500,7 +560,10 @@ export async function getSuccessRateMetrics(
       totalTasks: productivity.tasksCompleted,
       successfulTasks: productivity.successfulTasks,
       successRate: currentRate,
-      trend: calculateTrend(currentRate, previousRate),
+      trend:
+        productivity.tasksCompleted > 0 && prevTotal > 0
+          ? calculateTrend(currentRate, previousRate)
+          : "stable",
       percentileRank,
     };
   }) as Promise<SuccessRateMetric>;
@@ -538,7 +601,8 @@ export async function getTaskDurationMetrics(
     };
 
     for (const row of rows) {
-      if (row.durationMs > 0) {
+      const output = row.output as Record<string, unknown> | null;
+      if (completedOutcome(output?.["outcome"]) && row.durationMs >= 0) {
         durations.push(row.durationMs);
 
         // Categorize by duration as proxy for complexity
@@ -563,6 +627,7 @@ export async function getTaskDurationMetrics(
     return {
       agentId,
       period,
+      measuredTasks: durations.length,
       median: calculatePercentile(durations, 50),
       p95: calculatePercentile(durations, 95),
       p99: calculatePercentile(durations, 99),
@@ -622,8 +687,8 @@ export async function getQualityMetrics(
         errorTimestamps.push(row.createdAt.getTime());
 
         // Categorize error
-        let category = "unknown";
-        if (error) {
+        let category = outcome === "timeout" ? "timeout" : "unknown";
+        if (error && outcome !== "timeout") {
           if (error.includes("timeout")) category = "timeout";
           else if (error.includes("tool")) category = "tool_failure";
           else if (error.includes("model") || error.includes("API"))
@@ -672,8 +737,9 @@ export async function getQualityMetrics(
 export async function getTokenEfficiencyMetrics(
   agentId: string,
   model?: string,
+  period: AnalyticsPeriod = "24h",
 ): Promise<TokenEfficiencyMetric> {
-  const cacheKey = generateCacheKey("efficiency", { agentId, model });
+  const cacheKey = generateCacheKey("efficiency", { agentId, model, period });
 
   return analyticsCache.getOrCompute(cacheKey, async () => {
     // Get agent info to determine model
@@ -686,7 +752,7 @@ export async function getTokenEfficiencyMetrics(
     const agentModel = model ?? agentRows[0]?.model ?? "unknown";
 
     // Get recent history
-    const { start, end } = getPeriodDates("7d");
+    const { start, end } = getPeriodDates(period);
     const rows = await db
       .select()
       .from(historyTable)
@@ -701,43 +767,57 @@ export async function getTokenEfficiencyMetrics(
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
     let taskCount = 0;
+    let completedTasks = 0;
 
     for (const row of rows) {
       const input = row.input as Record<string, unknown> | null;
       const output = row.output as Record<string, unknown> | null;
       const outcome = output?.["outcome"] as string | undefined;
 
-      if (outcome === "success" || outcome === "failure") {
+      if (completedOutcome(outcome)) {
+        completedTasks++;
+        const usage = measuredTokenUsage(input, output);
+        if (!usage) continue;
         taskCount++;
-        totalPromptTokens += (input?.["promptTokens"] as number) ?? 0;
-        totalCompletionTokens += (output?.["responseTokens"] as number) ?? 0;
+        totalPromptTokens += usage.prompt;
+        totalCompletionTokens += usage.completion;
       }
     }
 
-    const avgPromptTokens = taskCount > 0 ? totalPromptTokens / taskCount : 0;
+    const avgPromptTokens =
+      taskCount > 0 ? totalPromptTokens / taskCount : null;
     const avgCompletionTokens =
-      taskCount > 0 ? totalCompletionTokens / taskCount : 0;
-    const avgTokensPerTask = avgPromptTokens + avgCompletionTokens;
+      taskCount > 0 ? totalCompletionTokens / taskCount : null;
+    const avgTokensPerTask =
+      taskCount > 0
+        ? (totalPromptTokens + totalCompletionTokens) / taskCount
+        : null;
 
     // Calculate efficiency score (0-100 based on tokens per successful task)
     // Lower tokens = higher efficiency
-    const efficiencyScore = Math.max(
-      0,
-      Math.min(100, 100 - avgTokensPerTask / 100),
-    );
+    const efficiencyScore =
+      avgTokensPerTask === null
+        ? null
+        : Math.max(0, Math.min(100, 100 - avgTokensPerTask / 100));
 
     // Calculate vs fleet average (percentage difference)
     // Positive = uses more tokens than average (worse)
     // Negative = uses fewer tokens than average (better)
-    const fleetAvg = await getFleetAverageTokensPerTask();
+    const fleet = await getFleetAverageTokensPerTask(period);
+    const fleetAvg = fleet.average;
     const vsFleetAverage =
-      fleetAvg > 0
+      avgTokensPerTask !== null && fleetAvg !== null && fleetAvg > 0
         ? Math.round(((avgTokensPerTask - fleetAvg) / fleetAvg) * 100)
-        : 0;
+        : null;
 
     return {
       agentId,
       model: agentModel,
+      period,
+      completedTasks,
+      measuredTasks: taskCount,
+      unmeasuredTasks: completedTasks - taskCount,
+      fleetMeasuredTasks: fleet.measuredTasks,
       avgTokensPerTask,
       avgPromptTokens,
       avgCompletionTokens,
@@ -760,7 +840,7 @@ export async function getAgentPerformanceSummary(
     await Promise.all([
       getProductivityMetrics(agentId, period),
       getQualityMetrics(agentId, period),
-      getTokenEfficiencyMetrics(agentId),
+      getTokenEfficiencyMetrics(agentId, undefined, period),
       getSuccessRateMetrics(agentId, period),
       getTaskDurationMetrics(agentId, period),
     ]);
@@ -861,6 +941,7 @@ export async function getModelComparisonReport(
         successful: number;
         totalDuration: number;
         totalTokens: number;
+        measuredTokenTasks: number;
       }
     >();
 
@@ -872,28 +953,38 @@ export async function getModelComparisonReport(
 
     // Process all history rows, grouping by model and task type
     for (const row of allHistory) {
-      const model = agentModelMap.get(row.agentId) ?? "unknown";
+      const input = row.input as Record<string, unknown> | null;
+      const metadata = input?.["metadata"] as
+        | Record<string, unknown>
+        | undefined;
+      const historicalModel = metadata?.["model"];
+      const model =
+        typeof historicalModel === "string" && historicalModel.length > 0
+          ? historicalModel
+          : (agentModelMap.get(row.agentId) ?? "unknown");
       if (!modelStats.has(model)) {
         modelStats.set(model, {
           tasks: 0,
           successful: 0,
           totalDuration: 0,
           totalTokens: 0,
+          measuredTokenTasks: 0,
         });
       }
 
       const output = row.output as Record<string, unknown> | null;
-      const input = row.input as Record<string, unknown> | null;
       const outcome = output?.["outcome"] as string | undefined;
 
-      if (outcome === "success" || outcome === "failure") {
+      if (completedOutcome(outcome)) {
         const stats = modelStats.get(model)!;
         stats.tasks++;
         if (outcome === "success") stats.successful++;
         stats.totalDuration += row.durationMs;
-        stats.totalTokens +=
-          ((input?.["promptTokens"] as number) ?? 0) +
-          ((output?.["responseTokens"] as number) ?? 0);
+        const usage = measuredTokenUsage(input, output);
+        if (usage) {
+          stats.measuredTokenTasks++;
+          stats.totalTokens += usage.prompt + usage.completion;
+        }
 
         // Track by task type
         const taskType = categorizeCommand(row.command);
@@ -918,8 +1009,13 @@ export async function getModelComparisonReport(
           tasksCompleted: stats.tasks,
           successRate: (stats.successful / stats.tasks) * 100,
           avgDurationSeconds: stats.totalDuration / stats.tasks / 1000,
-          avgTokensUsed: stats.totalTokens / stats.tasks,
-          avgCostUnits: stats.totalTokens / stats.tasks / 1000, // Simplified cost
+          measuredTokenTasks: stats.measuredTokenTasks,
+          avgTokensUsed:
+            stats.measuredTokenTasks > 0
+              ? stats.totalTokens / stats.measuredTokenTasks
+              : null,
+          // History does not contain a rated price for these turns.
+          avgCostUnits: null,
           qualityScore: (stats.successful / stats.tasks) * 100,
         });
       }
@@ -997,7 +1093,8 @@ function generateRecommendations(
       priority: "high",
       title: "High error rate detected",
       description: `Agent has ${quality.errorRate.toFixed(1)}% error rate. Consider reviewing system prompt or adding error handling examples.`,
-      expectedImprovement: "10-20% reduction in errors",
+      expectedImprovement:
+        "Potential error reduction; impact has not been measured.",
       evidence: [
         { metric: "error_rate", value: quality.errorRate, threshold: 20 },
       ],
@@ -1018,7 +1115,8 @@ function generateRecommendations(
       priority: successRate.successRate < 50 ? "high" : "medium",
       title: "Below average success rate",
       description: `Success rate of ${successRate.successRate.toFixed(1)}% is below the 80% target.`,
-      expectedImprovement: "15-25% improvement in success rate",
+      expectedImprovement:
+        "Potential improvement in turn completion; impact has not been measured.",
       evidence: [
         {
           metric: "success_rate",
@@ -1055,7 +1153,10 @@ function generateRecommendations(
   }
 
   // High token usage recommendation
-  if (efficiency.avgTokensPerTask > 5000) {
+  if (
+    efficiency.avgTokensPerTask !== null &&
+    efficiency.avgTokensPerTask > 5000
+  ) {
     recommendations.push({
       id: generateRecommendationId(),
       agentId,
@@ -1063,7 +1164,8 @@ function generateRecommendations(
       priority: "low",
       title: "High token usage per task",
       description: `Average ${efficiency.avgTokensPerTask.toFixed(0)} tokens per task. Consider optimizing prompts for efficiency.`,
-      expectedImprovement: "20-30% reduction in token usage",
+      expectedImprovement:
+        "Potential token reduction; impact has not been measured.",
       evidence: [
         {
           metric: "tokens_per_task",
@@ -1089,7 +1191,8 @@ function generateRecommendations(
       priority: "medium",
       title: "Slow average task completion",
       description: `Average task takes ${(duration.avgDuration / 1000).toFixed(1)}s. Consider task optimization.`,
-      expectedImprovement: "30-50% reduction in task duration",
+      expectedImprovement:
+        "Potential duration reduction; impact has not been measured.",
       evidence: [
         {
           metric: "avg_duration_ms",
