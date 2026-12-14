@@ -419,6 +419,114 @@ describe("Outbound pipeline webhook safety", () => {
     });
   });
 
+  for (const json of [false, true]) {
+    test(`decodes split UTF-8 bytes in ${json ? "JSON" : "text"} webhook responses`, async () => {
+      const expected = json ? { message: "Ready € 😀" } : "Ready € 😀";
+      const bytes = new TextEncoder().encode(
+        json ? JSON.stringify(expected) : String(expected),
+      );
+      let offset = 0;
+      transport.mockResolvedValue(
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (offset === bytes.length) controller.close();
+              else {
+                controller.enqueue(bytes.slice(offset, offset + 1));
+                offset++;
+              }
+            },
+          }),
+          {
+            headers: {
+              "Content-Type": json ? "application/json" : "text/plain",
+            },
+          },
+        ),
+      );
+      const run = await runPipeline(webhookPipeline().id);
+      await waitForPipeline(() => run.status !== "running");
+      expect(run.status).toBe("completed");
+      expect(run.context["response"]).toMatchObject({
+        status: 200,
+        data: expected,
+      });
+    });
+  }
+
+  test("cancels oversized webhook bodies by bytes without retrying the request", async () => {
+    const chunk = new TextEncoder().encode("€".repeat(32 * 1024));
+    let producedBytes = 0;
+    let cancelled = false;
+    transport.mockResolvedValue(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            producedBytes += chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        {
+          // The body limit applies to actual bytes, not a receiver's size claim.
+          headers: { "Content-Type": "text/plain", "Content-Length": "1" },
+        },
+      ),
+    );
+    const pipeline = webhookPipeline();
+    updatePipeline(pipeline.id, {
+      retryPolicy: {
+        maxRetries: 2,
+        initialDelay: 1,
+        maxDelay: 1,
+        retryableErrors: ["PIPELINE_OUTPUT_LIMIT_EXCEEDED"],
+      },
+    });
+    const run = await runPipeline(pipeline.id);
+    await waitForPipeline(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.code).toBe("PIPELINE_OUTPUT_LIMIT_EXCEEDED");
+    expect(run.steps[0]?.result?.retryCount).toBe(0);
+    expect(run.context["response"]).toBeUndefined();
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(cancelled).toBe(true);
+    expect(producedBytes).toBeLessThanOrEqual(
+      8 * 1024 * 1024 + 2 * chunk.byteLength,
+    );
+  });
+
+  test("cancelling a webhook also cancels a stalled response body", async () => {
+    let cancelled = false;
+    let reading = false;
+    transport.mockResolvedValue(
+      new Response(
+        new ReadableStream(
+          {
+            pull() {
+              reading = true;
+            },
+            cancel() {
+              cancelled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        { headers: { "Content-Type": "text/plain" } },
+      ),
+    );
+    const run = await runPipeline(webhookPipeline().id);
+    await waitForPipeline(() => reading);
+    cancelRun(run.id);
+    await waitForPipeline(
+      () => storedTaskState(run.id).executionSettled === true,
+    );
+    expect(run.status).toBe("cancelled");
+    expect(cancelled).toBe(true);
+    expect(run.context["response"]).toBeUndefined();
+  });
+
   test("private DNS answers fail the step before any request is sent", async () => {
     lookup.mockResolvedValue([{ address: "169.254.169.254", family: 4 }]);
     const run = await runPipeline(webhookPipeline().id);
@@ -1924,6 +2032,95 @@ describe("Durable pipeline recovery", () => {
     expect(output.stderr).toHaveLength(262144);
     expect(output.stdout.endsWith("x")).toBe(true);
     expect(output.stderr.endsWith("y")).toBe(true);
+  });
+
+  test("accepts exactly the combined script capture budget without truncation", async () => {
+    const run = await runPipeline(
+      createPipeline(
+        executionPipeline([
+          {
+            id: "boundary",
+            name: "Output at the capture boundary",
+            type: "script",
+            config: {
+              type: "script",
+              config: {
+                script: "printf '%4194304s' x; printf '%4194304s' y >&2",
+                timeout: 10_000,
+              },
+            },
+          },
+        ]),
+      ).id,
+    );
+    await waitForPipeline(() => run.status !== "running");
+    expect(run.status).toBe("completed");
+    const output = run.steps[0]?.result?.output as {
+      exitCode: number;
+      stdout: string;
+      stderr: string;
+    };
+    expect(output.exitCode).toBe(0);
+    expect(output.stdout).toHaveLength(4 * 1024 * 1024);
+    expect(output.stderr).toHaveLength(4 * 1024 * 1024);
+    expect(output.stdout.endsWith("x")).toBe(true);
+    expect(output.stderr.endsWith("y")).toBe(true);
+  });
+
+  test("limits combined script output, stops children, and never retries overflow", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pipeline-output-limit-"));
+    const attemptsPath = join(directory, "attempts");
+    const pidPath = join(directory, "shell.pid");
+    const heartbeatPath = join(directory, "child-heartbeat");
+    const input = executionPipeline([
+      {
+        id: "verbose",
+        name: "Unbounded script output",
+        type: "script",
+        config: {
+          type: "script",
+          config: {
+            script: [
+              'printf "attempt\\n" >> "$ATTEMPTS_PATH"',
+              'printf "%s" "$$" > "$SHELL_PID_PATH"',
+              '(trap "" TERM; while :; do printf x >> "$HEARTBEAT_PATH"; sleep 0.02; done) &',
+              'while [ ! -s "$HEARTBEAT_PATH" ]; do sleep 0.01; done',
+              // Each stream fits alone, but their combined output exceeds 8 MiB.
+              "printf '%5242880s' x; printf '%5242880s' y >&2",
+              "wait",
+            ].join("\n"),
+            env: {
+              ATTEMPTS_PATH: attemptsPath,
+              SHELL_PID_PATH: pidPath,
+              HEARTBEAT_PATH: heartbeatPath,
+            },
+            timeout: 10_000,
+          },
+        },
+      },
+      markerStep("after_output"),
+    ]);
+    input.retryPolicy = {
+      maxRetries: 2,
+      initialDelay: 1,
+      maxDelay: 1,
+      retryableErrors: ["PIPELINE_OUTPUT_LIMIT_EXCEEDED"],
+    };
+    const run = await runPipeline(createPipeline(input).id);
+    await waitForPipeline(() => run.status !== "running");
+    expect(run.status).toBe("failed");
+    expect(run.error?.code).toBe("PIPELINE_OUTPUT_LIMIT_EXCEEDED");
+    expect(run.steps[0]?.result?.retryCount).toBe(0);
+    expect(run.steps[0]?.result?.output).toBeUndefined();
+    expect(run.context["after_output"]).toBeUndefined();
+    expect(readFileSync(attemptsPath, "utf8")).toBe("attempt\n");
+    expect(() =>
+      process.kill(Number(readFileSync(pidPath, "utf8")), 0),
+    ).toThrow();
+    const heartbeat = readFileSync(heartbeatPath, "utf8");
+    expect(heartbeat.length).toBeGreaterThan(0);
+    await Bun.sleep(80);
+    expect(readFileSync(heartbeatPath, "utf8")).toBe(heartbeat);
   });
 
   test("older runs without a saved definition cannot resume against an edited pipeline", async () => {

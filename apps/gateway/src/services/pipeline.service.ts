@@ -28,8 +28,8 @@ import {
   type ConditionalConfig,
   type CreatePipelineInput,
   DEFAULT_RETRY_POLICY,
-  legacyApprovalStepDeadline,
   type LoopConfig,
+  legacyApprovalStepDeadline,
   type ParallelConfig,
   type Pipeline,
   type PipelineFilter,
@@ -104,7 +104,9 @@ import {
   suspendPendingWebhookWaits,
   type WebhookDeliveryResult,
 } from "./pipeline-webhook-waits.service";
+
 export type { WebhookDeliveryResult } from "./pipeline-webhook-waits.service";
+
 import {
   nextPipelineSchedule,
   validatePipelineTrigger as validateScheduleTrigger,
@@ -115,6 +117,9 @@ const MAX_PARALLEL_LOOP_CONCURRENCY = 64;
 const MAX_STEP_TIMEOUT_MS = 2_147_483_647;
 const MAX_PIPELINE_TREE_DEPTH = 32;
 const MAX_PIPELINE_TREE_RUNS = 256;
+// One script's stdout and stderr share this budget; HTTP responses use the
+// same bound. Never let an external producer exhaust the gateway's memory.
+const MAX_PIPELINE_OUTPUT_BYTES = 8 * 1024 * 1024;
 const PIPELINE_ADMISSION_NAMESPACE = "pipeline_run_admission";
 
 export const TRANSFORM_MAP_ALLOWED_IDENTIFIERS = ["$item", "$index"] as const;
@@ -4355,9 +4360,72 @@ async function executeApproval(
   });
 }
 
-/**
- * Execute a script step.
- */
+/** Capture complete UTF-8 output or fail explicitly; never return a truncated
+ * success. The shared byte counter bounds both pipes of one subprocess. */
+async function readPipelineOutput(
+  stream: ReadableStream<Uint8Array> | null,
+  budget: { bytes: number },
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted && stream) {
+    void stream.cancel(signal.reason).catch(() => {});
+  }
+  signal.throwIfAborted();
+  if (!stream) return "";
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  const chunks: string[] = [];
+  let pending: string[] = [];
+  let pendingLength = 0;
+  let completed = false;
+  const cancel = () => {
+    // Some producers settle cancel() only after their own cleanup. Cancelling
+    // the reader immediately releases a pending read without awaiting that work.
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  const append = (text: string) => {
+    if (!text) return;
+    pending.push(text);
+    pendingLength += text.length;
+    // Bound bookkeeping for producers that emit one byte at a time as well.
+    if (pendingLength >= 64 * 1024 || pending.length >= 1024) {
+      chunks.push(pending.join(""));
+      pending = [];
+      pendingLength = 0;
+    }
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) {
+        completed = true;
+        append(decoder.decode());
+        chunks.push(pending.join(""));
+        return chunks.join("");
+      }
+      if (value.byteLength > MAX_PIPELINE_OUTPUT_BYTES - budget.bytes) {
+        throw new PipelineExecutionError(
+          "PIPELINE_OUTPUT_LIMIT_EXCEEDED",
+          "Pipeline output exceeded the " +
+            MAX_PIPELINE_OUTPUT_BYTES +
+            "-byte capture limit; capture was cancelled and this step will not be retried automatically",
+        );
+      }
+      budget.bytes += value.byteLength;
+      append(decoder.decode(value, { stream: true }));
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    if (!completed) cancel();
+    reader.releaseLock();
+  }
+}
+
+/** Execute a script step, retaining ownership through process-group cleanup. */
 async function executeScript(
   config: ScriptConfig,
   context: Record<string, unknown>,
@@ -4417,6 +4485,7 @@ async function executeScript(
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   let forceKillId: ReturnType<typeof setTimeout> | undefined;
   let stopping = false;
+  const outputController = new AbortController();
   const killProcessGroup = (killSignal: "SIGTERM" | "SIGKILL") => {
     try {
       if (
@@ -4440,17 +4509,19 @@ async function executeScript(
         throw error;
     }
   };
-  const stopProcess = () => {
+  const stopProcess = (reason: unknown) => {
     if (stopping) return;
     stopping = true;
+    outputController.abort(reason);
     killProcessGroup("SIGTERM");
     forceKillId = setTimeout(() => killProcessGroup("SIGKILL"), 1_000);
   };
 
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
-      stopProcess();
-      reject(new Error(`Script timeout after ${timeoutMs}ms`));
+      const error = new Error(`Script timeout after ${timeoutMs}ms`);
+      stopProcess(error);
+      reject(error);
     }, timeoutMs);
   });
 
@@ -4458,8 +4529,9 @@ async function executeScript(
   const abortPromise = signal
     ? new Promise<never>((_, reject) => {
         const onAbort = () => {
-          stopProcess();
-          reject(new Error("Execution cancelled"));
+          const error = new Error("Execution cancelled");
+          stopProcess(error);
+          reject(error);
         };
         if (signal.aborted) {
           onAbort();
@@ -4473,11 +4545,20 @@ async function executeScript(
 
   // Drain both pipes while the child runs; waiting for exit first deadlocks
   // verbose commands once either operating-system pipe buffer is full.
-  const resultPromise = Promise.all([
-    proc.exited,
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]).then(([exitCode, stdout, stderr]) => ({ exitCode, stdout, stderr }));
+  const outputBudget = { bytes: 0 };
+  const stdout = readPipelineOutput(
+    proc.stdout,
+    outputBudget,
+    outputController.signal,
+  );
+  const stderr = readPipelineOutput(
+    proc.stderr,
+    outputBudget,
+    outputController.signal,
+  );
+  const resultPromise = Promise.all([proc.exited, stdout, stderr]).then(
+    ([exitCode, stdout, stderr]) => ({ exitCode, stdout, stderr }),
+  );
 
   try {
     const result = await Promise.race([
@@ -4486,6 +4567,11 @@ async function executeScript(
       abortPromise,
     ]);
     return result;
+  } catch (error) {
+    // Read failures (including the byte cap) must stop the producer just like
+    // cancellation. Do not publish a terminal receipt while children can run.
+    stopProcess(error);
+    throw error;
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
     abortCleanup?.();
@@ -4494,7 +4580,7 @@ async function executeScript(
         await proc.exited;
         // A shell may exit before children that ignored the first signal.
         killProcessGroup("SIGKILL");
-        await resultPromise.catch(() => {});
+        await Promise.allSettled([stdout, stderr]);
       } finally {
         if (forceKillId) clearTimeout(forceKillId);
       }
@@ -6103,8 +6189,9 @@ async function executeWebhook(
   if (signal?.aborted) abortHandler();
   else signal?.addEventListener("abort", abortHandler, { once: true });
 
+  let response: Response | undefined;
   try {
-    const response = await fetchSafeExternalUrl(url, {
+    response = await fetchSafeExternalUrl(url, {
       method: config.method,
       headers,
       body: body ?? null, // Convert undefined to null for fetch compatibility
@@ -6119,13 +6206,14 @@ async function executeWebhook(
 
     // Parse response
     const contentType = response.headers.get("content-type") ?? "";
-    let responseData: unknown;
-
-    if (contentType.includes("application/json")) {
-      responseData = await response.json();
-    } else {
-      responseData = await response.text();
-    }
+    const responseText = await readPipelineOutput(
+      response.body,
+      { bytes: 0 },
+      controller.signal,
+    );
+    const responseData: unknown = contentType.includes("application/json")
+      ? JSON.parse(responseText)
+      : responseText;
 
     // Extract fields if configured
     // Convert headers to plain object (Headers.entries() available in modern runtimes)
@@ -6159,6 +6247,9 @@ async function executeWebhook(
   } finally {
     clearTimeout(timeoutId);
     signal?.removeEventListener("abort", abortHandler);
+    controller.abort();
+    // Also cancel rejected-status bodies, which never entered the reader.
+    if (response?.body) void response.body.cancel().catch(() => {});
   }
 }
 
@@ -6782,6 +6873,7 @@ async function executeStep(
         error.code === "AGENT_TASK_INTERRUPTED" ||
         error.code === "WEBHOOK_WAIT_TIMEOUT" ||
         error.code === "INVALID_WEBHOOK_WAIT" ||
+        error.code === "PIPELINE_OUTPUT_LIMIT_EXCEEDED" ||
         error.code === "STEP_TIMEOUT" ||
         error.code === "RUN_CLEANUP_FAILED")
     ) {
