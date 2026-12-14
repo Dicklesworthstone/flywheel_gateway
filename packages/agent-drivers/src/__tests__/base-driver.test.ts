@@ -37,6 +37,7 @@ class TestDriver extends BaseDriver {
   public interrupted = false;
   public healthyState = true;
   public spawnCalls: string[] = [];
+  public terminateCalls: Array<{ agentId: string; graceful: boolean }> = [];
   public spawnGate?: Promise<void>;
   public terminateGate?: Promise<void>;
 
@@ -71,9 +72,10 @@ class TestDriver extends BaseDriver {
   }
 
   protected async doTerminate(
-    _agentId: string,
-    _graceful: boolean,
+    agentId: string,
+    graceful: boolean,
   ): Promise<void> {
+    this.terminateCalls.push({ agentId, graceful });
     if (this.terminateGate) await this.terminateGate;
     this.terminated = true;
   }
@@ -503,6 +505,157 @@ describe("BaseDriver", () => {
       await expect(driver.getState(agentConfig.id)).rejects.toThrow(
         "Agent not found",
       );
+    });
+
+    it("joins concurrent stops and closes prompt admission before cancellation starts", async () => {
+      driver = new TestDriver({ ...config, stallThresholdMs: 0 });
+      await driver.spawn(createTestConfig());
+      const gate = deferred<void>();
+      driver.terminateGate = gate.promise;
+      const events: AgentEvent[] = [];
+      let observerStop: Promise<void> | undefined;
+      driver.onEvent("test-agent", (event) => {
+        events.push(event);
+        if (event.type === "terminated") {
+          observerStop = driver.terminate("test-agent", false);
+        }
+      });
+
+      const first = driver.terminate("test-agent", false);
+      const second = driver.terminate("test-agent", true);
+      await expect(driver.send("test-agent", "too late")).rejects.toThrow(
+        "Termination is pending or unconfirmed",
+      );
+      expect(driver.sent).toBe(false);
+      expect(driver.terminateCalls).toEqual([
+        { agentId: "test-agent", graceful: false },
+      ]);
+      expect(events).toEqual([]);
+      expect((await driver.getState("test-agent")).id).toBe("test-agent");
+
+      gate.resolve();
+      await Promise.all([first, second]);
+      await observerStop;
+      expect(driver.terminateCalls).toHaveLength(1);
+      expect(events.map((event) => event.type)).toEqual(["terminated"]);
+      await expect(driver.getState("test-agent")).rejects.toThrow(
+        "Agent not found",
+      );
+    });
+
+    it("keeps a failed stop closed and observable until a successful retry", async () => {
+      driver = new TestDriver({ ...config, stallThresholdMs: 0 });
+      await driver.spawn(createTestConfig());
+      driver.testAddOutput("test-agent", {
+        timestamp: new Date(),
+        type: "text",
+        content: "Work completed before cancellation",
+      });
+      const gate = deferred<void>();
+      driver.terminateGate = gate.promise;
+      const events: AgentEvent[] = [];
+      driver.onEvent("test-agent", (event) => events.push(event));
+      const first = driver.terminate("test-agent");
+      const second = driver.terminate("test-agent", false);
+      const stopped = Promise.allSettled([first, second]);
+      gate.reject(new Error("native process is still alive"));
+      expect((await stopped).map((result) => result.status)).toEqual([
+        "rejected",
+        "rejected",
+      ]);
+      expect(driver.terminateCalls).toHaveLength(1);
+      expect(events).toEqual([]);
+      expect((await driver.getOutput("test-agent"))[0]?.content).toBe(
+        "Work completed before cancellation",
+      );
+
+      // A late idle notification cannot reopen a session with uncertain exit.
+      driver.testUpdateState("test-agent", { activityState: "thinking" });
+      driver.testUpdateState("test-agent", { activityState: "idle" });
+      await expect(driver.send("test-agent", "must not run")).rejects.toThrow(
+        "Termination is pending or unconfirmed",
+      );
+      expect(driver.sent).toBe(false);
+      delete driver.terminateGate;
+      await driver.terminate("test-agent", false);
+      expect(driver.terminateCalls).toEqual([
+        { agentId: "test-agent", graceful: true },
+        { agentId: "test-agent", graceful: false },
+      ]);
+      expect(
+        events.filter((event) => event.type === "terminated"),
+      ).toHaveLength(1);
+
+      await driver.spawn(createTestConfig());
+      await driver.send("test-agent", "new explicit instruction");
+      expect(driver.sent).toBe(true);
+      await driver.terminate("test-agent");
+    });
+
+    it("delivers a stale stop only to its original subscribers and preserves a reused identity", async () => {
+      driver = new TestDriver({ ...config, stallThresholdMs: 0 });
+      await driver.spawn({ ...createTestConfig(), name: "original" });
+      const originalEvents: AgentEvent[] = [];
+      driver.onEvent("test-agent", (event) => originalEvents.push(event));
+      const stream = driver.subscribe("test-agent")[Symbol.asyncIterator]();
+      const originalTerminal = stream.next();
+      const originalGate = deferred<void>();
+      driver.terminateGate = originalGate.promise;
+      const originalStop = driver.terminate("test-agent");
+      await Promise.resolve();
+      expect(driver.terminateCalls).toHaveLength(1);
+
+      // Simulate a backend recovery replacing its in-memory owner while the
+      // original native shutdown is still completing.
+      driver.testDeleteAgent("test-agent");
+      await driver.spawn({ ...createTestConfig(), name: "replacement" });
+      const replacementEvents: AgentEvent[] = [];
+      driver.onEvent("test-agent", (event) => replacementEvents.push(event));
+      await driver.send("test-agent", "replacement instruction");
+      replacementEvents.length = 0;
+      const replacementGate = deferred<void>();
+      driver.terminateGate = replacementGate.promise;
+      const replacementStop = driver.terminate("test-agent", false);
+      await Promise.resolve();
+      expect(driver.terminateCalls).toHaveLength(2);
+
+      originalGate.resolve();
+      await originalStop;
+      expect((await originalTerminal).value?.type).toBe("terminated");
+      expect(await stream.next()).toEqual({ done: true, value: undefined });
+      expect(originalEvents.map((event) => event.type)).toEqual(["terminated"]);
+      expect(replacementEvents).toEqual([]);
+      expect((await driver.getState("test-agent")).config.name).toBe(
+        "replacement",
+      );
+
+      const joinedReplacementStop = driver.terminate("test-agent");
+      replacementGate.resolve();
+      await Promise.all([replacementStop, joinedReplacementStop]);
+      expect(driver.terminateCalls).toHaveLength(2);
+      expect(replacementEvents.map((event) => event.type)).toEqual([
+        "terminated",
+      ]);
+    });
+
+    it("refuses native teardown if ownership changed before dispatch", async () => {
+      driver = new TestDriver({ ...config, stallThresholdMs: 0 });
+      await driver.spawn({ ...createTestConfig(), name: "original" });
+      const stop = driver.terminate("test-agent");
+      const outcome = Promise.allSettled([stop]);
+      driver.testDeleteAgent("test-agent");
+      await driver.spawn({ ...createTestConfig(), name: "replacement" });
+      await outcome;
+
+      await expect(stop).rejects.toThrow(
+        "Agent ownership changed before termination",
+      );
+      expect(driver.terminateCalls).toEqual([]);
+      expect((await driver.getState("test-agent")).config.name).toBe(
+        "replacement",
+      );
+      await driver.send("test-agent", "new instruction");
+      await driver.terminate("test-agent");
     });
   });
 

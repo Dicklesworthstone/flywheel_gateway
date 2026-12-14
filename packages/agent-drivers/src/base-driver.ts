@@ -119,6 +119,11 @@ export abstract class BaseDriver implements AgentDriver {
   protected readonly config: BaseDriverConfig;
   protected agents = new Map<string, InternalAgentState>();
   private readonly pendingSpawns = new Set<string>();
+  private readonly terminations = new WeakMap<
+    InternalAgentState,
+    Promise<void>
+  >();
+  private readonly closedAdmissions = new WeakSet<InternalAgentState>();
 
   constructor(config: BaseDriverConfig) {
     this.driverId = config.driverId;
@@ -250,38 +255,68 @@ export abstract class BaseDriver implements AgentDriver {
     };
   }
 
-  async terminate(agentId: string, graceful = true): Promise<void> {
+  terminate(agentId: string, graceful = true): Promise<void> {
     const state = this.agents.get(agentId);
     if (!state) {
-      throw new Error(`Agent not found: ${agentId}`);
+      return Promise.reject(new Error(`Agent not found: ${agentId}`));
     }
+    const existing = this.terminations.get(state);
+    if (existing) return existing;
 
-    // Clean up stall check
+    // Close admission before yielding. A failed stop is not proof of exit, so
+    // this exact session stays closed until a later stop confirms cleanup.
+    this.closedAdmissions.add(state);
     if (state.stallCheckInterval) {
       clearInterval(state.stallCheckInterval);
     }
 
-    // Terminate via concrete implementation
-    await this.doTerminate(agentId, graceful);
+    // Reserve a single stop before invoking backend code or observers, which
+    // can synchronously request termination again. Key the receipt to the
+    // captured session rather than a public ID that another session may reuse.
+    const termination = Promise.resolve()
+      .then(async () => {
+        if (this.agents.get(agentId) !== state) {
+          throw new Error(
+            `Agent ownership changed before termination: ${agentId}`,
+          );
+        }
+        await this.doTerminate(agentId, graceful);
 
-    // Emit terminated event
-    this.emitEvent(agentId, {
-      type: "terminated",
-      agentId,
-      timestamp: new Date(),
-      reason: "user_requested",
-      exitCode: undefined,
-    });
-
-    // Clean up subscribers
-    state.eventSubscribers.clear();
-    this.agents.delete(agentId);
+        // A completed stop belongs to the original session. Never send its
+        // terminal event to a replacement, or erase replacement subscribers.
+        const event: AgentEvent = {
+          type: "terminated",
+          agentId,
+          timestamp: new Date(),
+          reason: "user_requested",
+          exitCode: undefined,
+        };
+        if (this.agents.get(agentId) === state) {
+          this.emitEvent(agentId, event);
+        } else {
+          this.emitStateEvent(state, event);
+        }
+        state.eventSubscribers.clear();
+        if (this.agents.get(agentId) === state) this.agents.delete(agentId);
+      })
+      .finally(() => {
+        if (this.terminations.get(state) === termination)
+          this.terminations.delete(state);
+      });
+    this.terminations.set(state, termination);
+    return termination;
   }
 
   async send(agentId: string, message: string): Promise<SendResult> {
     const state = this.agents.get(agentId);
     if (!state) {
       throw new Error(`Agent not found: ${agentId}`);
+    }
+    if (this.closedAdmissions.has(state)) {
+      throw new AgentBusyError(
+        agentId,
+        "Agent admission is closed. Termination is pending or unconfirmed; retry termination before sending again",
+      );
     }
 
     // Agent is busy if it's processing (thinking), actively working, or calling tools
@@ -704,7 +739,10 @@ export abstract class BaseDriver implements AgentDriver {
   protected emitEvent(agentId: string, event: AgentEvent): void {
     const state = this.agents.get(agentId);
     if (!state) return;
+    this.emitStateEvent(state, event);
+  }
 
+  private emitStateEvent(state: InternalAgentState, event: AgentEvent): void {
     for (const subscriber of state.eventSubscribers) {
       try {
         subscriber(event);
