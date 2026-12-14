@@ -4,7 +4,10 @@ import { InstanceBackupPanel } from "../components/InstanceBackupPanel";
 import { SupervisorPanel } from "../components/SupervisorPanel";
 import { StatusPill } from "../components/ui/StatusPill";
 import { WorkspacePolicyBackups } from "../components/WorkspacePolicyBackups";
-import { useSendTestNotification } from "../hooks/useNotifications";
+import {
+  useNotificationRecipient,
+  useSendTestNotification,
+} from "../hooks/useNotifications";
 import { useUiStore } from "../stores/ui";
 
 interface DetailedHealthResponse {
@@ -76,6 +79,7 @@ export function SettingsPage() {
   const addToast = useUiStore((state) => state.addToast);
   const { sendTest: sendTestNotification, loading: sendingTestNotif } =
     useSendTestNotification();
+  const notificationRecipient = useNotificationRecipient();
 
   const [newFlagKey, setNewFlagKey] = useState("");
   const [routingResult, setRoutingResult] = useState<string | null>(null);
@@ -476,12 +480,13 @@ export function SettingsPage() {
   });
 
   const handleSendTestNotification = async () => {
+    if (!notificationRecipient.userId) return;
     try {
-      await sendTestNotification("default", "in_app");
+      await sendTestNotification(notificationRecipient.userId, "in_app");
       addToast({
         type: "success",
         title: "Test Notification Sent",
-        message: "Dispatched to recipient 'default'",
+        message: `Dispatched to recipient '${notificationRecipient.userId}'`,
       });
     } catch {
       addToast({
@@ -522,11 +527,22 @@ export function SettingsPage() {
             <button
               type="button"
               onClick={handleSendTestNotification}
-              disabled={sendingTestNotif}
+              disabled={sendingTestNotif || !notificationRecipient.userId}
             >
               {sendingTestNotif ? "Sending..." : "Send Test Notification"}
             </button>
           </div>
+          {notificationRecipient.error && (
+            <p role="alert" className="muted">
+              {notificationRecipient.error.message}{" "}
+              <button
+                type="button"
+                onClick={() => void notificationRecipient.refetch()}
+              >
+                Retry notification access
+              </button>
+            </p>
+          )}
         </div>
         <div className="card">
           <div className="card__header">

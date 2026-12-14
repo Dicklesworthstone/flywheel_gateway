@@ -6,6 +6,7 @@
  * Includes real-time WebSocket subscription support.
  */
 
+import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWebSocket } from "../lib/websocket-context";
 import { useUiStore } from "../stores/ui";
@@ -399,6 +400,39 @@ function buildFilteredMockNotifications(
 // Query Hooks
 // ============================================================================
 
+/** Resolve the current inbox from authenticated server state, never a token claim. */
+export function useNotificationRecipient() {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const identity = useQuery({
+    queryKey: ["notifications", "current-recipient"],
+    enabled: !mockMode,
+    retry: false,
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      const response = await fetchApi<{ data: NotificationPreferences }>(
+        "/notifications/preferences",
+        { signal },
+      );
+      const userId = response.data?.userId;
+      if (typeof userId !== "string" || !userId.trim()) {
+        throw new Error("The gateway returned no notification recipient.");
+      }
+      return userId;
+    },
+  });
+
+  return {
+    userId: mockMode
+      ? mockPreferences.userId
+      : identity.isError
+        ? null
+        : (identity.data ?? null),
+    loading: !mockMode && identity.isPending,
+    error: mockMode ? null : identity.error,
+    refetch: identity.refetch,
+  };
+}
+
 /**
  * Hook for fetching notifications with filtering and pagination.
  */
@@ -574,7 +608,7 @@ export function useUnreadCount(recipientId = "default") {
 /**
  * Hook for fetching notification preferences.
  */
-export function useNotificationPreferences(userId = "default") {
+export function useNotificationPreferences(userId?: string) {
   const mockMode = useUiStore((state) => state.mockMode);
   const allowMockFallback = useAllowMockFallback();
   const [data, setData] = useState<NotificationPreferences | null>(null);
@@ -594,7 +628,7 @@ export function useNotificationPreferences(userId = "default") {
 
     try {
       const result = await fetchApi<{ data: NotificationPreferences }>(
-        `/notifications/preferences?user_id=${encodeURIComponent(userId)}`,
+        `/notifications/preferences${userId === undefined ? "" : `?user_id=${encodeURIComponent(userId)}`}`,
       );
       setData(result.data);
     } catch (err) {
@@ -645,7 +679,7 @@ export function useMarkAsRead() {
 
       try {
         const result = await fetchApi<{ data: Notification }>(
-          `/notifications/${notificationId}/read?recipient_id=${recipientId}`,
+          `/notifications/${encodeURIComponent(notificationId)}/read?recipient_id=${encodeURIComponent(recipientId)}`,
           { method: "POST" },
         );
         return result.data;
@@ -693,7 +727,7 @@ export function useMarkAllAsRead() {
 
       try {
         const result = await fetchApi<{ data: { markedCount: number } }>(
-          `/notifications/read-all?recipient_id=${recipientId}`,
+          `/notifications/read-all?recipient_id=${encodeURIComponent(recipientId)}`,
           { method: "POST" },
         );
         return result.data;
@@ -744,7 +778,7 @@ export function useExecuteAction() {
             executedAction: NotificationAction;
           };
         }>(
-          `/notifications/${notificationId}/action?recipient_id=${recipientId}`,
+          `/notifications/${encodeURIComponent(notificationId)}/action?recipient_id=${encodeURIComponent(recipientId)}`,
           {
             method: "POST",
             body: JSON.stringify({ actionId }),
@@ -822,7 +856,7 @@ export function useUpdatePreferences() {
 
       try {
         const result = await fetchApi<{ data: NotificationPreferences }>(
-          `/notifications/preferences?user_id=${userId}`,
+          `/notifications/preferences?user_id=${encodeURIComponent(userId)}`,
           {
             method: "PUT",
             body: JSON.stringify(update),
@@ -887,7 +921,7 @@ export function useSendTestNotification() {
 
       try {
         const result = await fetchApi<{ data: Notification }>(
-          `/notifications/test?recipient_id=${recipientId}`,
+          `/notifications/test?recipient_id=${encodeURIComponent(recipientId)}`,
           {
             method: "POST",
             body: JSON.stringify({ channel }),

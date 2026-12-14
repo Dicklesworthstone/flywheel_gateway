@@ -108,6 +108,8 @@ function connect(
       requests.push(request);
       const handled = await handle(request);
       if (handled) return handled;
+      if (request.url === "/api/notifications/preferences")
+        return response({ userId: "settings-operator" });
       if (request.url === "/api/instance-backups/schedule")
         return response(backupSchedule);
       if (request.url === "/api/instance-backups") return response([snapshot]);
@@ -143,6 +145,70 @@ afterEach(() => {
   for (const client of clients) client.clear();
   clients.clear();
   globalThis.fetch = originalFetch;
+});
+
+describe("Settings notification recipient", () => {
+  test("sends the self-test to the resolved current user", async () => {
+    const recipient = "signed-in&workspace=own";
+    const requests = connect(({ url }) => {
+      if (url === "/api/notifications/preferences")
+        return response({ userId: recipient });
+      if (url.startsWith("/api/notifications/test?"))
+        return response({ id: "test-notification", recipientId: recipient });
+      return undefined;
+    });
+    const view = renderSettings();
+    const button = view.getByRole("button", {
+      name: "Send Test Notification",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(
+        requests.some(
+          ({ url, init }) =>
+            url.startsWith("/api/notifications/test?") &&
+            init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    const delivery = requests.find(({ url }) =>
+      url.startsWith("/api/notifications/test?"),
+    )!;
+    expect(
+      new URL(delivery.url, "http://gateway.test").searchParams.get(
+        "recipient_id",
+      ),
+    ).toBe(recipient);
+    expect(JSON.parse(String(delivery.init?.body))).toEqual({
+      channel: "in_app",
+    });
+  });
+
+  test("disables sending until failed identity discovery is retried successfully", async () => {
+    let denied = true;
+    const requests = connect(({ url }) =>
+      url === "/api/notifications/preferences"
+        ? denied
+          ? errorResponse("Notification identity unavailable", 401)
+          : response({ userId: "verified-user" })
+        : undefined,
+    );
+    const view = renderSettings();
+    const button = view.getByRole("button", {
+      name: "Send Test Notification",
+    }) as HTMLButtonElement;
+    await view.findByText("Notification identity unavailable");
+    expect(button.disabled).toBe(true);
+    expect(
+      requests.some(({ url }) => url.startsWith("/api/notifications/test")),
+    ).toBe(false);
+    denied = false;
+    fireEvent.click(
+      view.getByRole("button", { name: "Retry notification access" }),
+    );
+    await waitFor(() => expect(button.disabled).toBe(false));
+  });
 });
 
 describe("Settings instance snapshots and workspace archives", () => {

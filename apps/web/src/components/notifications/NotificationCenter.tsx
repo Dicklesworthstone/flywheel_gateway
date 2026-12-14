@@ -6,7 +6,7 @@
  */
 
 import { AnimatePresence, motion } from "framer-motion";
-import { Settings, X } from "lucide-react";
+import { Bell, Settings, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Notification,
@@ -14,13 +14,14 @@ import type {
   NotificationCategory,
 } from "../../hooks/useNotifications";
 import {
-  useCreateNotification,
   useExecuteAction,
   useMarkAllAsRead,
   useMarkAsRead,
   useNotificationPreferences,
+  useNotificationRecipient,
   useNotificationSubscription,
   useNotifications,
+  useSendTestNotification,
   useUnreadCount,
   useUpdatePreferences,
 } from "../../hooks/useNotifications";
@@ -48,6 +49,31 @@ export interface NotificationCenterProps {
   className?: string;
 }
 
+/** Resolve the signed-in user's inbox before mounting any scoped requests. */
+export function CurrentUserNotificationCenter(
+  props: Omit<NotificationCenterProps, "userId">,
+) {
+  const { userId, loading, error, refetch } = useNotificationRecipient();
+  if (!userId) {
+    return (
+      <button
+        type="button"
+        className="icon-button"
+        disabled={loading}
+        onClick={() => void refetch()}
+        title={error?.message ?? "Checking notification access"}
+        aria-label={loading ? "Loading notifications" : "Retry notifications"}
+      >
+        <Bell size={16} />
+        <span>
+          {loading ? "Loading notifications..." : "Retry notifications"}
+        </span>
+      </button>
+    );
+  }
+  return <NotificationCenter key={userId} {...props} userId={userId} />;
+}
+
 /**
  * NotificationCenter component - main notification interface.
  */
@@ -61,6 +87,8 @@ export function NotificationCenter({
   className = "",
 }: NotificationCenterProps) {
   const [isOpen, setIsOpen] = useState(false);
+  const [showPreferences, setShowPreferences] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [filter, setFilter] = useState<NotificationListFilter>({});
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -68,6 +96,7 @@ export function NotificationCenter({
   const {
     data: notificationData,
     loading,
+    error: loadError,
     refetch,
   } = useNotifications({
     recipientId: userId,
@@ -75,11 +104,10 @@ export function NotificationCenter({
     ...filter,
   });
 
-  // Unread badge count hook & create notification hook
+  // Self-test delivery uses the same recipient scope as the inbox.
   const { count: liveUnreadCount, refetch: refetchUnreadCount } =
     useUnreadCount(userId);
-  const { createNotification, loading: creatingNotif } =
-    useCreateNotification();
+  const { sendTest, loading: creatingNotif } = useSendTestNotification();
 
   // Mutations
   const { markAsRead } = useMarkAsRead();
@@ -164,31 +192,43 @@ export function NotificationCenter({
 
   const handleClose = useCallback(() => {
     setIsOpen(false);
+    setShowPreferences(false);
   }, []);
 
   const handleMarkAsRead = useCallback(
     async (id: string) => {
+      setActionError(null);
       try {
         await markAsRead(userId, id);
         refetch();
       } catch (err) {
-        console.error("Failed to mark as read:", err);
+        setActionError(
+          err instanceof Error
+            ? err.message
+            : "Could not mark notification as read.",
+        );
       }
     },
     [userId, markAsRead, refetch],
   );
 
   const handleMarkAllAsRead = useCallback(async () => {
+    setActionError(null);
     try {
       await markAllAsRead(userId);
       refetch();
     } catch (err) {
-      console.error("Failed to mark all as read:", err);
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : "Could not mark notifications as read.",
+      );
     }
   }, [userId, markAllAsRead, refetch]);
 
   const handleAction = useCallback(
     async (notificationId: string, action: NotificationAction) => {
+      setActionError(null);
       try {
         await executeAction(userId, notificationId, action.id);
 
@@ -203,7 +243,11 @@ export function NotificationCenter({
 
         refetch();
       } catch (err) {
-        console.error("Failed to execute action:", err);
+        setActionError(
+          err instanceof Error
+            ? err.message
+            : "Could not execute notification action.",
+        );
       }
     },
     [userId, executeAction, refetch],
@@ -216,6 +260,21 @@ export function NotificationCenter({
     },
     [handleMarkAsRead],
   );
+
+  const handleSendTest = useCallback(async () => {
+    setActionError(null);
+    try {
+      await sendTest(userId, "in_app");
+      await refetch();
+      await refetchUnreadCount();
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : "Could not send test notification.",
+      );
+    }
+  }, [userId, sendTest, refetch, refetchUnreadCount]);
 
   const handleFilterChange = useCallback(
     (newFilter: NotificationListFilter) => {
@@ -266,10 +325,13 @@ export function NotificationCenter({
               border border-gray-200 dark:border-gray-700
               overflow-hidden
             `}
-            style={{ maxHeight: maxHeight + 60 }} // Account for header/footer
+            style={{
+              maxHeight: maxHeight + 60,
+              overflowY: showPreferences ? "auto" : undefined,
+            }}
           >
             {/* Real-time indicator */}
-            {connected && (
+            {connected && !showPreferences && (
               <div className="absolute top-2 right-12 flex items-center gap-1">
                 <span className="w-2 h-2 bg-green-500 rounded-full animate-pulse" />
                 <span className="text-[10px] text-gray-400">Live</span>
@@ -277,41 +339,62 @@ export function NotificationCenter({
             )}
 
             {/* Close button */}
-            <button
-              type="button"
-              onClick={handleClose}
-              className="absolute top-2 right-2 p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 dark:hover:text-gray-300 dark:hover:bg-gray-700 rounded-md"
-              aria-label="Close notifications"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            {!showPreferences && (
+              <button
+                type="button"
+                onClick={handleClose}
+                className="absolute top-2 right-2 p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 dark:hover:text-gray-300 dark:hover:bg-gray-700 rounded-md"
+                aria-label="Close notifications"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
 
             {/* Notification list */}
-            <NotificationList
-              notifications={notifications}
-              loading={loading}
-              hasMore={hasMore}
-              total={total}
-              unreadCount={unreadCount}
-              onMarkAsRead={handleMarkAsRead}
-              onMarkAllAsRead={handleMarkAllAsRead}
-              onAction={handleAction}
-              onDismiss={handleDismiss}
-              onRefresh={refetch}
-              onFilterChange={handleFilterChange}
-              onLoadMore={handleLoadMore}
-              maxHeight={`${maxHeight}px`}
-              showFilters={true}
-              groupByDate={true}
-              emptyMessage="You're all caught up!"
-            />
+            {!showPreferences && (loadError || actionError) && (
+              <p role="alert" className="px-4 pt-8 text-sm text-red-600">
+                {actionError ?? loadError?.message}
+              </p>
+            )}
+            {showPreferences ? (
+              <NotificationPreferencesPanel
+                userId={userId}
+                onClose={() => setShowPreferences(false)}
+              />
+            ) : (
+              <NotificationList
+                notifications={notifications}
+                loading={loading}
+                hasMore={hasMore}
+                total={total}
+                unreadCount={unreadCount}
+                onMarkAsRead={handleMarkAsRead}
+                onMarkAllAsRead={handleMarkAllAsRead}
+                onAction={handleAction}
+                onDismiss={handleDismiss}
+                onRefresh={refetch}
+                onFilterChange={handleFilterChange}
+                onLoadMore={handleLoadMore}
+                maxHeight={`${maxHeight}px`}
+                showFilters={true}
+                groupByDate={true}
+                emptyMessage={
+                  loadError
+                    ? "Notifications could not be loaded."
+                    : "You're all caught up!"
+                }
+              />
+            )}
 
             {/* Footer with preferences link */}
-            {showPreferencesLink && (
+            {showPreferencesLink && !showPreferences && (
               <div className="border-t border-gray-200 dark:border-gray-700 px-4 py-2 flex items-center justify-between">
                 <button
                   type="button"
-                  onClick={onPreferencesClick}
+                  onClick={() => {
+                    if (onPreferencesClick) onPreferencesClick();
+                    else setShowPreferences(true);
+                  }}
                   className="flex items-center gap-2 text-sm text-gray-600 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200"
                 >
                   <Settings className="w-4 h-4" />
@@ -320,17 +403,7 @@ export function NotificationCenter({
                 <button
                   type="button"
                   disabled={creatingNotif}
-                  onClick={() => {
-                    void createNotification({
-                      type: "system.note",
-                      category: "system",
-                      priority: "low",
-                      title: "Operator Check-in",
-                      body: "Manual notification check triggered from Notification Center.",
-                      recipientId: userId,
-                      source: { type: "system", name: "NotificationCenter" },
-                    }).then(() => refetch());
-                  }}
+                  onClick={() => void handleSendTest()}
                   className="text-xs text-blue-600 hover:text-blue-800 dark:text-blue-400"
                 >
                   {creatingNotif ? "Sending..." : "+ Test Note"}
@@ -359,11 +432,17 @@ export function NotificationPreferencesPanel({
   const {
     data: preferences,
     loading,
+    error: loadError,
     refetch,
   } = useNotificationPreferences(userId);
-  const { updatePreferences, loading: updating } = useUpdatePreferences();
+  const {
+    updatePreferences,
+    loading: updating,
+    error: updateError,
+  } = useUpdatePreferences();
 
   const [localPrefs, setLocalPrefs] = useState(preferences);
+  const savingRef = useRef(false);
 
   // Sync with fetched preferences
   useEffect(() => {
@@ -373,16 +452,26 @@ export function NotificationPreferencesPanel({
   }, [preferences]);
 
   const handleToggleEnabled = useCallback(async () => {
-    if (!localPrefs) return;
+    if (!localPrefs || savingRef.current) return;
+    savingRef.current = true;
+    const previous = localPrefs;
     const newEnabled = !localPrefs.enabled;
     setLocalPrefs({ ...localPrefs, enabled: newEnabled });
-    await updatePreferences(userId, { enabled: newEnabled });
-    refetch();
+    try {
+      await updatePreferences(userId, { enabled: newEnabled });
+      await refetch();
+    } catch {
+      setLocalPrefs(previous);
+    } finally {
+      savingRef.current = false;
+    }
   }, [localPrefs, userId, updatePreferences, refetch]);
 
   const handleToggleCategory = useCallback(
     async (category: NotificationCategory) => {
-      if (!localPrefs) return;
+      if (!localPrefs || savingRef.current) return;
+      savingRef.current = true;
+      const previous = localPrefs;
       const current = localPrefs.categories[category];
       const updated = {
         categories: {
@@ -396,14 +485,22 @@ export function NotificationPreferencesPanel({
           [category]: { ...current, enabled: !current.enabled },
         },
       });
-      await updatePreferences(userId, updated);
-      refetch();
+      try {
+        await updatePreferences(userId, updated);
+        await refetch();
+      } catch {
+        setLocalPrefs(previous);
+      } finally {
+        savingRef.current = false;
+      }
     },
     [localPrefs, userId, updatePreferences, refetch],
   );
 
   const handleToggleQuietHours = useCallback(async () => {
-    if (!localPrefs) return;
+    if (!localPrefs || savingRef.current) return;
+    savingRef.current = true;
+    const previous = localPrefs;
     const enabled = !localPrefs.quietHours?.enabled;
     const defaultQuietHours = {
       enabled: false,
@@ -415,14 +512,33 @@ export function NotificationPreferencesPanel({
       ...localPrefs,
       quietHours: { ...(localPrefs.quietHours ?? defaultQuietHours), enabled },
     });
-    await updatePreferences(userId, { quietHours: { enabled } });
-    refetch();
+    try {
+      await updatePreferences(userId, { quietHours: { enabled } });
+      await refetch();
+    } catch {
+      setLocalPrefs(previous);
+    } finally {
+      savingRef.current = false;
+    }
   }, [localPrefs, userId, updatePreferences, refetch]);
 
-  if (loading || !localPrefs) {
+  if (loading) {
     return (
       <div className="p-6 text-center text-gray-500">
         Loading preferences...
+      </div>
+    );
+  }
+
+  if (!localPrefs) {
+    return (
+      <div className="p-6 text-center">
+        <p role="alert">
+          {loadError?.message ?? "Notification preferences are unavailable."}
+        </p>
+        <button type="button" onClick={() => void refetch()}>
+          Retry preferences
+        </button>
       </div>
     );
   }
@@ -438,12 +554,19 @@ export function NotificationPreferencesPanel({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Back to notifications"
             className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
           >
             <X className="w-5 h-5" />
           </button>
         )}
       </div>
+
+      {(updateError || loadError) && (
+        <p role="alert" className="text-sm text-red-600">
+          {updateError?.message ?? loadError?.message}
+        </p>
+      )}
 
       {/* Master toggle */}
       <div className="flex items-center justify-between p-3 bg-gray-50 dark:bg-gray-800 rounded-lg">
@@ -457,6 +580,9 @@ export function NotificationPreferencesPanel({
         </div>
         <button
           type="button"
+          role="switch"
+          aria-label="Enable notifications"
+          aria-checked={localPrefs.enabled}
           onClick={handleToggleEnabled}
           disabled={updating}
           className={`
@@ -492,6 +618,9 @@ export function NotificationPreferencesPanel({
                 </span>
                 <button
                   type="button"
+                  role="switch"
+                  aria-label={`Enable ${category} notifications`}
+                  aria-checked={localPrefs.categories[category].enabled}
                   onClick={() => handleToggleCategory(category)}
                   disabled={updating || !localPrefs.enabled}
                   className={`
@@ -532,6 +661,9 @@ export function NotificationPreferencesPanel({
           </div>
           <button
             type="button"
+            role="switch"
+            aria-label="Enable quiet hours"
+            aria-checked={localPrefs.quietHours?.enabled ?? false}
             onClick={handleToggleQuietHours}
             disabled={updating || !localPrefs.enabled}
             className={`

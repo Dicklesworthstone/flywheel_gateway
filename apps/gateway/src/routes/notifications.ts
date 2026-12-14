@@ -232,6 +232,7 @@ function serializeNotification(notification: Notification) {
 function resolveUserId(
   c: Context,
   paramName: "user_id" | "recipient_id",
+  localDefault?: string,
 ): string | Response {
   const auth = c.get("auth") as AuthContext | undefined;
   const requested = c.req.query(paramName);
@@ -241,6 +242,7 @@ function resolveUserId(
       return sendError(c, "AUTH_TOKEN_INVALID", "Authentication required", 401);
     }
     if (!requested) {
+      if (localDefault) return localDefault;
       return sendError(c, "INVALID_REQUEST", `${paramName} is required`, 400);
     }
     return requested;
@@ -249,6 +251,7 @@ function resolveUserId(
   if (auth.isAdmin) {
     if (requested) return requested;
     if (auth.userId) return auth.userId;
+    if (localDefault) return localDefault;
     return sendError(c, "INVALID_REQUEST", `${paramName} is required`, 400);
   }
 
@@ -354,10 +357,15 @@ notifications.get("/", (c) => {
 
 /**
  * GET /notifications/preferences - Get user preferences
+ *
+ * Without user_id, return the authenticated user's preferences. Local
+ * operators and admin keys without a user identity use the default inbox.
+ * This also lets the browser discover its recipient from verified server
+ * identity without decoding a token or guessing a different user's inbox.
  */
 notifications.get("/preferences", (c) => {
   try {
-    const userId = resolveUserId(c, "user_id");
+    const userId = resolveUserId(c, "user_id", "default");
     if (userId instanceof Response) return userId;
 
     const prefs = getPreferences(userId);

@@ -174,6 +174,13 @@ describe("Notification Service", () => {
 // ============================================================================
 
 describe("Notification Routes", () => {
+  test("discovers the local default recipient through preferences without changing list admission", async () => {
+    const response = await app.request("/notifications/preferences");
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.userId).toBe("default");
+    expect((await app.request("/notifications")).status).toBe(400);
+  });
+
   describe("GET /notifications", () => {
     test("returns notifications for user", async () => {
       // Create some notifications first
@@ -613,6 +620,77 @@ describe("Notification delivery HTTP ownership", () => {
     source: { type: "system" as const },
     forceChannels: ["webhook" as const],
   };
+
+  test("discovers the verified user while retaining explicit recipient authorization", async () => {
+    const response = await authenticatedApp.request(
+      "/notifications/preferences",
+      {
+        headers: headers("recipient-owner"),
+      },
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.userId).toBe("recipient-owner");
+
+    expect(
+      (
+        await authenticatedApp.request(
+          "/notifications/preferences?user_id=default",
+          {
+            headers: headers("recipient-owner"),
+          },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await authenticatedApp.request(
+          "/notifications/preferences?user_id=someone-else",
+          {
+            headers: headers("recipient-owner"),
+          },
+        )
+      ).status,
+    ).toBe(403);
+
+    const explicit = await authenticatedApp.request(
+      "/notifications/preferences?user_id=recipient-owner",
+      {
+        headers: headers("operator", true),
+      },
+    );
+    expect(explicit.status).toBe(200);
+    expect((await explicit.json()).data.userId).toBe("recipient-owner");
+    const operator = await authenticatedApp.request(
+      "/notifications/preferences",
+      {
+        headers: headers("operator", true),
+      },
+    );
+    expect((await operator.json()).data.userId).toBe("operator");
+  });
+
+  test("admin keys can discover the local inbox but subjectless user tokens cannot", async () => {
+    process.env["GATEWAY_ADMIN_KEY"] = "notification-route-admin-key";
+    const response = await authenticatedApp.request(
+      "/notifications/preferences",
+      {
+        headers: { Authorization: "Bearer notification-route-admin-key" },
+      },
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.userId).toBe("default");
+    expect(
+      (
+        await authenticatedApp.request("/notifications/preferences", {
+          headers: headers(""),
+        })
+      ).status,
+    ).toBe(403);
+    expect((await app.request("/notifications/preferences")).status).toBe(401);
+    expect(
+      (await authenticatedApp.request("/notifications/preferences")).status,
+    ).toBe(401);
+  });
 
   for (const action of ["cancel", "delete"] as const) {
     test(`only the recipient or an operator can ${action} queued delivery`, async () => {
