@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { InstanceBackupPanel } from "../components/InstanceBackupPanel";
+import { SupervisorPanel } from "../components/SupervisorPanel";
 import { StatusPill } from "../components/ui/StatusPill";
 import { WorkspacePolicyBackups } from "../components/WorkspacePolicyBackups";
 import { useSendTestNotification } from "../hooks/useNotifications";
@@ -699,6 +700,7 @@ export function SettingsPage() {
         </div>
       </div>
 
+      <SupervisorPanel />
       <WorkspacePolicyBackups />
       <InstanceBackupPanel />
       <div className="card card--wide" style={{ marginTop: 16 }}>
