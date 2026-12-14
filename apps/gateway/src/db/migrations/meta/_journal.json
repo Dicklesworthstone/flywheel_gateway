@@ -260,6 +260,13 @@
       "when": 1797202800000,
       "tag": "0036_usage_pricing_provenance",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1797206400000,
+      "tag": "0037_job_event_outbox",
+      "breakpoints": true
     }
   ]
 }

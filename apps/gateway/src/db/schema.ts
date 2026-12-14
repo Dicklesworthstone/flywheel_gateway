@@ -753,6 +753,41 @@ export const jobs = sqliteTable(
 );
 
 /**
+ * Job lifecycle events are committed with their state transition. Keep the
+ * frozen payload after job cleanup so accepted notifications can still drain.
+ * Delivery timestamps and retry/lease deadlines use epoch milliseconds.
+ */
+export const jobEventOutbox = sqliteTable(
+  "job_event_outbox",
+  {
+    sequence: integer("sequence").primaryKey({ autoIncrement: true }),
+    id: text("id").notNull().unique(),
+    jobId: text("job_id").notNull(),
+    sessionId: text("session_id"),
+    eventType: text("event_type").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    correlationId: text("correlation_id"),
+    createdAt: integer("created_at").notNull(),
+    jobsDeliveredAt: integer("jobs_delivered_at"),
+    sessionDeliveredAt: integer("session_delivered_at"),
+    deliveredAt: integer("delivered_at"),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: integer("next_attempt_at").notNull().default(0),
+    lastError: text("last_error"),
+    leaseOwner: text("lease_owner"),
+    leaseUntil: integer("lease_until"),
+  },
+  (table) => [
+    index("job_event_outbox_pending_idx").on(
+      table.deliveredAt,
+      table.nextAttemptAt,
+      table.sequence,
+    ),
+    index("job_event_outbox_job_order_idx").on(table.jobId, table.sequence),
+  ],
+);
+
+/**
  * Job logs - Detailed execution logs for jobs.
  */
 export const jobLogs = sqliteTable(

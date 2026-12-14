@@ -257,6 +257,7 @@ export type JobEventType =
   | "job.progress"
   | "job.completed"
   | "job.failed"
+  | "job.retrying"
   | "job.cancelled"
   | "job.paused"
   | "job.resumed"
