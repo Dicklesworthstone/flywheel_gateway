@@ -8,7 +8,10 @@ const { cleanup, fireEvent, render, waitFor } = await import(
 );
 const { useUiStore } = await import("../../stores/ui");
 const { BeadsPage } = await import("../Beads");
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  sessionStorage.removeItem("flywheel-beads-repository");
+});
 
 test("switches between dependency-aware work lists and shows prerequisite IDs", async () => {
   const demoMode = useUiStore.getState().mockMode;
@@ -16,6 +19,7 @@ test("switches between dependency-aware work lists and shows prerequisite IDs", 
     defaultOptions: { queries: { retry: false } },
   });
   const requests = new Map<string, unknown>([
+    ["/api/beads/projects", { projects: [] }],
     [
       "/api/beads?all=true&limit=0",
       { beads: [{ id: "bd-all", title: "All work" }] },
@@ -109,6 +113,142 @@ test("switches between dependency-aware work lists and shows prerequisite IDs", 
     );
     await waitFor(() => expect(ui.getByText("Linked bd-other.")).toBeDefined());
     ui.unmount();
+  } finally {
+    fetch.mockRestore();
+    client.clear();
+    useUiStore.getState().setMockMode(demoMode);
+  }
+});
+
+test("switches repositories without mixing shared bead IDs, actions, or dependencies", async () => {
+  const demoMode = useUiStore.getState().mockMode;
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const mutations: string[] = [];
+  const requests: string[] = [];
+  const fetch = spyOn(globalThis, "fetch").mockImplementation(
+    async (input, init) => {
+      const url = new URL(String(input), "http://gateway.test");
+      requests.push(`${url.pathname}${url.search}`);
+      if (url.pathname === "/api/beads/projects")
+        return Response.json({
+          data: {
+            projects: [
+              {
+                repositoryId: "repo_alpha",
+                name: "team/alpha",
+                path: "/work/alpha",
+              },
+              {
+                repositoryId: "repo_beta",
+                name: "team/beta",
+                path: "/work/beta",
+              },
+            ],
+          },
+        });
+      const project = url.searchParams.get("repositoryId") ?? "default";
+      const title =
+        project === "repo_alpha"
+          ? "Alpha task"
+          : project === "repo_beta"
+            ? "Beta task"
+            : "Default task";
+      const bead = {
+        id: "bd-shared",
+        title,
+        status: "open",
+        dependencies: [
+          {
+            id: "bd-prerequisite",
+            title: `${title} prerequisite`,
+            dep_type: "blocks",
+          },
+        ],
+      };
+      if (init?.method === "POST") {
+        mutations.push(`${url.pathname}${url.search}`);
+        return Response.json({
+          data: url.pathname.endsWith("/deps") ? { action: "added" } : bead,
+        });
+      }
+      if (url.pathname.endsWith("/triage"))
+        return Response.json({ data: { triage: {} } });
+      if (url.pathname.endsWith("/bd-shared"))
+        return Response.json({ data: bead });
+      return Response.json({ data: { beads: [bead] } });
+    },
+  );
+  try {
+    useUiStore.getState().setMockMode(false);
+    const mount = () =>
+      render(
+        <QueryClientProvider client={client}>
+          <BeadsPage />
+        </QueryClientProvider>,
+      );
+    const ui = mount();
+    await waitFor(() => expect(ui.getByText("Default task")).toBeDefined());
+    await waitFor(() =>
+      expect(ui.getByRole("option", { name: /team\/alpha/ })).toBeDefined(),
+    );
+    fireEvent.change(ui.getByLabelText("Project"), {
+      target: { value: "repo_alpha" },
+    });
+    await waitFor(() => expect(ui.getByText("Alpha task")).toBeDefined());
+    expect(ui.queryByText("Default task")).toBeNull();
+    fireEvent.click(ui.getByRole("button", { name: "bd-shared" }));
+    await waitFor(() =>
+      expect(ui.getByText(/Alpha task prerequisite/)).toBeDefined(),
+    );
+    fireEvent.change(ui.getByLabelText("Prerequisite bead ID"), {
+      target: { value: "bd-new-prerequisite" },
+    });
+    fireEvent.click(ui.getByRole("button", { name: "Link prerequisite" }));
+    await waitFor(() =>
+      expect(mutations).toContain(
+        "/api/beads/bd-shared/deps?repositoryId=repo_alpha",
+      ),
+    );
+    fireEvent.change(ui.getByLabelText("Project"), {
+      target: { value: "repo_beta" },
+    });
+    await waitFor(() => expect(ui.getByText("Beta task")).toBeDefined());
+    expect(ui.queryByText(/Alpha task prerequisite/)).toBeNull();
+    expect(ui.queryByLabelText("Prerequisite bead ID")).toBeNull();
+    fireEvent.click(ui.getByRole("button", { name: "Claim" }));
+    await waitFor(() =>
+      expect(mutations).toContain(
+        "/api/beads/bd-shared/claim?repositoryId=repo_beta",
+      ),
+    );
+    fireEvent.click(ui.getByRole("button", { name: "Ready work" }));
+    await waitFor(() =>
+      expect(requests).toContain(
+        "/api/beads/list/ready?limit=0&repositoryId=repo_beta",
+      ),
+    );
+    fireEvent.click(ui.getByRole("button", { name: "bd-shared" }));
+    await waitFor(() =>
+      expect(ui.getByText(/Beta task prerequisite/)).toBeDefined(),
+    );
+    expect(ui.queryByText(/Alpha task prerequisite/)).toBeNull();
+    ui.unmount();
+    const returned = mount();
+    await waitFor(() =>
+      expect(
+        (returned.getByLabelText("Project") as HTMLSelectElement).value,
+      ).toBe("repo_beta"),
+    );
+    await waitFor(() => expect(returned.getByText("Beta task")).toBeDefined());
+    expect(requests).toContain(
+      "/api/beads/triage?limit=5&repositoryId=repo_alpha",
+    );
+    expect(requests).toContain(
+      "/api/beads/triage?limit=5&repositoryId=repo_beta",
+    );
+    returned.unmount();
   } finally {
     fetch.mockRestore();
     client.clear();

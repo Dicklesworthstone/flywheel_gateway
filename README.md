@@ -213,6 +213,32 @@ ru status            # View fleet status
 ru agent-sweep       # Run automated maintenance
 ```
 
+### Beads across projects
+
+Use **Project** on the Beads page to select a registered fleet checkout. The
+checkout must be cloned locally and contain a `.beads` directory. Board views,
+triage, task changes, dependencies, and sync all use the selected project. The
+selection is retained for the current browser tab; switching projects closes
+the previous project's dialogs and clears its selected task.
+
+The Beads API requires administrator access when authentication is enabled.
+Get eligible repository IDs from `GET /beads/projects`, then include
+`repositoryId` on Beads requests:
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| `GET` | `/beads/projects` | List available fleet projects |
+| `GET` | `/beads?repositoryId=<id>` | List tasks in the selected project |
+| `GET` | `/beads/triage?repositoryId=<id>` | Triage the selected project's tasks |
+| `POST` | `/beads/<bead-id>/claim?repositoryId=<id>` | Claim a task in that project |
+| `POST` | `/beads/sync?repositoryId=<id>` | Sync that project's Beads data |
+
+The gateway resolves the ID through its trusted fleet registry on every request;
+clients do not supply a filesystem path. An unknown or unavailable checkout,
+including one without a `.beads` directory, returns HTTP 404 with
+`BEADS_PROJECT_UNAVAILABLE`. Omit `repositoryId` to use the existing default
+project. Returned Beads action links retain the selected repository's scope.
+
 ## Outbound webhook connections
 
 Pipeline webhook steps, notification webhooks, and Slack/Discord alert channels

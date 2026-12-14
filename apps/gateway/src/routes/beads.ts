@@ -24,6 +24,9 @@ import { getLogger } from "../middleware/correlation";
 import {
   type BeadsService,
   createBeadsService,
+  listBeadsProjects,
+  resolveBeadsProject,
+  scopeBeadsService,
 } from "../services/beads.service";
 import { getBrMutationCaptureReceipt } from "../services/br.service";
 import { beadLinks, beadThreadingHints, getLinkContext } from "../utils/links";
@@ -40,6 +43,16 @@ function mutationCapture(c: Context, result: object) {
   if (!receipt) return {};
   c.header("X-Bead-Event-Capture", receipt.status);
   return { eventCapture: receipt };
+}
+
+function getBeadsLinkContext(c: Context) {
+  const projectKey: string | undefined = c.get("beadsProjectRoot");
+  const repositoryId = c.req.query("repositoryId")?.trim();
+  return {
+    ...getLinkContext(c),
+    ...(projectKey && { projectKey }),
+    ...(repositoryId && { repositoryId }),
+  };
 }
 
 // ============================================================================
@@ -245,17 +258,50 @@ function parseScore(value: string | undefined): number | undefined {
 }
 
 function createBeadsRoutes(service?: BeadsService) {
-  const router = new Hono<{ Variables: { beadsService: BeadsService } }>();
+  const router = new Hono<{
+    Variables: { beadsService: BeadsService; beadsProjectRoot?: string };
+  }>();
   let cachedService = service;
 
   router.use("*", requireAdminMiddleware());
 
   router.use("*", async (c, next) => {
-    if (!cachedService) {
-      cachedService = createBeadsService();
+    try {
+      if (!cachedService) cachedService = createBeadsService();
+      const selected = c.req.queries("repositoryId");
+      if (selected !== undefined) {
+        const [repositoryId] = z
+          .array(z.string().trim().min(1).max(200))
+          .length(1)
+          .parse(selected);
+        const project = await resolveBeadsProject(repositoryId!);
+        if (!project)
+          return sendError(
+            c,
+            "BEADS_PROJECT_UNAVAILABLE",
+            "Select a cloned fleet repository with a local .beads directory",
+            404,
+          );
+        c.set("beadsService", scopeBeadsService(cachedService, project.path));
+        c.set("beadsProjectRoot", project.path);
+      } else {
+        c.set("beadsService", cachedService);
+      }
+    } catch (error) {
+      return handleError(error, c);
     }
-    c.set("beadsService", cachedService);
     await next();
+  });
+
+  /** GET /beads/projects - Fleet-managed local trackers available for selection. */
+  router.get("/projects", async (c) => {
+    try {
+      return sendResource(c, "beads_projects", {
+        projects: await listBeadsProjects(),
+      });
+    } catch (error) {
+      return handleError(error, c);
+    }
   });
 
   /**
@@ -606,7 +652,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const beads = await serviceInstance.list(options);
 
       // Add links and threading hints to each bead
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       const beadsWithLinks = beads.map((bead) => ({
         ...bead,
         links: beadLinks({ id: bead.id }, ctx),
@@ -655,7 +701,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const beads = await serviceInstance.ready(options);
 
       // Add links and threading hints to each bead
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       const beadsWithLinks = beads.map((bead) => ({
         ...bead,
         links: beadLinks({ id: bead.id }, ctx),
@@ -682,7 +728,7 @@ function createBeadsRoutes(service?: BeadsService) {
       const { issues, ...page } = await c
         .get("beadsService")
         .blocked(limit === undefined ? {} : { limit });
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       const beads = issues.map((bead) => ({
         ...bead,
         links: beadLinks(bead, ctx),
@@ -729,7 +775,7 @@ function createBeadsRoutes(service?: BeadsService) {
         return respondWithGatewayError(c, mapped);
       }
 
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       // bead is guaranteed to exist since we checked beads.length above
       const bead = beads[0]!;
       return sendResource(c, "bead", {
@@ -760,7 +806,7 @@ function createBeadsRoutes(service?: BeadsService) {
         stripUndefined(parsed) as BrCreateInput,
       );
 
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       return sendResource(
         c,
         "bead",
@@ -804,7 +850,7 @@ function createBeadsRoutes(service?: BeadsService) {
         return respondWithGatewayError(c, mapped);
       }
 
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       // bead is guaranteed to exist since we checked beads.length above
       const bead = beads[0]!;
       return sendResource(c, "bead", {
@@ -864,7 +910,7 @@ function createBeadsRoutes(service?: BeadsService) {
         return respondWithGatewayError(c, mapped);
       }
 
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       // bead is guaranteed to exist since we checked beads.length above
       const bead = beads[0]!;
       return sendResource(c, "bead", {
@@ -905,7 +951,7 @@ function createBeadsRoutes(service?: BeadsService) {
         return respondWithGatewayError(c, mapped);
       }
 
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       // bead is guaranteed to exist since we checked beads.length above
       const bead = beads[0]!;
       return sendResource(c, "bead", {
@@ -940,7 +986,7 @@ function createBeadsRoutes(service?: BeadsService) {
         return respondWithGatewayError(c, mapped);
       }
 
-      const ctx = getLinkContext(c);
+      const ctx = getBeadsLinkContext(c);
       // bead is guaranteed to exist since we checked beads.length above
       const bead = beads[0]!;
       return sendResource(c, "bead", {

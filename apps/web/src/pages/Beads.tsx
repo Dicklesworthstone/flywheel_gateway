@@ -27,6 +27,16 @@ type Bead = {
 
 type WorkView = "all" | "ready" | "blocked";
 
+type BeadsProject = { repositoryId: string; name: string; path: string };
+const PROJECT_STORAGE_KEY = "flywheel-beads-repository";
+
+function beadsPath(path: string, repositoryId: string): string {
+  const scope = repositoryId
+    ? `${path.includes("?") ? "&" : "?"}repositoryId=${encodeURIComponent(repositoryId)}`
+    : "";
+  return `${API_BASE}/beads${path}${scope}`;
+}
+
 const statusTone: Record<string, "positive" | "warning" | "danger" | "muted"> =
   {
     open: "muted",
@@ -50,19 +60,28 @@ type BvTriageSummary = {
 async function fetchBeads(
   view: WorkView,
   signal: AbortSignal,
+  repositoryId: string,
 ): Promise<Bead[]> {
   const path = view === "all" ? "?all=true&limit=0" : `/list/${view}?limit=0`;
-  const res = await fetch(`${API_BASE}/beads${path}`, { signal });
+  const res = await fetch(beadsPath(path, repositoryId), { signal });
   if (!res.ok) {
-    throw new Error(`Failed to fetch beads: ${res.statusText}`);
+    const json = await res.json().catch(() => ({}));
+    throw new Error(
+      json.error?.message ?? `Failed to fetch beads: ${res.statusText}`,
+    );
   }
   const json = await res.json();
   return json.data?.beads ?? [];
 }
 
-async function fetchBvTriage(): Promise<BvTriageSummary | null> {
+async function fetchBvTriage(
+  repositoryId: string,
+  signal: AbortSignal,
+): Promise<BvTriageSummary | null> {
   try {
-    const res = await fetch(`${API_BASE}/beads/triage?limit=5`);
+    const res = await fetch(beadsPath("/triage?limit=5", repositoryId), {
+      signal,
+    });
     if (!res.ok) return null;
     const json = await res.json();
     const t = json.data?.triage;
@@ -78,16 +97,19 @@ async function fetchBvTriage(): Promise<BvTriageSummary | null> {
   }
 }
 
-async function syncBeadsJsonl(): Promise<void> {
-  const res = await fetch(`${API_BASE}/beads/sync`, { method: "POST" });
+async function syncBeadsJsonl(repositoryId: string): Promise<void> {
+  const res = await fetch(beadsPath("/sync", repositoryId), { method: "POST" });
   if (!res.ok) {
     const json = await res.json().catch(() => ({}));
     throw new Error(json.error?.message || "Failed to sync beads");
   }
 }
 
-async function createBead(payload: Record<string, unknown>): Promise<Bead> {
-  const res = await fetch(`${API_BASE}/beads`, {
+async function createBead(
+  payload: Record<string, unknown>,
+  repositoryId: string,
+): Promise<Bead> {
+  const res = await fetch(beadsPath("", repositoryId), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -102,12 +124,16 @@ async function createBead(payload: Record<string, unknown>): Promise<Bead> {
 async function updateBead(
   id: string,
   payload: Record<string, unknown>,
+  repositoryId: string,
 ): Promise<Bead> {
-  const res = await fetch(`${API_BASE}/beads/${id}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+  const res = await fetch(
+    beadsPath(`/${encodeURIComponent(id)}`, repositoryId),
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
   const json = await res.json();
   if (!res.ok) {
     throw new Error(json.error?.message || "Failed to update bead");
@@ -115,10 +141,13 @@ async function updateBead(
   return json.data;
 }
 
-async function claimBead(id: string): Promise<Bead> {
-  const res = await fetch(`${API_BASE}/beads/${id}/claim`, {
-    method: "POST",
-  });
+async function claimBead(id: string, repositoryId: string): Promise<Bead> {
+  const res = await fetch(
+    beadsPath(`/${encodeURIComponent(id)}/claim`, repositoryId),
+    {
+      method: "POST",
+    },
+  );
   const json = await res.json();
   if (!res.ok) {
     throw new Error(json.error?.message || "Failed to claim bead");
@@ -126,12 +155,19 @@ async function claimBead(id: string): Promise<Bead> {
   return json.data;
 }
 
-async function closeBead(id: string, reason?: string): Promise<Bead> {
-  const res = await fetch(`${API_BASE}/beads/${id}/close`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(reason ? { reason } : {}),
-  });
+async function closeBead(
+  id: string,
+  repositoryId: string,
+  reason?: string,
+): Promise<Bead> {
+  const res = await fetch(
+    beadsPath(`/${encodeURIComponent(id)}/close`, repositoryId),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reason ? { reason } : {}),
+    },
+  );
   const json = await res.json();
   if (!res.ok) {
     throw new Error(json.error?.message || "Failed to close bead");
@@ -140,6 +176,55 @@ async function closeBead(id: string, reason?: string): Promise<Bead> {
 }
 
 export function BeadsPage() {
+  const mockMode = useUiStore((state) => state.mockMode);
+  const [repositoryId, setRepositoryId] = useState(() => {
+    try {
+      return sessionStorage.getItem(PROJECT_STORAGE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const projects = useQuery({
+    queryKey: ["beads-projects"],
+    enabled: !mockMode,
+    queryFn: async ({ signal }): Promise<BeadsProject[]> => {
+      const response = await fetch(`${API_BASE}/beads/projects`, { signal });
+      const json = await response.json();
+      if (!response.ok)
+        throw new Error(json.error?.message ?? "Could not load bead projects");
+      return json.data.projects;
+    },
+  });
+  const selectProject = (selected: string) => {
+    setRepositoryId(selected);
+    try {
+      sessionStorage.setItem(PROJECT_STORAGE_KEY, selected);
+    } catch {
+      // Selection remains usable when browser storage is unavailable.
+    }
+  };
+  return (
+    <BeadsBoard
+      key={repositoryId}
+      repositoryId={repositoryId}
+      projects={projects.data ?? []}
+      projectError={projects.error?.message}
+      onSelectProject={selectProject}
+    />
+  );
+}
+
+function BeadsBoard({
+  repositoryId,
+  projects,
+  projectError,
+  onSelectProject,
+}: {
+  repositoryId: string;
+  projects: BeadsProject[];
+  projectError: string | undefined;
+  onSelectProject: (repositoryId: string) => void;
+}) {
   "use no memo";
 
   const mockMode = useUiStore((state) => state.mockMode);
@@ -147,13 +232,13 @@ export function BeadsPage() {
   const [demoBeads, setDemoBeads] = useState<Bead[]>(mockBeads);
   const client = useQueryClient();
   const work = useQuery({
-    queryKey: ["beads", "work", view],
-    queryFn: ({ signal }) => fetchBeads(view, signal),
+    queryKey: ["beads", repositoryId, "work", view],
+    queryFn: ({ signal }) => fetchBeads(view, signal, repositoryId),
     enabled: !mockMode,
   });
   const recommendations = useQuery({
-    queryKey: ["beads", "triage"],
-    queryFn: fetchBvTriage,
+    queryKey: ["beads", repositoryId, "triage"],
+    queryFn: ({ signal }) => fetchBvTriage(repositoryId, signal),
     enabled: !mockMode,
   });
   const beads = mockMode
@@ -210,8 +295,8 @@ export function BeadsPage() {
   }, [beads]);
 
   const loadBeads = useCallback(
-    () => client.invalidateQueries({ queryKey: ["beads"] }),
-    [client],
+    () => client.invalidateQueries({ queryKey: ["beads", repositoryId] }),
+    [client, repositoryId],
   );
 
   const handleSyncJsonl = useCallback(async () => {
@@ -220,7 +305,7 @@ export function BeadsPage() {
     setSyncMessage(null);
     setActionError(null);
     try {
-      await syncBeadsJsonl();
+      await syncBeadsJsonl(repositoryId);
       setSyncMessage("Synced JSONL via br sync --flush-only");
       await loadBeads();
     } catch (err) {
@@ -230,7 +315,7 @@ export function BeadsPage() {
     } finally {
       setSyncing(false);
     }
-  }, [loadBeads, mockMode]);
+  }, [loadBeads, mockMode, repositoryId]);
 
   const applyBeadUpdate = useCallback(
     (updated: Bead) => {
@@ -276,7 +361,7 @@ export function BeadsPage() {
         if (createDescription.trim())
           payload["description"] = createDescription.trim();
         if (priorityValue !== undefined) payload["priority"] = priorityValue;
-        const created = await createBead(payload);
+        const created = await createBead(payload, repositoryId);
         await applyBeadUpdate(created);
       }
       setCreateOpen(false);
@@ -298,6 +383,7 @@ export function BeadsPage() {
     createTitle,
     createType,
     mockMode,
+    repositoryId,
   ]);
 
   const openEdit = useCallback((bead: Bead) => {
@@ -339,7 +425,7 @@ export function BeadsPage() {
           setEditOpen(false);
           return;
         }
-        const updated = await updateBead(editTarget.id, payload);
+        const updated = await updateBead(editTarget.id, payload, repositoryId);
         await applyBeadUpdate(updated);
       }
       setEditOpen(false);
@@ -359,6 +445,7 @@ export function BeadsPage() {
     editTitle,
     editType,
     mockMode,
+    repositoryId,
   ]);
 
   const handleClaim = useCallback(
@@ -369,7 +456,7 @@ export function BeadsPage() {
           applyBeadUpdate({ ...bead, status: "in_progress" });
           return;
         }
-        const updated = await claimBead(bead.id);
+        const updated = await claimBead(bead.id, repositoryId);
         await applyBeadUpdate(updated);
       } catch (err) {
         setActionError(
@@ -377,7 +464,7 @@ export function BeadsPage() {
         );
       }
     },
-    [applyBeadUpdate, mockMode],
+    [applyBeadUpdate, mockMode, repositoryId],
   );
 
   const handleClose = useCallback(async () => {
@@ -390,6 +477,7 @@ export function BeadsPage() {
       } else {
         const updated = await closeBead(
           closeTarget.id,
+          repositoryId,
           closeReason.trim() || undefined,
         );
         await applyBeadUpdate(updated);
@@ -403,7 +491,7 @@ export function BeadsPage() {
     } finally {
       setCloseLoading(false);
     }
-  }, [applyBeadUpdate, closeReason, closeTarget, mockMode]);
+  }, [applyBeadUpdate, closeReason, closeTarget, mockMode, repositoryId]);
 
   return (
     <div className="page">
@@ -444,6 +532,33 @@ export function BeadsPage() {
             </button>
           </div>
         </div>
+
+        {!mockMode && (
+          <div className="modal__field">
+            <label htmlFor="beads-project">Project</label>
+            <select
+              id="beads-project"
+              value={repositoryId}
+              onChange={(event) => onSelectProject(event.target.value)}
+            >
+              <option value="">Default project</option>
+              {repositoryId &&
+                !projects.some(
+                  (project) => project.repositoryId === repositoryId,
+                ) && (
+                  <option value={repositoryId}>
+                    Selected repository unavailable
+                  </option>
+                )}
+              {projects.map((project) => (
+                <option key={project.repositoryId} value={project.repositoryId}>
+                  {project.name} · {project.path}
+                </option>
+              ))}
+            </select>
+            {projectError && <p role="alert">{projectError}</p>}
+          </div>
+        )}
 
         {syncMessage && (
           <p style={{ color: "var(--color-positive)", marginTop: 8 }}>
@@ -674,6 +789,7 @@ export function BeadsPage() {
             </div>
             {!mockMode && (
               <BeadDependencies
+                repositoryId={repositoryId}
                 key={inspectTarget.id}
                 beadId={inspectTarget.id}
               />

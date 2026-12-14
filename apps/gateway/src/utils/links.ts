@@ -27,6 +27,10 @@ export interface LinkSet {
 export interface LinkGeneratorContext {
   /** Base URL without trailing slash (e.g., "https://api.example.com") */
   baseUrl: string;
+  /** Selected fleet repository for bead links; other resource links ignore it. */
+  repositoryId?: string;
+  /** Actual tracker root used by Agent Mail project lookups. */
+  projectKey?: string;
 }
 
 /**
@@ -194,14 +198,22 @@ export const conflictLinks: LinkGenerator<{ id: string }> = (
  * // }
  * ```
  */
-export const beadLinks: LinkGenerator<{ id: string }> = (bead, ctx) => ({
-  self: `${ctx.baseUrl}/beads/${bead.id}`,
-  update: `${ctx.baseUrl}/beads/${bead.id}`,
-  close: `${ctx.baseUrl}/beads/${bead.id}/close`,
-  claim: `${ctx.baseUrl}/beads/${bead.id}/claim`,
-  add_dependency: `${ctx.baseUrl}/beads/${bead.id}/deps`,
-  mail_thread: `${ctx.baseUrl}/mail/threads/${bead.id}`,
-});
+export const beadLinks: LinkGenerator<{ id: string }> = (bead, ctx) => {
+  const scope = ctx.repositoryId
+    ? `?repositoryId=${encodeURIComponent(ctx.repositoryId)}`
+    : "";
+  const base = `${ctx.baseUrl}/beads/${encodeURIComponent(bead.id)}`;
+  return {
+    self: `${base}${scope}`,
+    update: `${base}${scope}`,
+    close: `${base}/close${scope}`,
+    claim: `${base}/claim${scope}`,
+    add_dependency: `${base}/deps${scope}`,
+    mail_thread: ctx.projectKey
+      ? `${ctx.baseUrl}/mail/threads/${encodeURIComponent(bead.id)}/summary?project_key=${encodeURIComponent(ctx.projectKey)}`
+      : `${ctx.baseUrl}/mail/threads/${encodeURIComponent(bead.id)}`,
+  };
+};
 
 /**
  * Generate threading hints for a bead.

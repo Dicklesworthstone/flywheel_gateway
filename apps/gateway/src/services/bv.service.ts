@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import type {
   BvClient,
+  BvCommandOptions,
   BvCommandResult,
   BvCommandRunner,
   BvGraphOptions,
@@ -26,6 +28,34 @@ interface RunOptions {
 const DEFAULT_TIMEOUT_MS = 60000;
 const DEFAULT_MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
 const DEFAULT_TRIAGE_TTL_MS = 30000;
+const selectedBeadsProject = new AsyncLocalStorage<string>();
+
+/** Carry a selection across awaits without process-wide environment changes. */
+export function withBeadsProjectScope<T>(cwd: string, run: () => T): T {
+  return selectedBeadsProject.run(path.resolve(cwd), run);
+}
+
+export function beadsCommandEnvironment(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    NO_COLOR: "1",
+  };
+  const project = selectedBeadsProject.getStore();
+  if (project) {
+    // BR and BV consult these before cwd. Keep an ambient selector from
+    // redirecting a command admitted for a different fleet repository.
+    for (const key of [
+      "BEADS_DB",
+      "BD_DB",
+      "BD_DATABASE",
+      "BEADS_JSONL",
+      "BEADS_CACHE_DIR",
+    ])
+      delete env[key];
+    env["BEADS_DIR"] = path.join(project, ".beads");
+  }
+  return env;
+}
 
 function resolveProjectRoot(): string {
   const cwd = process.cwd();
@@ -101,7 +131,7 @@ export async function runCommand(
     cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, NO_COLOR: "1" },
+    env: beadsCommandEnvironment(),
   });
 
   let timedOut = false;
@@ -159,6 +189,7 @@ const cachedTriage = new Map<
   string,
   { data: BvTriageResult; fetchedAt: number }
 >();
+let cacheGeneration = 0;
 
 export function getBvClient(): BvClient {
   if (!cachedClient) {
@@ -170,8 +201,13 @@ export function getBvClient(): BvClient {
   return cachedClient;
 }
 
-export function clearBvCache(): void {
-  cachedTriage.clear();
+export function clearBvCache(cwd?: string): void {
+  cacheGeneration++;
+  if (cwd) {
+    const root = path.resolve(cwd);
+    cachedTriage.delete(root);
+    cachedTriage.delete(`${root}\0selected`);
+  } else cachedTriage.clear();
 }
 
 export async function getBvTriage(options?: {
@@ -184,13 +220,15 @@ export async function getBvTriage(options?: {
     process.env["BV_TRIAGE_TTL_MS"] ?? DEFAULT_TRIAGE_TTL_MS,
   );
   const cwd = path.resolve(options?.cwd ?? getBvProjectRoot());
-  const cached = cachedTriage.get(cwd);
+  const cacheKey = selectedBeadsProject.getStore() ? `${cwd}\0selected` : cwd;
+  const cached = cachedTriage.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAt < Math.max(0, ttlMs)) {
     log.debug({ ttlMs }, "BV triage cache hit");
     return cached.data;
   }
 
   const start = performance.now();
+  const generation = cacheGeneration;
   const data = await getBvClient().getTriage({
     cwd,
     ...(options?.timeoutMs !== undefined
@@ -204,17 +242,21 @@ export async function getBvTriage(options?: {
   bvLogger.result("bv --robot-triage", latencyMs, "bv triage fetched", {
     dataHash: data.data_hash,
   });
-  if (cachedTriage.size >= 128 && !cachedTriage.has(cwd)) {
+  if (cachedTriage.size >= 128 && !cachedTriage.has(cacheKey)) {
     const oldest = cachedTriage.keys().next().value;
     if (oldest !== undefined) cachedTriage.delete(oldest);
   }
-  cachedTriage.set(cwd, { data, fetchedAt: Date.now() });
+  // A concurrent mutation must not repopulate the cache with an older graph.
+  if (generation === cacheGeneration)
+    cachedTriage.set(cacheKey, { data, fetchedAt: Date.now() });
   return data;
 }
 
-export async function getBvInsights(): Promise<BvInsightsResult> {
+export async function getBvInsights(
+  options?: BvCommandOptions,
+): Promise<BvInsightsResult> {
   const start = performance.now();
-  const data = await getBvClient().getInsights();
+  const data = await getBvClient().getInsights(options);
   const latencyMs = Math.round(performance.now() - start);
   bvLogger.result("bv --robot-insights", latencyMs, "bv insights fetched", {
     dataHash: data.data_hash,
@@ -222,9 +264,11 @@ export async function getBvInsights(): Promise<BvInsightsResult> {
   return data;
 }
 
-export async function getBvPlan(): Promise<BvPlanResult> {
+export async function getBvPlan(
+  options?: BvCommandOptions,
+): Promise<BvPlanResult> {
   const start = performance.now();
-  const data = await getBvClient().getPlan();
+  const data = await getBvClient().getPlan(options);
   const latencyMs = Math.round(performance.now() - start);
   bvLogger.result("bv --robot-plan", latencyMs, "bv plan fetched", {
     dataHash: data.data_hash,

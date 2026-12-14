@@ -9,14 +9,23 @@ type Dependency = {
   dep_type?: string;
 };
 
-export function BeadDependencies({ beadId }: { beadId: string }) {
+export function BeadDependencies({
+  beadId,
+  repositoryId = "",
+}: {
+  beadId: string;
+  repositoryId?: string;
+}) {
   const client = useQueryClient();
   const path = `/api/beads/${encodeURIComponent(beadId)}`;
+  const scope = repositoryId
+    ? `?repositoryId=${encodeURIComponent(repositoryId)}`
+    : "";
   const [prerequisite, setPrerequisite] = useState("");
   const detail = useQuery({
-    queryKey: ["beads", "details", beadId],
+    queryKey: ["beads", repositoryId, "details", beadId],
     queryFn: async ({ signal }): Promise<Dependency[]> => {
-      const response = await fetch(path, { signal });
+      const response = await fetch(`${path}${scope}`, { signal });
       const json = await response.json();
       if (!response.ok)
         throw new Error(json.error?.message ?? "Could not load dependencies");
@@ -25,7 +34,7 @@ export function BeadDependencies({ beadId }: { beadId: string }) {
   });
   const link = useMutation({
     mutationFn: async (dependsOnId: string): Promise<string> => {
-      const response = await fetch(`${path}/deps`, {
+      const response = await fetch(`${path}/deps${scope}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ dependsOnId }),
@@ -39,7 +48,7 @@ export function BeadDependencies({ beadId }: { beadId: string }) {
     },
     onSuccess: async () => {
       setPrerequisite("");
-      await client.invalidateQueries({ queryKey: ["beads"] });
+      await client.invalidateQueries({ queryKey: ["beads", repositoryId] });
     },
   });
   return (

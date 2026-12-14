@@ -35,6 +35,7 @@ import {
   markBrMutationUncertain,
   recordBrMutationEvents,
 } from "./br-event-outbox.service";
+import { beadsCommandEnvironment, clearBvCache } from "./bv.service";
 import { logger } from "./logger";
 
 // ============================================================================
@@ -109,6 +110,7 @@ async function captureMutation(
   issues: BrIssue[],
   result: object,
 ): Promise<void> {
+  clearBvCache(intent.projectRoot);
   let events: BrMutationEvent[];
   try {
     events = issues.map((issue) => makeBrMutationEvent(intent, type, issue));
@@ -208,7 +210,7 @@ export async function runBrCommand(
     cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, NO_COLOR: "1" },
+    env: beadsCommandEnvironment(),
   });
 
   let timedOut = false;
@@ -450,6 +452,7 @@ export async function getBrSyncStatus(
 export async function syncBr(options?: BrSyncOptions): Promise<BrSyncResult> {
   const start = performance.now();
   const result = await getBrClient().sync(options);
+  clearBvCache(options?.cwd ?? getBrProjectRoot());
   const latencyMs = Math.round(performance.now() - start);
   brLogger.result("br sync", latencyMs, "br sync completed", {
     mode: options?.mode ?? "default",
