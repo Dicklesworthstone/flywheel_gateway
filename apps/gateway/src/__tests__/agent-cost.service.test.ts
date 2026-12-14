@@ -14,7 +14,7 @@ import {
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { db } from "../db/connection";
-import { costRecords } from "../db/schema";
+import { costRecords, modelRateCards } from "../db/schema";
 import { agents as agentRoutes } from "../routes/agents";
 import {
   _clearAgentsForTest,
@@ -49,6 +49,8 @@ import {
   kvGetAll,
   kvSet,
 } from "../services/kv-persistence.service";
+
+const FIXTURE_EFFECTIVE_DATE = new Date("2025-01-01T00:00:00Z");
 
 class MeteredDriver extends BaseDriver {
   sends = 0;
@@ -151,6 +153,7 @@ describe("Live agent cost controls", () => {
       provider: "anthropic",
       promptCostPer1kTokens: 100_000,
       completionCostPer1kTokens: 200_000,
+      effectiveDate: FIXTURE_EFFECTIVE_DATE,
     });
   });
 
@@ -326,6 +329,7 @@ describe("Live agent cost controls", () => {
       provider: "anthropic",
       promptCostPer1kTokens: 10_000,
       completionCostPer1kTokens: 20_000,
+      effectiveDate: FIXTURE_EFFECTIVE_DATE,
     });
     await reconcileAgentUsage();
     expect(kvGetAll("agent_usage_pending")).toHaveLength(0);
@@ -342,6 +346,7 @@ describe("Live agent cost controls", () => {
       promptCostPer1kTokens: 100_000,
       completionCostPer1kTokens: 200_000,
       cachedPromptCostPer1kTokens: 10_000,
+      effectiveDate: FIXTURE_EFFECTIVE_DATE,
     });
     const agentId = await spawn("cached-workspace");
     driver.usage = {
@@ -387,6 +392,7 @@ describe("Live agent cost controls", () => {
       completionCostPer1kTokens: 200_000,
       cacheCreationCostPer1kTokens: 125_000,
       cacheCreation1hCostPer1kTokens: 200_000,
+      effectiveDate: FIXTURE_EFFECTIVE_DATE,
     });
     await reconcileAgentUsage();
     expect(kvGetAll("agent_usage_pending")).toHaveLength(0);
@@ -422,6 +428,7 @@ describe("Live agent cost controls", () => {
       period: "daily",
       amountUnits: 1,
       actionOnExceed: "block",
+      effectiveDate: new Date(Date.now() - 2000),
       expiresAt: new Date(Date.now() - 1000),
     });
     const first = await spawn("workspace-a");
@@ -515,20 +522,47 @@ describe("Live agent cost controls", () => {
   });
 
   test("uses known aliases and longest matching dated model, without guessing new-generation prices", async () => {
-    const sonnet = await getRateCard("claude-sonnet-4", "anthropic");
-    expect(await getRateCard("sonnet-4", "anthropic")).toEqual(sonnet);
-    expect(await getRateCard("claude-sonnet-4-20250514", "anthropic")).toEqual(
-      sonnet,
-    );
-    expect(await getRateCard("claude-sonnet-4-5", "anthropic")).toBeUndefined();
-    expect(await getRateCard("gpt-4o-mini-2024-07-18", "openai")).toEqual(
-      await getRateCard("gpt-4o-mini", "openai"),
-    );
+    const fixtureIds: string[] = [];
+    try {
+      const sonnet = await upsertRateCard({
+        model: "claude-sonnet-4",
+        provider: "anthropic",
+        promptCostPer1kTokens: 12_000,
+        completionCostPer1kTokens: 24_000,
+        effectiveDate: FIXTURE_EFFECTIVE_DATE,
+      });
+      fixtureIds.push(sonnet.id);
+      const mini = await upsertRateCard({
+        model: "gpt-4o-mini",
+        provider: "openai",
+        promptCostPer1kTokens: 2_000,
+        completionCostPer1kTokens: 8_000,
+        effectiveDate: FIXTURE_EFFECTIVE_DATE,
+      });
+      fixtureIds.push(mini.id);
+      expect(await getRateCard("claude-sonnet-4", "anthropic")).toEqual(sonnet);
+      expect(await getRateCard("sonnet-4", "anthropic")).toEqual(sonnet);
+      expect(
+        await getRateCard("claude-sonnet-4-20250514", "anthropic"),
+      ).toEqual(sonnet);
+      expect(
+        await getRateCard("claude-sonnet-4-5", "anthropic"),
+      ).toBeUndefined();
+      expect(await getRateCard("gpt-4o-mini", "openai")).toEqual(mini);
+      expect(await getRateCard("gpt-4o-mini-2024-07-18", "openai")).toEqual(
+        mini,
+      );
+    } finally {
+      for (const id of fixtureIds) {
+        await db.delete(modelRateCards).where(eq(modelRateCards.id, id));
+      }
+    }
   });
 
   test("an immutable source ID rejects conflicting replays", async () => {
     const input = {
       eventId: crypto.randomUUID(),
+      timestamp: new Date("2026-10-31T23:59:00Z"),
       model: "billing-fixture",
       provider: "anthropic" as const,
       promptTokens: 1000,

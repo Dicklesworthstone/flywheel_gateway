@@ -5,37 +5,30 @@
  * Handles real-time cost tracking with automatic aggregation.
  */
 
+import { createHash } from "node:crypto";
 import {
   createCursor,
   DEFAULT_PAGINATION,
   decodeCursor,
 } from "@flywheel/shared/api/pagination";
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  gt,
-  gte,
-  isNull,
-  lt,
-  lte,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, asc, desc, eq, gte, lt, lte, or, sql } from "drizzle-orm";
 import { db } from "../db/connection";
 import { costAggregates, costRecords, modelRateCards } from "../db/schema";
 import { getCorrelationId, getLogger } from "../middleware/correlation";
 import type {
   ComplexityTier,
   CostBreakdown,
+  CostCalculation,
+  CostEstimate,
   CostFilter,
+  CostPricing,
   CostRecord,
   CostRecordInput,
   CostRecordListResponse,
   CostTrend,
   ModelRateCard,
   ProviderId,
+  ResolvedRateCard,
 } from "../models/cost";
 import { DEFAULT_RATE_CARDS } from "../models/cost";
 import { logger } from "./logger";
@@ -44,9 +37,10 @@ import { logger } from "./logger";
 // In-memory cache for rate cards (refreshed periodically)
 // ============================================================================
 
-/** Cached rate cards for fast lookup */
-let rateCardCache = new Map<string, ModelRateCard>();
-let rateCardCacheLastRefresh = 0;
+/** Keep history and scheduled revisions so recovery prices the occurrence time. */
+let rateCardCache = new Map<string, ResolvedRateCard[]>();
+let rateCardCacheLastRefresh: number | undefined;
+let rateCardCacheExpiresAt = 0;
 const RATE_CARD_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
@@ -59,66 +53,44 @@ function getRateCardKey(model: string, provider: ProviderId): string {
 /**
  * Refresh rate card cache from database.
  */
-async function refreshRateCardCache(): Promise<void> {
+function refreshRateCardCache(): void {
   const now = Date.now();
-  if (now - rateCardCacheLastRefresh < RATE_CARD_CACHE_TTL_MS) {
+  if (
+    rateCardCacheLastRefresh !== undefined &&
+    now >= rateCardCacheLastRefresh &&
+    now < rateCardCacheExpiresAt
+  ) {
     return;
   }
 
   try {
-    const cards = await db
+    const cards = db
       .select()
       .from(modelRateCards)
-      .where(
-        and(
-          lte(modelRateCards.effectiveDate, new Date()),
-          or(
-            isNull(modelRateCards.expiresAt),
-            gt(modelRateCards.expiresAt, new Date()),
-          ),
-        ),
-      )
-      .orderBy(asc(modelRateCards.effectiveDate));
+      .orderBy(desc(modelRateCards.effectiveDate), asc(modelRateCards.id))
+      .all();
 
-    const newCache = new Map<string, ModelRateCard>();
-    for (const card of cards) {
-      const rateCard: ModelRateCard = {
-        model: card.model,
-        provider: card.provider as ProviderId,
-        promptCostPer1kTokens: card.promptCostPer1kTokens,
-        completionCostPer1kTokens: card.completionCostPer1kTokens,
-        effectiveDate: card.effectiveDate,
-      };
-      if (card.cachedPromptCostPer1kTokens !== null) {
-        rateCard.cachedPromptCostPer1kTokens = card.cachedPromptCostPer1kTokens;
-      }
-      if (card.cacheCreationCostPer1kTokens !== null) {
-        rateCard.cacheCreationCostPer1kTokens =
-          card.cacheCreationCostPer1kTokens;
-      }
-      if (card.cacheCreation1hCostPer1kTokens !== null) {
-        rateCard.cacheCreation1hCostPer1kTokens =
-          card.cacheCreation1hCostPer1kTokens;
-      }
-      if (card.expiresAt) {
-        rateCard.expiresAt = card.expiresAt;
-      }
-      newCache.set(
-        getRateCardKey(card.model, card.provider as ProviderId),
-        rateCard,
-      );
-    }
-
-    // Add default rate cards for missing models
-    for (const defaultCard of DEFAULT_RATE_CARDS) {
-      const key = getRateCardKey(defaultCard.model, defaultCard.provider);
-      if (!newCache.has(key)) {
-        newCache.set(key, defaultCard);
+    const newCache = new Map<string, ResolvedRateCard[]>();
+    let expiresAt = now + RATE_CARD_CACHE_TTL_MS;
+    for (const row of cards) {
+      const card = deserializeRateCard(row);
+      if (card.source === "estimate") continue;
+      const key = getRateCardKey(card.model, card.provider);
+      const versions = newCache.get(key) ?? [];
+      versions.push(card);
+      newCache.set(key, versions);
+      for (const transition of [card.effectiveDate, card.expiresAt]) {
+        if (transition && transition.getTime() > now) {
+          expiresAt = Math.min(expiresAt, transition.getTime());
+        }
       }
     }
 
+    // Publish only a complete successful read. Built-ins stay outside this
+    // authoritative cache until explicitly accepted into the price table.
     rateCardCache = newCache;
     rateCardCacheLastRefresh = now;
+    rateCardCacheExpiresAt = expiresAt;
     logger.debug(
       { cacheSize: rateCardCache.size },
       "Rate card cache refreshed",
@@ -132,46 +104,81 @@ async function refreshRateCardCache(): Promise<void> {
 }
 
 /**
- * Get rate card for a model.
+ * Resolve a valid approved revision at the usage occurrence time.
+ * Effective dates are inclusive; expiry dates are exclusive.
  */
 export async function getRateCard(
   model: string,
   provider: ProviderId,
-): Promise<ModelRateCard | undefined> {
-  await refreshRateCardCache();
+  usageTimestamp = new Date(),
+): Promise<ResolvedRateCard | undefined> {
+  validateUsageTimestamp(usageTimestamp);
+  refreshRateCardCache();
+  const card = resolveRateCard(model, provider, (name) =>
+    rateCardCache
+      .get(getRateCardKey(name, provider))
+      ?.find((version) => isRateCardEffective(version, usageTimestamp)),
+  );
+  // Callers must not be able to change cached approval, validity or rates.
+  return card ? structuredClone(card) : undefined;
+}
 
-  // Try exact match
-  const key = getRateCardKey(model, provider);
-  if (rateCardCache.has(key)) {
-    return rateCardCache.get(key);
+function resolveRateCard(
+  model: string,
+  provider: ProviderId,
+  lookup: (model: string) => ResolvedRateCard | undefined,
+): ResolvedRateCard | undefined {
+  // Explicit prices for aliases and dated models take precedence.
+  const exact = lookup(model);
+  if (exact) return exact;
+  // Preserve a configured short alias's dated variants before canonicalizing
+  // them (e.g. sonnet-4-20250514 can inherit an explicit sonnet-4 price).
+  const requestedBase = model.replace(
+    /-(?:\d{8}|\d{4}-\d{2}-\d{2}|latest)$/,
+    "",
+  );
+  if (requestedBase !== model) {
+    const explicitBase = lookup(requestedBase);
+    if (explicitBase) return explicitBase;
   }
-
-  // Keep explicitly configured alias prices above before resolving the short
-  // model names accepted by agent launchers.
   const canonical =
-    provider === "anthropic" && /^(sonnet|opus)-4$/.test(model)
+    provider === "anthropic" &&
+    /^(sonnet|opus)-4(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|latest))?$/.test(model)
       ? `claude-${model}`
       : model;
-  const canonicalCard = rateCardCache.get(getRateCardKey(canonical, provider));
+  const canonicalCard = lookup(canonical);
   if (canonicalCard) return canonicalCard;
 
-  // Dated versions use their base model's card, with the most specific match
-  // first. Other generations (e.g. sonnet-4-5) require their own prices.
-  for (const card of [...rateCardCache.values()].sort(
-    (a, b) => b.model.length - a.model.length,
-  )) {
-    if (
-      card.provider === provider &&
-      canonical.startsWith(`${card.model}-`) &&
-      /^(?:\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.test(
-        canonical.slice(card.model.length + 1),
-      )
-    ) {
-      return card;
-    }
-  }
+  // Strip only a version suffix, never a different model generation.
+  const base = canonical.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2}|latest)$/, "");
+  return base === canonical ? undefined : lookup(base);
+}
 
-  return undefined;
+function isRateCardEffective(card: ModelRateCard, timestamp: Date): boolean {
+  return (
+    card.effectiveDate.getTime() <= timestamp.getTime() &&
+    (card.expiresAt === undefined ||
+      timestamp.getTime() < card.expiresAt.getTime())
+  );
+}
+
+function validateUsageTimestamp(timestamp: Date): void {
+  if (!Number.isFinite(timestamp.getTime())) {
+    throw new Error("Invalid cost usage timestamp");
+  }
+}
+
+function builtinRateCard(card: ModelRateCard): ResolvedRateCard {
+  const revision = createHash("sha256")
+    .update(JSON.stringify(card))
+    .digest("hex");
+  const builtinId = `builtin_${card.provider}_${card.model}_${revision}`;
+  return {
+    ...structuredClone(card),
+    id: builtinId,
+    builtinId,
+    source: "estimate",
+  };
 }
 
 // ============================================================================
@@ -218,13 +225,8 @@ export async function calculateCost(
   cachedTokens = 0,
   cacheCreationTokens = 0,
   cacheCreation1hTokens = 0,
-): Promise<{
-  promptCostUnits: number;
-  completionCostUnits: number;
-  cachedCostUnits: number;
-  cacheCreationCostUnits: number;
-  totalCostUnits: number;
-}> {
+  usageTimestamp = new Date(),
+): Promise<CostCalculation> {
   validateTokenBreakdown(
     promptTokens,
     completionTokens,
@@ -232,11 +234,105 @@ export async function calculateCost(
     cacheCreationTokens,
     cacheCreation1hTokens,
   );
-  const rateCard = await getRateCard(model, provider);
+  const rateCard = await requireApprovedRateCard(
+    model,
+    provider,
+    usageTimestamp,
+  );
+  return calculateAtRate(
+    rateCard,
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    cacheCreationTokens,
+    cacheCreation1hTokens,
+  );
+}
 
+async function requireApprovedRateCard(
+  model: string,
+  provider: ProviderId,
+  usageTimestamp: Date,
+): Promise<ResolvedRateCard> {
+  const rateCard = await getRateCard(model, provider, usageTimestamp);
   if (!rateCard) {
     throw new Error(
-      `No rate card configured for ${provider}/${model}; configure pricing before continuing billable work`,
+      `No approved rate card configured for ${provider}/${model} at ${usageTimestamp.toISOString()}; configure valid pricing or explicitly accept a built-in card to settle this usage`,
+    );
+  }
+  return rateCard;
+}
+
+/** A nonauthoritative quote; never creates a charge or resolves pending usage. */
+export async function estimateCost(
+  model: string,
+  provider: ProviderId,
+  promptTokens: number,
+  completionTokens: number,
+  cachedTokens = 0,
+  cacheCreationTokens = 0,
+  cacheCreation1hTokens = 0,
+  usageTimestamp = new Date(),
+): Promise<CostEstimate> {
+  const timestamp = new Date(usageTimestamp);
+  validateTokenBreakdown(
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    cacheCreationTokens,
+    cacheCreation1hTokens,
+  );
+  // Resolve approved candidates first so an exact placeholder cannot shadow a
+  // configured alias or dated-model price. Database failures still propagate.
+  const rateCard =
+    (await getRateCard(model, provider, timestamp)) ??
+    resolveRateCard(model, provider, (name) => {
+      const builtin = DEFAULT_RATE_CARDS.find(
+        (card) =>
+          card.model === name &&
+          card.provider === provider &&
+          isRateCardEffective(card, timestamp),
+      );
+      return builtin ? builtinRateCard(builtin) : undefined;
+    });
+  if (!rateCard) {
+    throw new Error(`No price available to estimate ${provider}/${model}`);
+  }
+  return {
+    ...calculateAtRate(
+      rateCard,
+      promptTokens,
+      completionTokens,
+      cachedTokens,
+      cacheCreationTokens,
+      cacheCreation1hTokens,
+      true,
+    ),
+    kind: "estimate",
+    pricing: { usageTimestamp: timestamp, rateCard },
+  };
+}
+
+function calculateAtRate(
+  rateCard: ResolvedRateCard,
+  promptTokens: number,
+  completionTokens: number,
+  cachedTokens: number,
+  cacheCreationTokens: number,
+  cacheCreation1hTokens: number,
+  estimate = false,
+): CostCalculation {
+  const { provider, model } = rateCard;
+  if (!estimate && rateCard.source === "estimate") {
+    throw new Error("Estimate-only prices cannot settle usage");
+  }
+  if (
+    !estimate &&
+    cachedTokens > 0 &&
+    rateCard.cachedPromptCostPer1kTokens === undefined
+  ) {
+    throw new Error(
+      `No cache-read rate configured for ${provider}/${model}; configure pricing to settle this usage`,
     );
   }
 
@@ -262,21 +358,23 @@ export async function calculateCost(
   // each token once at its configured rate, without guessing write premiums.
   const nonCachedPromptTokens =
     promptTokens - cachedTokens - cacheCreationTokens;
-  const promptCostUnits = Math.round(
-    (nonCachedPromptTokens / 1000) * rateCard.promptCostPer1kTokens,
+  const promptCostUnits = roundCostUnits(
+    BigInt(nonCachedPromptTokens) * BigInt(rateCard.promptCostPer1kTokens),
   );
-  const completionCostUnits = Math.round(
-    (completionTokens / 1000) * rateCard.completionCostPer1kTokens,
+  const completionCostUnits = roundCostUnits(
+    BigInt(completionTokens) * BigInt(rateCard.completionCostPer1kTokens),
   );
-  const cachedCostUnits = Math.round(
-    (cachedTokens / 1000) *
-      (rateCard.cachedPromptCostPer1kTokens ?? rateCard.promptCostPer1kTokens),
+  const cachedCostUnits = roundCostUnits(
+    BigInt(cachedTokens) *
+      BigInt(
+        rateCard.cachedPromptCostPer1kTokens ?? rateCard.promptCostPer1kTokens,
+      ),
   );
-  const cacheCreationCostUnits = Math.round(
-    (cacheCreation5mTokens / 1000) *
-      (rateCard.cacheCreationCostPer1kTokens ?? 0) +
-      (cacheCreation1hTokens / 1000) *
-        (rateCard.cacheCreation1hCostPer1kTokens ?? 0),
+  const cacheCreationCostUnits = roundCostUnits(
+    BigInt(cacheCreation5mTokens) *
+      BigInt(rateCard.cacheCreationCostPer1kTokens ?? 0) +
+      BigInt(cacheCreation1hTokens) *
+        BigInt(rateCard.cacheCreation1hCostPer1kTokens ?? 0),
   );
   const totalCostUnits =
     promptCostUnits +
@@ -294,6 +392,15 @@ export async function calculateCost(
     cacheCreationCostUnits,
     totalCostUnits,
   };
+}
+
+/** Exact half-up rounding of nonnegative millicents-per-thousand products. */
+function roundCostUnits(numerator: bigint): number {
+  const units = (numerator + 500n) / 1000n;
+  if (units > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Calculated cost exceeds safe accounting precision");
+  }
+  return Number(units);
 }
 
 // ============================================================================
@@ -316,7 +423,15 @@ function generateCostRecordId(): string {
 /**
  * Record a cost event.
  */
-export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
+export async function recordCost(
+  rawInput: CostRecordInput,
+): Promise<CostRecord> {
+  const input = structuredClone(rawInput);
+  if (input.eventId !== undefined && (!input.eventId || !input.timestamp)) {
+    throw new Error(
+      "Usage events require a nonempty eventId and an explicit occurrence timestamp for retries",
+    );
+  }
   const correlationId = input.correlationId ?? getCorrelationId();
   const log = getLogger();
   const timestamp = input.timestamp ?? new Date();
@@ -327,9 +442,7 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
     input.cacheCreationTokens ?? 0,
     input.cacheCreation1hTokens ?? 0,
   );
-  if (!Number.isFinite(timestamp.getTime())) {
-    throw new Error("Invalid cost usage timestamp");
-  }
+  validateUsageTimestamp(timestamp);
 
   const id = input.eventId ? `usage_${input.eventId}` : generateCostRecordId();
   const existing = db
@@ -342,10 +455,15 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
     return deserializeCostRecord(existing);
   }
 
-  // Calculate costs
-  const costs = await calculateCost(
+  // Resolve at occurrence time, never retry time, and retain exactly this
+  // approved revision even if the price table is changed after settlement.
+  const rateCard = await requireApprovedRateCard(
     input.model,
     input.provider,
+    timestamp,
+  );
+  const costs = calculateAtRate(
+    rateCard,
     input.promptTokens,
     input.completionTokens,
     input.cachedTokens ?? 0,
@@ -356,6 +474,7 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
   const record: CostRecord = {
     id,
     timestamp,
+    pricing: { usageTimestamp: timestamp, rateCard },
     model: input.model,
     provider: input.provider,
     promptTokens: input.promptTokens,
@@ -367,13 +486,15 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
     success: input.success,
     correlationId,
   };
-  if (input.organizationId) record.organizationId = input.organizationId;
-  if (input.projectId) record.projectId = input.projectId;
-  if (input.agentId) record.agentId = input.agentId;
-  if (input.taskId) record.taskId = input.taskId;
-  if (input.sessionId) record.sessionId = input.sessionId;
-  if (input.taskType) record.taskType = input.taskType;
-  if (input.complexityTier) record.complexityTier = input.complexityTier;
+  if (input.organizationId !== undefined)
+    record.organizationId = input.organizationId;
+  if (input.projectId !== undefined) record.projectId = input.projectId;
+  if (input.agentId !== undefined) record.agentId = input.agentId;
+  if (input.taskId !== undefined) record.taskId = input.taskId;
+  if (input.sessionId !== undefined) record.sessionId = input.sessionId;
+  if (input.taskType !== undefined) record.taskType = input.taskType;
+  if (input.complexityTier !== undefined)
+    record.complexityTier = input.complexityTier;
   if (input.requestDurationMs !== undefined)
     record.requestDurationMs = input.requestDurationMs;
 
@@ -383,6 +504,10 @@ export async function recordCost(input: CostRecordInput): Promise<CostRecord> {
     .values({
       id: record.id,
       timestamp: record.timestamp,
+      pricingTimestamp: timestamp,
+      rateCardId: rateCard.id,
+      rateCardSource: rateCard.source,
+      rateCardSnapshot: JSON.stringify(rateCard),
       organizationId: record.organizationId ?? null,
       projectId: record.projectId ?? null,
       agentId: record.agentId ?? null,
@@ -449,6 +574,10 @@ function assertUsageReplay(
     row.projectId !== (input.projectId ?? null) ||
     row.organizationId !== (input.organizationId ?? null) ||
     row.sessionId !== (input.sessionId ?? null) ||
+    row.taskId !== (input.taskId ?? null) ||
+    row.taskType !== (input.taskType ?? null) ||
+    row.complexityTier !== (input.complexityTier ?? null) ||
+    row.requestDurationMs !== (input.requestDurationMs ?? null) ||
     row.promptTokens !== input.promptTokens ||
     row.completionTokens !== input.completionTokens ||
     row.cachedTokens !== (input.cachedTokens ?? 0) ||
@@ -456,8 +585,10 @@ function assertUsageReplay(
     row.cacheCreationTokens !== (input.cacheCreationTokens ?? 0) ||
     row.cacheCreation1hTokens !== (input.cacheCreation1hTokens ?? 0) ||
     (input.timestamp &&
-      Math.floor(row.timestamp.getTime() / 1000) !==
-        Math.floor(input.timestamp.getTime() / 1000))
+      (row.pricingTimestamp
+        ? row.pricingTimestamp.getTime() !== input.timestamp.getTime()
+        : Math.floor(row.timestamp.getTime() / 1000) !==
+          Math.floor(input.timestamp.getTime() / 1000)))
   ) {
     throw new Error(
       `Usage event ${input.eventId} was replayed with different contents`,
@@ -468,9 +599,11 @@ function assertUsageReplay(
 function deserializeCostRecord(
   row: typeof costRecords.$inferSelect,
 ): CostRecord {
+  const pricing = deserializeCostPricing(row);
   return {
     id: row.id,
     timestamp: row.timestamp,
+    ...(pricing && { pricing }),
     model: row.model,
     provider: row.provider as ProviderId,
     promptTokens: row.promptTokens,
@@ -498,6 +631,44 @@ function deserializeCostRecord(
     }),
     ...(row.correlationId !== null && { correlationId: row.correlationId }),
   };
+}
+
+function deserializeCostPricing(
+  row: typeof costRecords.$inferSelect,
+): CostPricing | undefined {
+  if (
+    row.pricingTimestamp === null &&
+    row.rateCardId === null &&
+    row.rateCardSource === null &&
+    row.rateCardSnapshot === null
+  ) {
+    // Earlier releases did not retain evidence. Do not invent an approval.
+    return undefined;
+  }
+  if (!row.pricingTimestamp || !row.rateCardSnapshot) {
+    throw new Error(`Cost record ${row.id} has incomplete pricing provenance`);
+  }
+  const snapshot = JSON.parse(row.rateCardSnapshot) as Omit<
+    ResolvedRateCard,
+    "effectiveDate" | "expiresAt"
+  > & { effectiveDate: string; expiresAt?: string };
+  const { effectiveDate, expiresAt, ...details } = snapshot;
+  const rateCard: ResolvedRateCard = {
+    ...details,
+    effectiveDate: new Date(effectiveDate),
+    ...(expiresAt !== undefined && { expiresAt: new Date(expiresAt) }),
+  };
+  validateRateCard(rateCard);
+  if (
+    rateCard.id !== row.rateCardId ||
+    rateCard.source !== row.rateCardSource ||
+    (rateCard.source !== "configured" &&
+      rateCard.source !== "accepted_builtin") ||
+    !isRateCardEffective(rateCard, row.pricingTimestamp)
+  ) {
+    throw new Error(`Cost record ${row.id} has invalid pricing provenance`);
+  }
+  return { usageTimestamp: row.pricingTimestamp, rateCard };
 }
 
 // ============================================================================
@@ -964,102 +1135,164 @@ export async function getTopSpendingAgents(
  */
 export async function upsertRateCard(
   rateCard: Omit<ModelRateCard, "effectiveDate"> & { effectiveDate?: Date },
-): Promise<ModelRateCard> {
-  const now = new Date();
-  const effectiveDate = rateCard.effectiveDate ?? now;
+): Promise<ResolvedRateCard> {
+  return persistRateCard(
+    { ...rateCard, effectiveDate: rateCard.effectiveDate ?? new Date() },
+    "configured",
+  );
+}
+
+/** Explicitly accept a built-in snapshot for the supplied validity interval. */
+export async function acceptBuiltinRateCard(
+  model: string,
+  provider: ProviderId,
+  interval: { effectiveDate: Date; expiresAt?: Date },
+): Promise<ResolvedRateCard> {
+  if (!(interval.effectiveDate instanceof Date)) {
+    throw new Error(
+      "Accepting a built-in price requires an explicit effective date",
+    );
+  }
+  const builtin = DEFAULT_RATE_CARDS.find(
+    (card) => card.model === model && card.provider === provider,
+  );
+  if (!builtin) {
+    throw new Error(`No built-in rate card exists for ${provider}/${model}`);
+  }
+  const { expiresAt: _builtinExpiry, ...snapshot } = builtin;
+  return persistRateCard(
+    { ...snapshot, ...interval },
+    "accepted_builtin",
+    builtinRateCard(builtin).builtinId,
+  );
+}
+
+function validateRateCard(rateCard: ModelRateCard): void {
+  if (
+    !rateCard.model.trim() ||
+    !["anthropic", "openai", "google", "local"].includes(rateCard.provider)
+  ) {
+    throw new Error("A rate card requires a model and supported provider");
+  }
+  if (
+    !(rateCard.effectiveDate instanceof Date) ||
+    !Number.isFinite(rateCard.effectiveDate.getTime()) ||
+    (rateCard.expiresAt !== undefined &&
+      (!(rateCard.expiresAt instanceof Date) ||
+        !Number.isFinite(rateCard.expiresAt.getTime()) ||
+        rateCard.expiresAt.getTime() <= rateCard.effectiveDate.getTime()))
+  ) {
+    throw new Error("Rate-card expiry must follow a valid effective date");
+  }
   for (const rate of [
     rateCard.promptCostPer1kTokens,
     rateCard.completionCostPer1kTokens,
-    rateCard.cachedPromptCostPer1kTokens,
-    rateCard.cacheCreationCostPer1kTokens,
-    rateCard.cacheCreation1hCostPer1kTokens,
+    rateCard.cachedPromptCostPer1kTokens ?? 0,
+    rateCard.cacheCreationCostPer1kTokens ?? 0,
+    rateCard.cacheCreation1hCostPer1kTokens ?? 0,
   ]) {
-    if (rate !== undefined && (!Number.isSafeInteger(rate) || rate < 0)) {
+    if (!Number.isSafeInteger(rate) || rate < 0) {
       throw new Error(
         "Rates must be non-negative safe integers in millicents per 1,000 tokens",
       );
     }
   }
+}
 
-  const id = `rate_${rateCard.provider}_${rateCard.model}_${effectiveDate.getTime()}`;
-
-  await db
+function persistRateCard(
+  rateCard: ModelRateCard,
+  source: "configured" | "accepted_builtin",
+  builtinId?: string,
+): ResolvedRateCard {
+  validateRateCard(rateCard);
+  // Editing a validity slot creates a new revision identity. Settled records
+  // retain the previous revision and its full snapshot, without a mutable FK.
+  const id = `rate_${crypto.randomUUID()}`;
+  const values = {
+    id,
+    model: rateCard.model,
+    provider: rateCard.provider,
+    source,
+    builtinId: builtinId ?? null,
+    promptCostPer1kTokens: rateCard.promptCostPer1kTokens,
+    completionCostPer1kTokens: rateCard.completionCostPer1kTokens,
+    cachedPromptCostPer1kTokens: rateCard.cachedPromptCostPer1kTokens ?? null,
+    cacheCreationCostPer1kTokens: rateCard.cacheCreationCostPer1kTokens ?? null,
+    cacheCreation1hCostPer1kTokens:
+      rateCard.cacheCreation1hCostPer1kTokens ?? null,
+    effectiveDate: rateCard.effectiveDate,
+    expiresAt: rateCard.expiresAt ?? null,
+    createdAt: new Date(),
+  };
+  const row = db
     .insert(modelRateCards)
-    .values({
-      id,
-      model: rateCard.model,
-      provider: rateCard.provider,
-      promptCostPer1kTokens: rateCard.promptCostPer1kTokens,
-      completionCostPer1kTokens: rateCard.completionCostPer1kTokens,
-      cachedPromptCostPer1kTokens: rateCard.cachedPromptCostPer1kTokens ?? null,
-      cacheCreationCostPer1kTokens:
-        rateCard.cacheCreationCostPer1kTokens ?? null,
-      cacheCreation1hCostPer1kTokens:
-        rateCard.cacheCreation1hCostPer1kTokens ?? null,
-      effectiveDate,
-      expiresAt: rateCard.expiresAt ?? null,
-      createdAt: now,
-    })
+    .values(values)
     .onConflictDoUpdate({
       target: [
         modelRateCards.model,
         modelRateCards.provider,
         modelRateCards.effectiveDate,
       ],
-      set: {
-        promptCostPer1kTokens: rateCard.promptCostPer1kTokens,
-        completionCostPer1kTokens: rateCard.completionCostPer1kTokens,
-        cachedPromptCostPer1kTokens:
-          rateCard.cachedPromptCostPer1kTokens ?? null,
-        cacheCreationCostPer1kTokens:
-          rateCard.cacheCreationCostPer1kTokens ?? null,
-        cacheCreation1hCostPer1kTokens:
-          rateCard.cacheCreation1hCostPer1kTokens ?? null,
-        expiresAt: rateCard.expiresAt ?? null,
-      },
-    });
+      set: values,
+    })
+    .returning()
+    .get();
+  if (!row) throw new Error("Rate card was not persisted");
 
-  // Invalidate cache
-  rateCardCacheLastRefresh = 0;
+  rateCardCacheLastRefresh = undefined;
+  rateCardCacheExpiresAt = 0;
+  return deserializeRateCard(row);
+}
 
-  return {
-    ...rateCard,
-    effectiveDate,
+function deserializeRateCard(
+  row: typeof modelRateCards.$inferSelect,
+): ResolvedRateCard {
+  if (
+    row.source !== "configured" &&
+    row.source !== "accepted_builtin" &&
+    row.source !== "estimate"
+  ) {
+    throw new Error(`Rate card ${row.id} has an unknown approval source`);
+  }
+  if (row.source === "accepted_builtin" && !row.builtinId) {
+    throw new Error(
+      `Rate card ${row.id} is missing its accepted built-in identity`,
+    );
+  }
+  const card: ResolvedRateCard = {
+    id: row.id,
+    source: row.source,
+    model: row.model,
+    provider: row.provider as ProviderId,
+    promptCostPer1kTokens: row.promptCostPer1kTokens,
+    completionCostPer1kTokens: row.completionCostPer1kTokens,
+    effectiveDate: row.effectiveDate,
+    ...(row.builtinId !== null && { builtinId: row.builtinId }),
+    ...(row.cachedPromptCostPer1kTokens !== null && {
+      cachedPromptCostPer1kTokens: row.cachedPromptCostPer1kTokens,
+    }),
+    ...(row.cacheCreationCostPer1kTokens !== null && {
+      cacheCreationCostPer1kTokens: row.cacheCreationCostPer1kTokens,
+    }),
+    ...(row.cacheCreation1hCostPer1kTokens !== null && {
+      cacheCreation1hCostPer1kTokens: row.cacheCreation1hCostPer1kTokens,
+    }),
+    ...(row.expiresAt !== null && { expiresAt: row.expiresAt }),
   };
+  validateRateCard(card);
+  return card;
 }
 
 /**
  * Get all rate cards.
  */
-export async function getAllRateCards(): Promise<ModelRateCard[]> {
+export async function getAllRateCards(): Promise<ResolvedRateCard[]> {
   const rows = await db
     .select()
     .from(modelRateCards)
     .orderBy(desc(modelRateCards.effectiveDate));
 
-  return rows.map((row) => {
-    const rateCard: ModelRateCard = {
-      model: row.model,
-      provider: row.provider as ProviderId,
-      promptCostPer1kTokens: row.promptCostPer1kTokens,
-      completionCostPer1kTokens: row.completionCostPer1kTokens,
-      effectiveDate: row.effectiveDate,
-    };
-    if (row.cachedPromptCostPer1kTokens !== null) {
-      rateCard.cachedPromptCostPer1kTokens = row.cachedPromptCostPer1kTokens;
-    }
-    if (row.cacheCreationCostPer1kTokens !== null) {
-      rateCard.cacheCreationCostPer1kTokens = row.cacheCreationCostPer1kTokens;
-    }
-    if (row.cacheCreation1hCostPer1kTokens !== null) {
-      rateCard.cacheCreation1hCostPer1kTokens =
-        row.cacheCreation1hCostPer1kTokens;
-    }
-    if (row.expiresAt) {
-      rateCard.expiresAt = row.expiresAt;
-    }
-    return rateCard;
-  });
+  return rows.map(deserializeRateCard);
 }
 
 // ============================================================================
@@ -1105,5 +1338,6 @@ export async function clearCostData(): Promise<void> {
   await db.delete(costRecords);
   await db.delete(costAggregates);
   rateCardCache.clear();
-  rateCardCacheLastRefresh = 0;
+  rateCardCacheLastRefresh = undefined;
+  rateCardCacheExpiresAt = 0;
 }

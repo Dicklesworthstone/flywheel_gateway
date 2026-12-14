@@ -4,15 +4,24 @@
 
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import {
+  AcceptedBuiltinRateCardInputSchema,
+  CostEstimateInputSchema,
+  CostRecordInputSchema,
+  RateCardInputSchema,
+} from "../api/schemas";
 import { getLogger } from "../middleware/correlation";
 import type {
   BudgetInput,
   BudgetPeriod,
   CostFilter,
+  CostPricing,
   CostRecordInput,
   ModelRateCard,
   ProviderId,
+  ResolvedRateCard,
 } from "../models/cost";
+import { DEFAULT_RATE_CARDS } from "../models/cost";
 import {
   acknowledgeBudgetAlert,
   checkBudgetThresholds,
@@ -40,6 +49,8 @@ import {
   updateRecommendationStatus,
 } from "../services/cost-optimization.service";
 import {
+  acceptBuiltinRateCard,
+  estimateCost,
   formatCostUnits,
   getAllRateCards,
   getCostBreakdown,
@@ -68,37 +79,6 @@ const costAnalytics = new Hono();
 // ============================================================================
 // Validation Schemas
 // ============================================================================
-
-const CostRecordInputSchema = z
-  .object({
-    organizationId: z.string().optional(),
-    projectId: z.string().optional(),
-    agentId: z.string().optional(),
-    taskId: z.string().optional(),
-    sessionId: z.string().optional(),
-    model: z.string(),
-    provider: z.enum(["anthropic", "openai", "google", "local"]),
-    promptTokens: z.number().int().min(0),
-    completionTokens: z.number().int().min(0),
-    cachedTokens: z.number().int().min(0).optional(),
-    cacheCreationTokens: z.number().int().min(0).optional(),
-    cacheCreation1hTokens: z.number().int().min(0).optional(),
-    taskType: z.string().optional(),
-    complexityTier: z.enum(["simple", "moderate", "complex"]).optional(),
-    success: z.boolean(),
-    requestDurationMs: z.number().int().min(0).optional(),
-    correlationId: z.string().optional(),
-  })
-  .refine(
-    (value) =>
-      (value.cachedTokens ?? 0) + (value.cacheCreationTokens ?? 0) <=
-        value.promptTokens &&
-      (value.cacheCreation1hTokens ?? 0) <= (value.cacheCreationTokens ?? 0),
-    {
-      message:
-        "Cache reads and writes must be disjoint prompt-token subsets, with 1-hour writes included in all cache writes",
-    },
-  );
 
 const BudgetInputSchema = z.object({
   name: z.string().min(1).max(100),
@@ -142,18 +122,6 @@ const RecommendationStatusSchema = z.object({
     .optional(),
 });
 
-const RateCardSchema = z.object({
-  model: z.string(),
-  provider: z.enum(["anthropic", "openai", "google", "local"]),
-  promptCostPer1kTokens: z.number().int().min(0),
-  completionCostPer1kTokens: z.number().int().min(0),
-  cachedPromptCostPer1kTokens: z.number().int().min(0).optional(),
-  cacheCreationCostPer1kTokens: z.number().int().min(0).optional(),
-  cacheCreation1hCostPer1kTokens: z.number().int().min(0).optional(),
-  effectiveDate: z.string().datetime().optional(),
-  expiresAt: z.string().datetime().optional(),
-});
-
 // ============================================================================
 // Error Handler Helper
 // ============================================================================
@@ -169,9 +137,51 @@ function handleError(error: unknown, c: Context) {
   return sendInternalError(c);
 }
 
+function serializeRateCard(rateCard: ResolvedRateCard) {
+  return {
+    ...rateCard,
+    effectiveDate: rateCard.effectiveDate.toISOString(),
+    expiresAt: rateCard.expiresAt?.toISOString(),
+  };
+}
+
+function serializePricing(pricing: CostPricing) {
+  return {
+    usageTimestamp: pricing.usageTimestamp.toISOString(),
+    rateCard: serializeRateCard(pricing.rateCard),
+  };
+}
+
 // ============================================================================
 // Cost Tracking Routes
 // ============================================================================
+
+/**
+ * POST /cost-analytics/estimates - Quote usage without settling a charge.
+ */
+costAnalytics.post("/estimates", async (c) => {
+  try {
+    const input = CostEstimateInputSchema.parse(await c.req.json());
+    const estimate = await estimateCost(
+      input.model,
+      input.provider,
+      input.promptTokens,
+      input.completionTokens,
+      input.cachedTokens ?? 0,
+      input.cacheCreationTokens ?? 0,
+      input.cacheCreation1hTokens ?? 0,
+      input.timestamp ? new Date(input.timestamp) : new Date(),
+    );
+
+    return sendResource(c, "costEstimate", {
+      ...estimate,
+      pricing: serializePricing(estimate.pricing),
+      formattedCost: formatCostUnits(estimate.totalCostUnits),
+    });
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
 
 /**
  * POST /cost-analytics/records - Record a cost event
@@ -180,10 +190,11 @@ costAnalytics.post("/records", async (c) => {
   try {
     const body = await c.req.json();
     const validated = CostRecordInputSchema.parse(body);
+    const { timestamp, ...usage } = validated;
 
     const record = await recordCost({
-      ...validated,
-      provider: validated.provider as ProviderId,
+      ...usage,
+      ...(timestamp && { timestamp: new Date(timestamp) }),
     } as CostRecordInput);
 
     return sendCreated(
@@ -192,6 +203,7 @@ costAnalytics.post("/records", async (c) => {
       {
         id: record.id,
         timestamp: record.timestamp.toISOString(),
+        ...(record.pricing && { pricing: serializePricing(record.pricing) }),
         model: record.model,
         cacheCreationTokens: record.cacheCreationTokens,
         cacheCreation1hTokens: record.cacheCreation1hTokens,
@@ -241,6 +253,7 @@ costAnalytics.get("/records", async (c) => {
     const items = result.records.map((r) => ({
       id: r.id,
       timestamp: r.timestamp.toISOString(),
+      ...(r.pricing && { pricing: serializePricing(r.pricing) }),
       model: r.model,
       provider: r.provider,
       promptTokens: r.promptTokens,
@@ -1139,19 +1152,44 @@ costAnalytics.get("/rate-cards", async (c) => {
   try {
     const rateCards = await getAllRateCards();
 
-    const items = rateCards.map((rc) => ({
-      model: rc.model,
-      provider: rc.provider,
-      promptCostPer1kTokens: rc.promptCostPer1kTokens,
-      completionCostPer1kTokens: rc.completionCostPer1kTokens,
-      cachedPromptCostPer1kTokens: rc.cachedPromptCostPer1kTokens,
-      cacheCreationCostPer1kTokens: rc.cacheCreationCostPer1kTokens,
-      cacheCreation1hCostPer1kTokens: rc.cacheCreation1hCostPer1kTokens,
-      effectiveDate: rc.effectiveDate.toISOString(),
-      expiresAt: rc.expiresAt?.toISOString(),
-    }));
+    const items = rateCards.map(serializeRateCard);
 
     return sendList(c, items, { total: items.length });
+  } catch (error) {
+    return handleError(error, c);
+  }
+});
+
+/**
+ * POST /cost-analytics/rate-cards/accept-builtin - Explicitly approve a built-in price.
+ */
+costAnalytics.post("/rate-cards/accept-builtin", async (c) => {
+  try {
+    const input = AcceptedBuiltinRateCardInputSchema.parse(await c.req.json());
+    if (
+      !DEFAULT_RATE_CARDS.some(
+        (card) =>
+          card.model === input.model && card.provider === input.provider,
+      )
+    ) {
+      return sendError(
+        c,
+        "RATE_CARD_NOT_FOUND",
+        "Unknown built-in rate card",
+        404,
+      );
+    }
+    const rateCard = await acceptBuiltinRateCard(input.model, input.provider, {
+      effectiveDate: new Date(input.effectiveDate),
+      ...(input.expiresAt && { expiresAt: new Date(input.expiresAt) }),
+    });
+
+    return sendCreated(
+      c,
+      "rateCard",
+      serializeRateCard(rateCard),
+      `/cost-analytics/rate-cards/${rateCard.model}`,
+    );
   } catch (error) {
     return handleError(error, c);
   }
@@ -1163,30 +1201,21 @@ costAnalytics.get("/rate-cards", async (c) => {
 costAnalytics.post("/rate-cards", async (c) => {
   try {
     const body = await c.req.json();
-    const validated = RateCardSchema.parse(body);
+    const validated = RateCardInputSchema.parse(body);
+    const { effectiveDate, expiresAt, ...rates } = validated;
 
     const rateCard = await upsertRateCard({
-      ...validated,
-      provider: validated.provider as ProviderId,
-      ...(validated.effectiveDate && {
-        effectiveDate: new Date(validated.effectiveDate),
+      ...rates,
+      ...(effectiveDate && {
+        effectiveDate: new Date(effectiveDate),
       }),
-      ...(validated.expiresAt && { expiresAt: new Date(validated.expiresAt) }),
+      ...(expiresAt && { expiresAt: new Date(expiresAt) }),
     } as Omit<ModelRateCard, "effectiveDate"> & { effectiveDate?: Date });
 
     return sendCreated(
       c,
       "rateCard",
-      {
-        model: rateCard.model,
-        provider: rateCard.provider,
-        promptCostPer1kTokens: rateCard.promptCostPer1kTokens,
-        completionCostPer1kTokens: rateCard.completionCostPer1kTokens,
-        cachedPromptCostPer1kTokens: rateCard.cachedPromptCostPer1kTokens,
-        cacheCreationCostPer1kTokens: rateCard.cacheCreationCostPer1kTokens,
-        cacheCreation1hCostPer1kTokens: rateCard.cacheCreation1hCostPer1kTokens,
-        effectiveDate: rateCard.effectiveDate.toISOString(),
-      },
+      serializeRateCard(rateCard),
       `/cost-analytics/rate-cards/${rateCard.model}`,
     );
   } catch (error) {

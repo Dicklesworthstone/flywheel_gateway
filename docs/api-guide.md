@@ -345,6 +345,62 @@ Paused executions and cancelled or timed-out operations whose cleanup is still r
 
 Track AI usage costs, manage budgets, and get optimization recommendations.
 
+### Approved Prices and Estimates
+
+Settlement requires a configured rate card or an explicitly accepted built-in
+snapshot. Built-in defaults are estimate-only until accepted. A price applies
+when `effectiveDate <= usageTimestamp < expiresAt`; an omitted expiry means
+there is no end date. Historical retries use the original occurrence time,
+including milliseconds, rather than the time of the retry.
+
+Configure account-approved coefficients using `POST /cost-analytics/rate-cards`.
+Rates are nonnegative integer millicents per 1,000 tokens. One dollar is 100,000
+millicents. Supply `promptCostPer1kTokens`, `completionCostPer1kTokens`, and every
+cache tier used by the model: `cachedPromptCostPer1kTokens`,
+`cacheCreationCostPer1kTokens` (five-minute writes), and
+`cacheCreation1hCostPer1kTokens` (one-hour writes). An explicit zero rate is valid;
+an omitted cache rate cannot settle usage of that tier. Set `effectiveDate` to
+cover the original usage when resolving a pending receipt.
+
+To preview usage without creating a charge:
+
+```http
+POST /cost-analytics/estimates
+Content-Type: application/json
+
+{
+  "model": "claude-sonnet-4",
+  "provider": "anthropic",
+  "promptTokens": 1500,
+  "completionTokens": 500
+}
+```
+
+The response has `data.kind: "estimate"` and `data.pricing`, identifying the
+price source and validity interval. An estimate may use configured prices or
+an estimate-only built-in snapshot; it never settles pending usage. For a quote
+at a historical time, include an ISO `timestamp` in the request.
+
+To explicitly accept a built-in snapshot, supply its exact model/provider and
+the validity interval you approve:
+
+```http
+POST /cost-analytics/rate-cards/accept-builtin
+Content-Type: application/json
+
+{
+  "model": "claude-sonnet-4",
+  "provider": "anthropic",
+  "effectiveDate": "2026-06-01T00:00:00.000Z",
+  "expiresAt": "2026-07-01T00:00:00.000Z"
+}
+```
+
+Acceptance stores a separate revision with source `accepted_builtin` and a
+content-derived `builtinId`. Ordinary configured cards have source
+`configured`. `GET /cost-analytics/rate-cards` returns these identities and
+their intervals. Configured card input cannot supply its own approval source.
+
 ### Record Cost
 
 ```http
@@ -354,7 +410,9 @@ POST /cost-analytics/records
 **Request Body:**
 ```json
 {
-  "model": "claude-3-opus",
+  "eventId": "provider-request-123",
+  "timestamp": "2026-06-15T12:00:00.123Z",
+  "model": "claude-sonnet-4",
   "provider": "anthropic",
   "promptTokens": 1500,
   "completionTokens": 500,
@@ -362,6 +420,30 @@ POST /cost-analytics/records
   "success": true
 }
 ```
+
+Supply both `eventId` and the original `timestamp` for retryable ingestion;
+an ID without an occurrence timestamp is rejected. Replay the same payload to
+receive the existing charge. A conflicting payload with the same ID is rejected.
+For direct REST ingestion, callers retain that payload and retry after pricing
+or database errors. Agent-driver usage is journaled durably before pricing:
+unresolved receipts remain pending and block further accounted execution until
+reconciliation succeeds.
+
+New charge responses and record listings include `pricing.usageTimestamp` and
+the complete `pricing.rateCard` snapshot: revision ID, source, resolved model,
+rates, and validity interval. Later price edits do not reprice a settled event
+or change its evidence. Legacy charges without stored evidence omit `pricing`.
+The normal reporting `timestamp` retains its existing second precision; the
+pricing timestamp preserves the exact occurrence time.
+
+The cache retains historical and scheduled cards and refreshes at known price
+transitions or after five minutes. Exact configured aliases and dated models
+take precedence over canonical fallback; unrelated model generations require
+their own prices.
+
+Apply migration `0036_usage_pricing_provenance` before running this version on
+an existing database. It adds nullable charge evidence, preserves configured
+cards, and converts their validity timestamps from seconds to milliseconds.
 
 ### Get Cost Summary
 

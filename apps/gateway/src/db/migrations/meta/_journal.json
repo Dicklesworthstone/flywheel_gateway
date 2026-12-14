@@ -253,6 +253,13 @@
       "when": 1796774600000,
       "tag": "0035_pipeline_approval_gates",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1797202800000,
+      "tag": "0036_usage_pricing_provenance",
+      "breakpoints": true
     }
   ]
 }

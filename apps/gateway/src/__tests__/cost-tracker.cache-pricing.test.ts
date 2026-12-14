@@ -13,6 +13,7 @@ import { costAnalytics } from "../routes/cost-analytics";
 import {
   calculateCost,
   clearCostData,
+  estimateCost,
   getAllRateCards,
   getCostRecords,
   getCostSummary,
@@ -43,7 +44,7 @@ describe("Explicit cache-write pricing", () => {
     await db.delete(modelRateCards).where(eq(modelRateCards.model, model));
   });
 
-  test("Anthropic defaults convert published per-million prices into actual dollars", async () => {
+  test("Anthropic estimate-only defaults convert per-million prices into dollars", async () => {
     // Standard prices from https://platform.claude.com/docs/en/about-claude/pricing
     for (const [name, inputUsd, outputUsd, readUsd, write5mUsd, write1hUsd] of [
       ["claude-opus-4", 15, 75, 1.5, 18.75, 30],
@@ -52,30 +53,30 @@ describe("Explicit cache-write pricing", () => {
     ] as const) {
       expect(
         unitsToDollars(
-          (await calculateCost(name, "anthropic", 1_000_000, 0)).totalCostUnits,
+          (await estimateCost(name, "anthropic", 1_000_000, 0)).totalCostUnits,
         ),
       ).toBe(inputUsd);
       expect(
         unitsToDollars(
-          (await calculateCost(name, "anthropic", 0, 1_000_000)).totalCostUnits,
+          (await estimateCost(name, "anthropic", 0, 1_000_000)).totalCostUnits,
         ),
       ).toBe(outputUsd);
       expect(
         unitsToDollars(
-          (await calculateCost(name, "anthropic", 1_000_000, 0, 1_000_000))
+          (await estimateCost(name, "anthropic", 1_000_000, 0, 1_000_000))
             .totalCostUnits,
         ),
       ).toBe(readUsd);
       expect(
         unitsToDollars(
-          (await calculateCost(name, "anthropic", 1_000_000, 0, 0, 1_000_000))
+          (await estimateCost(name, "anthropic", 1_000_000, 0, 0, 1_000_000))
             .totalCostUnits,
         ),
       ).toBe(write5mUsd);
       expect(
         unitsToDollars(
           (
-            await calculateCost(
+            await estimateCost(
               name,
               "anthropic",
               1_000_000,
@@ -90,7 +91,7 @@ describe("Explicit cache-write pricing", () => {
     }
   });
 
-  test("OpenAI defaults convert published per-million prices into actual dollars", async () => {
+  test("OpenAI estimate-only defaults convert per-million prices into dollars", async () => {
     // Standard text prices from https://developers.openai.com/api/docs/models/gpt-4o
     // and https://developers.openai.com/api/docs/models/gpt-4o-mini
     for (const [name, inputUsd, outputUsd] of [
@@ -99,12 +100,12 @@ describe("Explicit cache-write pricing", () => {
     ] as const) {
       expect(
         unitsToDollars(
-          (await calculateCost(name, "openai", 1_000_000, 0)).totalCostUnits,
+          (await estimateCost(name, "openai", 1_000_000, 0)).totalCostUnits,
         ),
       ).toBe(inputUsd);
       expect(
         unitsToDollars(
-          (await calculateCost(name, "openai", 0, 1_000_000)).totalCostUnits,
+          (await estimateCost(name, "openai", 0, 1_000_000)).totalCostUnits,
         ),
       ).toBe(outputUsd);
     }
@@ -215,6 +216,7 @@ describe("Explicit cache-write pricing", () => {
     await upsertRateCard({ model, ...rates });
     const input = {
       eventId: crypto.randomUUID(),
+      timestamp: new Date(),
       model,
       provider: "anthropic" as const,
       promptTokens: 100,
@@ -316,10 +318,13 @@ describe("Explicit cache-write pricing", () => {
         .success,
     ).toBe(false);
     await recordCost({
-      ...usage,
+      model: usage.model,
+      provider: usage.provider,
       promptTokens: 1,
+      completionTokens: usage.completionTokens,
       cacheCreationTokens: 1,
       cacheCreation1hTokens: 0,
+      success: usage.success,
     });
     const summary = await costAnalytics.request("/summary");
     expect(summary.status).toBe(200);

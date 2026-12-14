@@ -1124,8 +1124,101 @@ export const ProviderIdSchema = z
 
 registry.register("ProviderId", ProviderIdSchema);
 
+export const RateCardSchema = z
+  .object({
+    id: z.string(),
+    source: z.enum(["configured", "accepted_builtin", "estimate"]).openapi({
+      description:
+        "Configured and explicitly accepted built-in prices can settle usage; estimate-only prices cannot",
+    }),
+    builtinId: z.string().optional(),
+    model: z.string().min(1),
+    provider: ProviderIdSchema,
+    promptCostPer1kTokens: z.number().int().min(0).openapi({
+      description:
+        "Cost per 1000 prompt tokens in millicents (1/100,000 of a dollar)",
+    }),
+    completionCostPer1kTokens: z.number().int().min(0).openapi({
+      description:
+        "Cost per 1000 completion tokens in millicents (1/100,000 of a dollar)",
+    }),
+    cachedPromptCostPer1kTokens: z.number().int().min(0).optional(),
+    cacheCreationCostPer1kTokens: z.number().int().min(0).optional().openapi({
+      description: "Five-minute cache-write cost per 1000 tokens in millicents",
+    }),
+    cacheCreation1hCostPer1kTokens: z.number().int().min(0).optional().openapi({
+      description: "One-hour cache-write cost per 1000 tokens in millicents",
+    }),
+    effectiveDate: z.string().datetime(),
+    expiresAt: z.string().datetime().optional(),
+  })
+  .openapi("RateCard");
+
+registry.register("RateCard", RateCardSchema);
+
+export const RateCardInputSchema = RateCardSchema.omit({
+  id: true,
+  source: true,
+  builtinId: true,
+})
+  .extend({ effectiveDate: z.string().datetime().optional() })
+  .strict()
+  .refine(
+    (card) =>
+      !card.expiresAt ||
+      Date.parse(card.expiresAt) >
+        (card.effectiveDate ? Date.parse(card.effectiveDate) : Date.now()),
+    { message: "Rate expiry must be after its effective date" },
+  )
+  .openapi("RateCardInput");
+
+registry.register("RateCardInput", RateCardInputSchema);
+
+export const AcceptedBuiltinRateCardInputSchema = z
+  .object({
+    model: z.string().min(1),
+    provider: ProviderIdSchema,
+    effectiveDate: z.string().datetime().openapi({
+      description: "Explicit start of the accepted price's validity interval",
+    }),
+    expiresAt: z.string().datetime().optional(),
+  })
+  .strict()
+  .refine(
+    (card) =>
+      !card.expiresAt ||
+      Date.parse(card.expiresAt) > Date.parse(card.effectiveDate),
+    { message: "Rate expiry must be after its effective date" },
+  )
+  .openapi("AcceptedBuiltinRateCardInput");
+
+registry.register(
+  "AcceptedBuiltinRateCardInput",
+  AcceptedBuiltinRateCardInputSchema,
+);
+
+export const CostPricingSchema = z
+  .object({
+    usageTimestamp: z.string().datetime().openapi({
+      description:
+        "Original occurrence timestamp used to select the applicable price",
+    }),
+    rateCard: RateCardSchema,
+  })
+  .openapi("CostPricing");
+
+registry.register("CostPricing", CostPricingSchema);
+
 export const CostRecordInputSchema = z
   .object({
+    eventId: z.string().min(1).optional().openapi({
+      description:
+        "Stable usage identity for idempotent retries; requires the original timestamp",
+    }),
+    timestamp: z.string().datetime().optional().openapi({
+      description:
+        "Original occurrence time used to select the price; required when eventId is supplied",
+    }),
     organizationId: z.string().optional().openapi({
       description: "Organization ID for cost allocation",
     }),
@@ -1193,9 +1286,58 @@ export const CostRecordInputSchema = z
         "Cache reads and writes must be disjoint prompt-token subsets, with 1-hour writes included in all cache writes",
     },
   )
+  .refine(
+    (value) => value.eventId === undefined || value.timestamp !== undefined,
+    {
+      message:
+        "An eventId requires the original usage timestamp so retries use the same price interval",
+      path: ["timestamp"],
+    },
+  )
   .openapi("CostRecordInput");
 
 registry.register("CostRecordInput", CostRecordInputSchema);
+
+export const CostEstimateInputSchema = z
+  .object({
+    model: z.string().min(1),
+    provider: ProviderIdSchema,
+    timestamp: z.string().datetime().optional(),
+    promptTokens: z.number().int().min(0),
+    completionTokens: z.number().int().min(0),
+    cachedTokens: z.number().int().min(0).optional(),
+    cacheCreationTokens: z.number().int().min(0).optional(),
+    cacheCreation1hTokens: z.number().int().min(0).optional(),
+  })
+  .strict()
+  .refine(
+    (value) =>
+      (value.cachedTokens ?? 0) + (value.cacheCreationTokens ?? 0) <=
+        value.promptTokens &&
+      (value.cacheCreation1hTokens ?? 0) <= (value.cacheCreationTokens ?? 0),
+    {
+      message:
+        "Cache reads and writes must be disjoint prompt-token subsets, with 1-hour writes included in all cache writes",
+    },
+  )
+  .openapi("CostEstimateInput");
+
+registry.register("CostEstimateInput", CostEstimateInputSchema);
+
+export const CostEstimateSchema = z
+  .object({
+    kind: z.literal("estimate"),
+    pricing: CostPricingSchema,
+    promptCostUnits: z.number().int().min(0),
+    completionCostUnits: z.number().int().min(0),
+    cachedCostUnits: z.number().int().min(0),
+    cacheCreationCostUnits: z.number().int().min(0),
+    totalCostUnits: z.number().int().min(0),
+    formattedCost: z.string(),
+  })
+  .openapi("CostEstimate");
+
+registry.register("CostEstimate", CostEstimateSchema);
 
 export const CostRecordSchema = z
   .object({
@@ -1204,6 +1346,10 @@ export const CostRecordSchema = z
     }),
     timestamp: z.string().datetime().openapi({
       description: "When the cost was incurred",
+    }),
+    pricing: CostPricingSchema.optional().openapi({
+      description:
+        "Immutable applied price evidence; absent for legacy charges with unknown provenance",
     }),
     model: z.string(),
     provider: ProviderIdSchema,
@@ -1238,6 +1384,7 @@ registry.register("CostRecord", CostRecordSchema);
 export const CostRecordCreatedSchema = CostRecordSchema.pick({
   id: true,
   timestamp: true,
+  pricing: true,
   model: true,
   cacheCreationTokens: true,
   cacheCreation1hTokens: true,
@@ -1580,32 +1727,6 @@ export const OptimizationSummarySchema = z
 
 registry.register("OptimizationSummary", OptimizationSummarySchema);
 
-export const RateCardSchema = z
-  .object({
-    model: z.string(),
-    provider: ProviderIdSchema,
-    promptCostPer1kTokens: z.number().int().openapi({
-      description:
-        "Cost per 1000 prompt tokens in millicents (1/100,000 of a dollar)",
-    }),
-    completionCostPer1kTokens: z.number().int().openapi({
-      description:
-        "Cost per 1000 completion tokens in millicents (1/100,000 of a dollar)",
-    }),
-    cachedPromptCostPer1kTokens: z.number().int().optional(),
-    cacheCreationCostPer1kTokens: z.number().int().min(0).optional().openapi({
-      description: "Five-minute cache-write cost per 1000 tokens in millicents",
-    }),
-    cacheCreation1hCostPer1kTokens: z.number().int().min(0).optional().openapi({
-      description: "One-hour cache-write cost per 1000 tokens in millicents",
-    }),
-    effectiveDate: z.string().datetime(),
-    expiresAt: z.string().datetime().optional(),
-  })
-  .openapi("RateCard");
-
-registry.register("RateCard", RateCardSchema);
-
 export const TopSpendingAgentSchema = z
   .object({
     agentId: z.string(),
@@ -1620,6 +1741,12 @@ export const TopSpendingAgentSchema = z
 registry.register("TopSpendingAgent", TopSpendingAgentSchema);
 
 // Cost Analytics response wrappers
+export const CostEstimateResponseSchema = createApiResponseSchema(
+  "CostEstimateResponse",
+  CostEstimateSchema,
+  "costEstimate",
+);
+
 export const CostRecordResponseSchema = createApiResponseSchema(
   "CostRecordResponse",
   CostRecordCreatedSchema,

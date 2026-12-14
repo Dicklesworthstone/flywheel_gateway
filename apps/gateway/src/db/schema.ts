@@ -1578,6 +1578,12 @@ export const costRecords = sqliteTable(
       .default(0),
     totalCostUnits: integer("total_cost_units").notNull(),
 
+    // Applied price evidence. Legacy charges have unknown provenance.
+    pricingTimestamp: integer("pricing_timestamp", { mode: "timestamp_ms" }),
+    rateCardId: text("rate_card_id"),
+    rateCardSource: text("rate_card_source"),
+    rateCardSnapshot: text("rate_card_snapshot"),
+
     // Context
     taskType: text("task_type"),
     complexityTier: text("complexity_tier"), // 'simple' | 'moderate' | 'complex'
@@ -1855,6 +1861,8 @@ export const modelRateCards = sqliteTable(
     // Model identification
     model: text("model").notNull(),
     provider: text("provider").notNull(), // 'anthropic' | 'openai' | 'google' | 'local'
+    source: text("source").notNull().default("configured"),
+    builtinId: text("builtin_id"),
 
     // Rates (in millicents per 1k tokens)
     promptCostPer1kTokens: integer("prompt_cost_per_1k_tokens").notNull(),
@@ -1868,8 +1876,10 @@ export const modelRateCards = sqliteTable(
     ),
 
     // Validity period
-    effectiveDate: integer("effective_date", { mode: "timestamp" }).notNull(),
-    expiresAt: integer("expires_at", { mode: "timestamp" }),
+    effectiveDate: integer("effective_date", {
+      mode: "timestamp_ms",
+    }).notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
 
     createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   },

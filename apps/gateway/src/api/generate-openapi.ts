@@ -12,6 +12,7 @@ import {
 } from "@flywheel/flywheel-clients";
 import { z } from "zod";
 import {
+  AcceptedBuiltinRateCardInputSchema,
   AgentListResponseSchema,
   AgentResponseSchema,
   AgentStateSchema,
@@ -38,6 +39,8 @@ import {
   CloseBeadRequestSchema,
   ConflictListResponseSchema,
   CostBreakdownResponseSchema,
+  CostEstimateInputSchema,
+  CostEstimateResponseSchema,
   CostRecordInputSchema,
   CostRecordListResponseSchema,
   CostRecordResponseSchema,
@@ -71,6 +74,7 @@ import {
   PermissionResponseSchema,
   PipelineResponseSchema,
   ProviderIdSchema,
+  RateCardInputSchema,
   RateCardListResponseSchema,
   RateCardSchema,
   ReadinessStatusResponseSchema,
@@ -1572,7 +1576,8 @@ registry.registerPath({
   method: "post",
   path: "/cost-analytics/records",
   summary: "Record cost",
-  description: "Records a cost event from an LLM API call.",
+  description:
+    "Settles an LLM usage event at its original occurrence time using an approved price. Idempotent retries must supply both eventId and timestamp and retain the same usage payload.",
   tags: ["Cost Analytics"],
   request: {
     body: {
@@ -2052,13 +2057,45 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: "post",
+  path: "/cost-analytics/estimates",
+  summary: "Estimate usage cost",
+  description:
+    "Returns a labeled estimate and price provenance without creating a settled charge. Unaccepted built-in prices are estimate-only.",
+  tags: ["Cost Analytics"],
+  request: {
+    body: {
+      required: true,
+      content: {
+        "application/json": { schema: CostEstimateInputSchema },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Cost estimate, not an authoritative settlement",
+      content: {
+        "application/json": { schema: CostEstimateResponseSchema },
+      },
+    },
+    400: {
+      description: "Invalid usage input",
+      content: {
+        "application/json": { schema: ApiErrorResponseSchema },
+      },
+    },
+  },
+});
+
 // Rate Cards
 
 registry.registerPath({
   method: "get",
   path: "/cost-analytics/rate-cards",
   summary: "List rate cards",
-  description: "Returns all configured model rate cards.",
+  description:
+    "Returns configured and explicitly accepted built-in model rate cards.",
   tags: ["Cost Analytics"],
   responses: {
     200: {
@@ -2076,14 +2113,15 @@ registry.registerPath({
   method: "post",
   path: "/cost-analytics/rate-cards",
   summary: "Create/update rate card",
-  description: "Creates or updates a model rate card.",
+  description:
+    "Creates or updates a configured price with an explicit validity interval.",
   tags: ["Cost Analytics"],
   request: {
     body: {
       required: true,
       content: {
         "application/json": {
-          schema: RateCardSchema,
+          schema: RateCardInputSchema,
         },
       },
     },
@@ -2106,6 +2144,48 @@ registry.registerPath({
         "application/json": {
           schema: ApiErrorResponseSchema,
         },
+      },
+    },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/cost-analytics/rate-cards/accept-builtin",
+  summary: "Accept a built-in rate card",
+  description:
+    "Explicitly accepts a built-in price for settlement during the supplied validity interval. The saved card retains its built-in identity and approval source.",
+  tags: ["Cost Analytics"],
+  request: {
+    body: {
+      required: true,
+      content: {
+        "application/json": { schema: AcceptedBuiltinRateCardInputSchema },
+      },
+    },
+  },
+  responses: {
+    201: {
+      description: "Built-in rate card accepted",
+      content: {
+        "application/json": {
+          schema: z.object({
+            object: z.literal("rateCard"),
+            data: RateCardSchema,
+          }),
+        },
+      },
+    },
+    400: {
+      description: "Invalid acceptance or validity interval",
+      content: {
+        "application/json": { schema: ApiErrorResponseSchema },
+      },
+    },
+    404: {
+      description: "Unknown built-in rate card",
+      content: {
+        "application/json": { schema: ApiErrorResponseSchema },
       },
     },
   },

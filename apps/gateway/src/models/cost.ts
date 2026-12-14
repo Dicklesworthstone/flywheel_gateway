@@ -33,6 +33,8 @@ export type CostTrend = "up" | "down" | "stable";
 export interface CostRecord {
   id: string;
   timestamp: Date;
+  /** Applied price and exact occurrence time; absent only on legacy records. */
+  pricing?: CostPricing;
 
   // Attribution dimensions
   organizationId?: string;
@@ -76,7 +78,7 @@ export interface CostRecord {
 export interface CostRecordInput {
   /** Stable usage ID for idempotent ingestion by internal producers. */
   eventId?: string;
-  /** Original occurrence time, preserved during recovery and replay. */
+  /** Original occurrence time, required with eventId for recovery and replay. */
   timestamp?: Date;
   organizationId?: string;
   projectId?: string;
@@ -483,9 +485,40 @@ export interface ModelRateCard {
   expiresAt?: Date;
 }
 
+/** Only configured or explicitly accepted prices can settle usage. */
+export type RateCardSource = "configured" | "accepted_builtin" | "estimate";
+
+export interface ResolvedRateCard extends ModelRateCard {
+  /** Identifies the applied revision, including when a configured card is edited. */
+  id: string;
+  source: RateCardSource;
+  /** Identifies the built-in snapshot used for an estimate or explicit acceptance. */
+  builtinId?: string;
+}
+
+export interface CostPricing {
+  usageTimestamp: Date;
+  /** Snapshot retained independently of subsequent rate-card edits. */
+  rateCard: ResolvedRateCard;
+}
+
+export interface CostCalculation {
+  promptCostUnits: number;
+  completionCostUnits: number;
+  cachedCostUnits: number;
+  cacheCreationCostUnits: number;
+  totalCostUnits: number;
+}
+
+export interface CostEstimate extends CostCalculation {
+  kind: "estimate";
+  pricing: CostPricing;
+}
+
 /**
- * Default rate cards (fallback if not configured).
- * Note: These are placeholder values - actual rates should be configured externally.
+ * Estimate-only built-in rate cards. These placeholders never authorize or
+ * settle usage unless an operator explicitly accepts a snapshot and interval.
+ * Actual rates should normally be configured externally.
  */
 export const DEFAULT_RATE_CARDS: ModelRateCard[] = [
   // Anthropic standard prices: https://platform.claude.com/docs/en/about-claude/pricing

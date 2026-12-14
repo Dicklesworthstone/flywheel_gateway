@@ -1997,6 +1997,16 @@
       "CostRecordInput": {
         "type": "object",
         "properties": {
+          "eventId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Stable usage identity for idempotent retries; requires the original timestamp"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Original occurrence time used to select the price; required when eventId is supplied"
+          },
           "organizationId": {
             "type": "string",
             "description": "Organization ID for cost allocation"
@@ -2030,7 +2040,7 @@
           "promptTokens": {
             "type": "integer",
             "minimum": 0,
-            "description": "Number of prompt tokens"
+            "description": "Total prompt tokens, including cache reads and cache writes"
           },
           "completionTokens": {
             "type": "integer",
@@ -2040,7 +2050,17 @@
           "cachedTokens": {
             "type": "integer",
             "minimum": 0,
-            "description": "Number of cached prompt tokens"
+            "description": "Cache-read tokens included in promptTokens"
+          },
+          "cacheCreationTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cache-write tokens included in promptTokens, disjoint from cachedTokens"
+          },
+          "cacheCreation1hTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Subset of cacheCreationTokens written with a one-hour TTL; remaining writes use five minutes"
           },
           "taskType": {
             "type": "string",
@@ -2085,6 +2105,16 @@
             "format": "date-time",
             "description": "When the cost was incurred"
           },
+          "pricing": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CostPricing"
+              },
+              {
+                "description": "Immutable applied price evidence; absent for legacy charges with unknown provenance"
+              }
+            ]
+          },
           "model": {
             "type": "string"
           },
@@ -2099,9 +2129,38 @@
           "completionTokens": {
             "type": "integer"
           },
+          "cachedTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreationTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreation1hTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "promptCostUnits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "completionCostUnits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cachedCostUnits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreationCostUnits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Combined five-minute and one-hour cache-write cost in millicents (1/100,000 of a dollar)"
+          },
           "totalCostUnits": {
             "type": "integer",
-            "description": "Total cost in micro-units (1/1,000,000 of a dollar)"
+            "description": "Total cost in millicents (1/100,000 of a dollar)"
           },
           "formattedCost": {
             "type": "string",
@@ -2125,6 +2184,13 @@
           "provider",
           "promptTokens",
           "completionTokens",
+          "cachedTokens",
+          "cacheCreationTokens",
+          "cacheCreation1hTokens",
+          "promptCostUnits",
+          "completionCostUnits",
+          "cachedCostUnits",
+          "cacheCreationCostUnits",
           "totalCostUnits",
           "formattedCost",
           "success"
@@ -2918,8 +2984,20 @@
       "RateCard": {
         "type": "object",
         "properties": {
-          "model": {
+          "id": {
             "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "enum": ["configured", "accepted_builtin", "estimate"],
+            "description": "Configured and explicitly accepted built-in prices can settle usage; estimate-only prices cannot"
+          },
+          "builtinId": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1
           },
           "provider": {
             "type": "string",
@@ -2928,14 +3006,27 @@
           },
           "promptCostPer1kTokens": {
             "type": "integer",
-            "description": "Cost per 1000 prompt tokens in micro-units"
+            "minimum": 0,
+            "description": "Cost per 1000 prompt tokens in millicents (1/100,000 of a dollar)"
           },
           "completionCostPer1kTokens": {
             "type": "integer",
-            "description": "Cost per 1000 completion tokens in micro-units"
+            "minimum": 0,
+            "description": "Cost per 1000 completion tokens in millicents (1/100,000 of a dollar)"
           },
           "cachedPromptCostPer1kTokens": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreationCostPer1kTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Five-minute cache-write cost per 1000 tokens in millicents"
+          },
+          "cacheCreation1hCostPer1kTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "One-hour cache-write cost per 1000 tokens in millicents"
           },
           "effectiveDate": {
             "type": "string",
@@ -2947,6 +3038,8 @@
           }
         },
         "required": [
+          "id",
+          "source",
           "model",
           "provider",
           "promptCostPer1kTokens",
@@ -2994,7 +3087,7 @@
             "description": "Always 'costRecord' for this response type"
           },
           "data": {
-            "$ref": "#/components/schemas/CostRecord"
+            "$ref": "#/components/schemas/CostRecordCreated"
           },
           "requestId": {
             "type": "string",
@@ -6337,6 +6430,274 @@
           }
         },
         "required": ["object", "data", "requestId", "timestamp"]
+      },
+      "CostRecordCreated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Unique cost record identifier"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the cost was incurred"
+          },
+          "pricing": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CostPricing"
+              },
+              {
+                "description": "Immutable applied price evidence; absent for legacy charges with unknown provenance"
+              }
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "cacheCreationTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreation1hTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreationCostUnits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Combined five-minute and one-hour cache-write cost in millicents (1/100,000 of a dollar)"
+          },
+          "totalCostUnits": {
+            "type": "integer",
+            "description": "Total cost in millicents (1/100,000 of a dollar)"
+          },
+          "formattedCost": {
+            "type": "string",
+            "description": "Human-readable cost string",
+            "example": "$0.0123"
+          }
+        },
+        "required": [
+          "id",
+          "timestamp",
+          "model",
+          "cacheCreationTokens",
+          "cacheCreation1hTokens",
+          "cacheCreationCostUnits",
+          "totalCostUnits",
+          "formattedCost"
+        ]
+      },
+      "RateCardInput": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": "string",
+            "enum": ["anthropic", "openai", "google", "local"],
+            "description": "LLM provider identifier"
+          },
+          "promptCostPer1kTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cost per 1000 prompt tokens in millicents (1/100,000 of a dollar)"
+          },
+          "completionCostPer1kTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cost per 1000 completion tokens in millicents (1/100,000 of a dollar)"
+          },
+          "cachedPromptCostPer1kTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreationCostPer1kTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Five-minute cache-write cost per 1000 tokens in millicents"
+          },
+          "cacheCreation1hCostPer1kTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "One-hour cache-write cost per 1000 tokens in millicents"
+          },
+          "effectiveDate": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "model",
+          "provider",
+          "promptCostPer1kTokens",
+          "completionCostPer1kTokens"
+        ],
+        "additionalProperties": false
+      },
+      "AcceptedBuiltinRateCardInput": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": "string",
+            "enum": ["anthropic", "openai", "google", "local"],
+            "description": "LLM provider identifier"
+          },
+          "effectiveDate": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Explicit start of the accepted price's validity interval"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": ["model", "provider", "effectiveDate"],
+        "additionalProperties": false
+      },
+      "CostPricing": {
+        "type": "object",
+        "properties": {
+          "usageTimestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Original occurrence timestamp used to select the applicable price"
+          },
+          "rateCard": {
+            "$ref": "#/components/schemas/RateCard"
+          }
+        },
+        "required": ["usageTimestamp", "rateCard"]
+      },
+      "CostEstimateInput": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": "string",
+            "enum": ["anthropic", "openai", "google", "local"],
+            "description": "LLM provider identifier"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "promptTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "completionTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cachedTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreationTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreation1hTokens": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": ["model", "provider", "promptTokens", "completionTokens"],
+        "additionalProperties": false
+      },
+      "CostEstimate": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["estimate"]
+          },
+          "pricing": {
+            "$ref": "#/components/schemas/CostPricing"
+          },
+          "promptCostUnits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "completionCostUnits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cachedCostUnits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cacheCreationCostUnits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalCostUnits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "formattedCost": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "pricing",
+          "promptCostUnits",
+          "completionCostUnits",
+          "cachedCostUnits",
+          "cacheCreationCostUnits",
+          "totalCostUnits",
+          "formattedCost"
+        ]
+      },
+      "CostEstimateResponse": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "type": "string",
+            "enum": ["costEstimate"],
+            "description": "Always 'costEstimate' for this response type"
+          },
+          "data": {
+            "$ref": "#/components/schemas/CostEstimate"
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Unique request identifier for debugging",
+            "example": "req_abc123xyz"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 timestamp",
+            "example": "2024-01-15T10:30:00.000Z"
+          },
+          "links": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "HATEOAS links for resource navigation"
+          }
+        },
+        "required": ["object", "data", "requestId", "timestamp"]
       }
     },
     "parameters": {}
@@ -8475,7 +8836,7 @@
     "/cost-analytics/records": {
       "post": {
         "summary": "Record cost",
-        "description": "Records a cost event from an LLM API call.",
+        "description": "Settles an LLM usage event at its original occurrence time using an approved price. Idempotent retries must supply both eventId and timestamp and retain the same usage payload.",
         "tags": ["Cost Analytics"],
         "requestBody": {
           "required": true,
@@ -9472,7 +9833,7 @@
     "/cost-analytics/rate-cards": {
       "get": {
         "summary": "List rate cards",
-        "description": "Returns all configured model rate cards.",
+        "description": "Returns configured and explicitly accepted built-in model rate cards.",
         "tags": ["Cost Analytics"],
         "responses": {
           "200": {
@@ -9489,14 +9850,14 @@
       },
       "post": {
         "summary": "Create/update rate card",
-        "description": "Creates or updates a model rate card.",
+        "description": "Creates or updates a configured price with an explicit validity interval.",
         "tags": ["Cost Analytics"],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RateCard"
+                "$ref": "#/components/schemas/RateCardInput"
               }
             }
           }
@@ -13568,9 +13929,7 @@
     },
     "/backups/{id}/export": {
       "get": {
-        "tags": [
-          "Backups"
-        ],
+        "tags": ["Backups"],
         "summary": "GET /backups/{id}/export",
         "parameters": [
           {
@@ -13597,9 +13956,7 @@
     },
     "/backups/import": {
       "post": {
-        "tags": [
-          "Backups"
-        ],
+        "tags": ["Backups"],
         "summary": "POST /backups/import",
         "requestBody": {
           "required": false,
@@ -22968,9 +23325,7 @@
     },
     "/search/outputs/stream": {
       "get": {
-        "tags": [
-          "Search"
-        ],
+        "tags": ["Search"],
         "summary": "GET /search/outputs/stream",
         "responses": {
           "200": {
@@ -25412,6 +25767,104 @@
           },
           "404": {
             "description": "Resource not found"
+          }
+        }
+      }
+    },
+    "/cost-analytics/estimates": {
+      "post": {
+        "summary": "Estimate usage cost",
+        "description": "Returns a labeled estimate and price provenance without creating a settled charge. Unaccepted built-in prices are estimate-only.",
+        "tags": ["Cost Analytics"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CostEstimateInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cost estimate, not an authoritative settlement",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CostEstimateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid usage input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/cost-analytics/rate-cards/accept-builtin": {
+      "post": {
+        "summary": "Accept a built-in rate card",
+        "description": "Explicitly accepts a built-in price for settlement during the supplied validity interval. The saved card retains its built-in identity and approval source.",
+        "tags": ["Cost Analytics"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptedBuiltinRateCardInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Built-in rate card accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "object": {
+                      "type": "string",
+                      "enum": ["rateCard"]
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RateCard"
+                    }
+                  },
+                  "required": ["object", "data"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid acceptance or validity interval",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown built-in rate card",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
           }
         }
       }
