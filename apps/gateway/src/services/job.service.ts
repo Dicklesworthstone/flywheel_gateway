@@ -34,6 +34,7 @@ import type {
   Job,
   JobContext,
   JobError,
+  JobEventType,
   JobHandler,
   JobLogEntry,
   JobLogLevel,
@@ -45,9 +46,11 @@ import type {
   ListJobsQuery,
 } from "../types/job.types";
 import { DEFAULT_JOB_QUEUE_CONFIG } from "../types/job.types";
-import type { Channel } from "../ws/channels";
-import { getHub } from "../ws/hub";
-import type { MessageType } from "../ws/messages";
+import {
+  appendJobEvent,
+  cleanupDeliveredJobEvents,
+  drainJobEvents,
+} from "./job-event-outbox.service";
 import { logger as baseLogger, createChildLogger } from "./logger";
 import { getMaintenanceState } from "./maintenance.service";
 import { withDbSpan, withJobSpan } from "./otel.service";
@@ -417,6 +420,16 @@ class JobExecution {
 // Job Service
 // ============================================================================
 
+interface PendingJobFinalization {
+  execution: JobExecution;
+  persist: () => Promise<void>;
+  done: Promise<void>;
+  resolve: () => void;
+  inFlight: boolean;
+  attempts: number;
+  nextAttemptAt: number;
+}
+
 export class JobService {
   private handlers = new Map<JobType, JobHandler>();
   private running = new Map<string, JobExecution>();
@@ -428,6 +441,11 @@ export class JobService {
   >();
   private started = false;
   private pollInterval: ReturnType<typeof setInterval> | null = null;
+  private eventInterval: ReturnType<typeof setInterval> | null = null;
+  private finalizationRetry: ReturnType<typeof setTimeout> | null = null;
+  // At most one captured outcome per occupied worker slot. A storage retry
+  // must never execute the handler again or discard its ownership evidence.
+  private pendingFinalizations = new Map<string, PendingJobFinalization>();
   private recoveryCursor: string | undefined;
 
   constructor(
@@ -450,6 +468,13 @@ export class JobService {
     this.recoveryCursor = undefined;
     this.recoverStaleJobs();
     this.started = true;
+
+    this.flushJobEvents();
+    this.eventInterval = setInterval(
+      () => this.flushJobEvents(),
+      Math.max(250, Math.min(this.config.worker.pollIntervalMs, 5_000)),
+    );
+    this.eventInterval.unref();
 
     const workerConfig = this.config.worker;
 
@@ -474,7 +499,7 @@ export class JobService {
    * Stop the job service worker and wait for running jobs.
    */
   async stop(): Promise<void> {
-    if (!this.started) return;
+    if (!this.started && !this.eventInterval && this.running.size === 0) return;
 
     baseLogger.info("Stopping job service");
     // Completion callbacks must not start more work while shutdown drains jobs.
@@ -486,18 +511,30 @@ export class JobService {
       this.pollInterval = null;
     }
 
-    // Wait for running jobs with timeout
-    const workerConfig = this.config.worker;
-    const deadline = Date.now() + workerConfig.shutdownTimeoutMs;
+    try {
+      const deadline = Date.now() + this.config.worker.shutdownTimeoutMs;
+      while (this.running.size > 0 && Date.now() < deadline) {
+        await Bun.sleep(100);
+      }
 
-    while (this.running.size > 0 && Date.now() < deadline) {
-      await Bun.sleep(100);
-    }
-
-    // Cancel remaining jobs
-    for (const jobId of this.running.keys()) {
-      baseLogger.warn({ jobId }, "Forcefully cancelling job on shutdown");
-      await this.cancelJob(jobId, "Service shutdown");
+      for (const jobId of this.running.keys()) {
+        // An operation already finished. Preserve its captured outcome rather
+        // than overwriting it with a cancellation because storage is unavailable.
+        if (this.pendingFinalizations.has(jobId)) continue;
+        baseLogger.warn({ jobId }, "Forcefully cancelling job on shutdown");
+        await this.cancelJob(jobId, "Service shutdown");
+      }
+      if (this.pendingFinalizations.size > 0) {
+        throw new Error(
+          "Job outcomes are awaiting persistence; ownership and captured results are retained for retry",
+        );
+      }
+    } finally {
+      // A failing shutdown must not leave the delivery worker running. Pending
+      // outcome retries are separately bounded and never admit new executions.
+      if (this.eventInterval) clearInterval(this.eventInterval);
+      this.eventInterval = null;
+      this.flushJobEvents();
     }
   }
 
@@ -518,6 +555,107 @@ export class JobService {
    */
   unregisterHandler(type: JobType): void {
     this.handlers.delete(type);
+  }
+
+  private commitJobTransition(
+    type: JobEventType,
+    change: () => typeof jobs.$inferSelect | undefined,
+    data: (job: Job) => Record<string, unknown>,
+  ): Job | undefined {
+    const committed = sqlite
+      .transaction(() => {
+        const row = change();
+        if (!row) return undefined;
+        const snapshot = this.rowToJob(row);
+        appendJobEvent(type, snapshot, data(snapshot));
+        return snapshot;
+      })
+      .immediate();
+    if (!sqlite.inTransaction) this.flushJobEvents();
+    return committed;
+  }
+
+  private flushJobEvents(): void {
+    try {
+      drainJobEvents();
+    } catch (error) {
+      // Delivery is independent of execution. Its failure cannot change a
+      // committed result into an execution failure or trigger another handler.
+      baseLogger.warn({ error }, "Job events remain queued for delivery");
+    }
+  }
+
+  private persistJobOutcome(
+    execution: JobExecution,
+    persist: () => Promise<void>,
+  ): Promise<void> {
+    const previous = this.pendingFinalizations.get(execution.job.id);
+    if (previous) {
+      if (previous.execution !== execution)
+        throw new JobOwnershipError(execution.job.id);
+      return previous.done;
+    }
+    const deferred = Promise.withResolvers<void>();
+    const pending: PendingJobFinalization = {
+      execution,
+      persist,
+      done: deferred.promise,
+      resolve: () => deferred.resolve(),
+      inFlight: false,
+      attempts: 0,
+      nextAttemptAt: 0,
+    };
+    this.pendingFinalizations.set(execution.job.id, pending);
+    void this.retryJobOutcome(pending);
+    return pending.done;
+  }
+
+  private async retryJobOutcome(
+    pending: PendingJobFinalization,
+  ): Promise<void> {
+    const id = pending.execution.job.id;
+    if (pending.inFlight || this.pendingFinalizations.get(id) !== pending)
+      return;
+    pending.inFlight = true;
+    try {
+      await pending.persist();
+      if (this.pendingFinalizations.get(id) === pending)
+        this.pendingFinalizations.delete(id);
+      pending.resolve();
+    } catch (error) {
+      pending.attempts++;
+      pending.nextAttemptAt =
+        Date.now() +
+        Math.min(30_000, 250 * 2 ** Math.min(pending.attempts - 1, 7));
+      baseLogger.error(
+        { jobId: id, attempts: pending.attempts, error },
+        "Captured job outcome retained; retrying persistence without executing work",
+      );
+    } finally {
+      pending.inFlight = false;
+      this.scheduleOutcomeRetry();
+    }
+  }
+
+  private scheduleOutcomeRetry(): void {
+    if (this.finalizationRetry) clearTimeout(this.finalizationRetry);
+    this.finalizationRetry = null;
+    const pending = [...this.pendingFinalizations.values()].filter(
+      (outcome) => !outcome.inFlight,
+    );
+    if (pending.length === 0) return;
+    const next = Math.min(...pending.map((outcome) => outcome.nextAttemptAt));
+    this.finalizationRetry = setTimeout(
+      () => {
+        this.finalizationRetry = null;
+        for (const outcome of this.pendingFinalizations.values()) {
+          if (outcome.nextAttemptAt <= Date.now())
+            void this.retryJobOutcome(outcome);
+        }
+      },
+      Math.max(1, next - Date.now()),
+    );
+    this.finalizationRetry.unref();
   }
 
   /** Discover executable job types from this worker's registered handlers. */
@@ -572,35 +710,42 @@ export class JobService {
       ...(input.agentId && { agentId: input.agentId }),
     };
 
-    // Persist to database
+    // Admission and its lifecycle event either both commit or neither does.
     await withDbSpan("INSERT", "jobs", () =>
-      db.insert(jobs).values({
-        id: job.id,
-        type: job.type,
-        name: job.name,
-        status: job.status,
-        priority: job.priority,
-        sessionId: job.sessionId,
-        agentId: job.agentId,
-        input: job.input,
-        progressCurrent: job.progress.current,
-        progressTotal: job.progress.total,
-        progressMessage: job.progress.message,
-        createdAt: job.createdAt,
-        retryAttempts: job.retry.attempts,
-        retryMaxAttempts: job.retry.maxAttempts,
-        retryBackoffMs: job.retry.backoffMs,
-        metadata: job.metadata,
-        correlationId: job.correlationId,
-      }),
+      this.commitJobTransition(
+        "job.created",
+        () =>
+          db
+            .insert(jobs)
+            .values({
+              id: job.id,
+              type: job.type,
+              name: job.name,
+              status: job.status,
+              priority: job.priority,
+              sessionId: job.sessionId,
+              agentId: job.agentId,
+              input: job.input,
+              progressCurrent: job.progress.current,
+              progressTotal: job.progress.total,
+              progressMessage: job.progress.message,
+              createdAt: job.createdAt,
+              retryAttempts: job.retry.attempts,
+              retryMaxAttempts: job.retry.maxAttempts,
+              retryBackoffMs: job.retry.backoffMs,
+              metadata: job.metadata,
+              correlationId: job.correlationId,
+            })
+            .returning()
+            .get(),
+        (saved) => ({
+          sessionId: saved.sessionId,
+          priority: saved.priority,
+        }),
+      ),
     );
 
     log.info({ jobId: id, type: input.type, correlationId }, "Job created");
-
-    this.emitEvent("job.created", job, {
-      sessionId: job.sessionId,
-      priority: job.priority,
-    });
 
     // Trigger queue processing
     this.processQueue().catch((err) => {
@@ -773,52 +918,47 @@ export class JobService {
     // Persist the terminal state before signalling the attempt. The conditional
     // update prevents a late cancellation from replacing a completed result.
     const now = new Date();
-    const cancelled = db
-      .update(jobs)
-      .set({
-        status: "cancelled",
-        cancelRequestedAt: now,
-        cancelRequestedBy: "user",
-        cancelReason: reason,
-        completedAt: now,
-        errorRetryable: false,
-      })
-      .where(
-        and(
-          eq(jobs.id, jobId),
-          or(
-            eq(jobs.status, "pending"),
-            eq(jobs.status, "running"),
-            eq(jobs.status, "paused"),
+    const cancelled = this.commitJobTransition(
+      "job.cancelled",
+      () =>
+        db
+          .update(jobs)
+          .set({
+            status: "cancelled",
+            cancelRequestedAt: now,
+            cancelRequestedBy: "user",
+            cancelReason: reason,
+            completedAt: now,
+            errorRetryable: false,
+          })
+          .where(
             and(
-              inArray(jobs.status, ["timeout", "failed"]),
-              isNotNull(jobs.executionOwner),
+              eq(jobs.id, jobId),
+              or(
+                eq(jobs.status, "pending"),
+                eq(jobs.status, "running"),
+                eq(jobs.status, "paused"),
+                and(
+                  inArray(jobs.status, ["timeout", "failed"]),
+                  isNotNull(jobs.executionOwner),
+                ),
+              ),
             ),
-          ),
-        ),
-      )
-      .returning({ id: jobs.id })
-      .all();
+          )
+          .returning()
+          .get(),
+      (saved) => ({
+        reason: saved.cancellation?.reason,
+        requestedBy: saved.cancellation?.requestedBy,
+      }),
+    );
 
-    if (cancelled.length === 0) return (await this.getJob(jobId)) ?? job;
+    if (!cancelled) return (await this.getJob(jobId)) ?? job;
     this.running.get(jobId)?.cancel(reason);
-
-    job.status = "cancelled";
-    job.cancellation = {
-      requestedAt: now,
-      requestedBy: "user",
-      ...(reason !== null && reason !== undefined && { reason }),
-    };
-    job.completedAt = now;
 
     log.info({ jobId, correlationId }, "Job cancelled");
 
-    this.emitEvent("job.cancelled", job, {
-      reason,
-      requestedBy: "user",
-    });
-
-    return job;
+    return cancelled;
   }
 
   /**
@@ -848,49 +988,41 @@ export class JobService {
     if (!isJobOwnerGone(owner)) throw new JobOwnershipError(jobId);
 
     // Reset job state
-    const retried = db
-      .update(jobs)
-      .set({
-        status: "pending",
-        errorCode: null,
-        errorMessage: null,
-        errorStack: null,
-        errorRetryable: null,
-        startedAt: null,
-        completedAt: null,
-        cancelRequestedAt: null,
-        cancelRequestedBy: null,
-        cancelReason: null,
-        retryNextAt: null,
-        executionOwner: null,
-        progressCurrent: 0,
-        progressMessage: "Queued (retry)",
-      })
-      .where(
-        and(
-          eq(jobs.id, jobId),
-          eq(jobs.status, job.status),
-          owner === null
-            ? isNull(jobs.executionOwner)
-            : eq(jobs.executionOwner, owner),
-        ),
-      )
-      .returning({ id: jobs.id })
-      .all();
-    if (retried.length === 0) return (await this.getJob(jobId)) ?? job;
-
-    job.status = "pending";
-    delete job.error;
-    delete job.startedAt;
-    delete job.completedAt;
-    delete job.cancellation;
-    delete job.retry.nextRetryAt;
-    job.progress = {
-      current: 0,
-      total: job.progress.total,
-      percentage: 0,
-      message: "Queued (retry)",
-    };
+    const retried = this.commitJobTransition(
+      "job.retrying",
+      () =>
+        db
+          .update(jobs)
+          .set({
+            status: "pending",
+            errorCode: null,
+            errorMessage: null,
+            errorStack: null,
+            errorRetryable: null,
+            startedAt: null,
+            completedAt: null,
+            cancelRequestedAt: null,
+            cancelRequestedBy: null,
+            cancelReason: null,
+            retryNextAt: null,
+            executionOwner: null,
+            progressCurrent: 0,
+            progressMessage: "Queued (retry)",
+          })
+          .where(
+            and(
+              eq(jobs.id, jobId),
+              eq(jobs.status, job.status),
+              owner === null
+                ? isNull(jobs.executionOwner)
+                : eq(jobs.executionOwner, owner),
+            ),
+          )
+          .returning()
+          .get(),
+      () => ({ requestedBy: "user" }),
+    );
+    if (!retried) return (await this.getJob(jobId)) ?? job;
 
     log.info({ jobId }, "Job queued for retry");
 
@@ -899,7 +1031,7 @@ export class JobService {
       log.error({ error: err }, "Error processing job queue");
     });
 
-    return job;
+    return retried;
   }
 
   /**
@@ -928,26 +1060,27 @@ export class JobService {
       return (await this.getJob(jobId)) ?? job;
     }
 
-    const paused = db
-      .update(jobs)
-      .set({ status: "paused" })
-      .where(
-        and(
-          eq(jobs.id, jobId),
-          eq(jobs.status, "running"),
-          eq(jobs.executionOwner, execution.owner),
-        ),
-      )
-      .returning({ id: jobs.id })
-      .all();
-    if (paused.length === 0) return (await this.getJob(jobId)) ?? job;
+    const paused = this.commitJobTransition(
+      "job.paused",
+      () =>
+        db
+          .update(jobs)
+          .set({ status: "paused" })
+          .where(
+            and(
+              eq(jobs.id, jobId),
+              eq(jobs.status, "running"),
+              eq(jobs.executionOwner, execution.owner),
+            ),
+          )
+          .returning()
+          .get(),
+      () => ({}),
+    );
+    if (!paused) return (await this.getJob(jobId)) ?? job;
 
-    job.status = "paused";
     if (execution) execution.job.status = "paused";
-
-    this.emitEvent("job.paused", job, {});
-
-    return job;
+    return paused;
   }
 
   /**
@@ -981,43 +1114,43 @@ export class JobService {
     // A paused handler still owns its worker slot. Requeue only recovered jobs
     // that have no live execution, otherwise completion could start them twice.
     const status = execution ? "running" : "pending";
-    const resumed = db
-      .update(jobs)
-      .set({
-        status,
-        executionOwner: execution ? execution.owner : null,
-        errorCode: null,
-        errorMessage: null,
-        errorStack: null,
-        errorRetryable: null,
-        retryNextAt: null,
-      })
-      .where(
-        and(
-          eq(jobs.id, jobId),
-          eq(jobs.status, "paused"),
-          owner === null
-            ? isNull(jobs.executionOwner)
-            : eq(jobs.executionOwner, owner),
-        ),
-      )
-      .returning({ id: jobs.id })
-      .all();
-    if (resumed.length === 0) return (await this.getJob(jobId)) ?? job;
+    const resumed = this.commitJobTransition(
+      "job.resumed",
+      () =>
+        db
+          .update(jobs)
+          .set({
+            status,
+            executionOwner: execution ? execution.owner : null,
+            errorCode: null,
+            errorMessage: null,
+            errorStack: null,
+            errorRetryable: null,
+            retryNextAt: null,
+          })
+          .where(
+            and(
+              eq(jobs.id, jobId),
+              eq(jobs.status, "paused"),
+              owner === null
+                ? isNull(jobs.executionOwner)
+                : eq(jobs.executionOwner, owner),
+            ),
+          )
+          .returning()
+          .get(),
+      () => ({}),
+    );
+    if (!resumed) return (await this.getJob(jobId)) ?? job;
 
-    job.status = status;
-    delete job.error;
-    delete job.retry.nextRetryAt;
     if (execution) execution.job.status = status;
-
-    this.emitEvent("job.resumed", job, {});
 
     // Trigger queue processing
     this.processQueue().catch((err) => {
       baseLogger.error({ error: err }, "Error processing job queue");
     });
 
-    return job;
+    return resumed;
   }
 
   /**
@@ -1103,30 +1236,28 @@ export class JobService {
     progress: JobProgress,
     owner: string,
   ): Promise<void> {
-    const updated = db
-      .update(jobs)
-      .set({
-        progressCurrent: progress.current,
-        progressTotal: progress.total,
-        progressMessage: progress.message,
-        progressStage: progress.stage,
-      })
-      .where(
-        and(
-          eq(jobs.id, jobId),
-          eq(jobs.executionOwner, owner),
-          or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
-        ),
-      )
-      .returning({ id: jobs.id })
-      .all();
-
-    if (updated.length === 0) return;
-
-    const job = await this.getJob(jobId);
-    if (job && (job.status === "running" || job.status === "paused")) {
-      this.emitEvent("job.progress", job, { progress });
-    }
+    this.commitJobTransition(
+      "job.progress",
+      () =>
+        db
+          .update(jobs)
+          .set({
+            progressCurrent: progress.current,
+            progressTotal: progress.total,
+            progressMessage: progress.message,
+            progressStage: progress.stage,
+          })
+          .where(
+            and(
+              eq(jobs.id, jobId),
+              eq(jobs.executionOwner, owner),
+              or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
+            ),
+          )
+          .returning()
+          .get(),
+      (saved) => ({ progress: saved.progress }),
+    );
   }
 
   /**
@@ -1285,7 +1416,7 @@ export class JobService {
 
   /** Count shared ownership and claim under the same SQLite write lock. */
   private claimJob(job: Job): JobAdmission {
-    return sqlite
+    const admission = sqlite
       .transaction((): JobAdmission => {
         const { concurrency } = this.config;
         // Paused work and terminal jobs still settling cancellation retain their
@@ -1330,13 +1461,18 @@ export class JobService {
               or(isNull(jobs.retryNextAt), lte(jobs.retryNextAt, startedAt)),
             ),
           )
-          .returning({ id: jobs.id })
-          .all();
-        return claimed.length > 0
-          ? { owner, startedAt }
-          : { blocked: "unavailable" };
+          .returning()
+          .get();
+        if (!claimed) return { blocked: "unavailable" };
+        const snapshot = this.rowToJob(claimed);
+        appendJobEvent("job.started", snapshot, {
+          estimatedDurationMs: snapshot.estimatedDurationMs,
+        });
+        return { owner, startedAt };
       })
       .immediate();
+    this.flushJobEvents();
+    return admission;
   }
 
   /**
@@ -1415,39 +1551,46 @@ export class JobService {
         : exhausted
           ? "Worker stopped during execution; automatic recovery retry budget exhausted"
           : "Worker stopped during execution. Review saved progress and external effects before explicitly resuming or cancelling.";
-      const recovered = db
-        .update(jobs)
-        .set({
-          status,
-          executionOwner: null,
-          progressMessage: message,
-          completedAt: exhausted ? new Date() : null,
-          retryAttempts: row.retryAttempts + (retry ? 1 : 0),
-          retryBackoffMs: retry ? backoffMs : row.retryBackoffMs,
-          retryNextAt: nextRetryAt,
-          errorCode: "JOB_INTERRUPTED",
-          errorMessage: message,
-          errorRetryable: retry,
-        })
-        .where(
-          and(
-            eq(jobs.id, row.id),
-            eq(jobs.status, row.status),
-            row.executionOwner === null
-              ? isNull(jobs.executionOwner)
-              : eq(jobs.executionOwner, row.executionOwner),
-          ),
-        )
-        .returning()
-        .all();
-      if (!recovered[0]) continue;
-      const job = this.rowToJob(recovered[0]);
+      const recovered = this.commitJobTransition(
+        retry
+          ? "job.retrying"
+          : status === "paused"
+            ? "job.paused"
+            : "job.failed",
+        () =>
+          db
+            .update(jobs)
+            .set({
+              status,
+              executionOwner: null,
+              progressMessage: message,
+              completedAt: exhausted ? new Date() : null,
+              retryAttempts: row.retryAttempts + (retry ? 1 : 0),
+              retryBackoffMs: retry ? backoffMs : row.retryBackoffMs,
+              retryNextAt: nextRetryAt,
+              errorCode: "JOB_INTERRUPTED",
+              errorMessage: message,
+              errorRetryable: retry,
+            })
+            .where(
+              and(
+                eq(jobs.id, row.id),
+                eq(jobs.status, row.status),
+                row.executionOwner === null
+                  ? isNull(jobs.executionOwner)
+                  : eq(jobs.executionOwner, row.executionOwner),
+              ),
+            )
+            .returning()
+            .get(),
+        (saved) => ({
+          error: saved.error,
+          willRetry: retry,
+          ...(nextRetryAt && { nextRetryAt }),
+        }),
+      );
+      if (!recovered) continue;
       baseLogger.warn({ jobId: row.id, status, willRetry: retry }, message);
-      this.emitEvent(status === "paused" ? "job.paused" : "job.failed", job, {
-        error: job.error,
-        willRetry: retry,
-        ...(nextRetryAt && { nextRetryAt }),
-      });
     }
     // Rotate past live owners too, so a busy first batch cannot hide dead
     // attempts indefinitely. The next poll wraps after reaching the end.
@@ -1482,10 +1625,6 @@ export class JobService {
 
     log.info("Job started");
 
-    this.emitEvent("job.started", job, {
-      estimatedDurationMs: job.estimatedDurationMs,
-    });
-
     // Create execution
     const { timeouts } = this.config;
     const timeoutMs = timeouts.perType[job.type] ?? timeouts.default;
@@ -1493,47 +1632,92 @@ export class JobService {
     this.running.set(job.id, execution);
     this.starting.delete(job.id);
 
-    // Run the job. A timeout bounds the API/worker wait, not the lifetime of the
-    // external operation. Defer same-job retries until that operation settles.
-    let interruptedError: unknown;
+    // Capture the execution outcome before touching storage. A failure to save
+    // a completed result must never be treated as a handler failure or replay.
+    let executionFailed = false;
+    let executionError: unknown;
     try {
       await execution.run();
-      if (!job.cancellation) await this.completeJob(job);
     } catch (error) {
-      if (error instanceof JobCancelledException) {
-        // Already handled
-      } else if (execution.wasStopped()) {
+      executionFailed = true;
+      executionError = error;
+    }
+    const finishedAt = new Date();
+    let interruptedError: unknown;
+    if (!executionFailed) {
+      if (!job.cancellation) {
+        let captureError: JobError | undefined;
+        try {
+          // Detach the JSON result once. A handler retaining and mutating its
+          // return value cannot change an outcome waiting for durable storage.
+          const serialized = JSON.stringify(job.output);
+          if (serialized === undefined) delete job.output;
+          else job.output = JSON.parse(serialized) as Record<string, unknown>;
+        } catch {
+          // The external work already happened. An unserializable result is
+          // never permission to repeat its effects through execution retries.
+          captureError = {
+            code: "JOB_RESULT_INVALID",
+            message:
+              "The completed handler returned a result that cannot be stored as JSON. Review its effects before explicitly retrying.",
+            retryable: false,
+          };
+        }
+        if (captureError) {
+          const error = captureError;
+          await this.persistJobOutcome(execution, () =>
+            this.failJob(job, error, "failed", false, finishedAt),
+          );
+        } else {
+          await this.persistJobOutcome(execution, () =>
+            this.completeJob(job, finishedAt),
+          );
+        }
+      }
+    } else if (!(executionError instanceof JobCancelledException)) {
+      if (execution.wasStopped()) {
         const retryable =
           execution.canRetryInterruption() &&
           job.retry.attempts < job.retry.maxAttempts;
-        await this.failJob(
-          job,
-          {
-            code:
-              error instanceof JobTimeoutError
-                ? "JOB_TIMEOUT"
-                : "JOB_INTERRUPTED",
-            message:
-              (error instanceof Error ? error.message : String(error)) +
-              ". Waiting for the original operation and cleanup to settle before releasing ownership.",
-            retryable,
-          },
-          error instanceof JobTimeoutError ? "timeout" : "failed",
-          true,
+        const error = executionError;
+        await this.persistJobOutcome(execution, () =>
+          this.failJob(
+            job,
+            {
+              code:
+                error instanceof JobTimeoutError
+                  ? "JOB_TIMEOUT"
+                  : "JOB_INTERRUPTED",
+              message:
+                (error instanceof Error ? error.message : String(error)) +
+                ". Waiting for the original operation and cleanup to settle before releasing ownership.",
+              retryable,
+            },
+            error instanceof JobTimeoutError ? "timeout" : "failed",
+            true,
+            finishedAt,
+          ),
         );
         if (retryable) interruptedError = error;
       } else {
-        await this.handleJobError(job, error);
+        await this.persistJobOutcome(execution, () =>
+          this.handleJobError(job, executionError, false, finishedAt),
+        );
       }
-    } finally {
-      void execution
-        .settled()
-        .then(async () => {
+    }
+
+    // Timeout and cancellation bound the worker wait, not the external
+    // operation's lifetime. Retain its slot until cleanup and all captured
+    // state changes have settled. Every callback is fenced by this owner.
+    void execution
+      .settled()
+      .then(async () => {
+        const settledAt = new Date();
+        await this.persistJobOutcome(execution, async () => {
           if (interruptedError !== undefined) {
-            await this.handleJobError(job, interruptedError, true);
+            await this.handleJobError(job, interruptedError, true, settledAt);
           }
-          // Also release cancellations accepted by another gateway. A newer
-          // attempt's owner must never be cleared by this old callback.
+          // Also release cancellations accepted by another gateway.
           db.update(jobs)
             .set({ executionOwner: null })
             .where(
@@ -1549,80 +1733,97 @@ export class JobService {
               ),
             )
             .run();
-        })
-        .catch((error) => {
-          // Failed cleanup cannot certify stopped external effects. Preserve the
-          // owner and require review rather than quietly enabling another copy.
-          baseLogger.error(
-            { jobId: job.id, error },
-            "Job settlement failed; ownership retained",
-          );
-          try {
-            db.update(jobs)
-              .set({
-                errorCode: "JOB_CLEANUP_FAILED",
-                errorMessage:
-                  "The original execution or cancellation cleanup could not be settled safely. Review external effects before recovery.",
-                errorRetryable: false,
-              })
-              .where(and(eq(jobs.id, job.id), eq(jobs.executionOwner, owner)))
-              .run();
-          } catch (persistenceError) {
-            baseLogger.error(
-              { jobId: job.id, error: persistenceError },
-              "Could not persist unsettled job cleanup",
-            );
-          }
-        })
-        .finally(() => {
-          if (this.running.get(job.id) === execution) {
-            this.running.delete(job.id);
-          }
-          void this.processQueue().catch((error) => {
-            baseLogger.error(
-              { error },
-              "Error processing job queue after settlement",
-            );
-          });
         });
-    }
+      })
+      .catch(async (error) => {
+        // Failed cleanup cannot certify stopped external effects. Preserve the
+        // owner and require review rather than quietly enabling another copy.
+        baseLogger.error(
+          { jobId: job.id, error },
+          "Job settlement failed; ownership retained",
+        );
+        await this.persistJobOutcome(execution, async () => {
+          this.commitJobTransition(
+            "job.failed",
+            () =>
+              db
+                .update(jobs)
+                .set({
+                  errorCode: "JOB_CLEANUP_FAILED",
+                  errorMessage:
+                    "The original execution or cancellation cleanup could not be settled safely. Review external effects before recovery.",
+                  errorRetryable: false,
+                })
+                .where(and(eq(jobs.id, job.id), eq(jobs.executionOwner, owner)))
+                .returning()
+                .get(),
+            (saved) => ({
+              error: saved.error,
+              willRetry: false,
+              requiresReview: true,
+            }),
+          );
+        });
+      })
+      .finally(() => {
+        if (this.running.get(job.id) === execution) {
+          this.running.delete(job.id);
+        }
+        void this.processQueue().catch((error) => {
+          baseLogger.error(
+            { error },
+            "Error processing job queue after settlement",
+          );
+        });
+      });
   }
 
   /**
    * Complete a job successfully.
    */
-  private async completeJob(job: Job): Promise<void> {
-    const now = new Date();
+  private async completeJob(job: Job, now: Date): Promise<void> {
     const durationMs = job.startedAt
       ? now.getTime() - job.startedAt.getTime()
       : 0;
 
-    const completed = db
-      .update(jobs)
-      .set({
-        status: "completed",
-        completedAt: now,
-        actualDurationMs: durationMs,
-        output: job.output,
-        progressCurrent: job.progress.total,
-        progressMessage: "Completed",
-        errorCode: null,
-        errorMessage: null,
-        errorStack: null,
-        errorRetryable: null,
-        retryNextAt: null,
-        executionOwner: null,
-      })
-      .where(
-        and(
-          eq(jobs.id, job.id),
-          this.ownsAttempt(job),
-          or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
-        ),
-      )
-      .returning({ id: jobs.id })
-      .all();
-    if (completed.length === 0) return;
+    const completed = this.commitJobTransition(
+      "job.completed",
+      () =>
+        db
+          .update(jobs)
+          .set({
+            status: "completed",
+            completedAt: now,
+            actualDurationMs: durationMs,
+            output: job.output,
+            progressCurrent: job.progress.total,
+            progressMessage: "Completed",
+            errorCode: null,
+            errorMessage: null,
+            errorStack: null,
+            errorRetryable: null,
+            retryNextAt: null,
+            executionOwner: null,
+          })
+          .where(
+            and(
+              eq(jobs.id, job.id),
+              this.ownsAttempt(job),
+              or(eq(jobs.status, "running"), eq(jobs.status, "paused")),
+            ),
+          )
+          .returning()
+          .get(),
+      (saved) => ({
+        durationMs: saved.actualDurationMs,
+        // Session archives belong on the authorized result endpoint, not in
+        // event logs that may be routed to external notification destinations.
+        ...(saved.type === "session_export"
+          ? { outputUrl: `/jobs/${saved.id}/output` }
+          : { output: saved.output }),
+      }),
+    );
+    if (!completed) return;
 
     job.status = "completed";
     job.completedAt = now;
@@ -1634,15 +1835,6 @@ export class JobService {
     delete job.retry.nextRetryAt;
 
     baseLogger.info({ jobId: job.id, durationMs }, "Job completed");
-
-    this.emitEvent("job.completed", job, {
-      durationMs,
-      // The portable archive can contain an entire session transcript. Keep it
-      // on the authorized result endpoint instead of copying it into event logs.
-      ...(job.type === "session_export"
-        ? { outputUrl: `/jobs/${job.id}/output` }
-        : { output: job.output }),
-    });
   }
 
   /**
@@ -1653,39 +1845,47 @@ export class JobService {
     error: JobError,
     status: "failed" | "timeout" = "failed",
     retainOwner = false,
+    now = new Date(),
   ): Promise<void> {
-    const now = new Date();
     const durationMs = job.startedAt
       ? now.getTime() - job.startedAt.getTime()
       : 0;
 
-    const failed = db
-      .update(jobs)
-      .set({
-        status,
-        completedAt: now,
-        actualDurationMs: durationMs,
-        errorCode: error.code,
-        errorMessage: error.message,
-        errorStack: error.stack,
-        errorRetryable: error.retryable,
-        retryNextAt: null,
-        ...(!retainOwner && { executionOwner: null }),
-      })
-      .where(
-        and(
-          eq(jobs.id, job.id),
-          this.ownsAttempt(job),
-          or(
-            eq(jobs.status, "pending"),
-            eq(jobs.status, "running"),
-            eq(jobs.status, "paused"),
-          ),
-        ),
-      )
-      .returning({ id: jobs.id })
-      .all();
-    if (failed.length === 0) return;
+    const failed = this.commitJobTransition(
+      "job.failed",
+      () =>
+        db
+          .update(jobs)
+          .set({
+            status,
+            completedAt: now,
+            actualDurationMs: durationMs,
+            errorCode: error.code,
+            errorMessage: error.message,
+            errorStack: error.stack,
+            errorRetryable: error.retryable,
+            retryNextAt: null,
+            ...(!retainOwner && { executionOwner: null }),
+          })
+          .where(
+            and(
+              eq(jobs.id, job.id),
+              this.ownsAttempt(job),
+              or(
+                eq(jobs.status, "pending"),
+                eq(jobs.status, "running"),
+                eq(jobs.status, "paused"),
+              ),
+            ),
+          )
+          .returning()
+          .get(),
+      (saved) => ({
+        error: saved.error,
+        willRetry: false,
+      }),
+    );
+    if (!failed) return;
 
     job.status = status;
     job.completedAt = now;
@@ -1694,12 +1894,6 @@ export class JobService {
     delete job.retry.nextRetryAt;
 
     baseLogger.error({ jobId: job.id, error }, "Job failed");
-
-    this.emitEvent("job.failed", job, {
-      error,
-      willRetry: false,
-      nextRetryAt: undefined,
-    });
   }
 
   /**
@@ -1709,6 +1903,7 @@ export class JobService {
     job: Job,
     error: unknown,
     settledInterruption = false,
+    finishedAt = new Date(),
   ): Promise<void> {
     if (job.cancellation) return;
     const isRetryable =
@@ -1741,7 +1936,7 @@ export class JobService {
           retryConfig.backoffMultiplier ** job.retry.attempts,
         retryConfig.maxBackoffMs,
       );
-      const desiredRetryAtMs = Date.now() + backoffMs;
+      const desiredRetryAtMs = finishedAt.getTime() + backoffMs;
       // Drizzle SQLite `timestamp` columns store epoch seconds (floor). Round up
       // so we never make the job eligible *before* the intended retry time.
       const nextRetryAtSeconds =
@@ -1750,36 +1945,45 @@ export class JobService {
           : Math.floor(desiredRetryAtMs / 1000);
       const nextRetryAt = new Date(nextRetryAtSeconds * 1000);
 
-      const retried = db
-        .update(jobs)
-        .set({
-          status: "pending",
-          retryAttempts: job.retry.attempts + 1,
-          retryBackoffMs: backoffMs,
-          retryNextAt: nextRetryAt,
-          errorCode: jobError.code,
-          errorMessage: jobError.message,
-          errorStack: jobError.stack,
-          errorRetryable: jobError.retryable,
-          executionOwner: null,
-          progressMessage: `Retry scheduled (${job.retry.attempts + 1}/${job.retry.maxAttempts})`,
-        })
-        .where(
-          and(
-            eq(jobs.id, job.id),
-            this.ownsAttempt(job),
-            or(
-              eq(jobs.status, "running"),
-              eq(jobs.status, "paused"),
-              ...(settledInterruption
-                ? [eq(jobs.status, "timeout"), eq(jobs.status, "failed")]
-                : []),
-            ),
-          ),
-        )
-        .returning({ id: jobs.id })
-        .all();
-      if (retried.length === 0) return;
+      const retried = this.commitJobTransition(
+        "job.retrying",
+        () =>
+          db
+            .update(jobs)
+            .set({
+              status: "pending",
+              retryAttempts: job.retry.attempts + 1,
+              retryBackoffMs: backoffMs,
+              retryNextAt: nextRetryAt,
+              errorCode: jobError.code,
+              errorMessage: jobError.message,
+              errorStack: jobError.stack,
+              errorRetryable: jobError.retryable,
+              executionOwner: null,
+              progressMessage: `Retry scheduled (${job.retry.attempts + 1}/${job.retry.maxAttempts})`,
+            })
+            .where(
+              and(
+                eq(jobs.id, job.id),
+                this.ownsAttempt(job),
+                or(
+                  eq(jobs.status, "running"),
+                  eq(jobs.status, "paused"),
+                  ...(settledInterruption
+                    ? [eq(jobs.status, "timeout"), eq(jobs.status, "failed")]
+                    : []),
+                ),
+              ),
+            )
+            .returning()
+            .get(),
+        (saved) => ({
+          error: saved.error,
+          willRetry: true,
+          nextRetryAt: saved.retry.nextRetryAt,
+        }),
+      );
+      if (!retried) return;
 
       job.status = "pending";
       job.retry.attempts += 1;
@@ -1791,17 +1995,13 @@ export class JobService {
         { jobId: job.id, attempt: job.retry.attempts, nextRetryAt },
         "Job scheduled for retry",
       );
-
-      this.emitEvent("job.failed", job, {
-        error: jobError,
-        willRetry: true,
-        nextRetryAt,
-      });
     } else {
       await this.failJob(
         job,
         jobError,
         error instanceof JobTimeoutError ? "timeout" : "failed",
+        false,
+        finishedAt,
       );
     }
   }
@@ -1876,54 +2076,6 @@ export class JobService {
   }
 
   /**
-   * Emit a job event via WebSocket.
-   */
-  private emitEvent(
-    type: MessageType,
-    job: Job,
-    data: Record<string, unknown>,
-  ): void {
-    try {
-      const channel: Channel = { type: "system:jobs" };
-      const metadata = job.correlationId
-        ? { correlationId: job.correlationId }
-        : {};
-      getHub().publish(
-        channel,
-        type,
-        {
-          jobId: job.id,
-          jobType: job.type,
-          timestamp: new Date().toISOString(),
-          ...data,
-        },
-        metadata,
-      );
-
-      // Also publish to session-specific channel if applicable
-      if (job.sessionId) {
-        const sessionChannel: Channel = {
-          type: "session:job",
-          id: job.sessionId,
-        };
-        getHub().publish(
-          sessionChannel,
-          type,
-          {
-            jobId: job.id,
-            jobType: job.type,
-            timestamp: new Date().toISOString(),
-            ...data,
-          },
-          metadata,
-        );
-      }
-    } catch {
-      // Hub may not be initialized yet
-    }
-  }
-
-  /**
    * Clean up old completed/failed jobs.
    */
   async cleanup(): Promise<number> {
@@ -1943,6 +2095,9 @@ export class JobService {
       .returning({ id: jobs.id });
 
     const deleted = deletedRows.length;
+    cleanupDeliveredJobEvents(
+      Math.min(completedCutoff.getTime(), failedCutoff.getTime()),
+    );
     if (deleted > 0) {
       baseLogger.info({ deleted }, "Cleaned up old jobs");
     }
